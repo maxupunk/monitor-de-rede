@@ -2,6 +2,13 @@
 # CI inteiro e só entra se ele ficar verde. As versões do Rust
 # (`backend/rust-toolchain.toml`) e do Flutter (`environment.flutter` do
 # `frontend/pubspec.yaml`) o Dependabot não cobre: sobem à mão, num PR próprio.
+#
+# Versão incompatível (major; no Rust, também o `0.x` → `0.y`) não vem por
+# aqui: ela quase sempre muda a API e, no ecossistema RustCrypto, precisa
+# subir junto com as irmãs (`sha2`, `hmac`, `hkdf`, `digest`...). Um PR por
+# crate nunca compila sozinho. Sobe num PR próprio, quando for decidido. Se
+# um alerta de segurança só tiver correção numa versão major, quem avisa é o
+# `security-audit.yml` (roda todo dia), não um PR daqui.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -9,6 +16,9 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       # Correções de segurança chegam juntas, sem esperar a semana.
       rust-security:
@@ -22,6 +32,9 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       flutter-minor-patch:
         update-types: [minor, patch]

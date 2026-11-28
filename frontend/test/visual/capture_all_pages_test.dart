@@ -67,40 +67,22 @@ Directory _resolvePrintsDir() {
   return Directory('logs/prints');
 }
 
-/// `<flutter>/bin/cache/artifacts/material_fonts` do SDK que está rodando o
-/// teste: o `flutter_tester` mora em `.../artifacts/engine/<plataforma>/`, então
-/// basta subir até a pasta `artifacts`. Vale em qualquer máquina e no CI.
-Directory _sdkMaterialFontsDir() {
-  var dir = File(Platform.resolvedExecutable).parent;
-  while (dir.parent.path != dir.path) {
-    final name = dir.uri.pathSegments.lastWhere((s) => s.isNotEmpty);
-    if (name == 'artifacts') {
-      return Directory('${dir.path}/material_fonts');
-    }
-    dir = dir.parent;
-  }
-  final root = Platform.environment['FLUTTER_ROOT'];
-  return Directory('$root/bin/cache/artifacts/material_fonts');
-}
-
+/// Carrega as fontes reais pelo bundle de assets do próprio teste: as Roboto
+/// versionadas em `assets/fonts/` (declaradas no `pubspec.yaml`) e o
+/// `MaterialIcons` que o Flutter empacota por `uses-material-design: true`.
+/// Nada de caminho do SDK ou da máquina: o cache do SDK muda conforme a
+/// instalação (no runner do CI ele não traz as Roboto).
 Future<void> _loadRealSdkFonts() async {
-  final dir = _sdkMaterialFontsDir();
-  final sdkFontsDir = dir.path;
-  if (!dir.existsSync()) {
-    throw StateError('Flutter SDK material_fonts not found at $sdkFontsDir');
-  }
+  TestWidgetsFlutterBinding.ensureInitialized();
 
-  Future<ByteData> readFont(String fileName) async {
-    final bytes = await File('$sdkFontsDir/$fileName').readAsBytes();
-    return ByteData.sublistView(Uint8List.fromList(bytes));
-  }
-
-  final robotoRegular = await readFont('roboto-regular.ttf');
-  final robotoMedium = await readFont('roboto-medium.ttf');
-  final robotoBold = await readFont('roboto-bold.ttf');
-  final robotoLight = await readFont('roboto-light.ttf');
-  final robotoBlack = await readFont('roboto-black.ttf');
-  final materialIcons = await readFont('materialicons-regular.otf');
+  final robotoRegular = await rootBundle.load(
+    'assets/fonts/Roboto-Regular.ttf',
+  );
+  final robotoMedium = await rootBundle.load('assets/fonts/Roboto-Medium.ttf');
+  final robotoBold = await rootBundle.load('assets/fonts/Roboto-Bold.ttf');
+  final materialIcons = await rootBundle.load(
+    'fonts/MaterialIcons-Regular.otf',
+  );
 
   for (final family in const <String>[
     'Roboto',
@@ -108,11 +90,9 @@ Future<void> _loadRealSdkFonts() async {
     '.SF Pro Text',
   ]) {
     final loader = FontLoader(family)
-      ..addFont(Future<ByteData>.value(robotoLight))
       ..addFont(Future<ByteData>.value(robotoRegular))
       ..addFont(Future<ByteData>.value(robotoMedium))
-      ..addFont(Future<ByteData>.value(robotoBold))
-      ..addFont(Future<ByteData>.value(robotoBlack));
+      ..addFont(Future<ByteData>.value(robotoBold));
     await loader.load();
   }
 
