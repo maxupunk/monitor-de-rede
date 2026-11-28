@@ -141,12 +141,11 @@ pub fn issue(subject: &str, access: Vec<Access>) -> AppResult<String> {
         iat: now,
         access,
     };
-    jsonwebtoken::encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(&signing_key()),
-    )
-    .map_err(|error| netmonitor_core::shared::errors::AppError::Internal(error.into()))
+    let internal = |error: jsonwebtoken::errors::Error| {
+        netmonitor_core::shared::errors::AppError::Internal(error.into())
+    };
+    let key = EncodingKey::from_secret(&signing_key()).map_err(internal)?;
+    jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &key).map_err(internal)
 }
 
 /// Confere um JWT do registry.
@@ -155,13 +154,10 @@ pub fn verify(token: &str) -> Option<Claims> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.set_audience(&[SERVICE]);
     validation.set_issuer(&[ISSUER]);
-    jsonwebtoken::decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(&signing_key()),
-        &validation,
-    )
-    .ok()
-    .map(|data| data.claims)
+    let key = DecodingKey::from_secret(&signing_key()).ok()?;
+    jsonwebtoken::decode::<Claims>(token, &key, &validation)
+        .ok()
+        .map(|data| data.claims)
 }
 
 /// `Basic usuário:segredo`.

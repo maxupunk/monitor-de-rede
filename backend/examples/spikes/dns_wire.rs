@@ -42,25 +42,21 @@ fn consulta(hostname: &str, tipo: RecordType) -> Result<Message, Box<dyn std::er
     let mut query = Query::query(nome, tipo);
     query.set_query_class(DNSClass::IN);
 
-    let mut mensagem = Message::new();
-    mensagem
-        .set_id(rand::random())
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(true)
-        .add_query(query);
+    let mut mensagem = Message::new(rand::random(), MessageType::Query, OpCode::Query);
+    mensagem.metadata.recursion_desired = true;
+    mensagem.add_query(query);
 
     Ok(mensagem)
 }
 
 fn descreva(resposta: &Message) -> String {
-    if resposta.answers().is_empty() {
-        return format!("sem resposta (rcode {:?})", resposta.response_code());
+    if resposta.answers.is_empty() {
+        return format!("sem resposta (rcode {:?})", resposta.metadata.response_code);
     }
     resposta
-        .answers()
+        .answers
         .iter()
-        .map(|r| r.data().map_or_else(String::new, ToString::to_string))
+        .map(|r| r.data.to_string())
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -144,8 +140,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let original = consulta(&hostname, RecordType::A)?;
     let bytes = original.to_vec()?;
     let relida = Message::from_bytes(&bytes)?;
-    assert_eq!(relida.id(), original.id());
-    assert_eq!(relida.queries()[0].name(), original.queries()[0].name());
+    assert_eq!(relida.metadata.id, original.metadata.id);
+    assert_eq!(relida.queries[0].name(), original.queries[0].name());
     println!(
         "[ok] round-trip wire preserva id e pergunta ({} bytes)",
         bytes.len()

@@ -36,14 +36,14 @@ rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 # O token do registry (Docker token auth): o mesmo backend do JWT da sessão.
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 # Arquivos OCI (o que o buildx gera, o que o `docker load` lê) e as camadas
 # que a varredura abre: o mesmo `tar` que o `cargo` usa, em fluxo
 # (`SyncIoBridge` dentro de `spawn_blocking`).
 tar = { version = "0.4", default-features = false }
 flate2 = { version = "1" }
 # A base do OSV.dev vem em `all.zip` por ecossistema.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 semver = { version = "1" }
 bytes = { version = "1" }
 

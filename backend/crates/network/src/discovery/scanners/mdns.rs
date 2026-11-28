@@ -75,12 +75,8 @@ pub async fn scan() -> Vec<DiscoveredHost> {
 
 /// Uma mensagem com uma pergunta PTR por serviço conhecido.
 fn query() -> Option<Vec<u8>> {
-    let mut message = Message::new();
-    message
-        .set_id(0)
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(false);
+    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = false;
     for rule in fingerprints::MDNS_RULES {
         let name = Name::from_ascii(format!("{}.local.", rule.service)).ok()?;
         message.add_query(Query::query(name, RecordType::PTR));
@@ -119,10 +115,10 @@ impl Seen {
     }
 
     fn read(&mut self, message: &Message) {
-        for record in message.answers().iter().chain(message.additionals()) {
-            let owner = record.name().to_utf8();
-            match record.data() {
-                Some(RData::PTR(target)) => {
+        for record in message.answers.iter().chain(&message.additionals) {
+            let owner = record.name.to_utf8();
+            match &record.data {
+                RData::PTR(target) => {
                     let target = target.0.to_utf8();
                     if owner.starts_with("_services._dns-sd") {
                         self.services.insert(service_type(&target));
@@ -133,18 +129,18 @@ impl Seen {
                         }
                     }
                 }
-                Some(RData::SRV(srv)) => {
+                RData::SRV(srv) => {
                     if let Some((_, service)) = split_instance(&owner) {
                         self.services.insert(service);
                     }
                     self.host_name
-                        .get_or_insert_with(|| srv.target().to_utf8().trim_end_matches('.').into());
+                        .get_or_insert_with(|| srv.target.to_utf8().trim_end_matches('.').into());
                 }
-                Some(RData::A(_)) => {
+                RData::A(_) => {
                     self.host_name = Some(owner.trim_end_matches('.').into());
                 }
-                Some(RData::TXT(txt)) => {
-                    for entry in txt.txt_data() {
+                RData::TXT(txt) => {
+                    for entry in txt.txt_data.iter() {
                         let entry = String::from_utf8_lossy(entry);
                         let Some((key, value)) = entry.split_once('=') else {
                             continue;
@@ -197,7 +193,7 @@ mod tests {
     #[test]
     fn consulta_pergunta_todos_os_servicos() {
         let message = Message::from_bytes(&query().unwrap()).unwrap();
-        assert_eq!(message.queries().len(), fingerprints::MDNS_RULES.len());
+        assert_eq!(message.queries.len(), fingerprints::MDNS_RULES.len());
     }
 
     #[test]
@@ -205,7 +201,7 @@ mod tests {
         let service = Name::from_ascii("_googlecast._tcp.local.").unwrap();
         let instance = Name::from_ascii("TV-Sala._googlecast._tcp.local.").unwrap();
         let host = Name::from_ascii("Chromecast-abc.local.").unwrap();
-        let mut message = Message::new();
+        let mut message = Message::new(0, MessageType::Response, OpCode::Query);
         message.add_answer(Record::from_rdata(
             service,
             120,
@@ -214,10 +210,14 @@ mod tests {
         message.add_additional(Record::from_rdata(
             instance.clone(),
             120,
-            RData::TXT(rdata::TXT::new(vec![
-                "md=Chromecast Ultra".into(),
-                "fn=TV da Sala".into(),
-            ])),
+            RData::TXT(
+                rdata::TXT::try_new(
+                    ["md=Chromecast Ultra", "fn=TV da Sala"]
+                        .into_iter()
+                        .map(str::as_bytes),
+                )
+                .unwrap(),
+            ),
         ));
         message.add_additional(Record::from_rdata(
             host,

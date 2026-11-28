@@ -367,14 +367,18 @@ async fn full(db: &DatabaseConnection, feed: &str) -> AppResult<(i64, Option<Dat
         let mut text = String::new();
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
-            if !entry.name().ends_with(".json") || entry.size() > 8 * 1024 * 1024 {
+            // Nome que não decodifica não é um aviso do OSV: pula como os demais.
+            let Ok(name) = entry.name().map(|name| name.into_owned()) else {
+                continue;
+            };
+            if !name.ends_with(".json") || entry.size() > 8 * 1024 * 1024 {
                 continue;
             }
             text.clear();
             // Erro de leitura (CRC, arquivo truncado) é do arquivo, não do
             // aviso: aborta antes de apagar a geração anterior.
             if let Err(error) = entry.read_to_string(&mut text) {
-                return Err(format!("{}: {error}", entry.name()));
+                return Err(format!("{name}: {error}"));
             }
             let Ok(record) = serde_json::from_str::<Value>(&text) else {
                 continue;

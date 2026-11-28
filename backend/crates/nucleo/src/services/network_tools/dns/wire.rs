@@ -59,13 +59,9 @@ pub fn encode_query(hostname: &str, record_type: RecordType) -> AppResult<Vec<u8
         .map_err(|_| AppError::validation("Hostname DNS inválido"))?;
     let mut query = Query::query(name, record_type);
     query.set_query_class(DNSClass::IN);
-    let mut message = Message::new();
-    message
-        .set_id(rand::random())
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(true)
-        .add_query(query);
+    let mut message = Message::new(rand::random(), MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    message.add_query(query);
     message.to_vec().map_err(|error| {
         AppError::Internal(anyhow::anyhow!(
             "Não foi possível codificar consulta DNS: {error}"
@@ -80,7 +76,7 @@ pub fn decode_message(bytes: &[u8]) -> AppResult<Message> {
 
 #[must_use]
 pub fn response_message(message: &Message) -> String {
-    let code = format!("{:?}", message.response_code());
+    let code = format!("{:?}", message.metadata.response_code);
     DNS_RCODE_MESSAGES
         .iter()
         .find_map(|(name, description)| (*name == code).then_some((*description).to_string()))
@@ -90,18 +86,18 @@ pub fn response_message(message: &Message) -> String {
 #[must_use]
 pub fn answers(message: &Message) -> Vec<DnsAnswer> {
     message
-        .answers()
+        .answers
         .iter()
-        .filter_map(|record| {
-            let data = record.data()?;
-            Some(DnsAnswer {
-                name: record.name().to_utf8(),
+        .map(|record| {
+            let data = &record.data;
+            DnsAnswer {
+                name: record.name.to_utf8(),
                 record_type: record.record_type().to_string(),
-                ttl: record.ttl(),
+                ttl: record.ttl,
                 // Hickory já formata MX como "prioridade exchange" e concatena
                 // fragments TXT, preservando o contrato existente sem parser manual.
                 value: data.to_string(),
-            })
+            }
         })
         .collect()
 }

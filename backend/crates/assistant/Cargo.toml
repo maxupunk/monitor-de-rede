@@ -30,7 +30,7 @@ anyhow = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
 # O pacote da exportação dos dados do assistente.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # Provedores de LLM, Decisor e pesquisa na web.
 reqwest = { workspace = true }
 

@@ -37,7 +37,7 @@ reqwest = { workspace = true }
 # (`rust_crypto`) que o Loco já compila para o JWT das sessões.
 # `use_pem`: a chave do GitHub App chega em PEM (o JWT que pede os tokens de
 # instalação).
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
 # Ler o compose do repositório no assistente (as imagens e a variável da tag).
 serde_yaml = { version = "0.9" }
 # A assinatura dos avisos do GitHub App (`X-Hub-Signature-256`, ADR 023).

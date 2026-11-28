@@ -1,0 +1,17 @@
+# Exceções do `cargo audit` (workflow `security-audit.yml`).
+#
+# Só entra aqui alerta **sem versão corrigida** que a árvore possa usar, e
+# sempre com o motivo e o caminho de saída. Quando a correção sair, o
+# Dependabot traz a versão nova e a linha sai daqui no mesmo PR.
+
+[advisories]
+ignore = [
+    # rsa 0.9 — Marvin Attack (vazamento da chave por tempo ao *decifrar*
+    # PKCS#1 v1.5). Chega só pelo `reqsign` (assinatura das requisições do
+    # opendal ao S3/GCS/Azure), que ainda exige `rsa ^0.9` na última versão
+    # (reqsign-core 3.3.4). Ali o RSA só *assina* localmente, com a chave da
+    # conta de nuvem; não há decifração nem um oráculo de tempo acessível pela
+    # rede. O russh e o jsonwebtoken já estão na `rsa 0.10`, corrigida.
+    # Sai quando o reqsign subir para a `rsa 0.10`.
+    "RUSTSEC-2023-0071",
+]

@@ -9,7 +9,8 @@ use hkdf::Hkdf;
 use p256::{
     ecdh::EphemeralSecret,
     ecdsa::{signature::Signer, SigningKey},
-    EncodedPoint, PublicKey,
+    elliptic_curve::Generate,
+    PublicKey, Sec1Point,
 };
 use rand::{rngs::OsRng, RngCore};
 use serde_json::json;
@@ -55,9 +56,9 @@ pub fn base64url_decode(data: &str) -> AppResult<Vec<u8>> {
 /// Gera um novo par de chaves VAPID (NIST P-256) em formato Base64URL.
 #[must_use]
 pub fn generate_vapid_key_pair(subject: &str) -> VapidKeyPair {
-    let signing_key = SigningKey::random(&mut OsRng);
+    let signing_key = SigningKey::generate();
     let verifying_key = signing_key.verifying_key();
-    let encoded_public = EncodedPoint::from(verifying_key);
+    let encoded_public = Sec1Point::from(verifying_key);
 
     let private_bytes = signing_key.to_bytes();
     let public_bytes = encoded_public.as_bytes();
@@ -164,9 +165,9 @@ pub fn encrypt_payload(
     })?;
 
     // 1. Gera par efêmero do servidor
-    let server_secret = EphemeralSecret::random(&mut OsRng);
+    let server_secret = EphemeralSecret::generate();
     let server_public = PublicKey::from(&server_secret);
-    let server_point = EncodedPoint::from(server_public);
+    let server_point = Sec1Point::from(server_public);
     let server_public_bytes = server_point.as_bytes();
 
     // 2. ECDH Shared Secret
@@ -277,8 +278,8 @@ mod tests {
     #[test]
     fn cifragem_e_formato_rfc8188() {
         // Gera par de teste simulando o navegador
-        let client_secret = SigningKey::random(&mut OsRng);
-        let client_pub = EncodedPoint::from(client_secret.verifying_key());
+        let client_secret = SigningKey::generate();
+        let client_pub = Sec1Point::from(client_secret.verifying_key());
         let mut client_auth = [0u8; 16];
         OsRng.fill_bytes(&mut client_auth);
 
@@ -300,8 +301,8 @@ mod tests {
 
     #[test]
     fn recusa_payload_acima_do_limite_de_registro_unico() {
-        let client_secret = SigningKey::random(&mut OsRng);
-        let client_pub = EncodedPoint::from(client_secret.verifying_key());
+        let client_secret = SigningKey::generate();
+        let client_pub = Sec1Point::from(client_secret.verifying_key());
         let mut client_auth = [0u8; 16];
         OsRng.fill_bytes(&mut client_auth);
         let sub = SubscriptionKeys {

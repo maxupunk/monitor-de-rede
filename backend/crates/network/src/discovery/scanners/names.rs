@@ -122,13 +122,9 @@ fn ptr_query(id: u16, ip: Ipv4Addr) -> Option<Vec<u8>> {
     let name = Name::from_str(&format!("{d}.{c}.{b}.{a}.in-addr.arpa.")).ok()?;
     let mut query = Query::query(name, RecordType::PTR);
     query.set_query_class(DNSClass::IN);
-    let mut message = Message::new();
-    message
-        .set_id(id)
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(true)
-        .add_query(query);
+    let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    message.add_query(query);
     message.to_vec().ok()
 }
 
@@ -183,14 +179,14 @@ async fn reverse_dns(ips: &[Ipv4Addr], servers: &[SocketAddr]) -> BTreeMap<Ipv4A
         let Ok(message) = Message::from_bytes(&buffer[..read]) else {
             continue;
         };
-        let Some(ip) = ips.get(usize::from(message.id())) else {
+        let Some(ip) = ips.get(usize::from(message.metadata.id)) else {
             continue;
         };
         let name = message
-            .answers()
+            .answers
             .iter()
-            .find_map(|record| match record.data() {
-                Some(RData::PTR(ptr)) => meaningful_ptr(*ip, &ptr.0.to_utf8()),
+            .find_map(|record| match &record.data {
+                RData::PTR(ptr) => meaningful_ptr(*ip, &ptr.0.to_utf8()),
                 _ => None,
             });
         if let Some(name) = name {
@@ -319,9 +315,9 @@ mod tests {
     fn consulta_ptr_usa_o_nome_reverso() {
         let bytes = ptr_query(7, Ipv4Addr::new(192, 168, 1, 20)).unwrap();
         let message = Message::from_bytes(&bytes).unwrap();
-        assert_eq!(message.id(), 7);
+        assert_eq!(message.metadata.id, 7);
         assert_eq!(
-            message.queries()[0].name().to_utf8(),
+            message.queries[0].name().to_utf8(),
             "20.1.168.192.in-addr.arpa."
         );
     }

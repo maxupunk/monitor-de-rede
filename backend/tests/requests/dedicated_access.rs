@@ -18,7 +18,6 @@ use netmonitor_network::plugins::{
 use loco_rs::testing::prelude::*;
 use netmonitor_nucleo::{services::shared::crypto, services::users::Role};
 use russh::{
-    keys::ssh_key::PublicKey,
     server::{self, Auth, Msg, Session},
     Channel, ChannelId,
 };
@@ -78,8 +77,12 @@ impl server::Handler for FakeOpenwrt {
         )
     }
 
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
-        let offered = key.to_openssh().unwrap();
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let offered = key.public_key.to_openssh().unwrap();
         let installed = self
             .authorized_keys
             .lock()

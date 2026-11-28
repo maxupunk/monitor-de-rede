@@ -7,7 +7,7 @@ use std::{
 };
 
 use hickory_proto::{
-    op::{Message, ResponseCode},
+    op::{Message, OpCode, ResponseCode},
     rr::RecordType,
 };
 use serde::Serialize;
@@ -188,7 +188,7 @@ pub async fn measure_dns_lookup(options: DnsLookupOptions) -> DnsLookupSample {
     match result {
         Ok((elapsed, message)) => {
             let failed_rcode = matches!(
-                message.response_code(),
+                message.metadata.response_code,
                 ResponseCode::ServFail | ResponseCode::Refused | ResponseCode::FormErr
             );
             let response_msg = wire::response_message(&message);
@@ -200,7 +200,7 @@ pub async fn measure_dns_lookup(options: DnsLookupOptions) -> DnsLookupSample {
                 success: !failed_rcode,
                 lookup_time_ms: Some(duration_to_ms(elapsed)),
                 answers: wire::answers(&message),
-                truncated: message.truncated(),
+                truncated: message.metadata.truncation,
                 message: response_msg.clone(),
                 error: failed_rcode.then_some(response_msg),
             }
@@ -317,7 +317,7 @@ async fn system_lookup(hostname: &str, timeout: Duration) -> AppResult<(Duration
     addresses
         .next()
         .ok_or_else(|| AppError::BusinessRule("Hostname DNS sem endereço".into()))?;
-    Ok((started.elapsed(), Message::new()))
+    Ok((started.elapsed(), Message::response(0, OpCode::Query)))
 }
 fn internal(error: impl std::fmt::Display) -> AppError {
     AppError::Internal(anyhow::anyhow!(error.to_string()))

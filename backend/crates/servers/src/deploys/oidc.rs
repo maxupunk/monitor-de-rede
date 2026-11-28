@@ -388,7 +388,7 @@ mod tests {
         let hs = jsonwebtoken::encode(
             &header,
             &claims("a/b", "refs/heads/main"),
-            &jsonwebtoken::EncodingKey::from_secret(b"segredo"),
+            &jsonwebtoken::EncodingKey::from_secret(b"segredo").expect("chave"),
         )
         .expect("hs256");
         let error = verify(&hs, &FixtureKeys, DEFAULT_AUDIENCE)

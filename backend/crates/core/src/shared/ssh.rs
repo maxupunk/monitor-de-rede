@@ -11,7 +11,7 @@ use russh::{
     client,
     keys::{
         ssh_key::{HashAlg, PublicKey},
-        PrivateKeyWithHashAlg,
+        PrivateKeyWithHashAlg, PublicKeyOrCertificate,
     },
 };
 
@@ -39,9 +39,11 @@ impl client::Handler for PinnedHostKey {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let fingerprint = fingerprint_of(server_public_key);
+        // Com certificado, vale a chave do host que ele carrega: a mesma
+        // impressão digital do `ssh-keygen -lf` na chave do servidor.
+        let fingerprint = fingerprint_of(&server_public_key.public_key());
         if let Ok(mut observed) = self.observed.lock() {
             *observed = Some(fingerprint.clone());
         }

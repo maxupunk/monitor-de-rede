@@ -54,20 +54,17 @@ impl CloudExplorer {
         let (operator, label) = match config {
             StorageConfig::S3(s3) => (
                 Operator::from_iter::<opendal::services::S3>(s3_map(s3, provider)?)
-                    .map_err(|err| invalid("S3", &err))?
-                    .finish(),
+                    .map_err(|err| invalid("S3", &err))?,
                 "S3",
             ),
             StorageConfig::Gcs(gcs) => (
                 Operator::from_iter::<opendal::services::Gcs>(gcs_map(gcs)?)
-                    .map_err(|err| invalid("GCS", &err))?
-                    .finish(),
+                    .map_err(|err| invalid("GCS", &err))?,
                 "GCS",
             ),
             StorageConfig::AzureBlob(azure) => (
                 Operator::from_iter::<opendal::services::Azblob>(azure_map(azure)?)
-                    .map_err(|err| invalid("Azure Blob", &err))?
-                    .finish(),
+                    .map_err(|err| invalid("Azure Blob", &err))?,
                 "Azure Blob",
             ),
             _ => return Err(StorageError::InvalidConfig),
