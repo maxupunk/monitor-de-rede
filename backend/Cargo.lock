@@ -4016,7 +4016,7 @@ dependencies = [
  "chrono",
  "futures",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "insta",
  "jsonwebtoken",
  "loco-rs",
