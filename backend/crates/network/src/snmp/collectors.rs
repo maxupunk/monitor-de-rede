@@ -716,13 +716,319 @@ pub fn parse_neighbors(
     neighbors
 }
 
+/// `dot1dBasePortIfIndex` — BRIDGE-MIB (RFC 1493): mapeia `dot1dBasePort` → `ifIndex`.
+pub const OID_DOT1D_BASE_PORT_IF_INDEX: &str = "1.3.6.1.2.1.17.1.4.1.2";
+/// `dot1dTpFdbTable` — BRIDGE-MIB (RFC 1493): tabela FDB transparente.
+/// Colunas: 1 = `dot1dTpFdbAddress`, 2 = `dot1dTpFdbPort`, 3 = `dot1dTpFdbStatus`.
+pub const OID_DOT1D_TP_FDB_TABLE: &str = "1.3.6.1.2.1.17.4.3.1";
+/// `dot1qTpFdbTable` — Q-BRIDGE-MIB (RFC 4363): tabela FDB por FDB ID.
+/// Colunas: 2 = `dot1qTpFdbPort`, 3 = `dot1qTpFdbStatus`.
+pub const OID_DOT1Q_TP_FDB_TABLE: &str = "1.3.6.1.2.1.17.7.1.2.2.1";
+/// `dot1qVlanFdbId` — Q-BRIDGE-MIB (RFC 4363): mapeia `(timeMark, vlanIndex)` → `dot1qFdbId`.
+pub const OID_DOT1Q_VLAN_FDB_ID: &str = "1.3.6.1.2.1.17.7.1.4.2.1.3";
+
+/// Entrada normalizada da tabela FDB/bridge obtida por SNMP (BRIDGE-MIB ou Q-BRIDGE-MIB).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnmpFdbEntry {
+    pub mac_address: String,
+    pub bridge_port: i32,
+    pub if_index: Option<i32>,
+    pub vlan_id: Option<i32>,
+    /// `"snmp_bridge"` (RFC 1493) ou `"snmp_qbridge"` (RFC 4363).
+    pub source: &'static str,
+}
+
+/// Coleta a tabela FDB/bridge via SNMP (BRIDGE-MIB e Q-BRIDGE-MIB).
+///
+/// Um vazio só é confiável quando **todas** as tabelas FDB responderam: se uma
+/// delas falhou (ex.: a `dot1qTpFdbTable` grande deu timeout enquanto a
+/// `dot1dTpFdbTable` respondeu vazia, como num switch Q-BRIDGE), o resultado
+/// vazio é erro — o retrato anterior fica, em vez de o switch "esvaziar" e os
+/// enlaces dele sumirem e voltarem. Uma tabela que falhou ao lado de outra com
+/// dados vale como retrato parcial (o que se viu está certo).
+pub async fn collect_fdb(client: &SnmpClient) -> Result<Vec<SnmpFdbEntry>, SnmpError> {
+    let (port_map, dot1d, dot1q, vlan_fdb) = tokio::join!(
+        client.walk(OID_DOT1D_BASE_PORT_IF_INDEX),
+        client.walk(OID_DOT1D_TP_FDB_TABLE),
+        client.walk(OID_DOT1Q_TP_FDB_TABLE),
+        client.walk(OID_DOT1Q_VLAN_FDB_ID),
+    );
+    let mut failed = None;
+    let dot1d = dot1d.unwrap_or_else(|error| {
+        failed.get_or_insert(error);
+        Vec::new()
+    });
+    let dot1q = dot1q.unwrap_or_else(|error| {
+        failed.get_or_insert(error);
+        Vec::new()
+    });
+    let entries = parse_snmp_fdb(
+        &port_map.unwrap_or_default(),
+        &dot1d,
+        &dot1q,
+        &vlan_fdb.unwrap_or_default(),
+    );
+    trusted_fdb(entries, failed)
+}
+
+/// O retrato só vale se nenhuma tabela falhou ou se, mesmo com uma falha, ele
+/// trouxe dados.
+fn trusted_fdb<E>(entries: Vec<SnmpFdbEntry>, failed: Option<E>) -> Result<Vec<SnmpFdbEntry>, E> {
+    match failed {
+        Some(error) if entries.is_empty() => Err(error),
+        _ => Ok(entries),
+    }
+}
+
+/// Interpreta `dot1qVlanFdbId` (`1.3.6.1.2.1.17.7.1.4.2.1.3.<timeMark>.<vlanIndex> = fdbId`)
+/// devolvendo o mapa inverso `fdbId -> vlanId` apenas para associações 1-para-1
+/// inequívocas (quando várias VLANs compartilham o mesmo `fdbId` em SVL, o
+/// `fdbId` fica ausente do mapa e `vlan_id` permanece `None`).
+#[must_use]
+pub fn parse_dot1q_vlan_fdb_id(entries: &[super::client::SnmpWalkEntry]) -> BTreeMap<u32, i32> {
+    let mut vlans_per_fdb = BTreeMap::<u32, std::collections::BTreeSet<i32>>::new();
+    for entry in entries {
+        let oid = entry.oid.trim_start_matches('.');
+        let Some(suffix) = oid
+            .strip_prefix(OID_DOT1Q_VLAN_FDB_ID)
+            .and_then(|rest| rest.strip_prefix('.'))
+        else {
+            continue;
+        };
+        let Ok(parts) = suffix
+            .split('.')
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            continue;
+        };
+        let vlan_raw = match parts.as_slice() {
+            [_time_mark, vlan_index] => *vlan_index,
+            [vlan_index] => *vlan_index,
+            _ => continue,
+        };
+        let Ok(vlan_id) = i32::try_from(vlan_raw) else {
+            continue;
+        };
+        if !(1..=4094).contains(&vlan_id) {
+            continue;
+        }
+        let Some(fdb_id) = entry
+            .value
+            .number()
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            continue;
+        };
+        vlans_per_fdb.entry(fdb_id).or_default().insert(vlan_id);
+    }
+    vlans_per_fdb
+        .into_iter()
+        .filter_map(|(fdb_id, vlans)| {
+            let mut iter = vlans.into_iter();
+            match (iter.next(), iter.next()) {
+                (Some(only_vlan), None) => Some((fdb_id, only_vlan)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Interpreta `dot1dBasePortIfIndex` (`1.3.6.1.2.1.17.1.4.1.2.<bridgePort> = ifIndex`).
+#[must_use]
+pub fn parse_bridge_port_if_index(entries: &[super::client::SnmpWalkEntry]) -> BTreeMap<i32, i32> {
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        let oid = entry.oid.trim_start_matches('.');
+        let Some(suffix) = oid
+            .strip_prefix(OID_DOT1D_BASE_PORT_IF_INDEX)
+            .and_then(|rest| rest.strip_prefix('.'))
+        else {
+            continue;
+        };
+        let Ok(bridge_port) = suffix.parse::<i32>() else {
+            continue;
+        };
+        if bridge_port <= 0 {
+            continue;
+        }
+        let Some(if_index) = entry
+            .value
+            .number()
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| *value > 0)
+        else {
+            continue;
+        };
+        map.insert(bridge_port, if_index);
+    }
+    map
+}
+
+/// Converte 6 sub-identificadores decimais do índice OID em MAC unicast normalizado.
+fn mac_from_oid_octets(octets: &[u32]) -> Option<String> {
+    if octets.len() != 6 {
+        return None;
+    }
+    let mut bytes = [0_u8; 6];
+    for (slot, octet) in bytes.iter_mut().zip(octets.iter()) {
+        *slot = u8::try_from(*octet).ok()?;
+    }
+    if bytes == [0; 6] || (bytes[0] & 0x01) != 0 {
+        return None;
+    }
+    Some(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    ))
+}
+
+fn is_unicast_normalized_mac(mac: &str) -> bool {
+    let Some(first_hex) = mac.get(..2) else {
+        return false;
+    };
+    u8::from_str_radix(first_hex, 16).is_ok_and(|first| (first & 0x01) == 0)
+        && mac != "00:00:00:00:00:00"
+}
+
+/// Filtra `dot1dTpFdbStatus` / `dot1qTpFdbStatus`:
+/// 2 = invalid, 4 = self, 5 = mgmt são descartados.
+fn fdb_status_allowed(status: Option<u64>) -> bool {
+    !matches!(status, Some(2 | 4 | 5))
+}
+
+/// Interpreta `dot1dTpFdbTable` (BRIDGE-MIB, RFC 1493). Puro: sem transporte.
+#[must_use]
+pub fn parse_dot1d_fdb(
+    entries: &[super::client::SnmpWalkEntry],
+    port_map: &BTreeMap<i32, i32>,
+) -> Vec<SnmpFdbEntry> {
+    let mut rows = BTreeMap::<Vec<u32>, BTreeMap<u32, &SnmpValue>>::new();
+    for entry in entries {
+        if let Some((column, index)) = table_column_and_index(&entry.oid, OID_DOT1D_TP_FDB_TABLE) {
+            if index.len() == 6 {
+                rows.entry(index).or_default().insert(column, &entry.value);
+            }
+        }
+    }
+    rows.into_iter()
+        .filter_map(|(index, fields)| {
+            let status = fields.get(&3).and_then(|value| value.number());
+            if !fdb_status_allowed(status) {
+                return None;
+            }
+            let bridge_port = fields
+                .get(&2)
+                .and_then(|value| value.number())
+                .and_then(|value| i32::try_from(value).ok())
+                .filter(|port| *port > 0)?;
+            let mac_address = mac_from_oid_octets(&index).or_else(|| {
+                fields
+                    .get(&1)
+                    .and_then(|value| value.mac())
+                    .and_then(|raw| {
+                        netmonitor_core::network_tools::neighbor_cache::normalize_mac(&raw)
+                    })
+                    .filter(|mac| is_unicast_normalized_mac(mac))
+            })?;
+            Some(SnmpFdbEntry {
+                mac_address,
+                bridge_port,
+                if_index: port_map.get(&bridge_port).copied(),
+                vlan_id: None,
+                source: "snmp_bridge",
+            })
+        })
+        .collect()
+}
+
+/// Interpreta `dot1qTpFdbTable` (Q-BRIDGE-MIB, RFC 4363). Puro: sem transporte.
+///
+/// `index[0]` na `dot1qTpFdbTable` é `dot1qFdbId` — **nunca** é gravado como
+/// `vlan_id` diretamente. Só preenche `vlan_id` quando `fdb_vlan_map`
+/// (obtido de `dot1qVlanFdbId`) mapeia `fdb_id` de forma inequívoca para uma
+/// VLAN válida (`1..=4094`).
+#[must_use]
+pub fn parse_dot1q_fdb(
+    entries: &[super::client::SnmpWalkEntry],
+    port_map: &BTreeMap<i32, i32>,
+    fdb_vlan_map: &BTreeMap<u32, i32>,
+) -> Vec<SnmpFdbEntry> {
+    let mut rows = BTreeMap::<(u32, Vec<u32>), BTreeMap<u32, &SnmpValue>>::new();
+    for entry in entries {
+        if let Some((column, index)) = table_column_and_index(&entry.oid, OID_DOT1Q_TP_FDB_TABLE) {
+            if index.len() == 7 {
+                let fdb_id = index[0];
+                rows.entry((fdb_id, index[1..].to_vec()))
+                    .or_default()
+                    .insert(column, &entry.value);
+            }
+        }
+    }
+    rows.into_iter()
+        .filter_map(|((fdb_id, mac_octets), fields)| {
+            let status = fields.get(&3).and_then(|value| value.number());
+            if !fdb_status_allowed(status) {
+                return None;
+            }
+            let bridge_port = fields
+                .get(&2)
+                .and_then(|value| value.number())
+                .and_then(|value| i32::try_from(value).ok())
+                .filter(|port| *port > 0)?;
+            let mac_address = mac_from_oid_octets(&mac_octets)?;
+            let vlan_id = fdb_vlan_map
+                .get(&fdb_id)
+                .copied()
+                .filter(|vlan| *vlan > 0 && *vlan <= 4094);
+            Some(SnmpFdbEntry {
+                mac_address,
+                bridge_port,
+                if_index: port_map.get(&bridge_port).copied(),
+                vlan_id,
+                source: "snmp_qbridge",
+            })
+        })
+        .collect()
+}
+
+/// Combina `dot1dBasePortIfIndex`, `dot1dTpFdbTable`, `dot1qTpFdbTable` e
+/// `dot1qVlanFdbId`.
+///
+/// Quando o agente expõe as duas MIBs, as entradas de `Q-BRIDGE-MIB` têm
+/// precedência sobre a mesma dupla `(mac, bridge_port)` vinda de `BRIDGE-MIB`.
+#[must_use]
+pub fn parse_snmp_fdb(
+    port_entries: &[super::client::SnmpWalkEntry],
+    dot1d_entries: &[super::client::SnmpWalkEntry],
+    dot1q_entries: &[super::client::SnmpWalkEntry],
+    vlan_fdb_entries: &[super::client::SnmpWalkEntry],
+) -> Vec<SnmpFdbEntry> {
+    let port_map = parse_bridge_port_if_index(port_entries);
+    let fdb_vlan_map = parse_dot1q_vlan_fdb_id(vlan_fdb_entries);
+    let mut merged = parse_dot1q_fdb(dot1q_entries, &port_map, &fdb_vlan_map);
+    let seen: std::collections::BTreeSet<(String, i32)> = merged
+        .iter()
+        .map(|entry| (entry.mac_address.clone(), entry.bridge_port))
+        .collect();
+    for entry in parse_dot1d_fdb(dot1d_entries, &port_map) {
+        if !seen.contains(&(entry.mac_address.clone(), entry.bridge_port)) {
+            merged.push(entry);
+        }
+    }
+    merged
+}
+
 fn table_column_and_index(oid: &str, base: &str) -> Option<(u32, Vec<u32>)> {
     let oid = oid
+        .trim_start_matches('.')
         .split('.')
         .map(str::parse)
         .collect::<Result<Vec<u32>, _>>()
         .ok()?;
     let base = base
+        .trim_start_matches('.')
         .split('.')
         .map(str::parse)
         .collect::<Result<Vec<u32>, _>>()
@@ -750,6 +1056,28 @@ fn text(values: &BTreeMap<String, Option<SnmpValue>>, oid: &str) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vazio_com_tabela_que_falhou_e_erro_e_parcial_com_dados_vale() {
+        let entry = SnmpFdbEntry {
+            mac_address: "aa:bb:cc:dd:ee:01".into(),
+            bridge_port: 3,
+            if_index: Some(3),
+            vlan_id: None,
+            source: "snmp_bridge",
+        };
+        assert!(trusted_fdb::<&str>(Vec::new(), None).unwrap().is_empty());
+        assert_eq!(
+            trusted_fdb(Vec::new(), Some("timeout na dot1q")),
+            Err("timeout na dot1q"),
+            "o vazio não é confiável se uma tabela falhou"
+        );
+        assert_eq!(
+            trusted_fdb(vec![entry.clone()], Some("timeout na dot1q")).unwrap(),
+            vec![entry],
+            "o que se viu vale mesmo com a outra tabela fora"
+        );
+    }
     use crate::snmp::client::SnmpWalkEntry;
 
     #[test]
@@ -1234,5 +1562,267 @@ mod tests {
         let parsed = parse_arp_table(entries);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].ip_address, "192.168.1.50");
+    }
+
+    #[test]
+    fn parse_bridge_port_if_index_mapeia_porta_bridge_para_if_index() {
+        let entries = vec![
+            entrada(
+                format!("{OID_DOT1D_BASE_PORT_IF_INDEX}.1"),
+                SnmpValue::Number(10),
+            ),
+            entrada(
+                format!(".{OID_DOT1D_BASE_PORT_IF_INDEX}.2"),
+                SnmpValue::Number(14),
+            ),
+            entrada(
+                format!("{OID_DOT1D_BASE_PORT_IF_INDEX}.3"),
+                SnmpValue::Number(0),
+            ),
+            entrada("1.3.6.1.2.1.17.99.1".into(), SnmpValue::Number(99)),
+        ];
+        let map = parse_bridge_port_if_index(&entries);
+        assert_eq!(map.get(&1), Some(&10));
+        assert_eq!(map.get(&2), Some(&14));
+        assert_eq!(map.get(&3), None);
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn parse_dot1d_fdb_filtra_self_invalid_mgmt_porta_zero_e_multicast() {
+        let port_map = BTreeMap::from([(2, 12), (5, 25)]);
+        let dot1d = vec![
+            // Aprendido normal (status 3): 00:11:22:33:44:55 na bridge_port 2 -> ifIndex 12
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.1.0.17.34.51.68.85"),
+                SnmpValue::Bytes(vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            ),
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.2.0.17.34.51.68.85"),
+                SnmpValue::Number(2),
+            ),
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.3.0.17.34.51.68.85"),
+                SnmpValue::Number(3),
+            ),
+            // Self (status 4) -> descartado
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.2.0.17.34.51.68.86"),
+                SnmpValue::Number(5),
+            ),
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.3.0.17.34.51.68.86"),
+                SnmpValue::Number(4),
+            ),
+            // Invalid (status 2) -> descartado
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.2.0.17.34.51.68.87"),
+                SnmpValue::Number(5),
+            ),
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.3.0.17.34.51.68.87"),
+                SnmpValue::Number(2),
+            ),
+            // Mgmt (status 5) -> descartado
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.2.0.17.34.51.68.88"),
+                SnmpValue::Number(5),
+            ),
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.3.0.17.34.51.68.88"),
+                SnmpValue::Number(5),
+            ),
+            // Porta 0 -> descartado
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.2.0.17.34.51.68.89"),
+                SnmpValue::Number(0),
+            ),
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.3.0.17.34.51.68.89"),
+                SnmpValue::Number(3),
+            ),
+            // Multicast (01:00:5e:...) -> descartado
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.2.1.0.94.0.0.251"),
+                SnmpValue::Number(2),
+            ),
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.3.1.0.94.0.0.251"),
+                SnmpValue::Number(3),
+            ),
+            // Sem coluna status explícita, porta 5 -> mantido
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.2.72.143.90.1.2.3"),
+                SnmpValue::Number(5),
+            ),
+        ];
+
+        let parsed = parse_dot1d_fdb(&dot1d, &port_map);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            SnmpFdbEntry {
+                mac_address: "00:11:22:33:44:55".into(),
+                bridge_port: 2,
+                if_index: Some(12),
+                vlan_id: None,
+                source: "snmp_bridge",
+            }
+        );
+        assert_eq!(
+            parsed[1],
+            SnmpFdbEntry {
+                mac_address: "48:8f:5a:01:02:03".into(),
+                bridge_port: 5,
+                if_index: Some(25),
+                vlan_id: None,
+                source: "snmp_bridge",
+            }
+        );
+    }
+
+    #[test]
+    fn parse_dot1q_e_merge_prefere_qbridge_com_vlan_sobre_dot1d() {
+        let ports = vec![
+            entrada(
+                format!("{OID_DOT1D_BASE_PORT_IF_INDEX}.1"),
+                SnmpValue::Number(101),
+            ),
+            entrada(
+                format!("{OID_DOT1D_BASE_PORT_IF_INDEX}.2"),
+                SnmpValue::Number(102),
+            ),
+        ];
+        // dot1qVlanFdbId: timeMark=0, vlanIndex=20 -> fdbId=5 (diferente do vlanId!)
+        let vlan_fdb = vec![entrada(
+            format!("{OID_DOT1Q_VLAN_FDB_ID}.0.20"),
+            SnmpValue::Number(5),
+        )];
+        // Mesmo MAC aparece em Q-BRIDGE (fdbId 5 -> VLAN 20) e em BRIDGE (sem VLAN); outro só em BRIDGE.
+        let dot1q = vec![
+            entrada(
+                format!("{OID_DOT1Q_TP_FDB_TABLE}.2.5.170.187.204.221.238.255"),
+                SnmpValue::Number(1),
+            ),
+            entrada(
+                format!("{OID_DOT1Q_TP_FDB_TABLE}.3.5.170.187.204.221.238.255"),
+                SnmpValue::Number(3),
+            ),
+            // Self em Q-BRIDGE -> filtrado
+            entrada(
+                format!("{OID_DOT1Q_TP_FDB_TABLE}.2.5.16.32.48.64.80.96"),
+                SnmpValue::Number(1),
+            ),
+            entrada(
+                format!("{OID_DOT1Q_TP_FDB_TABLE}.3.5.16.32.48.64.80.96"),
+                SnmpValue::Number(4),
+            ),
+        ];
+        let dot1d = vec![
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.2.170.187.204.221.238.255"),
+                SnmpValue::Number(1),
+            ),
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.3.170.187.204.221.238.255"),
+                SnmpValue::Number(3),
+            ),
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.2.20.204.32.10.20.30"),
+                SnmpValue::Number(2),
+            ),
+            entrada(
+                format!("{OID_DOT1D_TP_FDB_TABLE}.3.20.204.32.10.20.30"),
+                SnmpValue::Number(3),
+            ),
+        ];
+
+        let merged = parse_snmp_fdb(&ports, &dot1d, &dot1q, &vlan_fdb);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[0],
+            SnmpFdbEntry {
+                mac_address: "aa:bb:cc:dd:ee:ff".into(),
+                bridge_port: 1,
+                if_index: Some(101),
+                vlan_id: Some(20),
+                source: "snmp_qbridge",
+            }
+        );
+        assert_eq!(
+            merged[1],
+            SnmpFdbEntry {
+                mac_address: "14:cc:20:0a:14:1e".into(),
+                bridge_port: 2,
+                if_index: Some(102),
+                vlan_id: None,
+                source: "snmp_bridge",
+            }
+        );
+    }
+
+    #[test]
+    fn parse_dot1q_nunca_grava_fdb_id_bruto_sem_mapa_ou_em_svl_ambiguo() {
+        // Regressão B4: index[0] de dot1qTpFdbTable é dot1qFdbId, NÃO vlan_id.
+        let port_map = BTreeMap::from([(1, 10)]);
+        let dot1q = vec![
+            // fdbId=7 sem mapeamento em dot1qVlanFdbId -> vlan_id DEVE ser None!
+            entrada(
+                format!("{OID_DOT1Q_TP_FDB_TABLE}.2.7.170.187.204.221.238.1"),
+                SnmpValue::Number(1),
+            ),
+            entrada(
+                format!("{OID_DOT1Q_TP_FDB_TABLE}.3.7.170.187.204.221.238.1"),
+                SnmpValue::Number(3),
+            ),
+            // fdbId=2 compartilhado entre VLAN 10 e VLAN 20 (SVL) -> ambíguo -> None!
+            entrada(
+                format!("{OID_DOT1Q_TP_FDB_TABLE}.2.2.170.187.204.221.238.2"),
+                SnmpValue::Number(1),
+            ),
+            entrada(
+                format!("{OID_DOT1Q_TP_FDB_TABLE}.3.2.170.187.204.221.238.2"),
+                SnmpValue::Number(3),
+            ),
+            // fdbId=9 mapeado exclusivamente para VLAN 300 -> Some(300)!
+            entrada(
+                format!("{OID_DOT1Q_TP_FDB_TABLE}.2.9.170.187.204.221.238.3"),
+                SnmpValue::Number(1),
+            ),
+            entrada(
+                format!("{OID_DOT1Q_TP_FDB_TABLE}.3.9.170.187.204.221.238.3"),
+                SnmpValue::Number(3),
+            ),
+        ];
+
+        // 1. Sem dot1qVlanFdbId: nenhum fdbId vira vlan_id.
+        let without_map = parse_dot1q_fdb(&dot1q, &port_map, &BTreeMap::new());
+        assert_eq!(without_map.len(), 3);
+        assert!(without_map.iter().all(|entry| entry.vlan_id.is_none()));
+
+        // 2. Com dot1qVlanFdbId: fdbId 2 é ambíguo (SVL), fdbId 7 não está mapeado, fdbId 9 -> VLAN 300.
+        let vlan_fdb_entries = vec![
+            entrada(
+                format!("{OID_DOT1Q_VLAN_FDB_ID}.0.10"),
+                SnmpValue::Number(2),
+            ),
+            entrada(
+                format!("{OID_DOT1Q_VLAN_FDB_ID}.0.20"),
+                SnmpValue::Number(2),
+            ),
+            entrada(
+                format!("{OID_DOT1Q_VLAN_FDB_ID}.0.300"),
+                SnmpValue::Number(9),
+            ),
+        ];
+        let fdb_vlan_map = parse_dot1q_vlan_fdb_id(&vlan_fdb_entries);
+        let with_map = parse_dot1q_fdb(&dot1q, &port_map, &fdb_vlan_map);
+        let by_mac: BTreeMap<&str, Option<i32>> = with_map
+            .iter()
+            .map(|e| (e.mac_address.as_str(), e.vlan_id))
+            .collect();
+        assert_eq!(by_mac.get("aa:bb:cc:dd:ee:01"), Some(&None));
+        assert_eq!(by_mac.get("aa:bb:cc:dd:ee:02"), Some(&None));
+        assert_eq!(by_mac.get("aa:bb:cc:dd:ee:03"), Some(&Some(300)));
     }
 }

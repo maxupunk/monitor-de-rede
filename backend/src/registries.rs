@@ -341,7 +341,8 @@ pub fn area_routines() -> AreaRoutines {
     routines.extend(netmonitor_network_link_tests::routines::routines());
     routines.extend(netmonitor_vpn::routines::routines());
     routines.extend(netmonitor_servers_registry::retention::routines());
-    let mut retention = netmonitor_network_link_tests::routines::retention();
+    let mut retention = netmonitor_network::routines::retention();
+    retention.extend(netmonitor_network_link_tests::routines::retention());
     retention.extend(netmonitor_network_wifi::routines::retention());
     AreaRoutines::new(routines, retention)
 }
@@ -630,6 +631,17 @@ mod tests {
     fn o_monitor_de_container_esta_registrado() {
         assert!(monitor_checkers(None).find("container").is_some());
         assert!(monitor_checkers(None).find("snmp").is_some());
+    }
+
+    #[test]
+    fn rotinas_e_retencao_fdb_estao_montadas_na_area_rede() {
+        let registered = area_routines();
+        assert!(registered
+            .routines()
+            .any(|routine| routine.name() == "coleta_fdb_ssh" && routine.area() == Area::Network));
+        assert!(registered
+            .retention()
+            .any(|job| job.name() == "tabela_mac_fdb" && job.area() == Area::Network));
     }
 
     #[test]

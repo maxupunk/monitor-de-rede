@@ -63,6 +63,7 @@ impl AreaPolicy for NetworkPolicy {
             "discovery_runs",
             "discovery_results",
             "device_links",
+            "device_fdb_entries",
             "plugins",
             "device_credentials",
             "plugin_runs",

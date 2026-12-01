@@ -1,5 +1,6 @@
 pub mod ai_tools;
 pub mod edge_state;
+pub mod fdb;
 pub mod inference;
 pub mod layout;
 pub mod link_resolver;

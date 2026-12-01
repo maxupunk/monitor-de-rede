@@ -15,6 +15,7 @@ pub use super::deploy_github_connections::Entity as DeployGithubConnections;
 pub use super::deploy_runs::Entity as DeployRuns;
 pub use super::deploy_targets::Entity as DeployTargets;
 pub use super::device_credentials::Entity as DeviceCredentials;
+pub use super::device_fdb_entries::Entity as DeviceFdbEntries;
 pub use super::device_interfaces::Entity as DeviceInterfaces;
 pub use super::device_links::Entity as DeviceLinks;
 pub use super::device_plugin_installs::Entity as DevicePluginInstalls;

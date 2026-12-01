@@ -1,18 +1,23 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:netmonitor_app/areas/composition_registries.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/device_presentation.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/wifi_models.dart';
 import 'package:netmonitor_app/features/network/providers/wifi_provider.dart';
+import 'package:netmonitor_app/features/network/widgets/wifi/wifi_hub_empty_state.dart';
+import 'package:netmonitor_app/features/network/widgets/wifi/wifi_hub_fleet_tab.dart';
+import 'package:netmonitor_app/features/network/widgets/wifi/wifi_hub_logic.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_signal_map_view.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_station_sheets.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi_qr_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
+export 'package:netmonitor_app/features/network/widgets/wifi/wifi_hub_logic.dart';
 export 'package:netmonitor_app/features/network/widgets/wifi/wifi_signal_map_view.dart';
 export 'package:netmonitor_app/features/network/widgets/wifi/wifi_station_sheets.dart';
 
@@ -34,28 +39,34 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
   String _bandFilter = 'all';
   String _gradeFilter = 'all';
   bool _watchedOnly = false;
-  bool _isMapTab = false;
+  int _tabIndex = 0;
   VoidCallback? _releaseWifiInterest;
+
+  bool get _isMapTab => _tabIndex == 1;
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(
-      length: 2,
+      length: 3,
       vsync: this,
-      initialIndex: widget.initialTab == 'map' ? 1 : 0,
+      initialIndex: resolveWifiInitialTabIndex(widget.initialTab),
     );
-    _isMapTab = _tabController.index == 1;
+    _tabIndex = _tabController.index;
     _tabController.addListener(_syncWifiInterest);
-    // Adquire interesse SSE `'wifi'` (ZERO polling — AGENTS.md §9).
-    Future<void>.microtask(_syncWifiInterest);
+    // Adquire interesse SSE `'wifi'` (ZERO polling — AGENTS.md §9) e hidrata
+    // sob demanda os provedores Wi-Fi registrados no contrato ADR 017.
+    Future<void>.microtask(() {
+      _syncWifiInterest();
+      _hydrateSources();
+    });
   }
 
   @override
   void didUpdateWidget(covariant WifiClientsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.initialTab != widget.initialTab) {
-      final target = widget.initialTab == 'map' ? 1 : 0;
+      final target = resolveWifiInitialTabIndex(widget.initialTab);
       if (_tabController.index != target) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && _tabController.index != target) {
@@ -66,9 +77,19 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
     }
   }
 
+  Future<void> _hydrateSources({bool force = false}) async {
+    if (!mounted) return;
+    final providers = ref.read(wifiSourceProvidersProvider);
+    for (final provider in providers) {
+      if (!mounted) return;
+      await provider.ensureLoaded(ref, force: force);
+    }
+  }
+
   void _syncWifiInterest() {
     if (!mounted) return;
-    final onMapTab = _tabController.index == 1;
+    final nextIndex = _tabController.index;
+    final onMapTab = nextIndex == 1;
     if (onMapTab && _releaseWifiInterest == null) {
       _releaseWifiInterest = ref
           .read(sseServiceProvider.notifier)
@@ -77,8 +98,8 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
       _releaseWifiInterest?.call();
       _releaseWifiInterest = null;
     }
-    if (_isMapTab != onMapTab) {
-      setState(() => _isMapTab = onMapTab);
+    if (_tabIndex != nextIndex) {
+      setState(() => _tabIndex = nextIndex);
     }
   }
 
@@ -96,12 +117,41 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
     showWifiStationInspectorSheet(context, ref: ref, row: row);
   }
 
+  void _goToFleetTab() {
+    if (_tabController.index != 2) {
+      _tabController.animateTo(2);
+    }
+  }
+
+  void _clearFilters() {
+    setState(() {
+      _searchCtrl.clear();
+      _apFilter = null;
+      _ssidFilter = 'all';
+      _bandFilter = 'all';
+      _gradeFilter = 'all';
+      _watchedOnly = false;
+    });
+  }
+
+  void _handleFleetChanged() {
+    if (!mounted) return;
+    if (ref.read(authProvider).canWrite) {
+      ref.read(wifiClientsProvider.notifier).refresh();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final wifi = ref.watch(wifiClientsProvider);
-    final canWrite = ref.watch(authProvider).canWrite;
+    final auth = ref.watch(authProvider);
+    final canWrite = auth.canWrite;
+    final canManagePlugins = auth.canManagePlugins;
+    final sourceProviders = ref.watch(wifiSourceProvidersProvider);
+    final sources = WifiHubSourcesSummary.watchAll(ref, sourceProviders);
     final allRows = wifi.rows;
     final watchedByMac = wifi.watchedByMac;
+    final router = GoRouter.maybeOf(context);
 
     final ssids =
         allRows
@@ -179,25 +229,47 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
         ),
     ];
 
+    final emptyScenario = classifyWifiHubEmptyScenario(
+      wifi: wifi,
+      sources: sources,
+      filteredRowCount: filtered.length,
+    );
+    final showFilterBar =
+        allRows.isNotEmpty || activeFilterCount > 0 || query.isNotEmpty;
+    final canAddRouter =
+        canManagePlugins && sources.activeFleetEntries.isNotEmpty;
+    final showingInlineNoApsCta =
+        (_tabIndex == 0 || _tabIndex == 1) &&
+        filtered.isEmpty &&
+        emptyScenario == WifiHubEmptyScenario.noApsConfigured;
+    final showHeaderAddRouter = canAddRouter && !showingInlineNoApsCta;
+    final configuredApsCount = sources.totalConfiguredAps;
+    final hasStatusStrip = wifi.watched.isNotEmpty || configuredApsCount > 0;
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final isCompact = constraints.maxWidth < 680;
-        final pluginColor = context.semanticColors.plugin;
+        final semantics = context.semanticColors;
+        final pluginColor = semantics.plugin;
+        final fleetTabLabel = configuredApsCount > 0
+            ? 'APs e Redes ($configuredApsCount)'
+            : 'APs e Redes';
+
         final tabBar = TabBar(
           controller: _tabController,
           isScrollable: isCompact,
           tabAlignment: isCompact ? TabAlignment.start : TabAlignment.fill,
           indicatorColor: pluginColor,
           labelColor: pluginColor,
-          labelPadding: const EdgeInsets.symmetric(horizontal: 14),
+          labelPadding: EdgeInsets.symmetric(horizontal: isCompact ? 10 : 14),
           tabs: <Widget>[
             Tab(
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  const Icon(Icons.list, size: 18),
-                  const SizedBox(width: 6),
-                  Text('Lista (${filtered.length})'),
+                  const Icon(Icons.list, size: 17),
+                  const SizedBox(width: 5),
+                  Text('Clientes (${filtered.length})'),
                 ],
               ),
             ),
@@ -205,9 +277,19 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Icon(Icons.radar, size: 18),
-                  SizedBox(width: 6),
+                  Icon(Icons.radar, size: 17),
+                  SizedBox(width: 5),
                   Text('Mapa de Sinal'),
+                ],
+              ),
+            ),
+            Tab(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  const Icon(Icons.router_outlined, size: 17),
+                  const SizedBox(width: 5),
+                  Text(fleetTabLabel),
                 ],
               ),
             ),
@@ -226,7 +308,7 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                       children: <Widget>[
                         Expanded(
                           child: Text(
-                            'Sinais Wi-Fi',
+                            'Central Wi-Fi',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: context.textTheme.titleLarge?.copyWith(
@@ -234,6 +316,21 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                             ),
                           ),
                         ),
+                        if (showHeaderAddRouter)
+                          IconButton(
+                            tooltip: 'Adicionar roteador/AP',
+                            style: IconButton.styleFrom(
+                              backgroundColor: semantics.pluginContainer,
+                              foregroundColor: semantics.onPluginContainer,
+                            ),
+                            onPressed: () => openAddWifiRouterFlow(
+                              context,
+                              ref,
+                              sources.activeFleetEntries,
+                              onAdded: _handleFleetChanged,
+                            ),
+                            icon: const Icon(Icons.add, size: 20),
+                          ),
                         if (canWrite)
                           IconButton(
                             tooltip: 'Atualizar APs',
@@ -261,11 +358,22 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                                 context,
                                 initialSsid: ssids.firstOrNull ?? '',
                               );
+                            } else if (value == 'fleet') {
+                              _goToFleetTab();
                             } else if (value == 'settings') {
-                              context.go('/settings?tab=wifi');
+                              router?.go('/settings?tab=wifi');
                             }
                           },
                           itemBuilder: (_) => const <PopupMenuEntry<String>>[
+                            PopupMenuItem<String>(
+                              value: 'fleet',
+                              child: ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                leading: Icon(Icons.router_outlined),
+                                title: Text('APs e Redes'),
+                              ),
+                            ),
                             PopupMenuItem<String>(
                               value: 'qr',
                               child: ListTile(
@@ -281,7 +389,7 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                                 dense: true,
                                 contentPadding: EdgeInsets.zero,
                                 leading: Icon(Icons.tune),
-                                title: Text('Configurações Wi-Fi'),
+                                title: Text('Preferências de coleta / RF'),
                               ),
                             ),
                           ],
@@ -290,10 +398,25 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                     )
                   else
                     SearchFilterHeader(
-                      title: 'Sinais Wi-Fi',
+                      title: 'Central Wi-Fi',
                       subtitle:
-                          'Estações conectadas, roaming ao vivo e mapa radial de sinal via SSE',
+                          'Clientes ao vivo via SSE, mapa radial de sinal e gestão de roteadores e redes via plugins',
                       actions: <Widget>[
+                        if (showHeaderAddRouter)
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: semantics.plugin,
+                              foregroundColor: semantics.onPlugin,
+                            ),
+                            onPressed: () => openAddWifiRouterFlow(
+                              context,
+                              ref,
+                              sources.activeFleetEntries,
+                              onAdded: _handleFleetChanged,
+                            ),
+                            icon: const Icon(Icons.add, size: 18),
+                            label: const Text('Adicionar roteador/AP'),
+                          ),
                         OutlinedButton.icon(
                           onPressed: () => showWifiQrSheet(
                             context,
@@ -303,12 +426,12 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                           label: const Text('QR Wi-Fi'),
                         ),
                         OutlinedButton.icon(
-                          onPressed: () => context.go('/settings?tab=wifi'),
+                          onPressed: () => router?.go('/settings?tab=wifi'),
                           icon: const Icon(Icons.tune, size: 18),
-                          label: const Text('Config.'),
+                          label: const Text('Preferências RF'),
                         ),
                         if (canWrite)
-                          FilledButton.icon(
+                          FilledButton.tonalIcon(
                             onPressed: wifi.requesting
                                 ? null
                                 : () => ref
@@ -327,29 +450,64 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                           ),
                       ],
                     ),
-                  if (wifi.watched.isNotEmpty) ...<Widget>[
+                  if (hasStatusStrip) ...<Widget>[
                     const SizedBox(height: 8),
                     SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: Row(
-                        children: wifi.watched
-                            .map((w) {
-                              final online =
-                                  w.state == 'online' || w.state == 'connected';
-                              return Padding(
-                                padding: const EdgeInsets.only(right: 8),
+                        children: <Widget>[
+                          if (configuredApsCount > 0)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(20),
+                                onTap: _goToFleetTab,
                                 child: SemanticChip(
-                                  label:
-                                      '${w.name}${w.deviceName != null ? ' · ${w.deviceName}' : ''}',
-                                  tone: online
-                                      ? SemanticTone.success
-                                      : SemanticTone.error,
-                                  icon: Icons.star,
+                                  label: countNoun(
+                                    configuredApsCount,
+                                    'AP configurado',
+                                    'APs configurados',
+                                  ),
+                                  tone: SemanticTone.plugin,
+                                  icon: Icons.router_outlined,
                                   compact: true,
                                 ),
-                              );
-                            })
-                            .toList(growable: false),
+                              ),
+                            ),
+                          if (sources.totalMissingAccessAps > 0)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(20),
+                                onTap: _goToFleetTab,
+                                child: SemanticChip(
+                                  label: countNoun(
+                                    sources.totalMissingAccessAps,
+                                    'AP sem acesso',
+                                    'APs sem acesso',
+                                  ),
+                                  tone: SemanticTone.warning,
+                                  icon: Icons.vpn_key_outlined,
+                                  compact: true,
+                                ),
+                              ),
+                            ),
+                          for (final w in wifi.watched)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: SemanticChip(
+                                label:
+                                    '${w.name}${w.deviceName != null ? ' · ${w.deviceName}' : ''}',
+                                tone:
+                                    (w.state == 'online' ||
+                                        w.state == 'connected')
+                                    ? SemanticTone.success
+                                    : SemanticTone.error,
+                                icon: Icons.star,
+                                compact: true,
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                   ],
@@ -371,228 +529,217 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
             controller: _tabController,
             physics: const NeverScrollableScrollPhysics(),
             children: <Widget>[
-              // ── Tab 1: Lista ──
+              // ── Tab 1: Clientes (Lista) ──
               CustomScrollView(
                 slivers: <Widget>[
-                  SliverPadding(
-                    padding: const EdgeInsets.only(top: 10, bottom: 10),
-                    sliver: SliverToBoxAdapter(
-                      child: UnifiedFilterBar(
-                        searchController: _searchCtrl,
-                        searchHint: 'Buscar MAC, IP, hostname ou SSID...',
-                        onSearchChanged: (_) => setState(() {}),
-                        activeFilterCount: activeFilterCount,
-                        filterSheetTitle: 'Filtros de Sinais Wi-Fi',
-                        filterSheetBuilder: (sheetCtx, setSheet) => Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: <Widget>[
-                            if (wifi.devices.isNotEmpty ||
-                                ssids.isNotEmpty) ...<Widget>[
+                  if (showFilterBar)
+                    SliverPadding(
+                      padding: const EdgeInsets.only(top: 10, bottom: 10),
+                      sliver: SliverToBoxAdapter(
+                        child: UnifiedFilterBar(
+                          searchController: _searchCtrl,
+                          searchHint: 'Buscar MAC, IP, hostname ou SSID...',
+                          onSearchChanged: (_) => setState(() {}),
+                          activeFilterCount: activeFilterCount,
+                          filterSheetTitle: 'Filtros da Central Wi-Fi',
+                          filterSheetBuilder: (sheetCtx, setSheet) => Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              if (wifi.devices.isNotEmpty ||
+                                  ssids.isNotEmpty) ...<Widget>[
+                                ResponsiveFieldRow(
+                                  breakpoint: 480,
+                                  children: <Widget>[
+                                    if (wifi.devices.isNotEmpty)
+                                      AppDropdownFormField<int?>(
+                                        initialValue:
+                                            wifi.devices.any(
+                                              (ap) => ap.deviceId == _apFilter,
+                                            )
+                                            ? _apFilter
+                                            : null,
+                                        decoration: const InputDecoration(
+                                          labelText: 'AP',
+                                        ),
+                                        items: <DropdownMenuItem<int?>>[
+                                          const DropdownMenuItem<int?>(
+                                            value: null,
+                                            child: Text(
+                                              'Todos os APs',
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                          for (final ap in wifi.devices)
+                                            DropdownMenuItem<int?>(
+                                              value: ap.deviceId,
+                                              child: Text(
+                                                ap.deviceName,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
+                                        ],
+                                        onChanged: (v) {
+                                          setState(() => _apFilter = v);
+                                          setSheet(() {});
+                                        },
+                                      ),
+                                    if (ssids.isNotEmpty)
+                                      AppDropdownFormField<String>(
+                                        initialValue:
+                                            ssids.contains(_ssidFilter)
+                                            ? _ssidFilter
+                                            : 'all',
+                                        decoration: const InputDecoration(
+                                          labelText: 'SSID',
+                                        ),
+                                        items: <DropdownMenuItem<String>>[
+                                          const DropdownMenuItem<String>(
+                                            value: 'all',
+                                            child: Text(
+                                              'Todos SSIDs',
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                          for (final s in ssids)
+                                            DropdownMenuItem<String>(
+                                              value: s,
+                                              child: Text(
+                                                s,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
+                                        ],
+                                        onChanged: (v) {
+                                          setState(
+                                            () => _ssidFilter = v ?? 'all',
+                                          );
+                                          setSheet(() {});
+                                        },
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
+                              ],
                               ResponsiveFieldRow(
                                 breakpoint: 480,
                                 children: <Widget>[
-                                  if (wifi.devices.isNotEmpty)
-                                    AppDropdownFormField<int?>(
-                                      initialValue:
-                                          wifi.devices.any(
-                                            (ap) => ap.deviceId == _apFilter,
-                                          )
-                                          ? _apFilter
-                                          : null,
-                                      decoration: const InputDecoration(
-                                        labelText: 'AP',
-                                      ),
-                                      items: <DropdownMenuItem<int?>>[
-                                        const DropdownMenuItem<int?>(
-                                          value: null,
-                                          child: Text(
-                                            'Todos os APs',
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
-                                        ),
-                                        for (final ap in wifi.devices)
-                                          DropdownMenuItem<int?>(
-                                            value: ap.deviceId,
-                                            child: Text(
-                                              ap.deviceName,
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                          ),
-                                      ],
-                                      onChanged: (v) {
-                                        setState(() => _apFilter = v);
-                                        setSheet(() {});
-                                      },
+                                  AppDropdownFormField<String>(
+                                    initialValue: _gradeFilter,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Sinal',
                                     ),
-                                  if (ssids.isNotEmpty)
-                                    AppDropdownFormField<String>(
-                                      initialValue: ssids.contains(_ssidFilter)
-                                          ? _ssidFilter
-                                          : 'all',
-                                      decoration: const InputDecoration(
-                                        labelText: 'SSID',
-                                      ),
-                                      items: <DropdownMenuItem<String>>[
-                                        const DropdownMenuItem<String>(
-                                          value: 'all',
-                                          child: Text(
-                                            'Todos SSIDs',
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
+                                    items: const <DropdownMenuItem<String>>[
+                                      DropdownMenuItem(
+                                        value: 'all',
+                                        child: Text(
+                                          'Todos',
+                                          overflow: TextOverflow.ellipsis,
                                         ),
-                                        for (final s in ssids)
-                                          DropdownMenuItem<String>(
-                                            value: s,
-                                            child: Text(
-                                              s,
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                          ),
-                                      ],
-                                      onChanged: (v) {
-                                        setState(
-                                          () => _ssidFilter = v ?? 'all',
-                                        );
-                                        setSheet(() {});
-                                      },
+                                      ),
+                                      DropdownMenuItem(
+                                        value: 'excellent',
+                                        child: Text(
+                                          'Excelente',
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      DropdownMenuItem(
+                                        value: 'good',
+                                        child: Text(
+                                          'Bom',
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      DropdownMenuItem(
+                                        value: 'fair',
+                                        child: Text(
+                                          'Regular',
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      DropdownMenuItem(
+                                        value: 'poor',
+                                        child: Text(
+                                          'Fraco',
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    ],
+                                    onChanged: (v) {
+                                      setState(() => _gradeFilter = v ?? 'all');
+                                      setSheet(() {});
+                                    },
+                                  ),
+                                  AppDropdownFormField<String>(
+                                    initialValue: _bandFilter,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Banda',
                                     ),
+                                    items: const <DropdownMenuItem<String>>[
+                                      DropdownMenuItem(
+                                        value: 'all',
+                                        child: Text(
+                                          'Todas bandas',
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      DropdownMenuItem(
+                                        value: '2g',
+                                        child: Text(
+                                          '2.4 GHz',
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      DropdownMenuItem(
+                                        value: '5g',
+                                        child: Text(
+                                          '5 GHz',
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      DropdownMenuItem(
+                                        value: '6g',
+                                        child: Text(
+                                          '6 GHz',
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    ],
+                                    onChanged: (v) {
+                                      setState(() => _bandFilter = v ?? 'all');
+                                      setSheet(() {});
+                                    },
+                                  ),
                                 ],
                               ),
-                              const SizedBox(height: 12),
+                              const SizedBox(height: 8),
+                              SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text('Apenas aparelhos vigiados'),
+                                value: _watchedOnly,
+                                onChanged: (v) {
+                                  setState(() => _watchedOnly = v);
+                                  setSheet(() {});
+                                },
+                              ),
                             ],
-                            ResponsiveFieldRow(
-                              breakpoint: 480,
-                              children: <Widget>[
-                                AppDropdownFormField<String>(
-                                  initialValue: _gradeFilter,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Sinal',
-                                  ),
-                                  items: const <DropdownMenuItem<String>>[
-                                    DropdownMenuItem(
-                                      value: 'all',
-                                      child: Text(
-                                        'Todos',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    DropdownMenuItem(
-                                      value: 'excellent',
-                                      child: Text(
-                                        'Excelente',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    DropdownMenuItem(
-                                      value: 'good',
-                                      child: Text(
-                                        'Bom',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    DropdownMenuItem(
-                                      value: 'fair',
-                                      child: Text(
-                                        'Regular',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    DropdownMenuItem(
-                                      value: 'poor',
-                                      child: Text(
-                                        'Fraco',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                  ],
-                                  onChanged: (v) {
-                                    setState(() => _gradeFilter = v ?? 'all');
-                                    setSheet(() {});
-                                  },
-                                ),
-                                AppDropdownFormField<String>(
-                                  initialValue: _bandFilter,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Banda',
-                                  ),
-                                  items: const <DropdownMenuItem<String>>[
-                                    DropdownMenuItem(
-                                      value: 'all',
-                                      child: Text(
-                                        'Todas bandas',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    DropdownMenuItem(
-                                      value: '2g',
-                                      child: Text(
-                                        '2.4 GHz',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    DropdownMenuItem(
-                                      value: '5g',
-                                      child: Text(
-                                        '5 GHz',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    DropdownMenuItem(
-                                      value: '6g',
-                                      child: Text(
-                                        '6 GHz',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                  ],
-                                  onChanged: (v) {
-                                    setState(() => _bandFilter = v ?? 'all');
-                                    setSheet(() {});
-                                  },
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 8),
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text('Apenas aparelhos vigiados'),
-                              value: _watchedOnly,
-                              onChanged: (v) {
-                                setState(() => _watchedOnly = v);
-                                setSheet(() {});
-                              },
-                            ),
-                          ],
+                          ),
+                          onClearFilters: _clearFilters,
+                          activeChips: activeChips,
                         ),
-                        onClearFilters: () => setState(() {
-                          _apFilter = null;
-                          _ssidFilter = 'all';
-                          _bandFilter = 'all';
-                          _gradeFilter = 'all';
-                          _watchedOnly = false;
-                        }),
-                        activeChips: activeChips,
                       ),
                     ),
-                  ),
                   if (filtered.isEmpty)
-                    SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: EmptyStateView(
-                        title: 'Nenhum cliente Wi-Fi conectado',
-                        description:
-                            'Os dados chegam automaticamente via SSE (wifi:snapshot) dos APs com plugin Wi-Fi.',
-                        icon: Icons.wifi_find,
-                        tone: SemanticTone.plugin,
-                        action: canWrite
-                            ? FilledButton.icon(
-                                onPressed: () => ref
-                                    .read(wifiClientsProvider.notifier)
-                                    .refresh(),
-                                icon: const Icon(Icons.refresh),
-                                label: const Text('Solicitar leitura agora'),
-                              )
-                            : null,
+                    SliverToBoxAdapter(
+                      child: WifiHubEmptyState(
+                        scenario: emptyScenario,
+                        wifi: wifi,
+                        sources: sources,
+                        onClearFilters: _clearFilters,
+                        onOpenFleetTab: _goToFleetTab,
+                        onRouterAdded: _handleFleetChanged,
+                        onRetrySources: () => _hydrateSources(force: true),
+                        scrollable: false,
                       ),
                     )
                   else
@@ -686,7 +833,24 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                   recentRoams: wifi.roams,
                   watchedByMac: watchedByMac,
                   onTapStation: _openStationInspector,
+                  emptyState: WifiHubEmptyState(
+                    scenario: emptyScenario,
+                    wifi: wifi,
+                    sources: sources,
+                    onClearFilters: _clearFilters,
+                    onOpenFleetTab: _goToFleetTab,
+                    onRouterAdded: _handleFleetChanged,
+                    onRetrySources: () => _hydrateSources(force: true),
+                    isMapContext: true,
+                  ),
                 ),
+              ),
+              // ── Tab 3: APs e Redes (alimentado pelos provedores Wi-Fi via contrato) ──
+              WifiHubFleetTab(
+                wifi: wifi,
+                sources: sources,
+                onFleetChanged: _handleFleetChanged,
+                onRetrySources: () => _hydrateSources(force: true),
               ),
             ],
           ),

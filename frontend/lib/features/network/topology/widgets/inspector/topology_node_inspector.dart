@@ -569,85 +569,25 @@ class TopologyNodeInspectorBody extends ConsumerWidget {
           _QuickPingInlineBanner(report: pingReport!, onDismiss: onDismissPing),
           const SizedBox(height: 12),
         ],
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: <Widget>[
-              if (!node.isSystem && hasIp) ...<Widget>[
-                FilledButton.tonalIcon(
-                  onPressed: pingLoading ? null : onQuickPing,
-                  icon: const Icon(Icons.network_ping, size: 17),
-                  label: const Text('Ping rápido'),
-                ),
-                const SizedBox(width: 8),
-              ],
-              FilledButton.icon(
-                onPressed: onOpenDetails,
-                icon: const Icon(Icons.open_in_new, size: 17),
-                label: const Text('Detalhes'),
-              ),
-              const SizedBox(width: 8),
-              FilledButton.tonalIcon(
-                onPressed: onTracePathFromNode,
-                icon: const Icon(Icons.route, size: 17),
-                label: const Text('Traçar caminho'),
-              ),
-              const SizedBox(width: 8),
-              FilledButton.tonalIcon(
-                onPressed: onTraceUpstream,
-                icon: const Icon(Icons.north_east, size: 17),
-                label: const Text('Até a raiz'),
-              ),
-              if (hasIp) ...<Widget>[
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed: onTraceroute,
-                  icon: const Icon(Icons.alt_route, size: 17),
-                  label: const Text('Traceroute'),
-                ),
-              ],
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                onPressed: onStartLinkTest,
-                icon: const Icon(Icons.speed, size: 17),
-                label: const Text('Testar enlace'),
-              ),
-              if (canWrite) ...<Widget>[
-                const SizedBox(width: 8),
-                if (onConnectOnMapFromNode != null) ...<Widget>[
-                  FilledButton.tonalIcon(
-                    onPressed: onConnectOnMapFromNode,
-                    icon: const Icon(Icons.touch_app_outlined, size: 17),
-                    label: const Text('Conectar no mapa'),
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                OutlinedButton.icon(
-                  onPressed: onNewLinkFromNode,
-                  icon: const Icon(Icons.add_link, size: 17),
-                  label: const Text('Novo link'),
-                ),
-              ],
-              if (canWrite && !node.isSystem) ...<Widget>[
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed: onEditDevice,
-                  icon: const Icon(Icons.edit_outlined, size: 17),
-                  label: const Text('Editar'),
-                ),
-              ],
-              if (hasAiAssistant) ...<Widget>[
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed: () {
-                    ref.read(aiDrawerOpenProvider.notifier).state = true;
-                  },
-                  icon: const Icon(Icons.auto_awesome, size: 17),
-                  label: const Text('Perguntar à IA'),
-                ),
-              ],
-            ],
-          ),
+        _NodeInspectorActionsSection(
+          node: liveNode,
+          hasIp: hasIp,
+          canWrite: canWrite,
+          pingLoading: pingLoading,
+          onOpenDetails: onOpenDetails,
+          onQuickPing: onQuickPing,
+          onTraceroute: onTraceroute,
+          onTracePathFromNode: onTracePathFromNode,
+          onTraceUpstream: onTraceUpstream,
+          onStartLinkTest: onStartLinkTest,
+          onConnectOnMapFromNode: onConnectOnMapFromNode,
+          onNewLinkFromNode: onNewLinkFromNode,
+          onEditDevice: onEditDevice,
+          onAskAi: hasAiAssistant
+              ? () {
+                  ref.read(aiDrawerOpenProvider.notifier).state = true;
+                }
+              : null,
         ),
         const SizedBox(height: 14),
         TopologyNodeEquipmentInfoSection(node: node),
@@ -751,6 +691,154 @@ class TopologyNodeInspectorBody extends ConsumerWidget {
             const SizedBox(height: 6),
           ],
       ],
+    );
+  }
+}
+
+enum _NodeInspectorActionGroup { diagnostic, topology, assistant }
+
+/// Barra de ações do Inspetor de Nó baseada em [AdaptiveActionsBar.symmetrical]:
+/// grade simétrica sem rolagem horizontal para ações primárias mais frequentes
+/// (Detalhes, Ping rápido, Traceroute, Traçar caminho) + acesso direto ou menu
+/// categorizado "Mais ações" para as demais operações.
+class _NodeInspectorActionsSection extends StatelessWidget {
+  const _NodeInspectorActionsSection({
+    required this.node,
+    required this.hasIp,
+    required this.canWrite,
+    required this.pingLoading,
+    required this.onOpenDetails,
+    required this.onQuickPing,
+    required this.onTraceroute,
+    required this.onTracePathFromNode,
+    required this.onTraceUpstream,
+    required this.onStartLinkTest,
+    this.onConnectOnMapFromNode,
+    required this.onNewLinkFromNode,
+    required this.onEditDevice,
+    this.onAskAi,
+  });
+
+  final TopologyNodeModel node;
+  final bool hasIp;
+  final bool canWrite;
+  final bool pingLoading;
+  final VoidCallback onOpenDetails;
+  final VoidCallback onQuickPing;
+  final VoidCallback onTraceroute;
+  final VoidCallback onTracePathFromNode;
+  final VoidCallback onTraceUpstream;
+  final VoidCallback onStartLinkTest;
+  final VoidCallback? onConnectOnMapFromNode;
+  final VoidCallback onNewLinkFromNode;
+  final VoidCallback onEditDevice;
+  final VoidCallback? onAskAi;
+
+  List<ActionBarItem> _buildPrimaryActions() {
+    return <ActionBarItem>[
+      ActionBarItem(
+        id: 'details',
+        label: 'Detalhes',
+        tooltip: 'Abrir página completa do equipamento',
+        icon: Icons.open_in_new,
+        onPressed: onOpenDetails,
+      ),
+      if (!node.isSystem && hasIp)
+        ActionBarItem(
+          id: 'quick_ping',
+          label: 'Ping rápido',
+          tooltip: 'Executar ping rápido em ${node.ipAddress}',
+          icon: Icons.network_ping,
+          onPressed: pingLoading ? null : onQuickPing,
+          loading: pingLoading,
+        ),
+      if (hasIp)
+        ActionBarItem(
+          id: 'traceroute',
+          label: 'Traceroute',
+          tooltip: 'Executar traceroute para ${node.ipAddress}',
+          icon: Icons.alt_route,
+          onPressed: onTraceroute,
+        ),
+      ActionBarItem(
+        id: 'trace_path',
+        label: 'Traçar caminho',
+        tooltip: 'Traçar caminho na topologia a partir deste nó',
+        icon: Icons.route,
+        onPressed: onTracePathFromNode,
+      ),
+    ];
+  }
+
+  List<ActionBarItem> _buildSecondaryActions() {
+    return <ActionBarItem>[
+      ActionBarItem(
+        id: 'trace_upstream',
+        label: 'Até a raiz',
+        subtitle: 'Traçar rota até a raiz do grafo',
+        icon: Icons.north_east,
+        group: _NodeInspectorActionGroup.diagnostic,
+        onPressed: onTraceUpstream,
+      ),
+      ActionBarItem(
+        id: 'link_test',
+        label: 'Testar enlace',
+        subtitle: 'Medir banda e latência deste nó',
+        icon: Icons.speed,
+        group: _NodeInspectorActionGroup.diagnostic,
+        onPressed: onStartLinkTest,
+      ),
+      if (canWrite && onConnectOnMapFromNode != null)
+        ActionBarItem(
+          id: 'connect_on_map',
+          label: 'Conectar no mapa',
+          subtitle: 'Selecionar destino direto no mapa',
+          icon: Icons.touch_app_outlined,
+          group: _NodeInspectorActionGroup.topology,
+          onPressed: onConnectOnMapFromNode!,
+        ),
+      if (canWrite)
+        ActionBarItem(
+          id: 'new_link',
+          label: 'Novo link',
+          subtitle: 'Criar enlace manualmente',
+          icon: Icons.add_link,
+          group: _NodeInspectorActionGroup.topology,
+          onPressed: onNewLinkFromNode,
+        ),
+      if (canWrite && !node.isSystem)
+        ActionBarItem(
+          id: 'edit_device',
+          label: 'Editar',
+          subtitle: 'Alterar cadastro do equipamento',
+          icon: Icons.edit_outlined,
+          group: _NodeInspectorActionGroup.topology,
+          onPressed: onEditDevice,
+        ),
+      if (onAskAi != null)
+        ActionBarItem(
+          id: 'ask_ai',
+          label: 'Perguntar à IA',
+          subtitle: 'Abrir assistente para este equipamento',
+          icon: Icons.auto_awesome,
+          group: _NodeInspectorActionGroup.assistant,
+          tone: SemanticTone.ai,
+          onPressed: onAskAi!,
+        ),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AdaptiveActionsBar.symmetrical(
+      primaryActions: _buildPrimaryActions(),
+      secondaryActions: _buildSecondaryActions(),
+      primaryGroupKey: const ValueKey<String>('node-inspector-primary-actions'),
+      secondaryInlineGroupKey: const ValueKey<String>(
+        'node-inspector-secondary-inline',
+      ),
+      overflowMenuKey: const ValueKey<String>('node-inspector-more-actions'),
+      overflowTooltip: 'Mais ações do equipamento',
     );
   }
 }

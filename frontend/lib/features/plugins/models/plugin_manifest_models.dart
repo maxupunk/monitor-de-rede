@@ -13,6 +13,7 @@ class PluginAction {
     this.paramsSchema,
     this.outputKind,
     this.confirmMessage,
+    this.labels = const <String, String>{},
   });
 
   final String name;
@@ -23,6 +24,9 @@ class PluginAction {
   final Map<String, dynamic>? paramsSchema;
   final String? outputKind;
   final String? confirmMessage;
+
+  /// Como a tela chama cada campo da saída (`band_2g` → "2,4 GHz").
+  final Map<String, String> labels;
 
   bool get isWrite => effect == 'write';
 
@@ -37,6 +41,7 @@ class PluginAction {
       paramsSchema: rawParams is Map ? asJsonMap(rawParams) : null,
       outputKind: (json['outputKind'] ?? json['output']) as String?,
       confirmMessage: json['confirmMessage'] as String?,
+      labels: asStringMap(json['labels']),
     );
   }
 }
@@ -50,13 +55,29 @@ class PluginItemAction {
     this.icon,
     this.effect,
     this.fields = const <String, String>{},
+    this.values = const <String, dynamic>{},
+    this.showWhen,
+    this.hideWhen,
   });
 
+  /// A ação de frota (`fleet.actions[].id`) que o botão abre.
   final String action;
   final String? title;
   final String? icon;
   final String? effect;
+
+  /// Parâmetro → campo do item de onde ele sai.
   final Map<String, String> fields;
+
+  /// Valores fixos por cima dos do item ("Desativar" manda `enabled: false`):
+  /// com eles o botão já diz o que muda e dispensa o formulário.
+  final Map<String, dynamic> values;
+
+  /// O botão só aparece quando este campo do item é `true`.
+  final String? showWhen;
+
+  /// O botão some quando este campo do item é `true`.
+  final String? hideWhen;
 
   factory PluginItemAction.fromJson(Map<String, dynamic> json) {
     return PluginItemAction(
@@ -65,6 +86,11 @@ class PluginItemAction {
       icon: json['icon'] as String?,
       effect: json['effect'] as String?,
       fields: asStringMap(json['fields'] ?? json['params']),
+      values: json['values'] is Map
+          ? asJsonMap(json['values'])
+          : const <String, dynamic>{},
+      showWhen: json['showWhen'] as String?,
+      hideWhen: json['hideWhen'] as String?,
     );
   }
 }
@@ -96,7 +122,7 @@ class PluginWifiQrSpec {
       revealAction = rawReveal;
     } else if (rawReveal is Map) {
       revealAction = (rawReveal['action'] as String?) ?? '';
-      revealFields = asStringMap(rawReveal['fields']);
+      revealFields = asStringMap(rawReveal['fields'] ?? rawReveal['params']);
     }
     return PluginWifiQrSpec(
       ssid: (json['ssid'] as String?) ?? 'ssid',
@@ -126,6 +152,11 @@ class PluginItemListSpec {
     this.removeAction,
     this.rowActions = const <PluginItemAction>[],
     this.wifiQr,
+    this.stateField,
+    this.detailField,
+    this.subtitleFields = const <String>[],
+    this.toolbar = const <String>[],
+    this.icon,
   });
 
   final String title;
@@ -141,6 +172,21 @@ class PluginItemListSpec {
   final PluginItemAction? removeAction;
   final List<PluginItemAction> rowActions;
   final PluginWifiQrSpec? wifiQr;
+
+  /// Campo com o estado do item (ligado/desligado).
+  final String? stateField;
+
+  /// Campo numérico somado entre os equipamentos (ex.: clientes).
+  final String? detailField;
+
+  /// Campos mostrados abaixo do nome ("WPA2/WPA3 · 2,4 GHz, 5 GHz").
+  final List<String> subtitleFields;
+
+  /// Ações de frota com botão na barra da lista.
+  final List<String> toolbar;
+
+  /// Ícone do item (`mdi-*`).
+  final String? icon;
 
   factory PluginItemListSpec.fromJson(Map<String, dynamic> json) {
     PluginItemAction? parseAction(Object? raw) {
@@ -172,6 +218,68 @@ class PluginItemListSpec {
       wifiQr: json['wifiQr'] is Map
           ? PluginWifiQrSpec.fromJson(asJsonMap(json['wifiQr']))
           : null,
+      stateField: json['state'] as String?,
+      detailField: json['detail'] as String?,
+      subtitleFields: asStringList(json['subtitle']),
+      toolbar: asStringList(json['toolbar']),
+      icon: json['icon'] as String?,
+    );
+  }
+}
+
+/// Uma ação da frota (`FleetAction`): o que a tela oferece e a ação de
+/// dispositivo que roda em cada equipamento.
+@immutable
+class PluginFleetAction {
+  const PluginFleetAction({
+    required this.id,
+    required this.title,
+    required this.action,
+    this.icon,
+    this.description,
+    this.preview,
+    this.reduce,
+    this.current,
+    this.labels = const <String, String>{},
+    this.formats = const <String, String>{},
+    this.order = const <String>[],
+  });
+
+  /// O id que o backend executa (`POST …/run { action: id }`).
+  final String id;
+  final String title;
+
+  /// A ação de dispositivo (o formulário vem do esquema dela).
+  final String action;
+  final String? icon;
+  final String? description;
+
+  /// A leitura que mostra o que a escrita vai mudar.
+  final String? preview;
+
+  /// A função que consolida os resultados (ex.: o plano de canais).
+  final String? reduce;
+
+  /// Caminho, na saída do estado, dos valores atuais de cada equipamento.
+  final String? current;
+  final Map<String, String> labels;
+  final Map<String, String> formats;
+  final List<String> order;
+
+  factory PluginFleetAction.fromJson(Map<String, dynamic> json) {
+    final id = (json['id'] ?? json['action'] ?? '').toString();
+    return PluginFleetAction(
+      id: id,
+      title: (json['title'] as String?) ?? id,
+      action: (json['action'] as String?) ?? id,
+      icon: json['icon'] as String?,
+      description: json['description'] as String?,
+      preview: json['preview'] as String?,
+      reduce: json['reduce'] as String?,
+      current: json['current'] as String?,
+      labels: asStringMap(json['labels']),
+      formats: asStringMap(json['formats']),
+      order: asStringList(json['order']),
     );
   }
 }
@@ -185,8 +293,9 @@ class PluginFleetSpec {
     this.description,
     this.statusAction,
     this.deviceAction,
-    this.actions = const <Map<String, dynamic>>[],
+    this.actions = const <PluginFleetAction>[],
     this.tools = const <String>[],
+    this.deviceTools = const <String>[],
     this.list,
   });
 
@@ -195,8 +304,12 @@ class PluginFleetSpec {
   final String? description;
   final String? statusAction;
   final String? deviceAction;
-  final List<Map<String, dynamic>> actions;
+  final List<PluginFleetAction> actions;
   final List<String> tools;
+
+  /// Ferramentas que acompanham a ação do equipamento (ex.: analisar os
+  /// canais junto dos rádios).
+  final List<String> deviceTools;
   final PluginItemListSpec? list;
 
   factory PluginFleetSpec.fromJson(Map<String, dynamic> json) {
@@ -206,8 +319,12 @@ class PluginFleetSpec {
       description: json['description'] as String?,
       statusAction: json['statusAction'] as String?,
       deviceAction: json['deviceAction'] as String?,
-      actions: asJsonMapList(json['actions']),
+      actions: asJsonList<PluginFleetAction>(
+        json['actions'],
+        PluginFleetAction.fromJson,
+      ),
       tools: asStringList(json['tools']),
+      deviceTools: asStringList(json['deviceTools']),
       list: json['list'] is Map
           ? PluginItemListSpec.fromJson(asJsonMap(json['list']))
           : null,

@@ -7,7 +7,13 @@
 //! Área desligada pausa a varredura — a própria rotina consulta a área, como
 //! já fazia. A coleta SNMP alimenta monitores e não pausa.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use agent_protocol::monitoring::CheckResult;
 use async_trait::async_trait;
@@ -15,22 +21,30 @@ use chrono::{DateTime, Utc};
 use futures::{stream, StreamExt};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
-    areas::Area,
+    areas::{self, Area},
     models::{devices, monitors},
     monitoring::{execution_guard::try_acquire_snmp_device, MonitorGroup},
-    routines::{cadence::is_device_collection_due, Cycle, Routine},
+    routines::{
+        cadence::{is_device_collection_due, is_due},
+        Cycle, RetentionJob, Routine,
+    },
     shared::errors::{AppError, AppResult},
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
 
 use crate::{
     discovery::queue::{process_pending_runs, schedule_due_networks, spawn_pending_run},
     snmp::service as snmp_service,
+    topology::fdb::{coordinator::FdbCoordinator, service as fdb_service, store as fdb_store},
 };
 
 /// Coletas SNMP simultâneas de dispositivos sem monitor (o mesmo teto dos
 /// monitores no ciclo).
 const COLLECTION_CONCURRENCY: usize = 16;
+
+/// Cadência mínima da rotina de coleta FDB via SSH para equipamentos sem SNMP
+/// (alinhada ao cooldown de tentativas de 5 minutos).
+const SSH_FDB_ROUTINE_INTERVAL_SECONDS: i64 = 300;
 
 /// Monitores SNMP locais do mesmo dispositivo compartilham uma única coleta.
 #[must_use]
@@ -221,6 +235,16 @@ impl Routine for UnmonitoredSnmpCollection {
         Area::Network
     }
 
+    /// Processo contínuo (`scheduler_loop` ou servidor): o worker da
+    /// topologia por MAC de pé **antes** dos monitores SNMP do ciclo, para a
+    /// coleta FDB nunca entrar no tempo medido deles. No ciclo avulso
+    /// (`task scheduler_run`) não há worker: a coleta drena no fim.
+    async fn prepare(&self, ctx: &AppContext, cycle: Cycle) {
+        if cycle.detached {
+            FdbCoordinator::from_context(ctx).start_background_worker(ctx);
+        }
+    }
+
     async fn run(&self, ctx: &AppContext, cycle: Cycle) -> AppResult<()> {
         let devices = due_unmonitored_snmp_devices(ctx, cycle.now).await?;
         stream::iter(devices)
@@ -264,13 +288,103 @@ impl Routine for DiscoveryQueue {
     }
 }
 
+/// Coleta FDB somente-leitura via SSH (acesso dedicado) para equipamentos
+/// elegíveis com `snmp_enabled = false` (ex.: OpenWrt/RouterOS sem SNMP, B5).
+///
+/// Respeita a área [`Area::Network`] (pausa se a área estiver desligada), a
+/// cadência de 5 minutos e o mesmo cooldown de tentativas do `FdbCoordinator`.
+/// No ciclo do servidor (`cycle.detached == true`) roda em segundo plano para
+/// nunca atrasar os monitores.
+pub struct SshFdbCollection;
+
+static SSH_FDB_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct AtomicFlagReset(&'static AtomicBool);
+
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[async_trait]
+impl Routine for SshFdbCollection {
+    fn name(&self) -> &'static str {
+        "coleta_fdb_ssh"
+    }
+
+    fn area(&self) -> Area {
+        Area::Network
+    }
+
+    async fn run(&self, ctx: &AppContext, cycle: Cycle) -> AppResult<()> {
+        if !areas::is_enabled(&ctx.db, Area::Network).await? {
+            return Ok(());
+        }
+        if !is_due(
+            "ssh_fdb_collection",
+            SSH_FDB_ROUTINE_INTERVAL_SECONDS,
+            cycle.now,
+        ) {
+            return Ok(());
+        }
+        if cycle.detached {
+            FdbCoordinator::from_context(ctx).start_background_worker(ctx);
+            if SSH_FDB_IN_FLIGHT
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Ok(());
+            }
+            let bg_ctx = ctx.clone();
+            let now = cycle.now;
+            tokio::spawn(async move {
+                let _reset = AtomicFlagReset(&SSH_FDB_IN_FLIGHT);
+                if let Err(error) = fdb_service::collect_ssh_only_fdb(&bg_ctx, now, true).await {
+                    tracing::warn!(%error, "falha na coleta FDB SSH em segundo plano");
+                }
+            });
+            Ok(())
+        } else {
+            let _ = fdb_service::collect_ssh_only_fdb(ctx, cycle.now, false).await?;
+            Ok(())
+        }
+    }
+}
+
+/// Retenção da tabela `device_fdb_entries`: remove observações mais antigas
+/// que [`crate::topology::fdb::FDB_MAX_AGE`] (24 h, B7).
+pub struct FdbEntriesRetention;
+
+#[async_trait]
+impl RetentionJob for FdbEntriesRetention {
+    fn name(&self) -> &'static str {
+        "tabela_mac_fdb"
+    }
+
+    fn area(&self) -> Area {
+        Area::Network
+    }
+
+    async fn prune(&self, db: &DatabaseConnection, now: DateTime<Utc>) -> AppResult<u64> {
+        fdb_store::prune_expired_observations(db, now).await
+    }
+}
+
 /// As rotinas do ciclo, na ordem em que rodam.
 #[must_use]
 pub fn routines() -> Vec<Arc<dyn Routine>> {
     vec![
         Arc::new(UnmonitoredSnmpCollection),
         Arc::new(DiscoveryQueue),
+        Arc::new(SshFdbCollection),
     ]
+}
+
+/// As tarefas de retenção da área Rede (base).
+#[must_use]
+pub fn retention() -> Vec<Arc<dyn RetentionJob>> {
+    vec![Arc::new(FdbEntriesRetention)]
 }
 
 /// Os grupos de monitores desta área.
@@ -312,5 +426,89 @@ mod tests {
         assert_eq!(run_now_device_id(&monitor(false, None, "snmp")), None);
         assert_eq!(run_now_device_id(&monitor(true, Some(3), "snmp")), None);
         assert_eq!(run_now_device_id(&monitor(true, None, "ping")), None);
+    }
+
+    #[tokio::test]
+    async fn rotina_ssh_fdb_e_retencao_fdb_estao_registradas_na_area_network() {
+        use chrono::Duration;
+        use sea_orm::{ActiveModelTrait, Database, Set};
+        use sea_orm_migration::MigratorTrait;
+
+        use crate::{
+            migrations::TestMigrator,
+            topology::fdb::{FdbObservation, FdbPortRef, FdbSourceKind, FDB_MAX_AGE},
+        };
+        use netmonitor_core::models::device_fdb_entries;
+
+        let routine_names: Vec<(&str, Area)> = routines()
+            .into_iter()
+            .map(|r| (r.name(), r.area()))
+            .collect();
+        assert!(routine_names.contains(&("coleta_fdb_ssh", Area::Network)));
+
+        let retention_jobs = retention();
+        let fdb_job = retention_jobs
+            .iter()
+            .find(|job| job.name() == "tabela_mac_fdb")
+            .expect("FdbEntriesRetention registrada");
+        assert_eq!(fdb_job.area(), Area::Network);
+
+        // Prova que o RetentionJob realmente apaga entradas > 24 h e preserva recentes.
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        TestMigrator::up(&db, None).await.unwrap();
+        let now = Utc::now();
+        let dev = devices::ActiveModel {
+            name: Set("Switch".into()),
+            r#type: Set("switch".into()),
+            status: Set("online".into()),
+            created_at: Set(now.into()),
+            updated_at: Set(now.into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        fdb_store::replace_device_observations(
+            &db,
+            dev.id,
+            &[FdbSourceKind::OpenwrtSsh],
+            &[
+                FdbObservation {
+                    source_device_id: dev.id,
+                    mac_address: "aa:00:00:00:00:01".into(),
+                    port: FdbPortRef {
+                        interface_id: None,
+                        interface_name: Some("lan1".into()),
+                        if_index: None,
+                        bridge_port: None,
+                    },
+                    vlan_id: None,
+                    source_kind: FdbSourceKind::OpenwrtSsh,
+                    observed_at: now - FDB_MAX_AGE - Duration::hours(1),
+                },
+                FdbObservation {
+                    source_device_id: dev.id,
+                    mac_address: "aa:00:00:00:00:02".into(),
+                    port: FdbPortRef {
+                        interface_id: None,
+                        interface_name: Some("lan2".into()),
+                        if_index: None,
+                        bridge_port: None,
+                    },
+                    vlan_id: None,
+                    source_kind: FdbSourceKind::OpenwrtSsh,
+                    observed_at: now - Duration::minutes(10),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        let pruned = fdb_job.prune(&db, now).await.unwrap();
+        assert_eq!(pruned, 1);
+        let left = device_fdb_entries::Entity::find().all(&db).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].mac_address, "aa:00:00:00:00:02");
     }
 }

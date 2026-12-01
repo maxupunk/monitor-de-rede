@@ -127,6 +127,11 @@ static FULL: &[TableIo] = &[
         "device_interfaces"
     ),
     table_io!(Store::Main, _entities::device_links, "device_links"),
+    table_io!(
+        Store::Main,
+        _entities::device_fdb_entries,
+        "device_fdb_entries"
+    ),
     table_io!(Store::Main, _entities::monitors, "monitors"),
     table_io!(Store::Main, _entities::monitor_results, "monitor_results"),
     table_io!(

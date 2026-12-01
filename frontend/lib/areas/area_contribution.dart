@@ -244,6 +244,119 @@ class AlertActionContribution {
   onPressed;
 }
 
+/// Metadados neutros de uma fonte/provedor de Wi-Fi (ADR 017).
+///
+/// A Central Wi-Fi (`features/network`) consome este contrato sem importar
+/// `features/plugins` nem conhecer slugs específicos de fabricante.
+@immutable
+class WifiSourceInfo {
+  const WifiSourceInfo({
+    required this.id,
+    required this.name,
+    required this.status,
+    this.description,
+    this.icon = Icons.wifi_tethering,
+    this.supportsFleet = false,
+    this.memberCount = 0,
+    this.readyMemberCount = 0,
+    this.missingAccessMemberCount = 0,
+    this.candidateCount = 0,
+    this.fleetLoaded = false,
+    this.appRoute,
+    this.canEnableDirectly = false,
+    this.canPromoteDirectly = false,
+  });
+
+  final String id;
+  final String name;
+  final String status;
+  final String? description;
+  final IconData icon;
+  final bool supportsFleet;
+  final int memberCount;
+  final int readyMemberCount;
+  final int missingAccessMemberCount;
+  final int candidateCount;
+  final bool fleetLoaded;
+  final String? appRoute;
+  final bool canEnableDirectly;
+  final bool canPromoteDirectly;
+
+  bool get isActive => status == 'active';
+  bool get canActivateInline => canEnableDirectly || canPromoteDirectly;
+}
+
+/// Estado bruto das fontes Wi-Fi expostas por um provedor registrado.
+///
+/// Agregações e filtros sobre múltiplos provedores vivem em
+/// `WifiHubSourcesSummary` (sem duplicação entre camadas).
+@immutable
+class WifiSourcesSnapshot {
+  const WifiSourcesSnapshot({
+    this.sources = const <WifiSourceInfo>[],
+    this.loading = false,
+    this.error,
+  });
+
+  final List<WifiSourceInfo> sources;
+  final bool loading;
+  final String? error;
+}
+
+/// Provedor plugável de dados e gestão para a Central Wi-Fi (ADR 017 / DIP).
+///
+/// Cada fonte (ex.: plugins com capacidade `wifi: true`) declara aqui como é
+/// descoberta, ativada e gerenciada, mantendo isolamento estrito entre áreas.
+@immutable
+class WifiSourceProviderContribution {
+  const WifiSourceProviderContribution({
+    required this.id,
+    required this.area,
+    required this.order,
+    required this.watchSources,
+    required this.ensureLoaded,
+    this.activateSource,
+    this.openAddRouterSheet,
+    this.managementBuilder,
+  });
+
+  final String id;
+  final ProductArea area;
+  final int order;
+
+  /// Observa reativamente as fontes Wi-Fi deste provedor (via `ref.watch`).
+  final WifiSourcesSnapshot Function(WidgetRef ref) watchSources;
+
+  /// Carrega catálogo/frotas sob demanda (sem polling).
+  final Future<void> Function(WidgetRef ref, {bool force}) ensureLoaded;
+
+  /// Ativa uma fonte Wi-Fi desativada/testada diretamente pela Central Wi-Fi.
+  final Future<bool> Function(
+    BuildContext context,
+    WidgetRef ref,
+    WifiSourceInfo source,
+  )?
+  activateSource;
+
+  /// Abre o fluxo de vínculo de roteador/AP na fonte escolhida.
+  /// Retorna `true` quando um roteador foi adicionado.
+  final Future<bool> Function(
+    BuildContext context,
+    WidgetRef ref,
+    WifiSourceInfo source,
+  )?
+  openAddRouterSheet;
+
+  /// Constrói a visão embutida de gestão de roteadores, redes e ferramentas.
+  final Widget Function(
+    BuildContext context,
+    WidgetRef ref,
+    WifiSourceInfo source, {
+    VoidCallback? onFleetChanged,
+  })?
+  managementBuilder;
+}
+
 typedef NavActionHandler = void Function(BuildContext context, WidgetRef ref);
 typedef AreaSseRoutesBuilder = Map<String, SseRoute> Function(Ref ref);
 
@@ -268,6 +381,7 @@ class AreaContribution {
     this.backupTabs = const <BackupTabContribution>[],
     this.deviceDetailTabs = const <DeviceDetailTabContribution>[],
     this.alertActions = const <AlertActionContribution>[],
+    this.wifiSourceProviders = const <WifiSourceProviderContribution>[],
     this.shellOverlays = const <WidgetBuilder>[],
     this.extraShellOverlays = const <ProductArea, List<WidgetBuilder>>{},
   });
@@ -293,6 +407,7 @@ class AreaContribution {
   final List<BackupTabContribution> backupTabs;
   final List<DeviceDetailTabContribution> deviceDetailTabs;
   final List<AlertActionContribution> alertActions;
+  final List<WifiSourceProviderContribution> wifiSourceProviders;
 
   /// Widgets globais montados dentro do shell sob gating de `this.id`.
   final List<WidgetBuilder> shellOverlays;

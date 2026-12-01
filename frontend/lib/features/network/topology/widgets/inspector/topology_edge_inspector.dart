@@ -34,7 +34,13 @@ class TopologyEdgeInspectorCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = context.colorScheme;
     final edgeStatus = classifyEdgeStatus(edge);
+    final linkKind = classifyLinkKind(edge.linkType);
+    final linkKindColors = context.semanticColors.resolve(
+      linkKind.tone,
+      scheme,
+    );
     return Card(
       elevation: 4,
       clipBehavior: Clip.antiAlias,
@@ -51,12 +57,16 @@ class TopologyEdgeInspectorCard extends StatelessWidget {
                     children: <Widget>[
                       Row(
                         children: <Widget>[
-                          Text(
-                            isVirtualTopologyEdge(edge)
-                                ? 'Enlace de Hierarquia'
-                                : 'Enlace #${edge.id}',
-                            style: context.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.w800,
+                          Flexible(
+                            child: Text(
+                              isVirtualTopologyEdge(edge)
+                                  ? 'Enlace de Hierarquia'
+                                  : 'Enlace #${edge.id}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: context.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w800,
+                              ),
                             ),
                           ),
                           const SizedBox(width: 8),
@@ -67,12 +77,28 @@ class TopologyEdgeInspectorCard extends StatelessWidget {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        formatDiscoveryMethodLabel(edge.discoveryMethod),
-                        style: context.textTheme.bodySmall?.copyWith(
-                          color: context.colorScheme.onSurfaceVariant,
-                        ),
+                      const SizedBox(height: 3),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            linkKind.icon,
+                            size: 14,
+                            color: linkKindColors.foreground,
+                          ),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              linkKind.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: context.textTheme.bodySmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -120,12 +146,14 @@ Future<void> showTopologyEdgeInspectorSheet({
   required VoidCallback onEditLink,
   required VoidCallback onDeleteLink,
 }) {
+  final edgeStatus = classifyEdgeStatus(edge);
+  final linkKind = classifyLinkKind(edge.linkType);
   return showAdaptiveFormSheet<void>(
     context: context,
     title: isVirtualTopologyEdge(edge)
         ? 'Enlace de Hierarquia'
         : 'Enlace #${edge.id}',
-    subtitle: formatDiscoveryMethodLabel(edge.discoveryMethod),
+    subtitle: '${edgeStatus.label} · ${linkKind.label}',
     builder: (ctx) => TopologyEdgeInspectorBody(
       edge: edge,
       allNodes: allNodes,
@@ -190,7 +218,6 @@ class TopologyEdgeInspectorBody extends ConsumerWidget {
     final byId = <int, TopologyNodeModel>{for (final n in liveNodes) n.id: n};
     final sourceNode = byId[liveEdge.sourceDeviceId];
     final targetNode = byId[liveEdge.targetDeviceId];
-    final linkKind = classifyLinkKind(liveEdge.linkType);
     final util = resolveEdgeUtilization(liveEdge);
     final utilTone = utilizationTone(util);
     final utilColors = context.semanticColors.resolve(utilTone, scheme);
@@ -290,17 +317,35 @@ class TopologyEdgeInspectorBody extends ConsumerWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: withDividers(<Widget>[
-              KeyValueRow(
-                label: 'Meio / Tipo',
-                value: linkKind.label,
-                trailing: SemanticChip(
-                  label: liveEdge.confirmed ? 'Confirmado' : 'Automático',
-                  tone: liveEdge.confirmed
-                      ? SemanticTone.success
-                      : SemanticTone.info,
-                  compact: true,
+              if (!isVirtual)
+                KeyValueRow(
+                  label: 'Descoberta',
+                  value: formatDiscoveryMethodLabel(liveEdge.discoveryMethod),
+                  trailing: Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: <Widget>[
+                      SemanticChip(
+                        label: liveEdge.confirmed ? 'Confirmado' : 'Automático',
+                        tone: liveEdge.confirmed
+                            ? SemanticTone.success
+                            : SemanticTone.info,
+                        compact: true,
+                      ),
+                      if (liveEdge.stale)
+                        const SemanticChip(
+                          label: 'Obsoleto',
+                          tone: SemanticTone.warning,
+                          compact: true,
+                        ),
+                    ],
+                  ),
+                )
+              else
+                KeyValueRow(
+                  label: 'Origem',
+                  value: formatDiscoveryMethodLabel(liveEdge.discoveryMethod),
                 ),
-              ),
               KeyValueRow(label: 'Velocidade', value: speedLabel),
               if (liveEdge.inBps != null ||
                   liveEdge.outBps != null) ...<Widget>[
@@ -344,48 +389,41 @@ class TopologyEdgeInspectorBody extends ConsumerWidget {
         SymmetricalActionBar(
           children: <Widget>[
             if (!isVirtual)
-              FilledButton.tonalIcon(
-                onPressed: onStartLinkTest,
-                icon: const Icon(Icons.speed, size: 17),
-                label: const Text(
-                  'Testar enlace',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+              AdaptiveActionButton(
+                emphasis: ActionButtonEmphasis.tonal,
+                item: ActionBarItem(
+                  id: 'link_test',
+                  label: 'Testar enlace',
+                  icon: Icons.speed,
+                  onPressed: onStartLinkTest,
                 ),
               ),
             if (canWrite && canConfirmTopologyEdge(liveEdge))
-              OutlinedButton.icon(
-                onPressed: onConfirmLink,
-                icon: const Icon(Icons.verified_outlined, size: 17),
-                label: const Text(
-                  'Confirmar enlace',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+              AdaptiveActionButton(
+                item: ActionBarItem(
+                  id: 'confirm_link',
+                  label: 'Confirmar enlace',
+                  icon: Icons.verified_outlined,
+                  onPressed: onConfirmLink,
                 ),
               ),
             if (canWrite && !isVirtual)
-              OutlinedButton.icon(
-                onPressed: onEditLink,
-                icon: const Icon(Icons.edit_outlined, size: 17),
-                label: const Text(
-                  'Editar',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+              AdaptiveActionButton(
+                item: ActionBarItem(
+                  id: 'edit_link',
+                  label: 'Editar',
+                  icon: Icons.edit_outlined,
+                  onPressed: onEditLink,
                 ),
               ),
             if (canWrite && !isVirtual)
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: scheme.error,
-                  side: BorderSide(color: scheme.error),
-                ),
-                onPressed: onDeleteLink,
-                icon: Icon(Icons.delete_outline, color: scheme.error, size: 18),
-                label: Text(
-                  'Remover link',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: scheme.error),
+              AdaptiveActionButton(
+                item: ActionBarItem(
+                  id: 'delete_link',
+                  label: 'Remover link',
+                  icon: Icons.delete_outline,
+                  destructive: true,
+                  onPressed: onDeleteLink,
                 ),
               ),
           ],

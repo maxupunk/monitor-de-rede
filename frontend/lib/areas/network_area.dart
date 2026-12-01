@@ -79,7 +79,7 @@ const AiScreenContribution _aiLinkTests = AiScreenContribution(
 );
 const AiScreenContribution _aiWifi = AiScreenContribution(
   id: 'wifi',
-  title: 'Clientes Wi-Fi',
+  title: 'Central Wi-Fi',
 );
 
 /// Área Rede + Dispositivos (Bucket 2 — ADR 017/019).
@@ -238,7 +238,7 @@ final AreaContribution networkArea = AreaContribution(
       area: ProductArea.network,
       section: NavSectionId.network,
       order: 50,
-      item: NavItemSpec(title: 'Sinais Wi-Fi', icon: Icons.wifi, to: '/wifi'),
+      item: NavItemSpec(title: 'Central Wi-Fi', icon: Icons.wifi, to: '/wifi'),
     ),
     const NavEntry(
       area: ProductArea.network,

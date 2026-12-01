@@ -67,6 +67,12 @@ impl Initializer for MonitoringInitializer {
         let db = ctx.db.clone();
         tokio::spawn(async move { netmonitor_network::vendors::service::ensure_loaded(&db).await });
         if ctx.environment != Environment::Test {
+            // Worker de longa duração para resolução global MAC/FDB com debounce
+            // e retentativa em segundo plano (ADR 027). Processos de vida curta
+            // (`task scheduler_run`) não passam por este initializer e drenam
+            // via `FdbCoordinator::flush`.
+            netmonitor_network::topology::fdb::coordinator::FdbCoordinator::from_context(ctx)
+                .start_background_worker(ctx);
             spawn_background_routines(ctx);
         }
         // O mapa Wi-Fi aberto: um coletor só por processo, que lê a frota no

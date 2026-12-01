@@ -11,10 +11,50 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 /// Renderizador de saída estruturada de plugins (`PluginOutput.vue` + `PluginReport.vue`).
 /// Suporta `report`, `table`, `kv`, `json`, `text` e todos os 10 formatos via `plugin_presentation.dart`.
 class PluginOutputView extends StatelessWidget {
-  const PluginOutputView({super.key, required this.output, this.kind});
+  const PluginOutputView({
+    super.key,
+    required this.output,
+    this.kind,
+    this.labels = const <String, String>{},
+    this.formats = const <String, String>{},
+    this.order = const <String>[],
+  });
 
   final Object? output;
   final String? kind;
+
+  /// Como chamar cada campo (os `labels` da ação ou da ação de frota).
+  final Map<String, String> labels;
+
+  /// Formato de cada campo (`state`, `bytes`, `datetime`…).
+  final Map<String, String> formats;
+
+  /// A ordem dos campos; os que não estão nela vêm depois, como vieram.
+  final List<String> order;
+
+  String _label(String key) => humanizePluginFieldKey(key, labels: labels);
+
+  /// O valor de um campo como a tela o mostra.
+  String _value(String key, Object? value) {
+    final format = formats[key];
+    if (format != null) return formatPluginOutputValue(value, format);
+    if (value is bool) return value ? 'Sim' : 'Não';
+    return value?.toString() ?? '—';
+  }
+
+  bool _isState(String key) =>
+      key == 'status' || key == 'state' || formats[key] == 'state';
+
+  /// As chaves na ordem pedida.
+  List<String> _ordered(Iterable<String> keys) {
+    final all = keys.toList(growable: false);
+    return <String>[
+      for (final key in order)
+        if (all.contains(key)) key,
+      for (final key in all)
+        if (!order.contains(key)) key,
+    ];
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -53,13 +93,12 @@ class PluginOutputView extends StatelessWidget {
   }
 
   Widget _buildReport(BuildContext context, Map<String, dynamic> map) {
-    final visibleEntries = map.entries
+    final visibleEntries = _ordered(map.keys)
         .where(
-          (e) =>
-              !e.key.startsWith('_') &&
-              e.key != 'settings_patch' &&
-              e.key != 'next',
+          (key) =>
+              !key.startsWith('_') && key != 'settings_patch' && key != 'next',
         )
+        .map((key) => MapEntry<String, dynamic>(key, map[key]))
         .toList(growable: false);
 
     final cardRaw = map['_card'];
@@ -104,11 +143,12 @@ class PluginOutputView extends StatelessWidget {
             child: Column(
               children: scalars
                   .map((e) {
-                    final rawStr = e.value?.toString() ?? '—';
-                    final isState = e.key == 'status' || e.key == 'state';
+                    final isState = _isState(e.key);
                     return KeyValueRow(
-                      label: humanizePluginFieldKey(e.key),
-                      value: isState ? pluginStateLabel(e.value) : rawStr,
+                      label: _label(e.key),
+                      value: isState
+                          ? pluginStateLabel(e.value)
+                          : _value(e.key, e.value),
                       trailing: isState
                           ? SemanticChip(
                               label: pluginStateLabel(e.value),
@@ -125,7 +165,7 @@ class PluginOutputView extends StatelessWidget {
         ],
         for (final tbl in tables) ...<Widget>[
           Text(
-            humanizePluginFieldKey(tbl.key),
+            _label(tbl.key),
             style: context.textTheme.titleSmall?.copyWith(
               fontWeight: FontWeight.w700,
             ),
@@ -135,11 +175,7 @@ class PluginOutputView extends StatelessWidget {
           const SizedBox(height: 10),
         ],
         for (final txt in texts) ...<Widget>[
-          CodeViewer(
-            title: humanizePluginFieldKey(txt.key),
-            code: txt.value,
-            maxHeight: 220,
-          ),
+          CodeViewer(title: _label(txt.key), code: txt.value, maxHeight: 220),
           const SizedBox(height: 10),
         ],
       ],
@@ -166,16 +202,15 @@ class PluginOutputView extends StatelessWidget {
         .whereType<Map>()
         .map((m) => Map<String, dynamic>.from(m))
         .toList(growable: false);
-    final cols = maps.first.keys
-        .where((k) => !k.startsWith('_'))
-        .take(8)
-        .toList(growable: false);
+    final cols = _ordered(
+      maps.expand((row) => row.keys).toSet(),
+    ).where((k) => !k.startsWith('_')).take(8).toList(growable: false);
 
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: DataTable(
         columns: cols
-            .map((c) => DataColumn(label: Text(humanizePluginFieldKey(c))))
+            .map((c) => DataColumn(label: Text(_label(c))))
             .toList(growable: false),
         rows: maps
             .map((row) {
@@ -183,7 +218,7 @@ class PluginOutputView extends StatelessWidget {
                 cells: cols
                     .map((c) {
                       final val = row[c];
-                      if (c == 'status' || c == 'state') {
+                      if (_isState(c)) {
                         return DataCell(
                           SemanticChip(
                             label: pluginStateLabel(val),
@@ -192,7 +227,7 @@ class PluginOutputView extends StatelessWidget {
                           ),
                         );
                       }
-                      return DataCell(Text(val?.toString() ?? '—'));
+                      return DataCell(Text(_value(c, val)));
                     })
                     .toList(growable: false),
               );

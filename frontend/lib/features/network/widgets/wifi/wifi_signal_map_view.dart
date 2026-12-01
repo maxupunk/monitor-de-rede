@@ -244,12 +244,14 @@ class WifiSignalMapView extends StatefulWidget {
     required this.recentRoams,
     required this.watchedByMac,
     required this.onTapStation,
+    this.emptyState,
   });
 
   final List<WifiDeviceSnapshotModel> snapshots;
   final List<WifiRoamEventModel> recentRoams;
   final Map<String, WifiWatchedClientModel> watchedByMac;
   final ValueChanged<WifiStationRow> onTapStation;
+  final Widget? emptyState;
 
   @override
   State<WifiSignalMapView> createState() => _WifiSignalMapViewState();
@@ -320,13 +322,14 @@ class _WifiSignalMapViewState extends State<WifiSignalMapView> {
   @override
   Widget build(BuildContext context) {
     if (widget.snapshots.isEmpty) {
-      return const EmptyStateView(
-        title: 'Aguardando snapshots Wi-Fi ao vivo...',
-        description:
-            'Interesse SSE "wifi" ativo: os APs reportam em cadência ao vivo.',
-        icon: Icons.radar,
-        tone: SemanticTone.plugin,
-      );
+      return widget.emptyState ??
+          const EmptyStateView(
+            title: 'Aguardando snapshots Wi-Fi ao vivo...',
+            description:
+                'Interesse SSE "wifi" ativo: os APs reportam em cadência ao vivo.',
+            icon: Icons.radar,
+            tone: SemanticTone.plugin,
+          );
     }
 
     final validApId = widget.snapshots.any((ap) => ap.deviceId == _selectedApId)

@@ -16,8 +16,8 @@ use std::collections::HashSet;
 use loco_rs::Result;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-/// As 70 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
-pub const CREATION_ORDER: [&str; 70] = [
+/// As 71 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
+pub const CREATION_ORDER: [&str; 71] = [
     "users",
     "sites",
     "probes",
@@ -27,6 +27,8 @@ pub const CREATION_ORDER: [&str; 70] = [
     "devices",
     "device_interfaces",
     "device_links",
+    // Observações MAC/FDB (ADR 027). Depois de `devices` e `device_interfaces` pelas FKs.
+    "device_fdb_entries",
     "monitors",
     "monitor_results",
     "monitor_results_hourly",
@@ -130,7 +132,7 @@ pub const LOG_TABLES: [&str; 2] = ["device_logs", "log_templates"];
 /// Nome legível de cada tabela, para as telas que falam de banco (o espaço
 /// ocupado, o conteúdo de um backup). Um teste garante que nenhuma tabela do
 /// esquema fique sem nome.
-const LABELS: [(&str, &str); 73] = [
+const LABELS: [(&str, &str); 74] = [
     ("users", "Usuários"),
     ("sites", "Sites"),
     ("probes", "Agentes e sondas"),
@@ -139,6 +141,7 @@ const LABELS: [(&str, &str); 73] = [
     ("devices", "Dispositivos"),
     ("device_interfaces", "Interfaces dos dispositivos"),
     ("device_links", "Enlaces de topologia"),
+    ("device_fdb_entries", "Tabela de endereços MAC (FDB)"),
     ("monitors", "Monitores"),
     ("monitor_results", "Resultados dos monitores"),
     (
@@ -323,9 +326,9 @@ mod tests {
 
     #[test]
     fn cobre_todas_as_tabelas_sem_repetir() {
-        assert_eq!(CREATION_ORDER.len(), 70);
+        assert_eq!(CREATION_ORDER.len(), 71);
         let unicas: HashSet<&&str> = CREATION_ORDER.iter().collect();
-        assert_eq!(unicas.len(), 70, "há nome de tabela repetido");
+        assert_eq!(unicas.len(), 71, "há nome de tabela repetido");
     }
 
     #[test]

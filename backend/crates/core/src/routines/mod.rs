@@ -50,6 +50,11 @@ pub trait Routine: Send + Sync {
     ///
     /// A falha da passada; o ciclo a registra e segue.
     async fn run(&self, ctx: &AppContext, cycle: Cycle) -> AppResult<()>;
+
+    /// Antes dos monitores do ciclo: o que precisa estar de pé para eles
+    /// (ex.: o trabalho em segundo plano que os polls alimentam). Barato e
+    /// sem falha; por padrão, nada.
+    async fn prepare(&self, _ctx: &AppContext, _cycle: Cycle) {}
 }
 
 /// A retenção de dados de uma área, chamada pela purga periódica do núcleo.

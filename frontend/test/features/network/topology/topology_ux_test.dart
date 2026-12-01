@@ -427,11 +427,24 @@ void main() {
       expect(find.text('ether1'), findsOneWidget);
       expect(find.text('10 Gbps'), findsWidgets);
       expect(find.text('Ver todas as 8 interfaces'), findsOneWidget);
+      expect(find.text('Detalhes'), findsOneWidget);
       expect(find.text('Ping rápido'), findsOneWidget);
+      expect(find.text('Traceroute'), findsOneWidget);
       expect(find.text('Traçar caminho'), findsOneWidget);
-      expect(find.text('Até a raiz'), findsOneWidget);
+      expect(find.text('Mais ações'), findsOneWidget);
       expect(find.text('Listar leases DHCP'), findsOneWidget);
       expect(find.text('Conexões e Vizinhos (1)'), findsOneWidget);
+
+      // Menu "Mais ações" expõe ações secundárias (ex.: Até a raiz, Testar enlace, Conectar no mapa)
+      await tester.tap(
+        find.byKey(const ValueKey<String>('node-inspector-more-actions')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Até a raiz'), findsOneWidget);
+      expect(find.text('Testar enlace'), findsOneWidget);
+      expect(find.text('Conectar no mapa'), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
 
       // Executa Ping rápido inline antes de expandir a lista de interfaces
       await tester.ensureVisible(find.text('Ping rápido'));
@@ -1013,7 +1026,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 350));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text('Conectar no mapa'));
+      await tester.tap(
+        find.byKey(const ValueKey<String>('node-inspector-more-actions')),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.text('Conectar no mapa'));
       await tester.pumpAndSettle();

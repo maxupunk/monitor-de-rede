@@ -339,6 +339,9 @@ impl Hooks for App {
         tables::truncate_all(&ctx.db).await?;
         alerts::baseline::clear_cache();
         alerts::hysteresis::clear();
+        netmonitor_network::topology::fdb::coordinator::FdbCoordinator::from_context(ctx)
+            .clear_state();
+        netmonitor_network::topology::fdb::coordinator::clear_for_tests();
         Ok(())
     }
     async fn seed(ctx: &AppContext, base: &Path) -> Result<()> {

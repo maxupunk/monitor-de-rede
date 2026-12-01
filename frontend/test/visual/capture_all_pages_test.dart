@@ -2583,22 +2583,29 @@ class _SeededPluginAppsNotifier extends PluginAppsNotifier {
             title: 'Ler redes sem fio',
             status: 'succeeded',
             finishedAt: '2026-11-22T13:59:00Z',
-            result: <String, dynamic>{
-              'networks': <Map<String, dynamic>>[
-                <String, dynamic>{
-                  'ssid': 'Matriz-Corp-5G',
-                  'band': '5 GHz (Canal 36)',
-                  'encryption': 'WPA3-SAE',
-                  'clients': 3,
+            devices: <BatchDevice>[
+              BatchDevice(
+                deviceId: 2,
+                deviceName: 'AP OpenWrt Recepção',
+                status: 'succeeded',
+                output: <String, dynamic>{
+                  'networks': <Map<String, dynamic>>[
+                    <String, dynamic>{
+                      'ssid': 'Matriz-Corp-5G',
+                      'band': '5 GHz (Canal 36)',
+                      'encryption': 'WPA3-SAE',
+                      'clients': 3,
+                    },
+                    <String, dynamic>{
+                      'ssid': 'Matriz-IoT-2G',
+                      'band': '2.4 GHz (Canal 6)',
+                      'encryption': 'WPA2-PSK',
+                      'clients': 1,
+                    },
+                  ],
                 },
-                <String, dynamic>{
-                  'ssid': 'Matriz-IoT-2G',
-                  'band': '2.4 GHz (Canal 6)',
-                  'encryption': 'WPA2-PSK',
-                  'clients': 1,
-                },
-              ],
-            },
+              ),
+            ],
           ),
         ],
       ),

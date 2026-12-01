@@ -297,13 +297,13 @@ class _OpenWrtFleetAppsNotifier extends PluginAppsNotifier {
           fleet: PluginFleetSpec(
             title: 'Rede Wi-Fi OpenWrt',
             statusAction: 'status',
-            actions: <Map<String, dynamic>>[
-              <String, dynamic>{
-                'id': 'plan_channels',
-                'action': 'plan_channels',
-                'title': 'Planejar canais',
-                'description': 'Analisa interferência entre rádios da frota.',
-              },
+            actions: <PluginFleetAction>[
+              PluginFleetAction(
+                id: 'plan_channels',
+                action: 'plan_channels',
+                title: 'Planejar canais',
+                description: 'Analisa interferência entre rádios da frota.',
+              ),
             ],
             list: PluginItemListSpec(
               title: 'Redes',
@@ -1004,7 +1004,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
           expect(find.text('Planejar canais'), findsOneWidget);
-          expect(find.text('Executar'), findsOneWidget);
+          expect(find.text('Abrir'), findsOneWidget);
 
           await tester.pumpWidget(const SizedBox.shrink());
         }

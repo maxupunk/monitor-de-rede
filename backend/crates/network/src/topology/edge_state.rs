@@ -10,7 +10,7 @@ pub const STALE_AFTER_DAYS: i64 = 7;
 
 /// Métodos que são **observação** do cabeamento — os únicos que envelhecem.
 /// Enlace manual (`user_defined`), inferido ou de hierarquia nunca fica obsoleto.
-pub const OBSERVED_METHODS: [&str; 2] = ["lldp", "cdp"];
+pub const OBSERVED_METHODS: [&str; 3] = ["lldp", "cdp", "mac_fdb"];
 
 /// Leitura de uma ponta do enlace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +225,9 @@ mod tests {
 
         assert!(is_stale("lldp", Some(&antigo), agora));
         assert!(is_stale("cdp", Some(&antigo), agora));
+        assert!(is_stale("mac_fdb", Some(&antigo), agora));
         assert!(!is_stale("lldp", Some(&recente), agora));
+        assert!(!is_stale("mac_fdb", Some(&recente), agora));
         assert!(!is_stale("user_defined", Some(&antigo), agora));
         assert!(!is_stale("subnet_inference", Some(&antigo), agora));
         assert!(!is_stale("lldp", None, agora));

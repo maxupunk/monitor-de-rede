@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/plugin_presentation.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
@@ -9,18 +10,22 @@ import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// Abre o painel adaptativo para adicionar equipamentos candidatos à frota.
-Future<void> showPluginFleetAddSheet({
+/// Retorna `true` quando um equipamento foi adicionado com sucesso.
+Future<bool> showPluginFleetAddSheet({
   required BuildContext context,
   required int pluginId,
-}) {
-  return showAdaptiveFormSheet<void>(
+  String title = 'Adicionar equipamento à frota',
+  String subtitle =
+      'Detecte o sistema operacional ou adicione os equipamentos compatíveis.',
+}) async {
+  final added = await showAdaptiveFormSheet<bool>(
     context: context,
-    title: 'Adicionar equipamento à frota',
-    subtitle:
-        'Detecte o sistema operacional ou adicione os equipamentos compatíveis.',
+    title: title,
+    subtitle: subtitle,
     maxWidth: 540,
     builder: (_) => PluginFleetAddSheet(pluginId: pluginId),
   );
+  return added == true;
 }
 
 /// Conteúdo Material Design 3 de seleção/detecção de candidatos de frota.
@@ -40,6 +45,17 @@ class _PluginFleetAddSheetState extends ConsumerState<PluginFleetAddSheet> {
   int? _addingId;
   String _query = '';
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    Future<void>.microtask(() {
+      if (!mounted) return;
+      if (ref.read(pluginAppsProvider).fleets[widget.pluginId] == null) {
+        ref.read(pluginAppsProvider.notifier).loadFleet(widget.pluginId);
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -78,7 +94,7 @@ class _PluginFleetAddSheetState extends ConsumerState<PluginFleetAddSheet> {
       await ref
           .read(pluginAppsProvider.notifier)
           .addMember(widget.pluginId, candidate.deviceId);
-      if (mounted) Navigator.of(context).pop();
+      if (mounted) Navigator.of(context).pop(true);
     } catch (err) {
       if (mounted) {
         setState(() {
@@ -92,10 +108,24 @@ class _PluginFleetAddSheetState extends ConsumerState<PluginFleetAddSheet> {
   @override
   Widget build(BuildContext context) {
     final appsState = ref.watch(pluginAppsProvider);
-    final candidates =
-        appsState.fleets[widget.pluginId]?.candidates ??
-        const <FleetCandidate>[];
+    final fleet = appsState.fleets[widget.pluginId];
+    final loadError = appsState.fleetError(widget.pluginId);
+    if (appsState.isFleetLoading(widget.pluginId) && fleet == null) {
+      return const LoadingStateView(
+        message: 'Carregando equipamentos candidatos...',
+      );
+    }
+    if (fleet == null && loadError != null) {
+      return ErrorStateView(
+        message: loadError,
+        retryLabel: 'Tentar de novo',
+        onRetry: () =>
+            ref.read(pluginAppsProvider.notifier).loadFleet(widget.pluginId),
+      );
+    }
+    final candidates = fleet?.candidates ?? const <FleetCandidate>[];
     final showSearch = candidates.length > 5;
+    final router = GoRouter.maybeOf(context);
 
     final filtered = _query.isEmpty
         ? candidates
@@ -137,10 +167,27 @@ class _PluginFleetAddSheetState extends ConsumerState<PluginFleetAddSheet> {
           const SizedBox(height: 12),
         ],
         if (filtered.isEmpty)
-          const EmptyStateView(
+          EmptyStateView(
             title: 'Nenhum equipamento candidato encontrado',
+            description: _query.isEmpty
+                ? 'Cadastre um roteador ou ponto de acesso com IP em Dispositivos para vinculá-lo a esta frota.'
+                : 'Nenhum equipamento corresponde à busca "$_query".',
             icon: Icons.devices_outlined,
             tone: SemanticTone.plugin,
+            action: _query.isEmpty && router != null
+                ? FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: context.semanticColors.plugin,
+                      foregroundColor: context.semanticColors.onPlugin,
+                    ),
+                    onPressed: () {
+                      Navigator.of(context).pop(false);
+                      router.go('/devices');
+                    },
+                    icon: const Icon(Icons.add_circle_outline, size: 18),
+                    label: const Text('Cadastrar dispositivo'),
+                  )
+                : null,
           )
         else
           for (var i = 0; i < filtered.length; i++) ...<Widget>[

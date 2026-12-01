@@ -285,9 +285,12 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
             ),
           ),
         ],
-        if (state.error != null) ...<Widget>[
+        if (state.libraryError != null || state.error != null) ...<Widget>[
           const SizedBox(height: 10),
-          NestedPanel(tone: SemanticTone.error, child: Text(state.error!)),
+          NestedPanel(
+            tone: SemanticTone.error,
+            child: Text(state.libraryError ?? state.error!),
+          ),
         ],
         const SizedBox(height: 14),
         if (state.libraryLoading && state.library.isEmpty)

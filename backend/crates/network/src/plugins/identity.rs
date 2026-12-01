@@ -24,8 +24,23 @@ use netmonitor_core::{
     shared::errors::{AppError, AppResult},
 };
 
-/// Um plugin ligou sozinho: o menu Aplicativos de quem estiver aberto relê.
+/// Um plugin mudou de estado ou de membros de frota: o menu Aplicativos,
+/// a biblioteca e as frotas carregadas relêem pelo SSE (sem polling).
 pub const APPS_EVENT: &str = "plugin:apps_changed";
+
+/// Publica [`APPS_EVENT`] no barramento SSE e no outbox. Falha de publicação
+/// não desfaz a gravação já concluída — fica apenas no log.
+pub async fn notify_apps_changed(ctx: &AppContext, payload: serde_json::Value) {
+    if let Ok(bus) = EventBus::from_context(ctx) {
+        if let Err(error) = bus.publish(&ctx.db, APPS_EVENT, payload).await {
+            tracing::warn!(
+                %error,
+                event = APPS_EVENT,
+                "falha ao publicar mudança de aplicativos de plugin"
+            );
+        }
+    }
+}
 
 /// Equipamentos verificados ao mesmo tempo (cada um espera SSH/SNMP).
 const CONCURRENCY: usize = 4;

@@ -23,7 +23,9 @@ use netmonitor_nucleo::{
 
 use netmonitor_assistant::{approvals::ApprovalDesk, decider::runtime::DeciderRuntime};
 
-use netmonitor_network::discovery::service::ScanSessionService;
+use netmonitor_network::{
+    discovery::service::ScanSessionService, topology::fdb::coordinator::FdbCoordinator,
+};
 
 use netmonitor_servers::docker::log_stream::LogStreams;
 
@@ -41,6 +43,9 @@ pub fn install(ctx: &AppContext) {
     ctx.shared_store.insert(bus.clone());
     Leadership::install(ctx, coordination);
     ctx.shared_store.insert(ScanSessionService::create(bus));
+    // Coordenador único de coleta FDB em segundo plano (cooldown de tentativas +
+    // worker com debounce para resolução global da topologia MAC/FDB, ADR 027).
+    FdbCoordinator::install(ctx);
     // Registro das conexões de agentes e dos logs em follow. Só o processo da
     // API os povoa, mas existir vazio em todo processo evita um "não
     // inicializado" em quem apenas consulta (ADR 011).

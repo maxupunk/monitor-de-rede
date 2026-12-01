@@ -22,6 +22,7 @@ import 'package:netmonitor_app/features/plugins/providers/plugin_apps_provider.d
 import 'package:netmonitor_app/features/plugins/providers/plugins_provider.dart';
 import 'package:netmonitor_app/features/plugins/widgets/device_plugins_tab.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_approval_dialog.dart';
+import 'package:netmonitor_app/features/plugins/widgets/plugin_wifi_source_provider.dart';
 import 'package:netmonitor_app/features/vpn/pages/vpn_devices_page.dart';
 import 'package:netmonitor_app/features/vpn/pages/vpn_server_page.dart';
 import 'package:netmonitor_app/features/vpn/providers/vpn_provider.dart';
@@ -219,7 +220,8 @@ final AreaContribution vpnArea = AreaContribution(
             ref.read(pluginAppsProvider.notifier).applyBatchUpdated(data),
       ),
       'plugin:apps_changed': SseRoute(
-        handle: (_, _, _) => ref.read(pluginAppsProvider.notifier).fetchApps(),
+        handle: (_, _, _) =>
+            ref.read(pluginAppsProvider.notifier).handleAppsChangedEvent(),
       ),
     },
   },
@@ -312,7 +314,11 @@ final AreaContribution vpnArea = AreaContribution(
       ),
     ),
   ],
-  // 5. Caminho recomendado de conexão de servidor remoto pela VPN
+  // 5. Provedores Wi-Fi alimentados por plugins (`WifiSourceRegistry`, ADR 017)
+  wifiSourceProviders: <WifiSourceProviderContribution>[
+    pluginWifiSourceProvider,
+  ],
+  // 6. Caminho recomendado de conexão de servidor remoto pela VPN
   serverConnectPaths: <ServerConnectPathContribution>[
     ServerConnectPathContribution(
       id: 'vpn',

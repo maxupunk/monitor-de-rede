@@ -543,7 +543,7 @@ pub async fn poll_device(
     config: SnmpConfig,
 ) -> AppResult<SnmpPollResult> {
     let profiles = super::profiles::load_all_profiles(&ctx.db).await?;
-    let scan = scan_with_profiles(config, &profiles).await?;
+    let scan = scan_with_profiles(config.clone(), &profiles).await?;
     if !scan.snmp_responded {
         return Ok(SnmpPollResult {
             scan,
@@ -697,9 +697,16 @@ pub async fn poll_device(
                 .await;
         }
     }
+    // Coleta FDB (SNMP + fallback SSH com cooldown de tentativas) e resolução
+    // global com debounce rodam em segundo plano no servidor/scheduler_loop,
+    // fora do tempo medido do monitor SNMP (`poll_device_monitors`, M6), ou de
+    // forma aguardada em processos de vida curta (CLI / `scheduler_run`, B6).
+    let interfaces_synced = interfaces.len();
+    topology::fdb::service::schedule_device_fdb_collection(ctx, device.clone(), config, interfaces)
+        .await;
     Ok(SnmpPollResult {
         scan,
-        interfaces_synced: interfaces.len(),
+        interfaces_synced,
         metrics_recorded,
         links_resolved,
         reboot_detected,
@@ -2372,6 +2379,10 @@ mod tests {
         }
         assert_eq!(json["interfaces"][0]["isMonitored"], true);
         assert_eq!(json["hasCpuMonitor"], true);
+        assert!(
+            json.get("fdbEntries").is_none(),
+            "varredura SNMP síncrona não deve embutir walk FDB (M6)"
+        );
     }
 
     #[test]

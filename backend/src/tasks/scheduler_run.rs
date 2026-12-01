@@ -226,6 +226,16 @@ async fn run_cycle_inner(ctx: &AppContext, detach_discovery: bool) -> AppResult<
     }
 
     let now = Utc::now();
+    let cycle = Cycle {
+        now,
+        detached: detach_discovery,
+    };
+    // O que os monitores alimentam precisa estar de pé antes deles (ex.: no
+    // laço contínuo, o worker da topologia por MAC — sem ele, o primeiro
+    // ciclo faria a coleta dentro do tempo medido do monitor).
+    for routine in AreaRoutines::from_context(ctx).routines() {
+        routine.prepare(ctx, cycle).await;
+    }
     let due = monitors::Entity::find_due(now.into()).all(&ctx.db).await?;
     // Monitores que uma área executa em grupo (os SNMP locais de um mesmo
     // dispositivo: uma coleta só) saem do despacho individual.
@@ -282,10 +292,6 @@ async fn run_cycle_inner(ctx: &AppContext, detach_discovery: bool) -> AppResult<
     // monitor e a varredura agendada da Rede, a telemetria dos túneis da VPN,
     // o vigia do Wi-Fi e os testes de enlace agendados. Cada uma pausa com a
     // própria área quando é o caso; falha de uma não interrompe as outras.
-    let cycle = Cycle {
-        now,
-        detached: detach_discovery,
-    };
     for routine in AreaRoutines::from_context(ctx).routines() {
         if let Err(error) = routine.run(ctx, cycle).await {
             tracing::warn!(%error, rotina = routine.name(), "falha na rotina da área");

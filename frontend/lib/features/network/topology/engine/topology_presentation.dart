@@ -311,6 +311,9 @@ String formatDiscoveryMethodLabel(String? method) {
       return 'Descoberto por LLDP';
     case 'cdp':
       return 'Descoberto por CDP';
+    case 'mac_fdb':
+    case 'fdb':
+      return 'Descoberto por MAC (FDB)';
     case 'arp':
       return 'Descoberto por ARP';
     case 'snmp':

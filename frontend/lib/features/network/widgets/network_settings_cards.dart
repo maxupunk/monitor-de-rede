@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
@@ -261,6 +262,8 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
   Widget build(BuildContext context) {
     final state = ref.watch(wifiSettingsProvider);
     final canWrite = ref.watch(authProvider).canWriteIn(ProductArea.network);
+    final router = GoRouter.maybeOf(context);
+    final semantics = context.semanticColors;
     if (!_hydrated && state.settings != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && !_hydrated) _hydrate(state.settings);
@@ -268,7 +271,7 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
     }
 
     return SectionCard(
-      title: 'Configurações de Sinais Wi-Fi',
+      title: 'Preferências de Coleta e RF (Wi-Fi)',
       subtitle:
           'Cadência de leitura dos APs, ambiente de propagação RF e regras de roaming',
       icon: Icons.wifi,
@@ -280,6 +283,58 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
           : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                NestedPanel(
+                  tone: SemanticTone.plugin,
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final info = Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            'Roteadores, APs e redes (SSIDs)',
+                            style: context.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Para adicionar roteadores Wi-Fi, ativar provedores ou editar redes sem fio, use a Central Wi-Fi.',
+                            style: context.textTheme.bodySmall,
+                          ),
+                        ],
+                      );
+                      final openBtn = OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: semantics.plugin,
+                          side: BorderSide(color: semantics.plugin),
+                        ),
+                        onPressed: router != null
+                            ? () => router.go('/wifi?tab=fleet')
+                            : null,
+                        icon: const Icon(Icons.router_outlined, size: 17),
+                        label: const Text('Abrir Central Wi-Fi'),
+                      );
+                      if (constraints.maxWidth < 460) {
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            info,
+                            const SizedBox(height: 10),
+                            openBtn,
+                          ],
+                        );
+                      }
+                      return Row(
+                        children: <Widget>[
+                          Expanded(child: info),
+                          const SizedBox(width: 12),
+                          openBtn,
+                        ],
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 14),
                 if (state.error != null) ...<Widget>[
                   NestedPanel(
                     tone: SemanticTone.error,
@@ -312,7 +367,15 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
                 ),
                 const SizedBox(height: 12),
                 AppDropdownFormField<String>(
-                  initialValue: _environment,
+                  key: ValueKey<String>(_environment),
+                  initialValue:
+                      const <String>{
+                        'open',
+                        'office',
+                        'walls',
+                      }.contains(_environment)
+                      ? _environment
+                      : 'office',
                   decoration: const InputDecoration(
                     labelText: 'Ambiente RF padrão (estimativa de distância)',
                   ),

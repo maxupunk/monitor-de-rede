@@ -1,3 +1,4 @@
+export 'adaptive_actions_bar.dart';
 export 'adaptive_app_shell.dart';
 export 'adaptive_form_sheet.dart';
 export 'ai_log_analysis_button.dart';

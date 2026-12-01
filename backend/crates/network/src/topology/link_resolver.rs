@@ -1,15 +1,48 @@
 //! Deduplicação e persistência dos enlaces físicos/lógicos.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::OnceLock,
+};
 
-use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
+use chrono::{DateTime, Utc};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseBackend, EntityTrait, Set, Statement};
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::topology::edge_state::OBSERVED_METHODS;
 use netmonitor_core::{
     models::device_links,
     shared::{errors::AppResult, transaction::begin_write},
 };
+
+/// Chave de trava consultiva transacional (`pg_advisory_xact_lock`) usada para
+/// serializar a resolução e persistência global de enlaces em PostgreSQL
+/// (`READ COMMITTED`), evitando pares duplicados em `device_links` (ADR 025/027).
+pub const TOPOLOGY_LINKS_ADVISORY_LOCK_KEY: i64 = 91_420_731_856;
+
+/// Serializa escritas concorrentes de resolução de enlaces dentro do mesmo processo
+/// (funciona igualmente em SQLite e PostgreSQL).
+pub async fn lock_topology_resolution() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock().await
+}
+
+/// Adquire `pg_advisory_xact_lock` dentro de uma transação aberta no PostgreSQL
+/// (no-op em SQLite, onde `begin_write` já usa `BEGIN IMMEDIATE`).
+///
+/// # Errors
+///
+/// Propaga erro do banco ao executar o lock no PostgreSQL.
+pub async fn acquire_pg_topology_lock<C: ConnectionTrait>(txn: &C) -> AppResult<()> {
+    if txn.get_database_backend() == DatabaseBackend::Postgres {
+        txn.execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("SELECT pg_advisory_xact_lock({TOPOLOGY_LINKS_ADVISORY_LOCK_KEY})"),
+        ))
+        .await?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct NetworkLink {
@@ -61,6 +94,31 @@ fn aligned_interfaces(row: &device_links::Model, link: &NetworkLink) -> (Option<
     }
 }
 
+/// Interfaces efetivas ao sobrescrever `row` com `link` (já alinhadas à
+/// orientação gravada em `row`).
+///
+/// Quando o enlace que chegou vem do **mesmo método automático** (ex.:
+/// `mac_fdb` → `mac_fdb`, `lldp` → `lldp`, não confirmado/manual), preserva a
+/// porta já conhecida na ponta em que o novo enlace veio `None`, evitando
+/// apagar portas conhecidas e flaping entre ciclos.
+fn effective_overwrite_interfaces(
+    row: &device_links::Model,
+    link: &NetworkLink,
+) -> (Option<i64>, Option<i64>) {
+    let (incoming_source, incoming_target) = aligned_interfaces(row, link);
+    let preserve_known_ports = row.discovery_method == link.discovery_method
+        && !link.confirmed
+        && link.discovery_method != "user_defined";
+    if preserve_known_ports {
+        (
+            incoming_source.or(row.source_interface_id),
+            incoming_target.or(row.target_interface_id),
+        )
+    } else {
+        (incoming_source, incoming_target)
+    }
+}
+
 /// O enlace mudou de forma que interessa ao grafo?
 ///
 /// `last_seen_at` fica **de fora** de propósito (matriz de paridade #49): ele é
@@ -70,7 +128,7 @@ fn aligned_interfaces(row: &device_links::Model, link: &NetworkLink) -> (Option<
 /// mudou no cabeamento.
 #[must_use]
 pub fn is_material_change(row: &device_links::Model, link: &NetworkLink) -> bool {
-    let (source_interface_id, target_interface_id) = aligned_interfaces(row, link);
+    let (source_interface_id, target_interface_id) = effective_overwrite_interfaces(row, link);
     row.source_interface_id != source_interface_id
         || row.target_interface_id != target_interface_id
         || row.link_type != link.link_type
@@ -84,8 +142,13 @@ pub fn is_material_change(row: &device_links::Model, link: &NetworkLink) -> bool
 pub enum UpsertPlan {
     /// Par inédito: grava o enlace.
     Insert,
-    /// O enlace que chegou vale pelo menos o gravado: substitui.
-    Overwrite { changed: bool },
+    /// O enlace que chegou vale pelo menos o gravado: substitui usando as
+    /// interfaces efetivas já alinhadas à orientação da linha.
+    Overwrite {
+        source_interface_id: Option<i64>,
+        target_interface_id: Option<i64>,
+        changed: bool,
+    },
     /// O gravado vale mais (manual, confirmado ou mais confiável): **não** é
     /// rebaixado. Só completa interfaces que ele não tinha e, quando o enlace
     /// que chegou é observação do cabeamento, renova a prova de vida.
@@ -108,8 +171,17 @@ pub fn plan_upsert(row: Option<&device_links::Model>, link: &NetworkLink) -> Ups
     };
     let downgrade = link.confidence < row.confidence || (row.confirmed && !link.confirmed);
     if !downgrade {
+        let (source_interface_id, target_interface_id) = effective_overwrite_interfaces(row, link);
+        let changed = row.source_interface_id != source_interface_id
+            || row.target_interface_id != target_interface_id
+            || row.link_type != link.link_type
+            || row.discovery_method != link.discovery_method
+            || row.confidence != link.confidence
+            || row.confirmed != link.confirmed;
         return UpsertPlan::Overwrite {
-            changed: is_material_change(row, link),
+            source_interface_id,
+            target_interface_id,
+            changed,
         };
     }
     // As interfaces vêm na orientação do enlace que chegou; se o par está
@@ -123,7 +195,8 @@ pub fn plan_upsert(row: Option<&device_links::Model>, link: &NetworkLink) -> Ups
 }
 
 /// Grava os enlaces resolvidos, um por par de dispositivos, sem rebaixar os
-/// que valem mais (ver [`plan_upsert`]). Tudo numa transação de escrita.
+/// que valem mais (ver [`plan_upsert`]). Tudo numa transação de escrita
+/// serializada contra inserções concorrentes duplicadas.
 ///
 /// # Errors
 ///
@@ -139,7 +212,9 @@ pub async fn persist_resolved_links_detailed(
             updated: 0,
         });
     }
+    let _guard = lock_topology_resolution().await;
     let txn = begin_write(db).await?;
+    acquire_pg_topology_lock(&txn).await?;
     let persisted = persist_links_in(&txn, links).await?;
     txn.commit().await?;
     Ok(persisted)
@@ -154,6 +229,20 @@ pub async fn persist_resolved_links_detailed(
 pub async fn persist_links_in<C: ConnectionTrait>(
     txn: &C,
     links: Vec<NetworkLink>,
+) -> AppResult<PersistedLinks> {
+    persist_links_in_at(txn, links, Utc::now()).await
+}
+
+/// Versão de [`persist_links_in`] com relógio explícito (`now`) para gravar
+/// `last_seen_at` de forma determinística na resolução FDB e em testes.
+///
+/// # Errors
+///
+/// Propaga erro do banco.
+pub async fn persist_links_in_at<C: ConnectionTrait>(
+    txn: &C,
+    links: Vec<NetworkLink>,
+    now: DateTime<Utc>,
 ) -> AppResult<PersistedLinks> {
     let links = resolve_links(links);
     if links.is_empty() {
@@ -182,13 +271,18 @@ pub async fn persist_links_in<C: ConnectionTrait>(
             link.source_device_id.max(link.target_device_id),
         );
         let row = existing_by_pair.get(&key).copied();
-        let now = Utc::now();
         let saved_row = match (plan_upsert(row, &link), row) {
-            (UpsertPlan::Overwrite { changed }, Some(row)) => {
+            (
+                UpsertPlan::Overwrite {
+                    source_interface_id,
+                    target_interface_id,
+                    changed,
+                },
+                Some(row),
+            ) => {
                 if changed {
                     updated += 1;
                 }
-                let (source_interface_id, target_interface_id) = aligned_interfaces(row, &link);
                 device_links::ActiveModel {
                     id: Set(row.id),
                     source_interface_id: Set(source_interface_id),
@@ -483,7 +577,11 @@ mod tests {
         };
         assert_eq!(
             plan_upsert(Some(&linha), &lldp(1, 2)),
-            UpsertPlan::Overwrite { changed: true }
+            UpsertPlan::Overwrite {
+                source_interface_id: Some(10),
+                target_interface_id: Some(20),
+                changed: true,
+            }
         );
         let manual_novo = NetworkLink {
             link_type: "manual".into(),
@@ -494,7 +592,7 @@ mod tests {
         };
         assert!(matches!(
             plan_upsert(Some(&linha), &manual_novo),
-            UpsertPlan::Overwrite { changed: true }
+            UpsertPlan::Overwrite { changed: true, .. }
         ));
     }
 
@@ -528,7 +626,11 @@ mod tests {
         assert!(!is_material_change(&linha, &mesmo_inverso));
         assert_eq!(
             plan_upsert(Some(&linha), &mesmo_inverso),
-            UpsertPlan::Overwrite { changed: false }
+            UpsertPlan::Overwrite {
+                source_interface_id: Some(10),
+                target_interface_id: Some(20),
+                changed: false,
+            }
         );
         assert_eq!(
             aligned_interfaces(&linha, &mesmo_inverso),
@@ -544,6 +646,137 @@ mod tests {
         assert_eq!(
             aligned_interfaces(&linha, &porta_trocada),
             (Some(15), Some(20))
+        );
+    }
+
+    #[test]
+    fn mac_fdb_sobe_inferido_mas_nao_rebaixa_lldp_nem_manual_e_completa_portas() {
+        let fdb = NetworkLink {
+            source_device_id: 1,
+            target_device_id: 2,
+            source_interface_id: Some(10),
+            target_interface_id: Some(20),
+            link_type: "ethernet".into(),
+            discovery_method: "mac_fdb".into(),
+            confidence: 80,
+            confirmed: false,
+        };
+        let inferido = device_links::Model {
+            link_type: "inferred".into(),
+            discovery_method: "subnet_inference".into(),
+            confidence: 60,
+            confirmed: false,
+            ..manual()
+        };
+        assert_eq!(
+            plan_upsert(Some(&inferido), &fdb),
+            UpsertPlan::Overwrite {
+                source_interface_id: Some(10),
+                target_interface_id: Some(20),
+                changed: true,
+            }
+        );
+
+        let lldp_sem_porta = device_links::Model {
+            source_interface_id: Some(10),
+            target_interface_id: None,
+            link_type: "lldp".into(),
+            discovery_method: "lldp".into(),
+            confidence: 95,
+            confirmed: false,
+            ..manual()
+        };
+        assert_eq!(
+            plan_upsert(Some(&lldp_sem_porta), &fdb),
+            UpsertPlan::Keep {
+                source_interface_id: Some(10),
+                target_interface_id: Some(20),
+                touch_last_seen: true,
+            }
+        );
+
+        assert_eq!(
+            plan_upsert(Some(&manual()), &fdb),
+            UpsertPlan::Keep {
+                source_interface_id: Some(10),
+                target_interface_id: Some(20),
+                touch_last_seen: true,
+            }
+        );
+    }
+
+    #[test]
+    fn overwrite_do_mesmo_metodo_preserva_porta_conhecida_quando_nova_vem_none() {
+        // Regressão M9: mac_fdb → mac_fdb quando uma ponta vem None preserva a
+        // porta gravada (sem apagar nem reportar mudança material/flapping).
+        let gravado = device_links::Model {
+            id: 12,
+            source_device_id: 1,
+            target_device_id: 2,
+            source_interface_id: Some(10),
+            target_interface_id: Some(20),
+            link_type: "ethernet".into(),
+            discovery_method: "mac_fdb".into(),
+            confidence: 80,
+            confirmed: false,
+            last_seen_at: None,
+            created_at: Utc::now().into(),
+            updated_at: Utc::now().into(),
+        };
+        let parcial_mesmo_sentido = NetworkLink {
+            source_device_id: 1,
+            target_device_id: 2,
+            source_interface_id: Some(10),
+            target_interface_id: None,
+            link_type: "ethernet".into(),
+            discovery_method: "mac_fdb".into(),
+            confidence: 80,
+            confirmed: false,
+        };
+        assert!(!is_material_change(&gravado, &parcial_mesmo_sentido));
+        assert_eq!(
+            plan_upsert(Some(&gravado), &parcial_mesmo_sentido),
+            UpsertPlan::Overwrite {
+                source_interface_id: Some(10),
+                target_interface_id: Some(20),
+                changed: false,
+            }
+        );
+
+        // Mesmo no sentido invertido (2 -> 1 com apenas a porta de 2): preserva porta 10 de 1.
+        let parcial_inverso = NetworkLink {
+            source_device_id: 2,
+            target_device_id: 1,
+            source_interface_id: Some(20),
+            target_interface_id: None,
+            link_type: "ethernet".into(),
+            discovery_method: "mac_fdb".into(),
+            confidence: 80,
+            confirmed: false,
+        };
+        assert!(!is_material_change(&gravado, &parcial_inverso));
+        assert_eq!(
+            plan_upsert(Some(&gravado), &parcial_inverso),
+            UpsertPlan::Overwrite {
+                source_interface_id: Some(10),
+                target_interface_id: Some(20),
+                changed: false,
+            }
+        );
+
+        // Se a porta realmente mudou para 11 (e target veio None): atualiza 10 -> 11 e preserva 20.
+        let mudou_origem = NetworkLink {
+            source_interface_id: Some(11),
+            ..parcial_mesmo_sentido
+        };
+        assert!(is_material_change(&gravado, &mudou_origem));
+        assert_eq!(
+            plan_upsert(Some(&gravado), &mudou_origem),
+            UpsertPlan::Overwrite {
+                source_interface_id: Some(11),
+                target_interface_id: Some(20),
+                changed: true,
+            }
         );
     }
 }

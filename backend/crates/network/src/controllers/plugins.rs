@@ -21,7 +21,7 @@ use crate::{
         actions, auto_accept,
         credentials::{self, CredentialInput},
         dedicated_access::{self, ProvisionInput, RevokeInput},
-        fleet, gate,
+        fleet, gate, identity,
         manifest::TransportKind,
         reveal, runs,
         service::{self, source},
@@ -151,6 +151,11 @@ async fn destroy(
         "Excluiu o plugin",
     )
     .await;
+    identity::notify_apps_changed(
+        &ctx,
+        serde_json::json!({ "reason": "deleted", "pluginId": deleted.id }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -249,11 +254,21 @@ async fn promote(
         "Ativou o plugin",
     )
     .await;
+    identity::notify_apps_changed(
+        &ctx,
+        serde_json::json!({ "reason": "promoted", "pluginId": promoted.id }),
+    )
+    .await;
     Ok(format::json(service::detail(&ctx.db, id).await?)?)
 }
 
 async fn enable(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
-    service::set_enabled(&ctx.db, id, true).await?;
+    let enabled = service::set_enabled(&ctx.db, id, true).await?;
+    identity::notify_apps_changed(
+        &ctx,
+        serde_json::json!({ "reason": "enabled", "pluginId": enabled.id }),
+    )
+    .await;
     Ok(format::json(service::detail(&ctx.db, id).await?)?)
 }
 
@@ -269,6 +284,11 @@ async fn disable(
         AuditAction::Update,
         &disabled,
         "Desativou o plugin",
+    )
+    .await;
+    identity::notify_apps_changed(
+        &ctx,
+        serde_json::json!({ "reason": "disabled", "pluginId": disabled.id }),
     )
     .await;
     Ok(format::json(service::detail(&ctx.db, id).await?)?)
@@ -374,6 +394,15 @@ async fn install(
         &format!("Instalou o plugin em {}", device.name),
     )
     .await;
+    identity::notify_apps_changed(
+        &ctx,
+        serde_json::json!({
+            "reason": "installed",
+            "pluginId": plugin.id,
+            "deviceId": device_id,
+        }),
+    )
+    .await;
     Ok(format::json(actions::device_view(&ctx, device_id).await?)?)
 }
 
@@ -390,6 +419,15 @@ async fn uninstall(
         AuditAction::Update,
         &plugin,
         &format!("Desinstalou o plugin de {}", device.name),
+    )
+    .await;
+    identity::notify_apps_changed(
+        &ctx,
+        serde_json::json!({
+            "reason": "uninstalled",
+            "pluginId": plugin.id,
+            "deviceId": device_id,
+        }),
     )
     .await;
     Ok(format::json(actions::device_view(&ctx, device_id).await?)?)

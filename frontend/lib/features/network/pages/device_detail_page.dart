@@ -12,6 +12,7 @@ import 'package:netmonitor_app/features/network/providers/devices_provider.dart'
 import 'package:netmonitor_app/features/network/providers/link_tests_provider.dart';
 import 'package:netmonitor_app/features/network/providers/wifi_provider.dart';
 import 'package:netmonitor_app/features/network/widgets/device_access_host.dart';
+import 'package:netmonitor_app/features/network/widgets/device_detail/device_detail_actions_bar.dart';
 import 'package:netmonitor_app/features/network/widgets/device_detail/device_detail_tabs.dart';
 import 'package:netmonitor_app/features/network/widgets/device_form_sheet.dart';
 import 'package:netmonitor_app/features/network/widgets/diagnostics_dialogs.dart';
@@ -75,7 +76,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
       message: 'Remover "${device.name}" e todos os dados monitorados dele?',
       confirmLabel: 'Excluir',
     );
-    if (!ok) return;
+    if (!ok || !mounted) return;
     final deleted = await ref
         .read(devicesProvider.notifier)
         .deleteDevice(device.id);
@@ -205,7 +206,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         context: context,
         existing: device,
       );
-      if (saved != null) {
+      if (saved != null && mounted) {
         ref.read(deviceDetailProvider.notifier).loadDeviceDetails(device.id);
       }
     }
@@ -332,279 +333,46 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                                   ],
                                 ),
                               ),
-                              if (isCompact) ...<Widget>[
-                                if (auth.canWrite)
-                                  IconButton(
-                                    visualDensity: VisualDensity.compact,
-                                    tooltip: 'Editar',
-                                    onPressed: editDevice,
-                                    icon: const Icon(Icons.edit_outlined),
-                                  ),
-                                PopupMenuButton<String>(
-                                  tooltip: 'Mais ações',
-                                  icon: const Icon(Icons.more_vert),
-                                  onSelected: (action) {
-                                    switch (action) {
-                                      case 'ping':
-                                        showQuickPingDialog(
-                                          context,
-                                          deviceId: device.id,
-                                          deviceName: device.name,
-                                        );
-                                      case 'playbook':
-                                        showDiagnosticPlaybookDialog(
-                                          context,
-                                          device: device,
-                                        );
-                                      case 'traceroute':
-                                        showTracerouteDialog(
-                                          context,
-                                          initialHost: device.ipAddress,
-                                        );
-                                      case 'portscan':
-                                        showPortScanDialog(
-                                          context,
-                                          initialHost: device.ipAddress,
-                                        );
-                                      case 'snmp_poll':
-                                        ref
-                                            .read(deviceDetailProvider.notifier)
-                                            .triggerSnmpPoll(device.id);
-                                      case 'snmp_scan':
-                                        showSnmpScanDialog(
-                                          context,
-                                          deviceId: device.id,
-                                          deviceName: device.name,
-                                        );
-                                      case 'link_test':
-                                        openLinkTest();
-                                      case 'delete':
-                                        _confirmDelete(device);
-                                    }
-                                  },
-                                  itemBuilder: (_) => <PopupMenuEntry<String>>[
-                                    if (auth.canWrite &&
-                                        !device.isSystem &&
-                                        device.hasIp)
-                                      const PopupMenuItem<String>(
-                                        value: 'ping',
-                                        child: ListTile(
-                                          dense: true,
-                                          contentPadding: EdgeInsets.zero,
-                                          leading: Icon(Icons.network_ping),
-                                          title: Text('Ping Rápido'),
-                                        ),
-                                      ),
-                                    const PopupMenuItem<String>(
-                                      value: 'playbook',
-                                      child: ListTile(
-                                        dense: true,
-                                        contentPadding: EdgeInsets.zero,
-                                        leading: Icon(Icons.playlist_play),
-                                        title: Text('Playbook'),
-                                      ),
-                                    ),
-                                    if (device
-                                        .hasIp) ...<PopupMenuEntry<String>>[
-                                      const PopupMenuItem<String>(
-                                        value: 'traceroute',
-                                        child: ListTile(
-                                          dense: true,
-                                          contentPadding: EdgeInsets.zero,
-                                          leading: Icon(Icons.alt_route),
-                                          title: Text('Traceroute'),
-                                        ),
-                                      ),
-                                      const PopupMenuItem<String>(
-                                        value: 'portscan',
-                                        child: ListTile(
-                                          dense: true,
-                                          contentPadding: EdgeInsets.zero,
-                                          leading: Icon(Icons.radar),
-                                          title: Text('Port Scan'),
-                                        ),
-                                      ),
-                                    ],
-                                    if (auth.canWrite &&
-                                        device.snmpEnabled) ...<
-                                      PopupMenuEntry<String>
-                                    >[
-                                      PopupMenuItem<String>(
-                                        value: 'snmp_poll',
-                                        enabled: !detail.pollingSnmp,
-                                        child: const ListTile(
-                                          dense: true,
-                                          contentPadding: EdgeInsets.zero,
-                                          leading: Icon(Icons.sync),
-                                          title: Text('Poll SNMP'),
-                                        ),
-                                      ),
-                                      const PopupMenuItem<String>(
-                                        value: 'snmp_scan',
-                                        child: ListTile(
-                                          dense: true,
-                                          contentPadding: EdgeInsets.zero,
-                                          leading: Icon(Icons.manage_search),
-                                          title: Text('Escanear SNMP'),
-                                        ),
-                                      ),
-                                    ],
-                                    if (networkEnabled)
-                                      const PopupMenuItem<String>(
-                                        value: 'link_test',
-                                        child: ListTile(
-                                          dense: true,
-                                          contentPadding: EdgeInsets.zero,
-                                          leading: Icon(Icons.speed),
-                                          title: Text('Testar Enlace'),
-                                        ),
-                                      ),
-                                    if (auth.canWrite && !device.isSystem) ...<
-                                      PopupMenuEntry<String>
-                                    >[
-                                      const PopupMenuDivider(),
-                                      PopupMenuItem<String>(
-                                        value: 'delete',
-                                        child: ListTile(
-                                          dense: true,
-                                          contentPadding: EdgeInsets.zero,
-                                          leading: Icon(
-                                            Icons.delete_outline,
-                                            color: context.colorScheme.error,
-                                          ),
-                                          title: Text(
-                                            'Excluir',
-                                            style: TextStyle(
-                                              color: context.colorScheme.error,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ],
                             ],
                           ),
-                          if (!isCompact) ...<Widget>[
-                            const SizedBox(height: 12),
-                            const Divider(height: 1),
-                            const SizedBox(height: 10),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: <Widget>[
-                                if (auth.canWrite)
-                                  OutlinedButton.icon(
-                                    onPressed: editDevice,
-                                    icon: const Icon(
-                                      Icons.edit_outlined,
-                                      size: 18,
-                                    ),
-                                    label: const Text('Editar'),
-                                  ),
-                                if (auth.canWrite &&
-                                    !device.isSystem &&
-                                    device.hasIp)
-                                  FilledButton.tonalIcon(
-                                    onPressed: () => showQuickPingDialog(
-                                      context,
-                                      deviceId: device.id,
-                                      deviceName: device.name,
-                                    ),
-                                    icon: const Icon(
-                                      Icons.network_ping,
-                                      size: 18,
-                                    ),
-                                    label: const Text('Ping Rápido'),
-                                  ),
-                                OutlinedButton.icon(
-                                  onPressed: () => showDiagnosticPlaybookDialog(
-                                    context,
-                                    device: device,
-                                  ),
-                                  icon: const Icon(
-                                    Icons.playlist_play,
-                                    size: 18,
-                                  ),
-                                  label: const Text('Playbook'),
-                                ),
-                                if (device.hasIp) ...<Widget>[
-                                  OutlinedButton.icon(
-                                    onPressed: () => showTracerouteDialog(
-                                      context,
-                                      initialHost: device.ipAddress,
-                                    ),
-                                    icon: const Icon(Icons.alt_route, size: 18),
-                                    label: const Text('Traceroute'),
-                                  ),
-                                  OutlinedButton.icon(
-                                    onPressed: () => showPortScanDialog(
-                                      context,
-                                      initialHost: device.ipAddress,
-                                    ),
-                                    icon: const Icon(Icons.radar, size: 18),
-                                    label: const Text('Port Scan'),
-                                  ),
-                                ],
-                                if (auth.canWrite &&
-                                    device.snmpEnabled) ...<Widget>[
-                                  OutlinedButton.icon(
-                                    onPressed: detail.pollingSnmp
-                                        ? null
-                                        : () => ref
-                                              .read(
-                                                deviceDetailProvider.notifier,
-                                              )
-                                              .triggerSnmpPoll(device.id),
-                                    icon: detail.pollingSnmp
-                                        ? const SizedBox(
-                                            width: 15,
-                                            height: 15,
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                            ),
-                                          )
-                                        : const Icon(Icons.sync, size: 18),
-                                    label: const Text('Poll SNMP'),
-                                  ),
-                                  OutlinedButton.icon(
-                                    onPressed: () => showSnmpScanDialog(
-                                      context,
-                                      deviceId: device.id,
-                                      deviceName: device.name,
-                                    ),
-                                    icon: const Icon(
-                                      Icons.manage_search,
-                                      size: 18,
-                                    ),
-                                    label: const Text('Escanear SNMP'),
-                                  ),
-                                ],
-                                if (networkEnabled)
-                                  OutlinedButton.icon(
-                                    onPressed: openLinkTest,
-                                    icon: const Icon(Icons.speed, size: 18),
-                                    label: const Text('Testar Enlace'),
-                                  ),
-                                if (auth.canWrite && !device.isSystem)
-                                  TextButton.icon(
-                                    onPressed: () => _confirmDelete(device),
-                                    icon: Icon(
-                                      Icons.delete_outline,
-                                      size: 18,
-                                      color: context.colorScheme.error,
-                                    ),
-                                    label: Text(
-                                      'Excluir',
-                                      style: TextStyle(
-                                        color: context.colorScheme.error,
-                                      ),
-                                    ),
-                                  ),
-                              ],
+                          const SizedBox(height: 12),
+                          const Divider(height: 1),
+                          const SizedBox(height: 10),
+                          DeviceDetailActionsBar(
+                            device: device,
+                            canWrite: auth.canWrite,
+                            networkEnabled: networkEnabled,
+                            pollingSnmp: detail.pollingSnmp,
+                            isCompact: isCompact,
+                            onQuickPing: () => showQuickPingDialog(
+                              context,
+                              deviceId: device.id,
+                              deviceName: device.name,
                             ),
-                          ],
+                            onTraceroute: () => showTracerouteDialog(
+                              context,
+                              initialHost: device.ipAddress,
+                            ),
+                            onPlaybook: () => showDiagnosticPlaybookDialog(
+                              context,
+                              device: device,
+                            ),
+                            onPortScan: () => showPortScanDialog(
+                              context,
+                              initialHost: device.ipAddress,
+                            ),
+                            onLinkTest: openLinkTest,
+                            onSnmpPoll: () => ref
+                                .read(deviceDetailProvider.notifier)
+                                .triggerSnmpPoll(device.id),
+                            onSnmpScan: () => showSnmpScanDialog(
+                              context,
+                              deviceId: device.id,
+                              deviceName: device.name,
+                            ),
+                            onEdit: editDevice,
+                            onDelete: () => _confirmDelete(device),
+                          ),
                         ],
                       ),
                     ),

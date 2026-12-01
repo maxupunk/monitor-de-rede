@@ -601,6 +601,11 @@ pub struct FleetSpec {
     /// que nenhuma outra parte da tela usa.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
+    /// Ações de frota que acompanham a do equipamento (`device_action`), na
+    /// mesma tela (ex.: analisar os canais de todos junto dos rádios). Saem
+    /// da aba "Avançado".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -1185,7 +1190,13 @@ fn validate_surfaces(manifest: &PluginManifest, problems: &mut Vec<String>) {
             .as_deref()
             .map(|id| ("deviceAction", id))
             .into_iter()
-            .chain(fleet.tools.iter().map(|id| ("tools", id.as_str())));
+            .chain(fleet.tools.iter().map(|id| ("tools", id.as_str())))
+            .chain(
+                fleet
+                    .device_tools
+                    .iter()
+                    .map(|id| ("deviceTools", id.as_str())),
+            );
         for (label, id) in referenced {
             if !is_fleet_action(id) {
                 problems.push(format!(
@@ -1467,6 +1478,7 @@ mod tests {
             list: None,
             device_action: Some("fantasma".into()),
             tools: Vec::new(),
+            device_tools: vec!["sumida".into()],
             actions: vec![FleetAction {
                 id: "aplicar".into(),
                 title: "Aplicar".into(),
@@ -1490,6 +1502,12 @@ mod tests {
             problems
                 .iter()
                 .any(|p| p.contains("`fleet.deviceAction` cita `fantasma`")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("`fleet.deviceTools` cita `sumida`")),
             "{problems:?}"
         );
         assert!(

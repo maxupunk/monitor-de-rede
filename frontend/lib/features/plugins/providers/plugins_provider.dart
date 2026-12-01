@@ -20,6 +20,7 @@ class PluginsState {
   const PluginsState({
     this.library = const <PluginSummary>[],
     this.libraryLoading = false,
+    this.libraryError,
     this.deviceViews = const <int, DevicePluginsView>{},
     this.deviceLoading = false,
     this.pendingApprovals = const <PluginApprovalRequest>[],
@@ -30,6 +31,7 @@ class PluginsState {
 
   final List<PluginSummary> library;
   final bool libraryLoading;
+  final String? libraryError;
   final Map<int, DevicePluginsView> deviceViews;
   final bool deviceLoading;
   final List<PluginApprovalRequest> pendingApprovals;
@@ -57,6 +59,8 @@ class PluginsState {
   PluginsState copyWith({
     List<PluginSummary>? library,
     bool? libraryLoading,
+    String? libraryError,
+    bool clearLibraryError = false,
     Map<int, DevicePluginsView>? deviceViews,
     bool? deviceLoading,
     List<PluginApprovalRequest>? pendingApprovals,
@@ -68,6 +72,9 @@ class PluginsState {
     return PluginsState(
       library: library ?? this.library,
       libraryLoading: libraryLoading ?? this.libraryLoading,
+      libraryError: clearLibraryError
+          ? null
+          : (libraryError ?? this.libraryError),
       deviceViews: deviceViews ?? this.deviceViews,
       deviceLoading: deviceLoading ?? this.deviceLoading,
       pendingApprovals: pendingApprovals ?? this.pendingApprovals,
@@ -92,15 +99,29 @@ class PluginsNotifier extends Notifier<PluginsState> {
   // --- Biblioteca ---
 
   Future<void> fetchLibrary() async {
-    state = state.copyWith(libraryLoading: true, clearError: true);
+    state = state.copyWith(libraryLoading: true, clearLibraryError: true);
     try {
       final list = await _repo.fetchLibrary();
-      state = state.copyWith(library: list, libraryLoading: false);
+      state = state.copyWith(
+        library: list,
+        libraryLoading: false,
+        clearLibraryError: true,
+      );
     } catch (err) {
       state = state.copyWith(
         libraryLoading: false,
-        error: describeError(err, fallback: 'Falha ao carregar os plugins.'),
+        libraryError: describeError(
+          err,
+          fallback: 'Falha ao carregar os plugins.',
+        ),
       );
+    }
+  }
+
+  /// Recarrega a biblioteca via SSE apenas quando ela já foi hidratada na aba.
+  Future<void> refreshLibraryIfLoaded() async {
+    if (state.library.isNotEmpty) {
+      await fetchLibrary();
     }
   }
 

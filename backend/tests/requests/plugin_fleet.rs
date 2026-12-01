@@ -477,3 +477,102 @@ async fn wifi_nasce_desligado_e_liga_ao_cadastrar_um_openwrt() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial]
+async fn operacoes_de_plugin_e_frota_publicam_plugin_apps_changed_no_sse_e_outbox() {
+    use netmonitor_core::{
+        events::{DomainEvent, EventBus},
+        models::_entities::event_outbox,
+    };
+    use netmonitor_network::plugins::identity::APPS_EVENT;
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        admin(&mut request, &ctx).await;
+        let ap = device(&ctx, "AP-SSE").await;
+        let bus = EventBus::from_context(&ctx).expect("barramento inicializado");
+        let mut rx = bus.subscribe();
+
+        // Cria e roda os testes do plugin (ainda em `tested`).
+        let criado = json_of(
+            &request
+                .post("/api/plugins")
+                .json(&json!({ "package": package() }))
+                .await
+                .text(),
+        );
+        let plugin_id = criado["summary"]["id"].as_i64().unwrap();
+        request
+            .post(&format!("/api/plugins/{plugin_id}/test"))
+            .await
+            .assert_status_success();
+
+        let assert_apps_changed = |rx: &mut tokio::sync::broadcast::Receiver<DomainEvent>,
+                                   expected_reason: &str| {
+            let mut matched = false;
+            while let Ok(ev) = rx.try_recv() {
+                if ev.event_type == APPS_EVENT && ev.payload["reason"] == expected_reason {
+                    matched = true;
+                    break;
+                }
+            }
+            assert!(
+                matched,
+                "evento SSE `{APPS_EVENT}` com reason=`{expected_reason}` não foi publicado"
+            );
+        };
+
+        // 1. promote
+        request
+            .post(&format!("/api/plugins/{plugin_id}/promote"))
+            .await
+            .assert_status_success();
+        assert_apps_changed(&mut rx, "promoted");
+
+        // 2. install (adiciona dispositivo à frota)
+        request
+            .post(&format!(
+                "/api/devices/{}/plugins/{plugin_id}/install",
+                ap.id
+            ))
+            .await
+            .assert_status_success();
+        assert_apps_changed(&mut rx, "installed");
+
+        // 3. uninstall (remove dispositivo da frota)
+        request
+            .delete(&format!(
+                "/api/devices/{}/plugins/{plugin_id}/install",
+                ap.id
+            ))
+            .await
+            .assert_status_success();
+        assert_apps_changed(&mut rx, "uninstalled");
+
+        // 4. disable
+        request
+            .post(&format!("/api/plugins/{plugin_id}/disable"))
+            .await
+            .assert_status_success();
+        assert_apps_changed(&mut rx, "disabled");
+
+        // 5. enable
+        request
+            .post(&format!("/api/plugins/{plugin_id}/enable"))
+            .await
+            .assert_status_success();
+        assert_apps_changed(&mut rx, "enabled");
+
+        let outbox_count = event_outbox::Entity::find()
+            .filter(event_outbox::Column::Type.eq(APPS_EVENT))
+            .count(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            outbox_count, 5,
+            "todas as 5 operações devem persistir `{APPS_EVENT}` no outbox"
+        );
+    })
+    .await;
+}

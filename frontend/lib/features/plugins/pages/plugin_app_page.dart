@@ -8,10 +8,12 @@ import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugin_apps_provider.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugins_provider.dart';
 import 'package:netmonitor_app/features/plugins/utils/plugin_settings_logic.dart';
+import 'package:netmonitor_app/features/plugins/utils/fleet_items_logic.dart';
+import 'package:netmonitor_app/features/plugins/widgets/fleet_device_action_tab.dart';
+import 'package:netmonitor_app/features/plugins/widgets/fleet_items_tab.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_app_tabs.dart';
+import 'package:netmonitor_app/features/plugins/widgets/plugin_fleet_helpers.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_settings_form.dart';
-import 'package:netmonitor_app/shared/device_access/device_access.dart'
-    hide CredentialView;
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -19,8 +21,6 @@ export 'package:netmonitor_app/features/plugins/utils/plugin_settings_logic.dart
     show formatCandidateStatusMessage;
 export 'package:netmonitor_app/features/plugins/widgets/plugin_fleet_add_sheet.dart'
     show PluginFleetAddSheet, showPluginFleetAddSheet;
-
-const Duration _staleThreshold = Duration(minutes: 10);
 
 /// Página `/apps/:id` (`area: ProductArea.network`) — Aplicativo de frota de um plugin.
 /// Usa obrigatoriamente `SemanticTone.plugin` (teal) em todos os destaques e abas.
@@ -36,7 +36,6 @@ class PluginAppPage extends ConsumerStatefulWidget {
 class _PluginAppPageState extends ConsumerState<PluginAppPage> {
   Map<String, dynamic> _fleetSettingsDraft = <String, dynamic>{};
   bool _hydratedSettings = false;
-  bool _autoReadTriggered = false;
   PluginDetail? _detailForAbout;
   PluginAppsNotifier? _appsNotifier;
 
@@ -53,7 +52,6 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
     if (oldWidget.pluginId != widget.pluginId) {
       _appsNotifier?.forgetLaunched(oldWidget.pluginId);
       _hydratedSettings = false;
-      _autoReadTriggered = false;
       _detailForAbout = null;
       WidgetsBinding.instance.addPostFrameCallback((_) => _load());
     }
@@ -76,7 +74,7 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
       );
       _hydratedSettings = true;
     });
-    _maybeAutoRead(fleet);
+    maybeAutoReadPluginFleetStatus(ref, widget.pluginId, fleet);
     _loadAbout();
   }
 
@@ -92,90 +90,26 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
   Future<void> _runFleetOp(
     Future<void> Function() op, {
     String? successMessage,
-  }) async {
-    try {
-      await op();
-      if (mounted && successMessage != null) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(successMessage)));
-      }
-    } catch (err) {
-      if (!mounted) return;
-      if (isDeviceAuthFailure(err)) {
-        await showDeviceAuthFailureDialog(context, err);
-        return;
-      }
-      final msg = formatDeviceAccessError(err);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-    }
-  }
+  }) => runPluginFleetOp(context, op, successMessage: successMessage);
 
-  void _maybeAutoRead(FleetView fleet) {
-    if (_autoReadTriggered) return;
-    final isAdmin = ref.read(authProvider).canManagePlugins;
-    final statusAction = fleet.plugin.fleet?.statusAction;
-    if (!isAdmin || statusAction == null || statusAction.isEmpty) return;
-    final readyIds = fleet.members
-        .where((m) => m.credentialsReady)
-        .map((m) => m.deviceId)
-        .toList(growable: false);
-    if (readyIds.isEmpty) return;
-
-    final latest = ref
-        .read(pluginAppsProvider)
-        .latestBatch(widget.pluginId, statusAction);
-    final finishedAt = parseDateOrNull(latest?.finishedAt);
-    final isStale =
-        finishedAt == null ||
-        DateTime.now().difference(finishedAt) > _staleThreshold;
-    if (!isStale) return;
-
-    _autoReadTriggered = true;
-    ref
-        .read(pluginAppsProvider.notifier)
-        .runAction(
-          pluginId: widget.pluginId,
-          action: statusAction,
-          deviceIds: readyIds,
-          confirmWrite: false,
-        );
-  }
-
-  Future<void> _refreshFleetStatus(FleetView fleet) async {
-    final statusAction = fleet.plugin.fleet?.statusAction;
-    if (statusAction == null) {
-      await ref.read(pluginAppsProvider.notifier).loadFleet(widget.pluginId);
-      return;
-    }
-    final readyIds = fleet.members
-        .where((m) => m.credentialsReady)
-        .map((m) => m.deviceId)
-        .toList(growable: false);
-    if (readyIds.isEmpty) return;
-    await ref
-        .read(pluginAppsProvider.notifier)
-        .runAction(
-          pluginId: widget.pluginId,
-          action: statusAction,
-          deviceIds: readyIds,
-          confirmWrite: false,
-        );
-  }
+  Future<void> _refreshFleetStatus(FleetView fleet) =>
+      refreshPluginFleetStatus(ref, widget.pluginId, fleet);
 
   @override
   Widget build(BuildContext context) {
     final appsState = ref.watch(pluginAppsProvider);
     final isAdmin = ref.watch(authProvider).canManagePlugins;
     final fleet = appsState.fleets[widget.pluginId];
+    final fleetError = appsState.fleetError(widget.pluginId);
     final pluginColor = context.semanticColors.plugin;
 
-    if (appsState.loading && fleet == null) {
+    if (appsState.isFleetLoading(widget.pluginId) && fleet == null) {
       return const LoadingStateView(message: 'Carregando aplicativo...');
     }
     if (fleet == null) {
       return ErrorStateView(
-        message: appsState.error ?? 'Aplicativo não encontrado.',
+        message: fleetError ?? 'Aplicativo não encontrado.',
+        retryLabel: 'Tentar de novo',
         onRetry: _load,
       );
     }
@@ -195,15 +129,18 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
         ? appsState.latestBatch(widget.pluginId, statusAction)
         : null;
 
+    final deviceAction = fleetActionOf(plugin, fleetSpec?.deviceAction);
     final tabs = <({String id, String label, IconData icon})>[
       if (listSpec != null)
         (id: 'items', label: listSpec.title, icon: Icons.view_list_outlined),
+      if (deviceAction != null)
+        (id: 'device', label: deviceAction.title, icon: Icons.tune),
       (
         id: 'members',
         label: 'Equipamentos (${fleet.members.length})',
         icon: Icons.devices_outlined,
       ),
-      if ((fleetSpec?.actions ?? const <Map<String, dynamic>>[]).isNotEmpty)
+      if (toolsOf(fleetSpec).isNotEmpty)
         (id: 'tools', label: 'Avançado', icon: Icons.build_outlined),
       if (plugin.settings?.fleet != null)
         (id: 'settings', label: 'Configuração', icon: Icons.tune),
@@ -298,6 +235,11 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
                     'items' => PluginAppItemsTab(
                       fleet: fleet,
                       listSpec: listSpec!,
+                      latestStatus: latestStatus,
+                      isAdmin: isAdmin,
+                    ),
+                    'device' => PluginAppDeviceActionTab(
+                      fleet: fleet,
                       latestStatus: latestStatus,
                       isAdmin: isAdmin,
                     ),
@@ -544,6 +486,10 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
               ),
             if (isAdmin)
               OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: context.semanticColors.plugin,
+                  side: BorderSide(color: context.semanticColors.plugin),
+                ),
                 onPressed: () => context.go('/plugins'),
                 icon: const Icon(Icons.extension_outlined, size: 18),
                 label: const Text('Plugins'),

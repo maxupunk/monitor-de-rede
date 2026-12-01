@@ -8,8 +8,16 @@ import 'package:netmonitor_app/core/utils/mdi_icons.dart';
 import 'package:netmonitor_app/features/plugins/data/plugins_repository.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugins_provider.dart';
+import 'package:netmonitor_app/features/plugins/utils/fleet_items_logic.dart';
 
 const int _batchesLimit = 15;
+const Duration pluginFleetStaleThreshold = Duration(minutes: 10);
+
+/// Relógio injetável para testes determinísticos da janela de leitura
+/// automática e da coalescência de mutações locais com SSE.
+final pluginAppsClockProvider = Provider<DateTime Function()>(
+  (_) => DateTime.now,
+);
 
 class _LaunchedBatch {
   _LaunchedBatch({
@@ -32,6 +40,8 @@ class PluginAppsState {
   const PluginAppsState({
     this.apps = const <PluginApp>[],
     this.fleets = const <int, FleetView>{},
+    this.fleetErrors = const <int, String>{},
+    this.loadingFleets = const <int>{},
     this.lastSteps = const <int, TranscriptEntry>{},
     this.loading = false,
     this.identifying = false,
@@ -40,10 +50,26 @@ class PluginAppsState {
 
   final List<PluginApp> apps;
   final Map<int, FleetView> fleets;
+  final Map<int, String> fleetErrors;
+  final Set<int> loadingFleets;
   final Map<int, TranscriptEntry> lastSteps;
   final bool loading;
   final bool identifying;
   final String? error;
+
+  String? fleetError(int pluginId) => fleetErrors[pluginId];
+
+  bool isFleetLoading(int pluginId) => loadingFleets.contains(pluginId);
+
+  bool hasRunningBatch(int pluginId, String action) {
+    final fleet = fleets[pluginId];
+    if (fleet == null) return false;
+    return fleet.batches.any(
+      (batch) =>
+          batch.action == action &&
+          (batch.finishedAt == null || batch.isRunning),
+    );
+  }
 
   PluginBatchView? latestBatch(int pluginId, String action) {
     final fleet = fleets[pluginId];
@@ -67,6 +93,8 @@ class PluginAppsState {
   PluginAppsState copyWith({
     List<PluginApp>? apps,
     Map<int, FleetView>? fleets,
+    Map<int, String>? fleetErrors,
+    Set<int>? loadingFleets,
     Map<int, TranscriptEntry>? lastSteps,
     bool? loading,
     bool? identifying,
@@ -76,6 +104,8 @@ class PluginAppsState {
     return PluginAppsState(
       apps: apps ?? this.apps,
       fleets: fleets ?? this.fleets,
+      fleetErrors: fleetErrors ?? this.fleetErrors,
+      loadingFleets: loadingFleets ?? this.loadingFleets,
       lastSteps: lastSteps ?? this.lastSteps,
       loading: loading ?? this.loading,
       identifying: identifying ?? this.identifying,
@@ -90,10 +120,39 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
   /// Cache estritamente efêmero em memória dos parâmetros lançados nesta aba.
   final Map<int, _LaunchedBatch> _launched = <int, _LaunchedBatch>{};
 
+  /// Último disparo de leitura automática por plugin nesta sessão
+  /// (mantido no notifier para sobreviver a trocas de aba do `TabBarView`
+  /// e expirar após `pluginFleetStaleThreshold`).
+  final Map<int, DateTime> _autoReadTriggeredAt = <int, DateTime>{};
+
+  /// Lotes de escrita cujo fim já pediu a releitura do estado (um lote
+  /// reenviado pelo SSE não relê de novo).
+  final Set<int> _rereadAfter = <int>{};
+
   @override
   PluginAppsState build() => const PluginAppsState();
 
   PluginsRepository get _repo => ref.read(pluginsRepositoryProvider);
+
+  DateTime _now() => ref.read(pluginAppsClockProvider)();
+
+  bool hasAutoReadTriggered(int pluginId, {DateTime? now}) {
+    final triggeredAt = _autoReadTriggeredAt[pluginId];
+    if (triggeredAt == null) return false;
+    final elapsed = (now ?? _now()).difference(triggeredAt);
+    if (!elapsed.isNegative && elapsed < pluginFleetStaleThreshold) {
+      return true;
+    }
+    _autoReadTriggeredAt.remove(pluginId);
+    return false;
+  }
+
+  void markAutoReadTriggered(int pluginId, {DateTime? now}) {
+    _autoReadTriggeredAt[pluginId] = now ?? _now();
+  }
+
+  void clearAutoReadTriggered(int pluginId) =>
+      _autoReadTriggeredAt.remove(pluginId);
 
   Future<void> fetchApps() async {
     try {
@@ -115,19 +174,62 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
   }
 
   Future<void> loadFleet(int pluginId) async {
-    state = state.copyWith(loading: true, clearError: true);
+    final nextLoading = Set<int>.from(state.loadingFleets)..add(pluginId);
+    final nextErrors = Map<int, String>.from(state.fleetErrors)
+      ..remove(pluginId);
+    state = state.copyWith(
+      loading: true,
+      loadingFleets: Set<int>.unmodifiable(nextLoading),
+      fleetErrors: Map<int, String>.unmodifiable(nextErrors),
+    );
     try {
       final fleet = await _repo.fetchFleet(pluginId);
+      final remainingLoading = Set<int>.from(state.loadingFleets)
+        ..remove(pluginId);
+      final clearedErrors = Map<int, String>.from(state.fleetErrors)
+        ..remove(pluginId);
       state = state.copyWith(
         fleets: <int, FleetView>{...state.fleets, pluginId: fleet},
-        loading: false,
+        loadingFleets: Set<int>.unmodifiable(remainingLoading),
+        fleetErrors: Map<int, String>.unmodifiable(clearedErrors),
+        loading: remainingLoading.isNotEmpty,
       );
     } catch (err) {
+      final remainingLoading = Set<int>.from(state.loadingFleets)
+        ..remove(pluginId);
       state = state.copyWith(
-        loading: false,
-        error: describeError(err, fallback: 'Falha ao carregar o aplicativo.'),
+        loadingFleets: Set<int>.unmodifiable(remainingLoading),
+        loading: remainingLoading.isNotEmpty,
+        fleetErrors: Map<int, String>.unmodifiable(<int, String>{
+          ...state.fleetErrors,
+          pluginId: describeError(
+            err,
+            fallback: 'Falha ao carregar o aplicativo.',
+          ),
+        }),
       );
     }
+  }
+
+  /// Recarrega em paralelo todas as frotas já presentes em memória.
+  Future<void> reloadLoadedFleets() async {
+    final ids = state.fleets.keys.toList(growable: false);
+    if (ids.isEmpty) return;
+    await Future.wait<void>(ids.map(loadFleet));
+  }
+
+  /// Trata o evento SSE `plugin:apps_changed`: relê os aplicativos, a
+  /// biblioteca (se aberta) e todas as frotas abertas — inclusive a que já
+  /// estava carregando, cuja resposta pode ser de antes da mudança. A aba que
+  /// fez a mudança relê de novo o que acabou de ler: algumas leituras a mais
+  /// em troca de nunca perder a mudança de outro administrador.
+  Future<void> handleAppsChangedEvent() async {
+    await Future.wait<void>(<Future<void>>[
+      fetchApps(),
+      ref.read(pluginsProvider.notifier).refreshLibraryIfLoaded(),
+      for (final pluginId in state.fleets.keys.toList(growable: false))
+        loadFleet(pluginId),
+    ]);
   }
 
   Future<Map<String, dynamic>> saveFleetSettings(
@@ -231,8 +333,27 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
     return nextId;
   }
 
+  int? _oldestBatchId(List<PluginBatchView> batches) {
+    if (batches.isEmpty) return null;
+    var oldest = batches.first.id;
+    for (var i = 1; i < batches.length; i++) {
+      if (batches[i].id < oldest) oldest = batches[i].id;
+    }
+    return oldest;
+  }
+
   void forgetLaunched(int pluginId) {
-    _launched.removeWhere((_, value) => value.pluginId == pluginId);
+    final fleet = state.fleets[pluginId];
+    if (fleet == null) return;
+    final oldestBatchId = _oldestBatchId(fleet.batches);
+    _launched.removeWhere((batchId, value) {
+      if (value.pluginId != pluginId) return false;
+      final batch = state.batchById(pluginId, batchId);
+      if (batch != null) {
+        return !batch.isRunning && batch.finishedAt != null;
+      }
+      return oldestBatchId != null && batchId < oldestBatchId;
+    });
   }
 
   Future<FleetView> identify(
@@ -272,8 +393,19 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
   void _upsertBatch(PluginBatchView batch) {
     final fleet = state.fleets[batch.pluginId];
     if (fleet == null) return;
+    final statusAction = fleet.plugin.fleet?.statusAction;
+    if (statusAction != null &&
+        statusAction.isNotEmpty &&
+        batch.action == statusAction &&
+        batch.finishedAt != null) {
+      _autoReadTriggeredAt.remove(batch.pluginId);
+    }
     final batches = List<PluginBatchView>.from(fleet.batches);
     final idx = batches.indexWhere((b) => b.id == batch.id);
+    final justFinished =
+        batch.finishedAt != null &&
+        ((idx >= 0 && batches[idx].finishedAt == null) ||
+            _launched.containsKey(batch.id));
     if (idx >= 0) {
       batches[idx] = batch;
     } else {
@@ -287,6 +419,20 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
         _launched.remove(dropped.id);
       }
     }
+    if (capped.length >= _batchesLimit) {
+      final oldestKeptId = _oldestBatchId(capped);
+      if (oldestKeptId != null) {
+        _launched.removeWhere(
+          (batchId, value) =>
+              value.pluginId == batch.pluginId && batchId < oldestKeptId,
+        );
+      }
+    }
+    if (justFinished &&
+        _changesDevices(fleet, batch) &&
+        _rereadAfter.add(batch.id)) {
+      _rereadStatus(fleet);
+    }
     state = state.copyWith(
       fleets: <int, FleetView>{
         ...state.fleets,
@@ -295,6 +441,30 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
         ),
       },
     );
+  }
+
+  /// Um lote que escreve nos equipamentos (editar, desativar, aplicar o plano
+  /// de canais) terminou: o que a tela mostra vem da leitura de estado, então
+  /// ela é refeita — senão a rede renomeada continuaria com o nome antigo.
+  bool _changesDevices(FleetView fleet, PluginBatchView batch) {
+    if (batch.action == fleet.plugin.fleet?.statusAction) return false;
+    final action = fleetActionOf(fleet.plugin, batch.action);
+    return deviceActionOf(fleet.plugin, action)?.isWrite ?? false;
+  }
+
+  void _rereadStatus(FleetView fleet) {
+    final statusAction = fleet.plugin.fleet?.statusAction;
+    final ready = fleet.members
+        .where((member) => member.credentialsReady)
+        .map((member) => member.deviceId)
+        .toList(growable: false);
+    if (statusAction == null || statusAction.isEmpty || ready.isEmpty) return;
+    runAction(
+      pluginId: fleet.plugin.id,
+      action: statusAction,
+      deviceIds: ready,
+      confirmWrite: false,
+    ).catchError((Object _) => 0);
   }
 
   void applyBatchUpdated(Map<String, dynamic> data) {

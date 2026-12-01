@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/areas/area_contribution.dart';
 import 'package:netmonitor_app/areas/area_registry.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
+import 'package:netmonitor_app/core/areas/areas_provider.dart';
 
 /// Registro declarativo de widgets do Dashboard (17 tipos across Core/Network/Servers).
 class DashboardWidgetRegistry {
@@ -113,6 +115,45 @@ class ServerConnectSlot {
     Set<ProductArea> visibleAreas,
   ) => visibleServerConnectPaths(visibleAreas);
 }
+
+/// Registro declarativo de provedores/fontes de Wi-Fi consumidos pela Central Wi-Fi (ADR 017).
+class WifiSourceRegistry {
+  WifiSourceRegistry._();
+
+  static final Map<String, WifiSourceProviderContribution> _extra =
+      <String, WifiSourceProviderContribution>{};
+
+  static void register(WifiSourceProviderContribution provider) {
+    _extra[provider.id] = provider;
+  }
+
+  static void unregister(String id) {
+    _extra.remove(id);
+  }
+
+  static List<WifiSourceProviderContribution> resolve(
+    Set<ProductArea> visibleAreas,
+  ) {
+    final merged = <String, WifiSourceProviderContribution>{
+      for (final area in registeredAreas)
+        for (final provider in area.wifiSourceProviders) provider.id: provider,
+      ..._extra,
+    };
+    final list =
+        merged.values
+            .where((provider) => visibleAreas.contains(provider.area))
+            .toList()
+          ..sort((a, b) => a.order.compareTo(b.order));
+    return List<WifiSourceProviderContribution>.unmodifiable(list);
+  }
+}
+
+/// Provedores Wi-Fi ativos conforme as áreas visíveis (sobrescrevível em testes).
+final wifiSourceProvidersProvider =
+    Provider<List<WifiSourceProviderContribution>>((ref) {
+      final visibleAreas = ref.watch(visibleAreasProvider);
+      return WifiSourceRegistry.resolve(visibleAreas);
+    });
 
 /// Overlays globais declarados pelas áreas visíveis (inclui `shellOverlays` sob
 /// `area.id` e `extraShellOverlays` com gating independente por área ADR 017).

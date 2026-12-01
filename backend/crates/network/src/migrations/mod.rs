@@ -9,6 +9,7 @@ mod m20260930_000001_device_plugins;
 mod m20261001_000001_device_plugin_installs;
 mod m20261002_000001_plugin_fleet;
 mod m20261005_000001_oui_vendors;
+mod m20261201_000001_device_fdb_entries;
 
 /// As migrations da área, na ordem de criação.
 #[must_use]
@@ -20,6 +21,7 @@ pub fn migrations() -> Vec<Box<dyn MigrationTrait>> {
         Box::new(m20261001_000001_device_plugin_installs::Migration),
         Box::new(m20261002_000001_plugin_fleet::Migration),
         Box::new(m20261005_000001_oui_vendors::Migration),
+        Box::new(m20261201_000001_device_fdb_entries::Migration),
     ]
 }
 

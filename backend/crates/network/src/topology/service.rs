@@ -18,8 +18,11 @@ use crate::{
     snmp::collectors::LldpNeighbor,
     topology::{
         edge_state::{edge_speed_bps, edge_status, edge_utilization, is_stale, EndpointState},
-        inference::{infer_uplinks, pair_key, INFERRED_METHOD},
-        link_resolver::{persist_links_in, persist_resolved_links_detailed, NetworkLink},
+        inference::{infer_uplinks, pair_key, ExistingLinkRef, INFERRED_METHOD},
+        link_resolver::{
+            acquire_pg_topology_lock, lock_topology_resolution, persist_links_in,
+            persist_resolved_links_detailed, NetworkLink,
+        },
         path::{shortest_path, PathEdge, TopologyPath},
     },
 };
@@ -762,7 +765,12 @@ pub async fn delete_link(db: &sea_orm::DatabaseConnection, id: i64) -> AppResult
 ///
 /// Propaga erro do banco.
 pub async fn infer_subnet_links(db: &sea_orm::DatabaseConnection) -> AppResult<usize> {
+    let _guard = lock_topology_resolution().await;
     let txn = begin_write(db).await?;
+    acquire_pg_topology_lock(&txn).await?;
+    // Resolve primeiro enlaces observados via tabela MAC/FDB para que os
+    // enlaces físicos com porta prevaleçam e substituam inferências genéricas.
+    let _ = crate::topology::fdb::store::resolve_and_persist_in(&txn, Utc::now()).await?;
     let devices = devices::Entity::find()
         .order_by_asc(devices::Column::Id)
         .all(&txn)
@@ -770,12 +778,17 @@ pub async fn infer_subnet_links(db: &sea_orm::DatabaseConnection) -> AppResult<u
     let links = device_links::Entity::find().all(&txn).await?;
     let is_replaceable =
         |link: &device_links::Model| link.discovery_method == INFERRED_METHOD && !link.confirmed;
-    let taken: BTreeSet<_> = links
+    let real_links: Vec<ExistingLinkRef<'_>> = links
         .iter()
         .filter(|link| !is_replaceable(link))
-        .map(|link| pair_key(link.source_device_id, link.target_device_id))
+        .map(|link| ExistingLinkRef {
+            source_device_id: link.source_device_id,
+            target_device_id: link.target_device_id,
+            discovery_method: link.discovery_method.as_str(),
+            confirmed: link.confirmed,
+        })
         .collect();
-    let inferred = infer_uplinks(&devices, &taken);
+    let inferred = infer_uplinks(&devices, &real_links);
     let wanted: BTreeSet<_> = inferred
         .iter()
         .map(|link| pair_key(link.source_device_id, link.target_device_id))

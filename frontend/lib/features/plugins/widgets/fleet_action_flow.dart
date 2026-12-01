@@ -5,7 +5,10 @@ import 'package:netmonitor_app/core/utils/plugin_presentation.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugin_apps_provider.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugins_provider.dart';
+import 'package:netmonitor_app/features/plugins/utils/fleet_items_logic.dart';
 import 'package:netmonitor_app/features/plugins/utils/plugin_settings_logic.dart';
+import 'package:netmonitor_app/features/plugins/widgets/fleet_actions.dart';
+import 'package:netmonitor_app/features/plugins/widgets/plugin_fleet_helpers.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_output_view.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_settings_form.dart';
 import 'package:netmonitor_app/shared/device_access/device_access.dart'
@@ -14,26 +17,38 @@ import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// Assistente de ação em lote na frota (`FleetActionFlow.vue`):
-/// 4 etapas: `form` -> `review` (prévia) -> `running` (SSE) -> `done` (com apply-patch).
+/// 4 etapas: `form` -> `review` (prévia) -> `running` (SSE) -> `done` (com
+/// apply-patch e a sugestão do resultado, como o plano de canais).
+///
+/// Executa sempre pelo id da ação de frota (`fleetAction.id`): é ele que o
+/// backend resolve; o formulário vem do esquema da ação de dispositivo que ela
+/// roda. `direct` = o pedido já diz o que muda (ex.: "Desativar rede"): sem
+/// formulário, só os equipamentos e a revisão.
 Future<void> showFleetActionFlow({
   required BuildContext context,
   required FleetView fleet,
-  required PluginAction action,
-  String? previewAction,
+  required PluginFleetAction fleetAction,
+  String? title,
   Map<String, dynamic> initialParams = const <String, dynamic>{},
   List<int>? preselectedDeviceIds,
+  bool direct = false,
+  Map<String, dynamic>? summary,
+  String? notice,
 }) {
   return showAdaptiveFormSheet<void>(
     context: context,
-    title: action.title,
-    subtitle: 'Execução em frota · ${fleet.plugin.name}',
+    title: title ?? fleetAction.title,
+    subtitle:
+        fleetAction.description ?? 'Execução em frota · ${fleet.plugin.name}',
     maxWidth: 680,
     builder: (_) => _FleetActionFlowBody(
       fleet: fleet,
-      action: action,
-      previewAction: previewAction,
+      fleetAction: fleetAction,
       initialParams: initialParams,
       preselectedDeviceIds: preselectedDeviceIds,
+      direct: direct,
+      summary: summary,
+      notice: notice,
     ),
   );
 }
@@ -43,17 +58,25 @@ enum _FlowStep { form, review, running, done }
 class _FleetActionFlowBody extends ConsumerStatefulWidget {
   const _FleetActionFlowBody({
     required this.fleet,
-    required this.action,
-    this.previewAction,
+    required this.fleetAction,
     this.initialParams = const <String, dynamic>{},
     this.preselectedDeviceIds,
+    this.direct = false,
+    this.summary,
+    this.notice,
   });
 
   final FleetView fleet;
-  final PluginAction action;
-  final String? previewAction;
+  final PluginFleetAction fleetAction;
   final Map<String, dynamic> initialParams;
   final List<int>? preselectedDeviceIds;
+  final bool direct;
+
+  /// O que um botão pronto muda, para a revisão (sem ele, os parâmetros).
+  final Map<String, dynamic>? summary;
+
+  /// Um aviso no topo do formulário (ex.: os roteadores diferem em algo).
+  final String? notice;
 
   @override
   ConsumerState<_FleetActionFlowBody> createState() =>
@@ -71,11 +94,22 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
   int? _runBatchId;
   String? _error;
 
+  /// A ação de dispositivo que a de frota roda: o esquema do formulário e se
+  /// ela escreve.
+  late final PluginAction? _deviceAction = deviceActionOf(
+    widget.fleet.plugin,
+    widget.fleetAction,
+  );
+
+  Map<String, dynamic>? get _schema => _deviceAction?.paramsSchema;
+  bool get _isWrite => _deviceAction?.isWrite ?? false;
+  String? get _preview => widget.fleetAction.preview;
+
   @override
   void initState() {
     super.initState();
     _params = <String, dynamic>{
-      ...pluginSchemaDefaults(widget.action.paramsSchema),
+      ...pluginSchemaDefaults(_schema),
       ...widget.initialParams,
     };
     _selectedDevices = widget.preselectedDeviceIds != null
@@ -87,7 +121,9 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
   }
 
   Future<void> _startPreviewOrRun() async {
-    if (!(_formKey.currentState?.validate() ?? false)) return;
+    if (!widget.direct && !(_formKey.currentState?.validate() ?? false)) {
+      return;
+    }
     if (_selectedDevices.isEmpty) {
       setState(() => _error = 'Selecione ao menos um equipamento.');
       return;
@@ -96,17 +132,14 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
       _submitting = true;
       _error = null;
     });
-    final normalized = normalizePluginFormParams(
-      widget.action.paramsSchema,
-      _params,
-    );
+    final normalized = normalizePluginFormParams(_schema, _params);
     try {
-      if (widget.action.isWrite && widget.previewAction != null) {
+      if (_isWrite && _preview != null) {
         final batchId = await ref
             .read(pluginAppsProvider.notifier)
             .runAction(
               pluginId: widget.fleet.plugin.id,
-              action: widget.previewAction!,
+              action: _preview!,
               deviceIds: _selectedDevices.toList(growable: false),
               confirmWrite: false,
               params: normalized,
@@ -144,9 +177,9 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
           .read(pluginAppsProvider.notifier)
           .runAction(
             pluginId: widget.fleet.plugin.id,
-            action: widget.action.name,
+            action: widget.fleetAction.id,
             deviceIds: deviceIds,
-            confirmWrite: widget.action.isWrite,
+            confirmWrite: _isWrite,
             params: params,
           );
       if (mounted) {
@@ -156,6 +189,36 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
           _submitting = false;
         });
       }
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _error = describeError(err);
+        });
+      }
+    }
+  }
+
+  Future<void> _applyFollowUp(FleetFollowUp followUp) async {
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      final batchId = await applyFleetFollowUp(
+        context: context,
+        ref: ref,
+        fleet: widget.fleet,
+        followUp: followUp,
+      );
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        if (batchId != null) {
+          _runBatchId = batchId;
+          _step = _FlowStep.running;
+        }
+      });
     } catch (err) {
       if (mounted) {
         setState(() {
@@ -177,7 +240,7 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _step == _FlowStep.running) {
           setState(() => _step = _FlowStep.done);
-          if (widget.action.isWrite) {
+          if (_isWrite) {
             ref.read(pluginAppsProvider.notifier).loadFleet(pluginId);
           }
         }
@@ -187,6 +250,32 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
     if (_step == _FlowStep.form) {
       final liveFleet =
           ref.watch(pluginAppsProvider).fleets[pluginId] ?? widget.fleet;
+      if (_deviceAction == null) {
+        return const ErrorStateView(
+          title: 'Ação indisponível',
+          message:
+              'O plugin não traz a ação que este botão executa. Atualize o plugin.',
+        );
+      }
+      final statusAction = widget.fleet.plugin.fleet?.statusAction;
+      final currentPath = widget.fleetAction.current;
+      final statusBatch = statusAction == null
+          ? null
+          : appsState.latestBatch(pluginId, statusAction);
+      final current = currentPath == null
+          ? const <int, Map<String, dynamic>>{}
+          : currentByDevice(outputsByDevice(statusBatch), currentPath);
+      final formSchema = pluginSchemaOnly(
+        _schema,
+        onlyFieldsOf(
+          _selectedDevices
+              .map((id) => current[id])
+              .whereType<Map<String, dynamic>>(),
+        ),
+      );
+      final reading =
+          statusAction != null &&
+          appsState.hasRunningBatch(pluginId, statusAction);
       return Form(
         key: _formKey,
         child: Column(
@@ -197,15 +286,75 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
               NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
               const SizedBox(height: 10),
             ],
-            if (widget.action.paramsSchema != null) ...<Widget>[
+            if (widget.notice != null) ...<Widget>[
+              NestedPanel(
+                tone: SemanticTone.warning,
+                child: Text(widget.notice!),
+              ),
+              const SizedBox(height: 10),
+            ],
+            if (currentPath != null &&
+                statusAction != null &&
+                statusBatch == null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: NestedPanel(
+                  tone: SemanticTone.info,
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: <Widget>[
+                      const Text(
+                        'Ainda não há leitura dos equipamentos: leia para ver como estão hoje.',
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: reading
+                            ? null
+                            : () => refreshPluginFleetStatus(
+                                ref,
+                                pluginId,
+                                liveFleet,
+                              ),
+                        icon: const Icon(Icons.sync, size: 18),
+                        label: Text(reading ? 'Lendo…' : 'Ler agora'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            if (widget.direct)
+              _DirectSummary(
+                schema: _schema,
+                values: widget.summary ?? widget.initialParams,
+              )
+            else if (formSchema != null) ...<Widget>[
+              if (current.isNotEmpty)
+                _CurrentValues(
+                  schema: _schema,
+                  current: current,
+                  members: liveFleet.members,
+                  selected: _selectedDevices,
+                ),
               PluginSettingsForm(
-                schema: widget.action.paramsSchema,
+                key: ValueKey<int>(formSchema.hashCode),
+                schema: formSchema,
                 values: _params,
                 onChanged: (next) => setState(() => _params = next),
                 onRevealSecret: (fieldName, revealAction) async {
-                  final ready = liveFleet.members
-                      .where((m) => m.credentialsReady)
-                      .firstOrNull;
+                  // A senha vem de um equipamento marcado (que tem o item);
+                  // só sem nenhum deles, de qualquer um com acesso.
+                  final ready =
+                      liveFleet.members
+                          .where(
+                            (m) =>
+                                m.credentialsReady &&
+                                _selectedDevices.contains(m.deviceId),
+                          )
+                          .firstOrNull ??
+                      liveFleet.members
+                          .where((m) => m.credentialsReady)
+                          .firstOrNull;
                   if (ready == null) return null;
                   try {
                     final out = await ref
@@ -214,7 +363,13 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
                           deviceId: ready.deviceId,
                           pluginId: pluginId,
                           action: revealAction,
-                          params: _params,
+                          // A senha é da rede como está no roteador: se o
+                          // nome está sendo trocado, vale o atual.
+                          params: <String, dynamic>{
+                            ..._params,
+                            if ('${_params['original_ssid'] ?? ''}'.isNotEmpty)
+                              'ssid': _params['original_ssid'],
+                          },
                         );
                     return out[fieldName]?.toString() ??
                         out['password']?.toString();
@@ -270,8 +425,7 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
                       )
                     : null,
               ),
-            if (widget.action.isWrite &&
-                widget.previewAction == null) ...<Widget>[
+            if (_isWrite && _preview == null) ...<Widget>[
               const SizedBox(height: 8),
               NestedPanel(
                 tone: SemanticTone.error,
@@ -304,9 +458,7 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
                 FilledButton.icon(
                   onPressed:
                       _submitting ||
-                          (widget.action.isWrite &&
-                              widget.previewAction == null &&
-                              !_confirmWrite)
+                          (_isWrite && _preview == null && !_confirmWrite)
                       ? null
                       : _startPreviewOrRun,
                   icon: _submitting
@@ -316,15 +468,15 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : Icon(
-                          widget.previewAction != null
+                          _isWrite && _preview != null
                               ? Icons.preview_outlined
                               : Icons.play_arrow,
                           size: 18,
                         ),
                   label: Text(
-                    widget.previewAction != null
-                        ? 'Simular alterações'
-                        : 'Executar na frota',
+                    _isWrite && _preview != null
+                        ? 'Revisar alterações'
+                        : (_isWrite ? 'Aplicar' : 'Executar'),
                   ),
                 ),
               ],
@@ -339,6 +491,7 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
           .where((d) => d.status == 'succeeded')
           .map((d) => d.deviceId)
           .toList(growable: false);
+      final unchanged = nothingToChange(previewBatch);
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -371,34 +524,52 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
                     if (d.error != null) Text(d.error!),
                     if (d.output != null) ...<Widget>[
                       const SizedBox(height: 6),
-                      PluginOutputView(output: d.output),
+                      PluginOutputView(
+                        output: d.output,
+                        labels:
+                            widget.fleet.plugin
+                                .actionByName(_preview ?? '')
+                                ?.labels ??
+                            const <String, String>{},
+                      ),
                     ],
                   ],
                 ),
               ),
               const SizedBox(height: 8),
             ],
+            if (unchanged) ...<Widget>[
+              const NestedPanel(
+                tone: SemanticTone.success,
+                child: Text(
+                  'Nada muda: os equipamentos já estão assim. Volte e ajuste o que quiser mudar.',
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
             const SizedBox(height: 12),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 8,
+              runSpacing: 8,
               children: <Widget>[
                 TextButton(
                   onPressed: () => setState(() => _step = _FlowStep.form),
                   child: const Text('Voltar'),
                 ),
-                const SizedBox(width: 8),
                 FilledButton.icon(
-                  onPressed: succeededIds.isEmpty || _submitting
+                  onPressed: succeededIds.isEmpty || _submitting || unchanged
                       ? null
                       : () => _launchFinalRun(
-                          normalizePluginFormParams(
-                            widget.action.paramsSchema,
-                            _params,
-                          ),
+                          normalizePluginFormParams(_schema, _params),
                           succeededIds,
                         ),
                   icon: const Icon(Icons.check, size: 18),
-                  label: Text('Aplicar agora (${succeededIds.length})'),
+                  label: Text(
+                    unchanged
+                        ? 'Nada a aplicar'
+                        : 'Aplicar agora (${succeededIds.length})',
+                  ),
                 ),
               ],
             ),
@@ -413,7 +584,11 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
         .where((d) => d.status != 'running' && d.status != 'pending')
         .length;
     final total = batch?.devices.length ?? _selectedDevices.length;
-    final progress = total > 0 ? doneCount / total : null;
+    // Terminado é cheio, mesmo sem equipamento no lote; sem saber o total,
+    // a barra fica indeterminada só enquanto o lote roda.
+    final progress = batch != null && !batch.isRunning
+        ? 1.0
+        : (total > 0 ? doneCount / total : null);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -476,12 +651,23 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
           ],
           if (batch.result != null) ...<Widget>[
             const SizedBox(height: 8),
-            PluginOutputView(output: batch.result),
+            PluginOutputView(
+              output: batch.result,
+              labels: widget.fleetAction.labels,
+              formats: widget.fleetAction.formats,
+              order: widget.fleetAction.order,
+            ),
+          ],
+          if (_error != null) ...<Widget>[
+            const SizedBox(height: 8),
+            NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
           ],
         ],
         const SizedBox(height: 12),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.end,
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 8,
+          runSpacing: 8,
           children: <Widget>[
             if (batch != null && batch.isRunning)
               OutlinedButton(
@@ -489,6 +675,21 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
                     ref.read(pluginAppsProvider.notifier).cancelBatch(batch.id),
                 child: const Text('Cancelar lote'),
               ),
+            if (batch != null && !batch.isRunning)
+              if (followUpOf(batch.result) case final followUp?) ...<Widget>[
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: context.semanticColors.plugin,
+                    foregroundColor: context.semanticColors.onPlugin,
+                  ),
+                  onPressed: _submitting
+                      ? null
+                      : () => _applyFollowUp(followUp),
+                  icon: const Icon(Icons.done_all, size: 18),
+                  label: Text(followUp.title),
+                ),
+                const SizedBox(width: 8),
+              ],
             if (batch != null &&
                 !batch.isRunning &&
                 batch.hasPatch) ...<Widget>[
@@ -506,6 +707,92 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
           ],
         ),
       ],
+    );
+  }
+}
+
+/// O que um botão pronto vai mudar ("Desativar rede": "Rede ligada: Não").
+class _DirectSummary extends StatelessWidget {
+  const _DirectSummary({required this.schema, required this.values});
+
+  final Map<String, dynamic>? schema;
+  final Map<String, dynamic> values;
+
+  @override
+  Widget build(BuildContext context) {
+    final lines = describePluginValues(schema, values);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: NestedPanel(
+        tone: SemanticTone.plugin,
+        child: Column(
+          children: <Widget>[
+            for (final line in lines)
+              KeyValueRow(label: line.label, value: line.value),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Os valores de hoje nos equipamentos marcados, para o operador decidir o
+/// que muda (ex.: o canal e a largura de cada rádio).
+class _CurrentValues extends StatelessWidget {
+  const _CurrentValues({
+    required this.schema,
+    required this.current,
+    required this.members,
+    required this.selected,
+  });
+
+  final Map<String, dynamic>? schema;
+  final Map<int, Map<String, dynamic>> current;
+  final List<FleetMember> members;
+  final Set<int> selected;
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = members
+        .where((member) => selected.contains(member.deviceId))
+        .where((member) => current[member.deviceId] != null)
+        .toList(growable: false);
+    if (shown.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: NestedPanel(
+        tone: SemanticTone.info,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              'Como está hoje',
+              style: context.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            for (final member in shown) ...<Widget>[
+              Text(
+                member.deviceName,
+                style: context.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              Text(
+                describePluginValues(
+                  schema,
+                  current[member.deviceId]!,
+                ).map((line) => '${line.label}: ${line.value}').join(' · '),
+                style: context.textTheme.bodySmall?.copyWith(
+                  color: context.colorScheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 6),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }

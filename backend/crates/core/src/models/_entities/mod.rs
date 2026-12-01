@@ -18,6 +18,7 @@ pub mod deploy_github_connections;
 pub mod deploy_runs;
 pub mod deploy_targets;
 pub mod device_credentials;
+pub mod device_fdb_entries;
 pub mod device_interfaces;
 pub mod device_links;
 pub mod device_plugin_installs;

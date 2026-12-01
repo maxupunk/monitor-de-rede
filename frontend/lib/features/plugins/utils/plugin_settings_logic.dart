@@ -236,6 +236,63 @@ List<PluginSchemaField> parsePluginSchemaFields(Map<String, dynamic>? schema) {
   return fields;
 }
 
+/// Um valor como o formulário o mostra: o título da opção (`HE20` →
+/// "20 MHz (Wi-Fi 6)"), "Sim"/"Não" ou o próprio valor.
+String pluginFieldValueLabel(PluginSchemaField field, Object? value) {
+  if (value is bool) return value ? 'Sim' : 'Não';
+  final options = field.options;
+  final titles = field.titles;
+  if (options != null && titles != null) {
+    final index = options.map((option) => '$option').toList().indexOf('$value');
+    if (index >= 0 && index < titles.length) return titles[index];
+  }
+  return '$value';
+}
+
+/// O esquema só com os campos de `only` (ex.: sem os do rádio de 6 GHz quando
+/// nenhum equipamento marcado tem esse rádio). `null` = o esquema inteiro.
+Map<String, dynamic>? pluginSchemaOnly(
+  Map<String, dynamic>? schema,
+  Set<String>? only,
+) {
+  final properties = schema?['properties'];
+  if (schema == null || only == null || properties is! Map) return schema;
+  return <String, dynamic>{
+    ...schema,
+    'properties': <String, dynamic>{
+      for (final entry in properties.entries)
+        if (only.contains('${entry.key}')) '${entry.key}': entry.value,
+    },
+    'required': asStringList(
+      schema['required'],
+    ).where(only.contains).toList(growable: false),
+  };
+}
+
+/// Um valor descrito pelo esquema do formulário.
+typedef PluginValueLine = ({String? group, String label, String value});
+
+/// Os valores (os atuais de um equipamento, ou o que um botão vai mudar)
+/// como o formulário os chama, na ordem do esquema, sem os vazios nem os
+/// ocultos. Campo que o esquema não conhece fica de fora.
+List<PluginValueLine> describePluginValues(
+  Map<String, dynamic>? schema,
+  Map<String, dynamic> values,
+) {
+  return <PluginValueLine>[
+    for (final field in parsePluginSchemaFields(schema))
+      if (!field.hidden &&
+          values.containsKey(field.name) &&
+          values[field.name] != null &&
+          '${values[field.name]}'.isNotEmpty)
+        (
+          group: field.group,
+          label: field.label,
+          value: pluginFieldValueLabel(field, values[field.name]),
+        ),
+  ];
+}
+
 Map<String, dynamic> pluginSchemaDefaults(Map<String, dynamic>? schema) {
   final result = <String, dynamic>{};
   for (final field in parsePluginSchemaFields(schema)) {
