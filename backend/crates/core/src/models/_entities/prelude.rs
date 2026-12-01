@@ -22,6 +22,7 @@ pub use super::devices::Entity as Devices;
 pub use super::discovery_results::Entity as DiscoveryResults;
 pub use super::discovery_runs::Entity as DiscoveryRuns;
 pub use super::dns_servers::Entity as DnsServers;
+pub use super::docker_transfers::Entity as DockerTransfers;
 pub use super::event_outbox::Entity as EventOutbox;
 pub use super::host_metrics_1m::Entity as HostMetrics1m;
 pub use super::link_test_legs::Entity as LinkTestLegs;

@@ -106,7 +106,8 @@ async fn request_for(
             repository_url: repository_url(&plan.application.repository),
             commit: run.commit_sha.clone(),
             token: plan.git_token.clone().map(Secret::new),
-        },
+        }
+        .into(),
         compose_files: compose_files_of(&plan.application),
         env_file,
         image_tag_variable: plan.application.image_tag_variable.clone(),

@@ -70,7 +70,7 @@
 
 4. **Práticas de Teste (Rust)**:
    - **Isolamento de Banco**: testes de requisição usam
-     `request_with_config::<App, _, _>`; o `Hooks::truncate` limpa as 69 tabelas
+     `request_with_config::<App, _, _>`; o `Hooks::truncate` limpa as 70 tabelas
      entre eles.
    - **`#[serial]`** em tudo que toca estado global de processo: `ScanSessionService`,
      o cofre de chaves da VPN, o rate limiter e qualquer teste que mexa em
@@ -181,6 +181,24 @@
      de origem vem só de `shared::client_addr` (`TRUSTED_PROXIES`): não leia
      `X-Forwarded-For` direto. A varredura lê SBOM e bancos de pacotes, nunca
      executa conteúdo da imagem; tag de commit é imutável.
+   - **Migração entre servidores** (ADR 026): os bytes vão **origem →
+     central → destino**, cada perna pela ponte do seu agente — nunca um
+     agente falando com outro. A origem só entrega (`VolumeExport`,
+     `ImageSave`) e o destino só grava pelas operações fechadas
+     (`VolumeImport`, que recusa volume com dados, e `StackDeploy` com
+     `StackSource::Inline`, ainda a única escrita em `AGENT_STACKS_DIR`),
+     sob a permissão `migrate` (fora do padrão). O compose do destino é
+     reconstruído pela central a partir da Engine; não leia o disco do host
+     para isso. A origem nunca é derrubada nem removida sem o operador:
+     derrubar a deixa guardada (política de reinício `no`, containers e
+     volumes intactos) e remover de vez exige o nome digitado. Toda falha
+     devolve a origem. O compose e o `.env` da migração ficam cifrados. O
+     `rsync` (`Command::VolumeSync`) roda só em auxiliares **sem rede**,
+     ligados às pontes pela entrada e saída padrão; o destino confere o
+     comando do servidor antes de executá-lo e só grava num volume vazio ou
+     no desta migração. A imagem `netmonitor-rsync` vem da central pelo
+     `ImageImport` — não a baixe da internet no host. A IA decide sobre a
+     origem (sempre confirmada), mas não começa migração nem remove origem.
    - **Plugins de dispositivo** (ADR 012): o script Rhai roda **só** no sandbox
      da central e **nunca** abre socket — toda E/S passa por
      `plugins::transport::DeviceTransport`, que só alcança o IP cadastrado. O

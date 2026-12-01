@@ -30,7 +30,10 @@ use crate::{
     views::docker::{DockerInventorySnapshot, DockerLiveSnapshot},
 };
 
-use agent_protocol::docker::images::ImageImportRequest;
+use agent_protocol::docker::{
+    images::ImageImportRequest,
+    transfers::{ImageSaveRequest, VolumeImportRequest, VolumeSyncRequest},
+};
 use netmonitor_core::agents::host::HostDocker;
 
 use super::{executor::CommandExecutor, outbox::Outbox, tunnel::TunnelOpener};
@@ -700,6 +703,18 @@ enum TunnelEnd {
     Import {
         request: ImageImportRequest,
     },
+    /// Uma imagem daqui, a caminho de outro servidor (ADR 026).
+    ImageSave {
+        request: ImageSaveRequest,
+    },
+    /// Um volume de outro servidor, a caminho do Docker daqui (ADR 026).
+    VolumeImport {
+        request: VolumeImportRequest,
+    },
+    /// Uma passada do `rsync` entre servidores (ADR 026).
+    VolumeSync {
+        request: VolumeSyncRequest,
+    },
 }
 
 impl TunnelEnd {
@@ -717,6 +732,15 @@ impl TunnelEnd {
             Command::ImageImport { request } => Some(Self::Import {
                 request: request.clone(),
             }),
+            Command::ImageSave { request } => Some(Self::ImageSave {
+                request: request.clone(),
+            }),
+            Command::VolumeImport { request } => Some(Self::VolumeImport {
+                request: request.clone(),
+            }),
+            Command::VolumeSync { request } => Some(Self::VolumeSync {
+                request: request.clone(),
+            }),
             _ => None,
         }
     }
@@ -727,6 +751,9 @@ impl TunnelEnd {
             Self::Volume { name } => opener.open_volume(name).await,
             Self::Artifact { artifact } => opener.open_artifact(*artifact).await,
             Self::Import { request } => opener.open_import(request).await,
+            Self::ImageSave { request } => opener.open_image_save(request).await,
+            Self::VolumeImport { request } => opener.open_volume_import(request).await,
+            Self::VolumeSync { request } => opener.open_volume_sync(request).await,
         }
     }
 }

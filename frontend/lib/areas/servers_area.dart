@@ -16,6 +16,7 @@ import 'package:netmonitor_app/features/servers/pages/docker_images_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_layout_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_networks_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_overview_page.dart';
+import 'package:netmonitor_app/features/servers/pages/docker_transfers_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_volumes_page.dart';
 import 'package:netmonitor_app/features/servers/pages/registry_page.dart';
 import 'package:netmonitor_app/features/servers/pages/remote_servers_page.dart';
@@ -23,6 +24,7 @@ import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/docker_transfers_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/registry_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_info_card.dart';
@@ -172,6 +174,17 @@ final AreaContribution serversArea = AreaContribution(
         activeTab: DockerTab.images,
         hostQueryParam: state.uri.queryParameters['host'],
         child: const DockerImagesPage(),
+      ),
+    ),
+    GoRoute(
+      path: '/docker/transfers',
+      name: 'docker-transfers',
+      builder: (context, state) => DockerLayoutScaffold(
+        activeTab: DockerTab.transfers,
+        hostQueryParam: state.uri.queryParameters['host'],
+        child: DockerTransfersPage(
+          focusId: int.tryParse(state.uri.queryParameters['transfer'] ?? ''),
+        ),
       ),
     ),
     GoRoute(
@@ -357,6 +370,14 @@ final AreaContribution serversArea = AreaContribution(
             docker.applyOperationEvent(data);
           case 'docker:log':
             docker.applyLogStreamEvent(data);
+          // Migrações entre servidores (ADR 026): o estado como snapshot e
+          // as linhas do console.
+          case 'docker:transfer':
+            ref
+                .read(dockerTransfersProvider.notifier)
+                .applyTransferPayload(data);
+          case 'docker:transfer-log':
+            ref.read(dockerTransfersProvider.notifier).applyLinesPayload(data);
         }
       },
     ),

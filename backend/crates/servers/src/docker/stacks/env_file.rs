@@ -1,8 +1,10 @@
-//! O `.env` da stack, gravado de forma atômica.
+//! O `.env` da stack — e os arquivos que a central entrega numa stack
+//! `Inline` (ADR 026) —, gravados de forma atômica.
 //!
 //! Escreve num arquivo temporário do mesmo diretório e renomeia: quem lê
 //! (o compose de um deploy anterior ainda rodando) nunca vê metade do arquivo.
-//! No Unix o arquivo nasce `0600` — o `.env` carrega as senhas da aplicação.
+//! No Unix o arquivo nasce `0600` — o `.env` carrega as senhas da aplicação,
+//! e o compose de uma migração, o ambiente dos serviços.
 
 use std::path::Path;
 
@@ -18,11 +20,27 @@ pub const FILE_NAME: &str = ".env";
 ///
 /// `Validation` com o motivo quando o disco recusa.
 pub async fn write(dir: &Path, content: &str) -> Result<(), DockerError> {
-    let target = dir.join(FILE_NAME);
-    let temporary = dir.join(format!(".env.netmonitor-{}", uuid::Uuid::new_v4()));
+    write_file(dir, FILE_NAME, content).await
+}
+
+/// Grava `content` em `dir/<relative>`, criando as pastas do caminho. O
+/// caminho já foi validado como relativo e sem `..` pelo pedido.
+///
+/// # Errors
+///
+/// `Validation` com o motivo quando o disco recusa.
+pub async fn write_file(dir: &Path, relative: &str, content: &str) -> Result<(), DockerError> {
+    let target = dir.join(relative);
+    let parent = target.parent().unwrap_or(dir).to_path_buf();
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let temporary = parent.join(format!(".{file_name}.netmonitor-{}", uuid::Uuid::new_v4()));
     let failed = |error: std::io::Error| {
-        DockerError::Validation(format!("Não foi possível gravar o .env: {error}"))
+        DockerError::Validation(format!("Não foi possível gravar {relative}: {error}"))
     };
+    tokio::fs::create_dir_all(&parent).await.map_err(failed)?;
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -64,6 +82,18 @@ mod tests {
             names.push(entry.file_name().to_string_lossy().to_string());
         }
         assert_eq!(names, vec![FILE_NAME.to_string()], "temporário esquecido");
+    }
+
+    #[tokio::test]
+    async fn arquivo_em_subpasta_cria_o_caminho() {
+        let dir = tempfile::tempdir().expect("tmp");
+        write_file(dir.path(), "config/app.yml", "a: 1")
+            .await
+            .expect("gravado");
+        let content = tokio::fs::read_to_string(dir.path().join("config/app.yml"))
+            .await
+            .expect("lido");
+        assert_eq!(content, "a: 1\n");
     }
 
     #[cfg(unix)]

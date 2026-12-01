@@ -348,7 +348,9 @@ services:
       # `build` (ADR 023) é a compilação no servidor: executa o Dockerfile dos
       # repositórios cadastrados num builder BuildKit dedicado. Tire-a para
       # não compilar neste host.
-      AGENT_ALLOW: ${LOCAL_AGENT_ALLOW:-read,lifecycle,update,compose,volume_export,monitor,deploy,build}
+      # `migrate` (ADR 026) move projetos entre servidores: entrega imagens
+      # locais e grava volumes recebidos de outro host.
+      AGENT_ALLOW: ${LOCAL_AGENT_ALLOW:-read,lifecycle,update,compose,volume_export,monitor,deploy,build,migrate}
       # Desliga o acesso à Engine sem reconstruir a imagem.
       DOCKER_ENABLED: ${DOCKER_ENABLED:-true}
       TZ: ${TZ:-America/Fortaleza}

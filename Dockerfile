@@ -167,6 +167,35 @@ COPY --from=spike-builder /usr/local/bin/spike_async_snmp /usr/local/bin/
 USER app
 CMD ["spike_icmp_dgram", "1.1.1.1"]
 
+# ----------------------------------------------------------- rsync-rootfs ----
+# O auxiliar do rsync das migrações entre servidores (ADR 026): o sistema de
+# arquivos de um Alpine com rsync, um por arquitetura, que a central entrega
+# a cada host como a imagem `netmonitor-rsync` da arquitetura dele (pelo
+# canal do agente — o host não precisa de internet). O `apk --root --arch`
+# instala sem executar nada (`--no-scripts`): dá para montar o arm64 numa
+# máquina amd64. Os links que o script do busybox criaria (`sh`, `dd`) são os
+# únicos que o auxiliar usa. Cada par é `<arquitetura no Alpine>:<nome que a
+# Engine informa>` (`uname -m`), e o tar leva o segundo: é por ele que a
+# central escolhe o arquivo do host.
+FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS rsync-rootfs
+RUN set -e; mkdir -p /rsync; \
+    for pair in x86_64:x86_64 aarch64:aarch64 armv7:armv7l armhf:armv6l \
+                ppc64le:ppc64le s390x:s390x riscv64:riscv64; do \
+      arch="${pair%%:*}"; engine="${pair##*:}"; \
+      root="/tmp/root-$arch"; \
+      mkdir -p "$root/etc/apk/keys" "$root/tmp"; \
+      cp "/usr/share/apk/keys/$arch/"*.pub "$root/etc/apk/keys/"; \
+      cp /etc/apk/repositories "$root/etc/apk/"; \
+      apk add --quiet --root "$root" --arch "$arch" --initdb --update-cache \
+        --no-scripts busybox musl rsync; \
+      rm -rf "$root/var/cache/apk/"*; \
+      ln -sf /bin/busybox "$root/bin/sh"; \
+      ln -sf /bin/busybox "$root/bin/dd"; \
+      chmod 1777 "$root/tmp"; \
+      tar -C "$root" -cf "/rsync/$engine.tar" .; \
+      rm -rf "$root"; \
+    done
+
 # --------------------------------------------------------------- runtime ----
 FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 AS runtime
 
@@ -193,6 +222,7 @@ COPY --from=agent-builder /usr/local/bin/netmonitor-agent /app/agent-dist/netmon
 RUN mv /app/agent-dist/netmonitor-agent "/app/agent-dist/netmonitor-agent-$(uname -m)"
 COPY --from=builder /usr/src/app/config /app/config
 COPY --from=web /web/dist /app/web
+COPY --from=rsync-rootfs /rsync /app/rsync
 COPY docker/entrypoint.sh docker/wireguard-watcher.sh docker/healthcheck.sh docker/ping-group-range.sh \
      docker/init-secrets.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/wireguard-watcher.sh /usr/local/bin/healthcheck.sh \

@@ -16,8 +16,8 @@ use std::collections::HashSet;
 use loco_rs::Result;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-/// As 69 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
-pub const CREATION_ORDER: [&str; 69] = [
+/// As 70 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
+pub const CREATION_ORDER: [&str; 70] = [
     "users",
     "sites",
     "probes",
@@ -87,6 +87,8 @@ pub const CREATION_ORDER: [&str; 69] = [
     "deploy_build_secrets",
     "deploy_builds",
     "deploy_runs",
+    // Migrações de projeto entre servidores (ADR 026). Sem FK.
+    "docker_transfers",
     // Registry próprio (ADR 022). Repositórios antes do resto; tokens depois
     // de `users`; achados depois dos manifests.
     "registry_repositories",
@@ -128,7 +130,7 @@ pub const LOG_TABLES: [&str; 2] = ["device_logs", "log_templates"];
 /// Nome legível de cada tabela, para as telas que falam de banco (o espaço
 /// ocupado, o conteúdo de um backup). Um teste garante que nenhuma tabela do
 /// esquema fique sem nome.
-const LABELS: [(&str, &str); 72] = [
+const LABELS: [(&str, &str); 73] = [
     ("users", "Usuários"),
     ("sites", "Sites"),
     ("probes", "Agentes e sondas"),
@@ -187,6 +189,7 @@ const LABELS: [(&str, &str); 72] = [
     ("deploy_build_secrets", "Segredos de compilação"),
     ("deploy_builds", "Compilações"),
     ("deploy_runs", "Execuções de deploy"),
+    ("docker_transfers", "Migrações entre servidores"),
     ("registry_repositories", "Registry: repositórios"),
     ("registry_blobs", "Registry: camadas"),
     (
@@ -320,9 +323,9 @@ mod tests {
 
     #[test]
     fn cobre_todas_as_tabelas_sem_repetir() {
-        assert_eq!(CREATION_ORDER.len(), 69);
+        assert_eq!(CREATION_ORDER.len(), 70);
         let unicas: HashSet<&&str> = CREATION_ORDER.iter().collect();
-        assert_eq!(unicas.len(), 69, "há nome de tabela repetido");
+        assert_eq!(unicas.len(), 70, "há nome de tabela repetido");
     }
 
     #[test]

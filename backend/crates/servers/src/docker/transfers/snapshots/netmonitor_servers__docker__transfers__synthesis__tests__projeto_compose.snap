@@ -1,0 +1,67 @@
+---
+source: crates/servers/src/docker/transfers/synthesis.rs
+assertion_line: 1234
+expression: synthesized.compose
+---
+# cabeçalho
+services:
+  api:
+    image: sgc-api:latest
+    restart: always
+    depends_on:
+      db:
+        condition: service_healthy
+        restart: true
+    command:
+    - serve
+    - --port
+    - '8080'
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD}
+      TZ: ${TZ}
+      GREETING: |-
+        it's me
+        ok
+    ports:
+    - 8080:8080
+    - 127.0.0.1:9000:9000/udp
+    volumes:
+    - /srv/sgc/config:/app/config:ro
+    - uploads-compartilhado:/app/uploads
+    networks:
+      proxy:
+        aliases:
+        - api.interno
+      default: null
+    labels:
+      traefik.enable: 'true'
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+  db:
+    image: postgres:16@sha256:1234
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      TZ: ${TZ}
+    volumes:
+    - pgdata:/var/lib/postgresql/data
+    labels:
+      traefik.enable: 'true'
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - pg_isready -U $$$${POSTGRES_USER}
+      interval: 10s
+      timeout: 5s
+      retries: 5
+volumes:
+  pgdata: {}
+  uploads-compartilhado:
+    external: true
+    name: uploads-compartilhado
+networks:
+  proxy:
+    external: true
+    name: proxy

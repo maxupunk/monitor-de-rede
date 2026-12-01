@@ -52,6 +52,8 @@ import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
+import 'package:netmonitor_app/features/servers/models/docker_transfer_models.dart';
+import 'package:netmonitor_app/features/servers/providers/docker_transfers_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/registry_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
 import 'package:netmonitor_app/features/vpn/models/vpn_models.dart';
@@ -1945,6 +1947,61 @@ class _SeededStoragesNotifier extends StoragesNotifier {
   Future<bool> fetchStorages() async => true;
 }
 
+class _SeededDockerTransfersNotifier extends DockerTransfersNotifier {
+  static Map<String, dynamic> _json(int id, String status, String? stage) =>
+      <String, dynamic>{
+        'id': id,
+        'kind': 'project',
+        'mode': 'move',
+        'status': status,
+        'stage': stage,
+        'sourceHostKey': 'agent-1',
+        'sourceHostName': 'hostinger-srv-1',
+        'sourceRef': 'portal-clientes',
+        'targetHostKey': 'agent-2',
+        'targetHostName': 'vps-nova',
+        'targetProject': 'portal-clientes',
+        'spec': <String, dynamic>{
+          'services': <String>['web', 'redis'],
+          'containers': <dynamic>[],
+          'volumes': <dynamic>[
+            <String, dynamic>{
+              'key': 'redis_data',
+              'source': 'portal_redis_data',
+              'target': 'portal-clientes_redis_data',
+              'services': <String>['redis'],
+            },
+          ],
+          'images': <dynamic>[
+            <String, dynamic>{
+              'reference': 'redis:7',
+              'pinned': 'redis:7@sha256:1',
+              'carry': false,
+              'services': <String>['redis'],
+            },
+          ],
+          'networks': <dynamic>[],
+        },
+        'retainDays': 7,
+        'createdBy': 'Administrador',
+        'createdAt': '2026-11-30T10:00:00Z',
+        'startedAt': '2026-11-30T10:00:00Z',
+      };
+
+  @override
+  DockerTransfersState build() => DockerTransfersState(
+    loaded: true,
+    items: <int, DockerTransferView>{
+      2: DockerTransferView.fromJson(_json(2, 'awaiting_decision', 'verify')),
+      1: DockerTransferView.fromJson(_json(1, 'completed', null)),
+    },
+  );
+
+  @override
+  Future<DockerTransferFollowers> followers(int id) async =>
+      const DockerTransferFollowers();
+}
+
 class _SeededDeploysNotifier extends DeploysNotifier {
   @override
   DeploysState build() => const DeploysState(
@@ -2621,6 +2678,7 @@ ProviderContainer _createHarnessContainer(
       vendorsProvider.overrideWith(_SeededVendorsNotifier.new),
       wifiSettingsProvider.overrideWith(_SeededWifiSettingsNotifier.new),
       dockerProvider.overrideWith(_SeededDockerNotifier.new),
+      dockerTransfersProvider.overrideWith(_SeededDockerTransfersNotifier.new),
       agentsProvider.overrideWith(_SeededAgentsNotifier.new),
       databasesProvider.overrideWith(_SeededDatabasesNotifier.new),
       storagesProvider.overrideWith(_SeededStoragesNotifier.new),
@@ -3180,6 +3238,7 @@ void main() {
       await visitAndCapture('/docker/networks', '51_docker_networks.png');
       await visitAndCapture('/docker/images', '52_docker_images.png');
       await visitAndCapture('/docker/history', '53_docker_history.png');
+      await visitAndCapture('/docker/transfers', '53b_docker_transfers.png');
 
       if (find.textContaining('Containers (').evaluate().isNotEmpty) {
         await tester.tap(find.textContaining('Containers (').first);

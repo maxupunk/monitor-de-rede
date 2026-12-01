@@ -224,6 +224,10 @@ impl Hooks for App {
                 netmonitor_servers::controllers::docker::routes().layer(business_auth.clone()),
             )
             .add_route(
+                netmonitor_servers::controllers::docker_transfers::routes()
+                    .layer(business_auth.clone()),
+            )
+            .add_route(
                 netmonitor_servers::controllers::deploys::routes().layer(business_auth.clone()),
             )
             .add_route(

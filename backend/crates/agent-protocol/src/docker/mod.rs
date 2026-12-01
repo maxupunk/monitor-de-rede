@@ -7,6 +7,7 @@
 
 pub mod images;
 pub mod stacks;
+pub mod transfers;
 pub mod views;
 
 use serde::{Deserialize, Serialize};
@@ -39,7 +40,50 @@ pub enum ContainerAction {
     Start,
     Stop,
     Restart,
-    Remove { force: bool },
+    Remove {
+        force: bool,
+    },
+    /// Troca a política de reinício sem recriar o container (ADR 026): a
+    /// origem de uma migração fica parada e não volta sozinha num reboot do
+    /// host; desfazer devolve a política que ela tinha.
+    SetRestartPolicy {
+        policy: RestartPolicy,
+    },
+}
+
+/// A política de reinício de um container (`HostConfig.RestartPolicy.Name`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicy {
+    No,
+    Always,
+    UnlessStopped,
+    OnFailure,
+}
+
+impl RestartPolicy {
+    /// O nome que a Engine e o compose usam.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::Always => "always",
+            Self::UnlessStopped => "unless-stopped",
+            Self::OnFailure => "on-failure",
+        }
+    }
+
+    /// Lê o nome da Engine; vazio (o padrão de `docker run`) é `no`.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim() {
+            "" | "no" => Some(Self::No),
+            "always" => Some(Self::Always),
+            "unless-stopped" => Some(Self::UnlessStopped),
+            "on-failure" => Some(Self::OnFailure),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

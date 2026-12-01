@@ -132,7 +132,11 @@ pub fn request_is_allowed(role: Role, method: &Method, path: &str) -> bool {
     }
 
     if path == "/api/docker" || path.starts_with("/api/docker/") {
-        if path.ends_with("/export") {
+        // `/export`: o conteúdo de um volume; `/files`: o compose e o `.env`
+        // de uma migração entre servidores (ADR 026), senhas incluídas.
+        if path.ends_with("/export")
+            || (path.starts_with("/api/docker/transfers/") && path.ends_with("/files"))
+        {
             return role.can_manage_docker();
         }
         return matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)

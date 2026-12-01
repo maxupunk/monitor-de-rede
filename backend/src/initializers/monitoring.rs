@@ -169,6 +169,15 @@ fn spawn_background_routines(ctx: &AppContext) {
         "despachante_de_deploys",
         netmonitor_servers::deploys::orchestrator::run,
     );
+    // Migrações entre servidores (ADR 026): encerra as que o reinício
+    // interrompeu (devolvendo a origem) e avisa o prazo vencido da origem
+    // guardada.
+    spawn_while_leader(
+        ctx,
+        role,
+        "migracoes_docker",
+        netmonitor_servers::docker::transfers::runner::routine,
+    );
     // Tarefas agendadas (cron): ferramentas do catálogo da IA nos horários
     // marcados, em nome de quem as salvou.
     spawn_while_leader(

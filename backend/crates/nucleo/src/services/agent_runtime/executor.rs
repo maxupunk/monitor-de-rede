@@ -95,7 +95,10 @@ impl CommandExecutor for LocalExecutor {
             Command::DatabaseTunnel { .. }
             | Command::VolumeExport { .. }
             | Command::ImageExport { .. }
-            | Command::ImageImport { .. } => Err(RemoteError::new(
+            | Command::ImageImport { .. }
+            | Command::ImageSave { .. }
+            | Command::VolumeImport { .. }
+            | Command::VolumeSync { .. } => Err(RemoteError::new(
                 ErrorCode::Unsupported,
                 "pontes são atendidas pela sessão do agente",
             )),

@@ -59,6 +59,47 @@ pub trait HostDocker: Send + Sync {
     ) -> Result<TunnelStream, RemoteError> {
         Err(docker_missing())
     }
+
+    /// O `docker save` de uma imagem deste host (`Command::ImageSave`, ADR
+    /// 026), só de ida. A política local já foi conferida por quem chama.
+    ///
+    /// # Errors
+    ///
+    /// Imagem inexistente ou Docker indisponível.
+    async fn open_image_save(
+        &self,
+        _request: &agent_protocol::docker::transfers::ImageSaveRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        Err(docker_missing())
+    }
+
+    /// Grava um volume a partir de um tar (`Command::VolumeImport`, ADR 026):
+    /// escreve-se o tar, fecha-se a escrita e lê-se o relatório em JSON. A
+    /// política local já foi conferida por quem chama.
+    ///
+    /// # Errors
+    ///
+    /// Pedido inválido ou Docker indisponível.
+    async fn open_volume_import(
+        &self,
+        _request: &agent_protocol::docker::transfers::VolumeImportRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        Err(docker_missing())
+    }
+
+    /// Uma passada do `rsync` (`Command::VolumeSync`, ADR 026): o auxiliar
+    /// ligado à ponte pela entrada e saída padrão. A política local já foi
+    /// conferida por quem chama.
+    ///
+    /// # Errors
+    ///
+    /// Pedido inválido, volume recusado ou Docker indisponível.
+    async fn open_volume_sync(
+        &self,
+        _request: &agent_protocol::docker::transfers::VolumeSyncRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        Err(docker_missing())
+    }
 }
 
 fn docker_missing() -> RemoteError {

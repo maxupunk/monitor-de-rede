@@ -246,6 +246,7 @@ impl DockerCommands {
                 .await
             }
             DockerCall::BuilderReadiness => docker(engine.builder_readiness().await),
+            DockerCall::DiskUsage => docker(crate::docker::volume_sync::disk_usage().await),
             DockerCall::StackReadiness { project } => {
                 docker(engine.stack_readiness(&project).await)
             }
@@ -347,6 +348,31 @@ impl HostDocker for LocalHostDocker {
     async fn open_import(&self, request: &ImageImportRequest) -> Result<TunnelStream, RemoteError> {
         LocalEngine
             .open_import(request)
+            .await
+            .map_err(RemoteError::from)
+    }
+
+    async fn open_image_save(
+        &self,
+        request: &agent_protocol::docker::transfers::ImageSaveRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        crate::docker::volume_import::save_image(request)
+            .await
+            .map_err(RemoteError::from)
+    }
+
+    async fn open_volume_import(
+        &self,
+        request: &agent_protocol::docker::transfers::VolumeImportRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        crate::docker::volume_import::import(request.clone()).map_err(RemoteError::from)
+    }
+
+    async fn open_volume_sync(
+        &self,
+        request: &agent_protocol::docker::transfers::VolumeSyncRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        crate::docker::volume_sync::open(request.clone())
             .await
             .map_err(RemoteError::from)
     }

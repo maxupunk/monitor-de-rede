@@ -91,6 +91,9 @@ fn describe(command: &Command) -> String {
         Command::VolumeExport { name } => format!("o volume {name}"),
         Command::ImageExport { .. } => "a imagem compilada".to_string(),
         Command::ImageImport { .. } => "o Docker do host".to_string(),
+        Command::ImageSave { request } => format!("a imagem {}", request.reference),
+        Command::VolumeImport { request } => format!("o volume {} do destino", request.name),
+        Command::VolumeSync { request } => format!("o rsync do volume {}", request.name),
         _ => "a ponte".to_string(),
     }
 }
@@ -325,16 +328,55 @@ impl Drop for TunnelBridgeStream {
     }
 }
 
-/// Abre uma ponte de mão dupla e devolve a ponta daqui: o que se escreve vai
-/// ao agente, o que se lê veio dele. Fechar a escrita manda o fim ao agente.
+/// Uma ponte de mão dupla "crua": o fim da leitura aparece assim que o
+/// agente para de mandar, sem esperar o outro sentido; o resultado final da
+/// ponte (o erro do agente, a queda) é lido à parte, com [`Self::finish`].
+///
+/// É o que serve quando os dois sentidos dependem um do outro para acabar —
+/// o `rsync` de uma migração (ADR 026): cada lado só encerra depois de ver o
+/// fim do outro, e um fim retido até a ponte inteira acabar travaria os dois.
+pub struct RawTunnel {
+    pub stream: DuplexStream,
+    done: Option<oneshot::Receiver<io::Result<()>>>,
+    cancel: CancellationToken,
+}
+
+impl RawTunnel {
+    /// Espera a ponte terminar e devolve o resultado dela.
+    ///
+    /// # Errors
+    ///
+    /// O erro do agente no `Response` final, ou a queda da ponte.
+    pub async fn finish(mut self) -> io::Result<()> {
+        match self.done.take() {
+            Some(done) => done.await.unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "ponte interrompida inesperadamente",
+                ))
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for RawTunnel {
+    fn drop(&mut self) {
+        if self.done.is_some() {
+            self.cancel.cancel();
+        }
+    }
+}
+
+/// Abre uma ponte de mão dupla crua ([`RawTunnel`]).
 ///
 /// # Errors
 ///
 /// Ver [`OpenTunnel::open`].
-pub async fn open_stream(
+pub async fn open_raw(
     session: Arc<AgentSession>,
     command: Command,
-) -> Result<TunnelBridgeStream, RemoteError> {
+) -> Result<RawTunnel, RemoteError> {
     let tunnel = OpenTunnel::open(session, command).await?;
     let (ours, mut pump_side) = tokio::io::duplex(TUNNEL_DATA_MAX * 2);
     let (done_tx, done_rx) = oneshot::channel();
@@ -352,9 +394,32 @@ pub async fn open_stream(
         let _ = done_tx.send(outcome);
         drop(pump_side);
     });
-    Ok(TunnelBridgeStream {
-        inner: ours,
+    Ok(RawTunnel {
+        stream: ours,
         done: Some(done_rx),
+        cancel,
+    })
+}
+
+/// Abre uma ponte de mão dupla e devolve a ponta daqui: o que se escreve vai
+/// ao agente, o que se lê veio dele. Fechar a escrita manda o fim ao agente.
+/// O fim da leitura só aparece com a ponte terminada, trazendo o erro do
+/// agente se houver — nenhum download termina truncado em silêncio.
+///
+/// # Errors
+///
+/// Ver [`OpenTunnel::open`].
+pub async fn open_stream(
+    session: Arc<AgentSession>,
+    command: Command,
+) -> Result<TunnelBridgeStream, RemoteError> {
+    let mut raw = open_raw(session, command).await?;
+    let done = raw.done.take();
+    let cancel = raw.cancel.clone();
+    let inner = std::mem::replace(&mut raw.stream, tokio::io::duplex(1).0);
+    Ok(TunnelBridgeStream {
+        inner,
+        done,
         cancel,
     })
 }

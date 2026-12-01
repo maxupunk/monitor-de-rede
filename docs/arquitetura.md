@@ -19,7 +19,9 @@ Atende dois públicos na mesma instalação:
   ([ADR 011](adr/011-agente-remoto.md), [ADR 014](adr/014-docker-local-pelo-agente.md))
   e faz backup de bancos ([ADR 013](adr/013-ponte-de-banco-pelo-agente.md)) e o
   deploy contínuo das stacks compose a partir do GitHub
-  ([ADR 021](adr/021-deploy-continuo-pelo-agente.md)).
+  ([ADR 021](adr/021-deploy-continuo-pelo-agente.md)), e move ou copia um
+  container ou um projeto inteiro de um servidor para outro
+  ([ADR 026](adr/026-mover-projeto-entre-servidores.md)).
 
 Os dois compartilham alertas, notificações, eventos, Assistente IA e a SPA, que
 recebe tudo em tempo real por SSE. Cada instalação liga só as **áreas do
@@ -804,7 +806,8 @@ conexão venha do IP do túnel.
 
 **Política local.** `AGENT_ALLOW` no servidor remoto (`read`, `lifecycle`,
 `update`, `compose`, `monitor`, `discovery`, `device_io`, `database`,
-`volume_export`, `throughput`) é aplicada pelo agente a cada pedido; a central
+`volume_export`, `throughput`, `deploy`, `build`, `migrate`) é aplicada pelo
+agente a cada pedido; a central
 só a usa para não oferecer o que seria recusado. `throughput` (ADR 015 §6)
 deixa o agente dirigir um teste de vazão — só como cliente, sem abrir porta —
 até um equipamento da rede dele; amostras chegam em `Chunk` e a central as
@@ -816,6 +819,30 @@ e `maintenance.rs` (`DockerMaintenance`) são as fontes; `hosts.rs` resolve
 `/api/docker/hosts` e `/api/docker/hosts/{host}/...`. Pull, atualização (recreate com rollback) e
 compose respondem `202` e relatam progresso em `docker:operation`; logs em
 follow chegam como `docker:log`. O CLI `docker compose` só roda no agente.
+
+**Migração entre servidores** ([ADR 026](adr/026-mover-projeto-entre-servidores.md),
+`crates/servers/src/docker/transfers/`). A central reconstrói o compose do
+destino pela Engine da origem (`synthesis.rs`, puro: só o que difere da
+imagem, variáveis num `.env` editável) e confere os dois lados
+(`plan.rs`). Depois retransmite os bytes **origem → central → destino**, cada
+perna pela ponte do seu agente (`VolumeExport` → `VolumeImport`, `ImageSave`
+→ `ImageImport`), com SHA-256 conferido. O destino sobe pelo `StackDeploy`
+com `StackSource::Inline`. No modo Mover, a origem para (política de
+reinício `no` antes do `stop`). Qualquer falha a devolve. Depois do destino
+no ar, o operador decide:
+- derrubar a origem, que fica guardada (7 dias ou até limpar);
+- manter as duas;
+- desfazer;
+- remover de vez, digitando o nome.
+
+Ele também aponta para o destino os monitores de container e o alvo do deploy
+contínuo. O andamento vai por `docker:transfer`/`docker:transfer-log`, e o
+compose e o `.env` ficam cifrados em `docker_transfers`. A migração pode ser
+**agendada** (a rotina do líder confere de novo no horário e espera até 30
+min) e, no modo Mover, usar o **`rsync` em duas passadas** (protocolo 9:
+auxiliares `netmonitor-rsync` sem rede nos dois hosts, ligados pelas pontes;
+a imagem vem da central). A IA consulta e decide sobre a origem
+(`get_docker_transfers`, `docker_transfer_action`, sempre confirmada).
 
 **Tempo real e histórico.** Com assinante SSE, a central pede snapshots ao
 vivo (`SetLive`) e os republica como `docker:snapshot`/`docker:inventory` com

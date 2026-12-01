@@ -19,7 +19,10 @@ use std::{
     time::Duration,
 };
 
-use agent_protocol::docker::images::ImageImportRequest;
+use agent_protocol::docker::{
+    images::ImageImportRequest,
+    transfers::{ImageSaveRequest, VolumeImportRequest, VolumeSyncRequest},
+};
 use async_trait::async_trait;
 pub use netmonitor_core::agents::database_targets::{parse_targets, TunnelTarget};
 use netmonitor_core::agents::host::{HostDocker, NoHostDocker};
@@ -60,6 +63,40 @@ pub trait TunnelOpener: Send + Sync {
         Err(RemoteError::new(
             ErrorCode::Unsupported,
             "este agente não recebe imagens",
+        ))
+    }
+
+    /// O `docker save` de uma imagem daqui (ADR 026). Sem Docker: não há.
+    async fn open_image_save(
+        &self,
+        _request: &ImageSaveRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        Err(RemoteError::new(
+            ErrorCode::Unsupported,
+            "este agente não exporta imagens",
+        ))
+    }
+
+    /// A gravação de um volume daqui a partir de um tar (ADR 026). Sem
+    /// Docker: não há.
+    async fn open_volume_import(
+        &self,
+        _request: &VolumeImportRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        Err(RemoteError::new(
+            ErrorCode::Unsupported,
+            "este agente não recebe volumes",
+        ))
+    }
+
+    /// Uma passada do `rsync` daqui (ADR 026). Sem Docker: não há.
+    async fn open_volume_sync(
+        &self,
+        _request: &VolumeSyncRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        Err(RemoteError::new(
+            ErrorCode::Unsupported,
+            "este agente não sincroniza volumes",
         ))
     }
 }
@@ -197,6 +234,39 @@ impl TunnelOpener for LocalTunnelOpener {
         }
         self.docker.open_import(request).await
     }
+
+    async fn open_image_save(
+        &self,
+        request: &ImageSaveRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        if !self.policy.allows(Permission::Migrate) {
+            return Err(forbidden(Permission::Migrate));
+        }
+        request.validate().map_err(RemoteError::from)?;
+        self.docker.open_image_save(request).await
+    }
+
+    async fn open_volume_import(
+        &self,
+        request: &VolumeImportRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        if !self.policy.allows(Permission::Migrate) {
+            return Err(forbidden(Permission::Migrate));
+        }
+        request.validate().map_err(RemoteError::from)?;
+        self.docker.open_volume_import(request).await
+    }
+
+    async fn open_volume_sync(
+        &self,
+        request: &VolumeSyncRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        if !self.policy.allows(Permission::Migrate) {
+            return Err(forbidden(Permission::Migrate));
+        }
+        request.validate().map_err(RemoteError::from)?;
+        self.docker.open_volume_sync(request).await
+    }
 }
 
 #[cfg(test)]
@@ -272,6 +342,30 @@ mod tests {
             .expect("recusado");
         assert_eq!(error.code, ErrorCode::Forbidden);
         assert!(error.message.contains("volume_export"), "{}", error.message);
+    }
+
+    #[tokio::test]
+    async fn migracao_exige_a_permissao_antes_de_tocar_a_engine() {
+        let opener = opener(&[Permission::VolumeExport, Permission::Deploy], "");
+        let error = opener
+            .open_volume_import(&VolumeImportRequest {
+                name: "dados".into(),
+                labels: std::collections::BTreeMap::new(),
+                replace: false,
+            })
+            .await
+            .err()
+            .expect("recusado");
+        assert_eq!(error.code, ErrorCode::Forbidden);
+        assert!(error.message.contains("migrate"), "{}", error.message);
+        let error = opener
+            .open_image_save(&ImageSaveRequest {
+                reference: "app:latest".into(),
+            })
+            .await
+            .err()
+            .expect("recusado");
+        assert!(error.message.contains("migrate"), "{}", error.message);
     }
 
     #[test]

@@ -53,6 +53,7 @@ mod devices_monitors_crud;
 mod dns_batch_provision;
 mod dns_ping_provision;
 mod docker;
+mod docker_transfers;
 mod fake_ollaya;
 mod health_rules;
 mod link_tests;

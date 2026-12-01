@@ -27,6 +27,7 @@ use super::{
     stacks::{
         StackChunk, StackDeployOutcome, StackDeployRequest, StackEvents, StackHost, StackReadiness,
     },
+    transfers::TransferHost,
     volume_export, DockerError,
 };
 use crate::views::docker::{DockerActionResponse, DockerMetricsResponse};
@@ -43,6 +44,8 @@ const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(super::LIFECYCLE_TIMEOUT
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(35 * 60);
 /// Teto de um follow de logs; a central encerra antes (ver `log_stream`).
 const FOLLOW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// O `/system/df` do agente mede todos os volumes (o agente corta em 90 s).
+const DISK_USAGE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Margem sobre o tempo limite da compilação (o agente corta antes).
 const BUILD_GRACE: Duration = Duration::from_secs(5 * 60);
 
@@ -432,5 +435,63 @@ impl ImageHost for AgentEngine {
         .await
         .map_err(DockerError::from)?;
         Ok(Box::new(stream))
+    }
+}
+
+/// As pontes da migração entre servidores (ADR 026). O pedido é validado
+/// aqui também: a central não manda ao fio o que o agente recusaria.
+#[async_trait]
+impl TransferHost for AgentEngine {
+    async fn open_image_save(
+        &self,
+        request: &agent_protocol::docker::transfers::ImageSaveRequest,
+    ) -> Result<agent_protocol::tunnel::TunnelStream, DockerError> {
+        request.validate()?;
+        let stream = bridge::download(
+            self.session.clone(),
+            Command::ImageSave {
+                request: request.clone(),
+            },
+        )
+        .await
+        .map_err(DockerError::from)?;
+        Ok(Box::new(stream))
+    }
+
+    async fn open_volume_import(
+        &self,
+        request: &agent_protocol::docker::transfers::VolumeImportRequest,
+    ) -> Result<agent_protocol::tunnel::TunnelStream, DockerError> {
+        request.validate()?;
+        let stream = bridge::open_stream(
+            self.session.clone(),
+            Command::VolumeImport {
+                request: request.clone(),
+            },
+        )
+        .await
+        .map_err(DockerError::from)?;
+        Ok(Box::new(stream))
+    }
+
+    async fn open_volume_sync(
+        &self,
+        request: &agent_protocol::docker::transfers::VolumeSyncRequest,
+    ) -> Result<bridge::RawTunnel, DockerError> {
+        request.validate()?;
+        bridge::open_raw(
+            self.session.clone(),
+            Command::VolumeSync {
+                request: request.clone(),
+            },
+        )
+        .await
+        .map_err(DockerError::from)
+    }
+
+    async fn disk_usage(
+        &self,
+    ) -> Result<agent_protocol::docker::transfers::DiskUsage, DockerError> {
+        decode(self.call(DockerCall::DiskUsage, DISK_USAGE_TIMEOUT).await?)
     }
 }

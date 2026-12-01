@@ -1,0 +1,10 @@
+---
+source: crates/servers/src/docker/transfers/synthesis.rs
+assertion_line: 1235
+expression: synthesized.env
+---
+# Variáveis do projeto sgc-novo no servidor de destino.
+# Vieram da origem; troque aqui o que precisar ser diferente.
+DB_PASSWORD='s3nh@$eg'
+POSTGRES_PASSWORD='s3nh@$eg'
+TZ=America/Fortaleza

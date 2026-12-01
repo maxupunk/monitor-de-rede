@@ -388,10 +388,13 @@ async fn exporta_o_contrato_do_chat() {
 }
 
 /// O que toda pergunta de verdade paga em cada rodada, antes de qualquer
-/// dado: o system prompt e o núcleo de ferramentas. Medido em 3.028
-/// tokens (era 3.021, 3.038, depois 2.795, 2.589, 2.675, 2.727 e 2.970). Subir o teto é
+/// dado: o system prompt e o núcleo de ferramentas. Medido em 3.044
+/// tokens (era 3.028, 3.021, 3.038, depois 2.795, 2.589, 2.675, 2.727 e 2.970). Subir o teto é
 /// decisão, não acidente: cada token a mais aqui se paga em toda rodada de
-/// toda pergunta. Última subida (3.025 → 3.035): `get_deploy_readiness` na
+/// toda pergunta. Última subida (3.035 → 3.045): `get_docker_transfers` e
+/// `docker_transfer_action` na linha do grupo `docker` (consultar e decidir
+/// sobre migrações entre servidores, ADR 026 — decisão do produto em
+/// 2026-11-30), ~16 tokens. Antes (3.025 → 3.035): `get_deploy_readiness` na
 /// linha do grupo `docker` (prontidão do deploy contínuo para IA/MCP, ADR 024),
 /// ~7 tokens. Antes (3.000 → 3.025): `chart_logs_volume` e
 /// `chart_docker_usage` na linha do grupo `charts` e a regra 5 (gráfico só
@@ -413,7 +416,7 @@ async fn exporta_o_contrato_do_chat() {
 /// (2.650 → 2.700): o grupo `audit` e a `list_plugin_apps`, ~25 tokens.
 #[test]
 fn custo_fixo_por_rodada_cabe_no_orcamento() {
-    const BUDGET: u64 = 3_035;
+    const BUDGET: u64 = 3_045;
     install_dashboard_widgets();
     install_ai_tools();
     let settings = AiSettings {

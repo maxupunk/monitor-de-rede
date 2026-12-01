@@ -5,3 +5,4 @@ pub mod deploy_builds;
 pub mod deploy_github;
 pub mod deploys;
 pub mod docker;
+pub mod docker_transfers;

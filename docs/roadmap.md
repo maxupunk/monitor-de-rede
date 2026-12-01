@@ -404,6 +404,23 @@ Cada item carrega severidade, esforço, responsável sugerido e critério de ace
 
 > **Objetivo:** novas capacidades que aumentam o valor do produto. Só entram depois que as Fases 0 e 1 estiverem estáveis.
 
+- [x] **Mover ou copiar um container ou um projeto Docker entre servidores** 🟢 Concluído
+  - **Severidade:** 🟡 Média
+  - **Esforço:** Grande
+  - **Decisão:** [ADR 026](adr/026-mover-projeto-entre-servidores.md)
+  - **Arquivos:** `backend/crates/agent-protocol/src/docker/transfers.rs`, `backend/crates/servers/src/docker/{volume_import.rs,transfers/}`, `backend/crates/servers/src/controllers/docker_transfers.rs`, `backend/crates/servers/src/migrations/m20261130_000001_docker_transfers.rs`, `frontend/lib/features/servers/{models/docker_transfer_models.dart,providers/docker_transfers_provider.dart,utils/docker_transfer_presentation.dart,widgets/docker_transfer_card.dart,widgets/docker_transfer_wizard.dart,pages/docker_transfers_page.dart}`
+  - **Implementado:**
+    - Protocolo 8 com a permissão `migrate` (fora do padrão; no agente local, junto de `deploy` e `build`): `Command::ImageSave` e `Command::VolumeImport` pela ponte, `StackSource::Inline` no `StackDeploy` (ainda a única escrita em `AGENT_STACKS_DIR`) e `ContainerAction::SetRestartPolicy`.
+    - Compose e `.env` do destino reconstruídos da Engine da origem (função pura com snapshot): só o que difere da imagem, variáveis no `.env` editável, imagem pelo digest exato, volumes renomeados com o projeto. O container avulso vira projeto de um serviço pelo mesmo caminho.
+    - Conferência antes de agir (agentes, permissões com o `AGENT_ALLOW` a liberar, arquitetura, portas, nomes, volumes existentes, bind mounts, hardware, banco no modo Clonar, deploy contínuo), refeita ao começar e sobre o compose editado.
+    - Retransmissão origem → central → destino sem disco, com SHA-256 conferido; imagens locais levadas pela central e recaída automática quando o destino não alcança o registry.
+    - Modos **Mover** (origem parada, sem religar sozinha) e **Clonar sem parar**; projeto renomeável no destino (clone no mesmo servidor); `.env` diferente no destino.
+    - Decisões: **Derrubar a origem** (guardada por 7 dias ou até limpar, com aviso no vencimento), **Manter as duas**, **Desfazer** e **Remover de vez** (nome digitado, volumes opcionais); qualquer falha devolve a origem, inclusive depois de um reinício da central (rotina do líder).
+    - **Apontar para o destino**: monitores de container e o alvo do deploy contínuo que acompanhavam a origem, numa transação.
+    - Tela: aba **Docker → Migrações**, assistente em 3 passos a partir do cartão do projeto e do detalhe do container, cartão com etapas, console ao vivo e decisão; tudo por SSE (`docker:transfer`, `docker:transfer-log`), avisos por canal e Web Push, auditoria `docker_transfer`.
+    - Testes: reconstrução (snapshot), conferência, leitura do compose, retransmissão e verificação, nomes, prazos; requisições ponta a ponta com dois agentes em memória (mover e remover, falha que devolve a origem, desfazer, papéis, monitores apontados); na tela, SSE sem consulta HTTP e os botões de cada estado.
+    - Segunda rodada (decidida em entrevista, 2026-11-30): **agendar** por data e hora (a rotina do líder confere de novo no horário, espera até 30 min e desiste avisando; cancelar até começar); **IA** com `get_docker_transfers` e `docker_transfer_action` (derrubar, manter, desfazer, cancelar — sempre confirmada; começar e remover de vez só na tela); **`rsync` em duas passadas** como opção do modo Mover (protocolo 9: `Command::VolumeSync` e `DockerCall::DiskUsage`; auxiliar `netmonitor-rsync` sem rede, entregue pela central; cópia quente — repetida, até três, enquanto a rodada passa de 1 min — → parada → só a diferença; imagem do auxiliar para `x86_64`, `aarch64`, `armv7l`, `armv6l`, `ppc64le`, `s390x` e `riscv64`, cada host recebe a da sua arquitetura), com o tamanho dos volumes e o aviso de espaço na conferência. Validado na Engine de verdade, inclusive a queda no meio de uma passada.
+
 - [x] **Deploy contínuo pelo agente (GitHub → central → servidor)** 🟢 Concluído
   - **Severidade:** 🟡 Média
   - **Esforço:** Grande

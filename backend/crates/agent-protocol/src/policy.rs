@@ -50,10 +50,15 @@ pub enum Permission {
     /// builder BuildKit dedicado. Fora do padrão: executa o código do
     /// repositório (os `RUN` do Dockerfile) neste host.
     Build,
+    /// Mover ou copiar um projeto entre servidores (ADR 026): na origem,
+    /// entregar o tar de uma imagem local (`docker save`); no destino, gravar
+    /// um volume a partir de um tar. Fora do padrão: lê imagens inteiras e
+    /// escreve dados de aplicação num volume.
+    Migrate,
 }
 
 impl Permission {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Read,
         Self::Lifecycle,
         Self::Update,
@@ -66,6 +71,7 @@ impl Permission {
         Self::Throughput,
         Self::Deploy,
         Self::Build,
+        Self::Migrate,
     ];
 
     #[must_use]
@@ -83,6 +89,7 @@ impl Permission {
             Self::Throughput => "throughput",
             Self::Deploy => "deploy",
             Self::Build => "build",
+            Self::Migrate => "migrate",
         }
     }
 }
@@ -238,6 +245,14 @@ mod tests {
         let policy = Policy::parse("read,deploy").expect("política");
         assert!(policy.allows(Permission::Deploy));
         assert_eq!(Permission::Deploy.to_string(), "deploy");
+    }
+
+    #[test]
+    fn migracao_entre_servidores_fica_fora_do_padrao() {
+        assert!(!Policy::default().allows(Permission::Migrate));
+        let policy = Policy::parse("read,migrate").expect("política");
+        assert!(policy.allows(Permission::Migrate));
+        assert_eq!(Permission::Migrate.to_string(), "migrate");
     }
 
     #[test]

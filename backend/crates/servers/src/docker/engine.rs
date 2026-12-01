@@ -31,6 +31,7 @@ fn success_message(action: ContainerAction) -> &'static str {
         ContainerAction::Stop => "Container parado com sucesso.",
         ContainerAction::Restart => "Container reiniciado com sucesso.",
         ContainerAction::Remove { .. } => "Container removido com sucesso.",
+        ContainerAction::SetRestartPolicy { .. } => "Política de reinício atualizada.",
     }
 }
 

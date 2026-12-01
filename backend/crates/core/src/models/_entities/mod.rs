@@ -25,6 +25,7 @@ pub mod devices;
 pub mod discovery_results;
 pub mod discovery_runs;
 pub mod dns_servers;
+pub mod docker_transfers;
 pub mod event_outbox;
 pub mod host_metrics_1m;
 pub mod link_test_legs;

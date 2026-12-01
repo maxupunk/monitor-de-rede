@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bollard::{
-    container::{ListContainersOptions, LogsOptions, RemoveContainerOptions},
+    container::{
+        ListContainersOptions, LogsOptions, RemoveContainerOptions, UpdateContainerOptions,
+    },
     image::{ListImagesOptions, RemoveImageOptions},
     network::{
         ConnectNetworkOptions, CreateNetworkOptions, DisconnectNetworkOptions, ListNetworksOptions,
@@ -21,6 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
+
+use agent_protocol::docker::RestartPolicy;
+use bollard::models::RestartPolicyNameEnum;
 
 use crate::views::docker::DockerMetricsResponse;
 
@@ -169,6 +174,25 @@ impl DockerEngine for LocalEngine {
                         }),
                     ),
                 )
+                .await?;
+            }
+            ContainerAction::SetRestartPolicy { policy } => {
+                let name = match policy {
+                    RestartPolicy::No => RestartPolicyNameEnum::NO,
+                    RestartPolicy::Always => RestartPolicyNameEnum::ALWAYS,
+                    RestartPolicy::UnlessStopped => RestartPolicyNameEnum::UNLESS_STOPPED,
+                    RestartPolicy::OnFailure => RestartPolicyNameEnum::ON_FAILURE,
+                };
+                call(client.update_container(
+                    id,
+                    UpdateContainerOptions::<String> {
+                        restart_policy: Some(bollard::models::RestartPolicy {
+                            name: Some(name),
+                            maximum_retry_count: None,
+                        }),
+                        ..Default::default()
+                    },
+                ))
                 .await?;
             }
         }

@@ -17,7 +17,7 @@ use netmonitor_core::{
 
 use super::{
     builds::ImageHost, maintenance::DockerMaintenance, remote_engine::AgentEngine,
-    source::DockerEngine, stacks::StackHost,
+    source::DockerEngine, stacks::StackHost, transfers::TransferHost,
 };
 use crate::views::docker::DockerHostView;
 
@@ -33,6 +33,8 @@ pub struct DockerHost {
     pub stacks: Arc<dyn StackHost>,
     /// Compilação e trânsito de imagens (ADR 022/023).
     pub images: Arc<dyn ImageHost>,
+    /// As pontes da migração entre servidores (ADR 026).
+    pub transfers: Arc<dyn TransferHost>,
 }
 
 /// Resolve a chave para as fontes. Agente desconectado é indisponibilidade,
@@ -53,7 +55,8 @@ pub fn resolve(ctx: &AppContext, key: HostKey) -> AppResult<DockerHost> {
         engine: engine.clone(),
         maintenance: engine.clone(),
         stacks: engine.clone(),
-        images: engine,
+        images: engine.clone(),
+        transfers: engine,
     })
 }
 

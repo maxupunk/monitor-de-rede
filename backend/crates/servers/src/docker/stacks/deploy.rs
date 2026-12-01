@@ -18,7 +18,10 @@ use std::{
     time::Duration,
 };
 
-use agent_protocol::docker::{stacks::validate_project, views::DockerContainerSummary};
+use agent_protocol::docker::{
+    stacks::{validate_project, StackSource},
+    views::DockerContainerSummary,
+};
 
 use super::{
     super::{
@@ -84,6 +87,9 @@ impl Drop for ProjectTurn {
         }
     }
 }
+
+/// O que uma stack `Inline` devolve no lugar do commit.
+pub const INLINE_REVISION: &str = "inline";
 
 /// Folga sobre o `--wait-timeout`: o compose ainda recria containers antes
 /// de começar a esperar.
@@ -171,14 +177,17 @@ pub fn compose_env(
     request: &StackDeployRequest,
     docker_config: Option<&Path>,
 ) -> Vec<(String, String)> {
-    let mut envs = vec![
-        (
+    let mut envs = Vec::new();
+    if !request.image_tag_variable.is_empty() {
+        envs.push((
             request.image_tag_variable.clone(),
             request.image_tag.clone(),
-        ),
+        ));
+    }
+    envs.extend([
         ("COMPOSE_ANSI".to_string(), "never".to_string()),
         ("COMPOSE_PROGRESS".to_string(), "plain".to_string()),
-    ];
+    ]);
     if let Some(path) = docker_config {
         envs.push(("DOCKER_CONFIG".to_string(), path.display().to_string()));
     }
@@ -297,12 +306,24 @@ pub async fn run(
     let dir: PathBuf = root.project_dir(&request.project);
 
     stage(events, StackStage::Sync);
-    let sync_dir = dir.clone();
-    let commit = with_lines(events, |progress| async move {
-        git::sync(&sync_dir, &request.source, &progress).await
-    })
-    .await?;
-    line(events, format!("Repositório no commit {commit}"));
+    let commit = match &request.source {
+        StackSource::Git(source) => {
+            let sync_dir = dir.clone();
+            let commit = with_lines(events, |progress| async move {
+                git::sync(&sync_dir, source, &progress).await
+            })
+            .await?;
+            line(events, format!("Repositório no commit {commit}"));
+            commit
+        }
+        StackSource::Inline { files } => {
+            for file in files {
+                env_file::write_file(&dir, &file.path, file.content.expose()).await?;
+                line(events, format!("{} gravado (0600)", file.path));
+            }
+            INLINE_REVISION.to_string()
+        }
+    };
 
     if let Some(env) = &request.env_file {
         stage(events, StackStage::Env);
@@ -379,6 +400,14 @@ pub async fn run(
         }));
     }
 
+    // Uma stack entregue não troca de tag: não há versões antigas a podar.
+    if matches!(request.source, StackSource::Inline { .. }) {
+        return Ok(StackDeployOutcome {
+            commit,
+            services,
+            removed_images: 0,
+        });
+    }
     stage(events, StackStage::Prune);
     let removed_images = prune(engine, &containers, &request.project, request.keep_images).await;
     if removed_images > 0 {
@@ -529,7 +558,8 @@ mod tests {
                 repository_url: "https://github.com/a/b.git".into(),
                 commit: "abcdef1".into(),
                 token: None,
-            },
+            }
+            .into(),
             compose_files: vec!["docker-compose.yml".into()],
             env_file: None,
             image_tag_variable: "IMAGE_TAG".into(),

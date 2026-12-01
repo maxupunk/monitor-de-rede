@@ -1,0 +1,15 @@
+---
+source: crates/servers/src/docker/transfers/synthesis.rs
+assertion_line: 1316
+expression: synthesized.compose
+---
+services:
+  meu-app:
+    image: nginx:1.27@sha256:abcd
+    container_name: Meu App
+    ports:
+    - 8081:80
+    volumes:
+    - meu-app_data1:/data
+volumes:
+  meu-app_data1: {}

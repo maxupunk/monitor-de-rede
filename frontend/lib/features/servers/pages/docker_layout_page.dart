@@ -16,6 +16,7 @@ enum DockerTab {
   volumes('/docker/volumes', 'Volumes', Icons.storage_outlined),
   networks('/docker/networks', 'Redes', Icons.hub_outlined),
   images('/docker/images', 'Imagens', Icons.layers_outlined),
+  transfers('/docker/transfers', 'Migrações', Icons.move_up),
   history('/docker/history', 'Histórico', Icons.show_chart);
 
   const DockerTab(this.path, this.label, this.icon);

@@ -7,6 +7,7 @@ import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_transfer_wizard.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -151,6 +152,18 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                       runSpacing: 8,
                       primaryFullWidthWhenOdd: true,
                       children: <Widget>[
+                        if (canAutomate && !project.protected)
+                          FilledButton.icon(
+                            onPressed: () => showDockerTransferWizard(
+                              context,
+                              kind: 'project',
+                              sourceHost: docker.selectedHostKey,
+                              sourceRef: project.name,
+                              sourceHostName: selectedHost?.name,
+                            ),
+                            icon: const Icon(Icons.move_up, size: 16),
+                            label: const Text('Mover para outro servidor'),
+                          ),
                         if (canAutomate && !project.protected)
                           FilledButton.tonalIcon(
                             onPressed: () => context.go(

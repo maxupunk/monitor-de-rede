@@ -45,6 +45,7 @@ const fn permission_bit(permission: Permission) -> u16 {
         Permission::Throughput => 1 << 9,
         Permission::Deploy => 1 << 10,
         Permission::Build => 1 << 11,
+        Permission::Migrate => 1 << 12,
     }
 }
 

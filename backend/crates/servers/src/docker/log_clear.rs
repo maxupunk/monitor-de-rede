@@ -11,10 +11,9 @@ use futures::StreamExt;
 use crate::views::docker::DockerActionResponse;
 
 use super::{
-    call, call_within, client, engine,
+    call, call_within, client,
     protection::{is_current_container, is_protected},
-    source::LocalEngine,
-    volume_export, DockerError, LIFECYCLE_TIMEOUT,
+    remove_helper, volume_export, DockerError, LIFECYCLE_TIMEOUT,
 };
 
 const LOG_MOUNT_POINT: &str = "/docker-log/container.log";
@@ -183,12 +182,7 @@ async fn truncate_with_helper(client: &bollard::Docker, source: &str) -> Result<
         return Err(DockerError::Engine);
     }
     if let Err(error) = call(client.start_container::<String>(&created.id, None)).await {
-        let _ = engine::container_action(
-            &LocalEngine,
-            &created.id,
-            engine::ContainerAction::Remove { force: true },
-        )
-        .await;
+        remove_helper(&created.id).await;
         return Err(error);
     }
 
@@ -199,12 +193,7 @@ async fn truncate_with_helper(client: &bollard::Docker, source: &str) -> Result<
         .flatten()
         .and_then(Result::ok);
     let succeeded = result.is_some_and(|result| result.status_code == 0);
-    let _ = engine::container_action(
-        &LocalEngine,
-        &created.id,
-        engine::ContainerAction::Remove { force: true },
-    )
-    .await;
+    remove_helper(&created.id).await;
     if !succeeded {
         return Err(DockerError::Engine);
     }

@@ -32,6 +32,7 @@ use crate::{
     docker::{
         images::{ImageBuildRequest, ImageImportRequest},
         stacks::StackDeployRequest,
+        transfers::{ImageSaveRequest, VolumeImportRequest, VolumeSyncRequest},
         views::{DockerInventorySnapshot, DockerLiveSnapshot},
         ComposeRequest, ContainerAction, DockerError, LogFilters,
     },
@@ -59,8 +60,16 @@ use crate::{
 /// * **7** — compilação no servidor e trânsito de imagens (ADR 022/023):
 ///   `DockerCall::ImageBuild`/`BuilderReadiness` e `Command::ImageExport`
 ///   sob a permissão `build`; `Command::ImageImport` sob `deploy`; o
-///   `StackDeployRequest` ganhou `pull`.
-pub const PROTOCOL_VERSION: u16 = 7;
+///   `StackDeployRequest` ganhou `pull`;
+/// * **8** — mover ou copiar um projeto entre servidores (ADR 026), sob a
+///   permissão `migrate`: `Command::ImageSave` (origem) e
+///   `Command::VolumeImport` (destino) pela ponte; `StackDeployRequest.source`
+///   virou `StackSource` (`Git` ou `Inline`); `ContainerAction` ganhou
+///   `SetRestartPolicy`;
+/// * **9** — `rsync` em duas passadas entre servidores (ADR 026):
+///   `Command::VolumeSync` (sob `migrate`) e `DockerCall::DiskUsage` (o
+///   tamanho dos volumes, sob `read`).
+pub const PROTOCOL_VERSION: u16 = 9;
 
 /// Teto de um quadro. Logs e inventários grandes são quebrados em chunks.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -436,6 +445,25 @@ pub enum Command {
     ImageImport {
         request: ImageImportRequest,
     },
+    /// O `docker save` de uma imagem deste host, só de ida, pela ponte (ADR
+    /// 026): a imagem que só existe na origem de uma migração. A central a
+    /// entrega ao destino pelo `ImageImport`.
+    ImageSave {
+        request: ImageSaveRequest,
+    },
+    /// Grava um volume deste host a partir de um tar (ADR 026): a central
+    /// escreve o tar e fecha; o agente responde pela ponte com o
+    /// `VolumeImportReport` (bytes e SHA-256) antes de fechar o lado dele.
+    VolumeImport {
+        request: VolumeImportRequest,
+    },
+    /// Uma passada do `rsync` (ADR 026): um auxiliar com o cliente (origem) ou
+    /// o servidor (destino) ligado à ponte pela entrada e saída padrão. A
+    /// central liga as duas pontes; o código de saída diferente de zero vira
+    /// erro na ponte.
+    VolumeSync {
+        request: VolumeSyncRequest,
+    },
     /// Teste de vazão dirigido pelo agente (cliente iperf3/btest) até
     /// `target:port`, um equipamento da rede dele (ADR 015 §6). Só rede
     /// privada e, quando houver, `AGENT_DEVICE_CIDRS`. Cada amostra de 1 s vai
@@ -555,6 +583,9 @@ pub enum DockerCall {
     },
     /// Como está o builder deste host (buildx, espaço, limites).
     BuilderReadiness,
+    /// O tamanho dos volumes (`/system/df`), para a conferência de uma
+    /// migração estimar a cópia (ADR 026).
+    DiskUsage,
 }
 
 impl Command {
@@ -573,6 +604,9 @@ impl Command {
             Self::VolumeExport { .. } => "volume_export",
             Self::ImageExport { .. } => "image_export",
             Self::ImageImport { .. } => "image_import",
+            Self::ImageSave { .. } => "image_save",
+            Self::VolumeImport { .. } => "volume_import",
+            Self::VolumeSync { .. } => "volume_sync",
             Self::Throughput { .. } => "throughput",
         }
     }
@@ -590,6 +624,9 @@ impl Command {
             Self::VolumeExport { .. } => Permission::VolumeExport,
             Self::ImageExport { .. } => Permission::Build,
             Self::ImageImport { .. } => Permission::Deploy,
+            Self::ImageSave { .. } | Self::VolumeImport { .. } | Self::VolumeSync { .. } => {
+                Permission::Migrate
+            }
             Self::Throughput { .. } => Permission::Throughput,
         }
     }
@@ -627,6 +664,7 @@ impl DockerCall {
             Self::StackReadiness { .. } => "docker.stack_readiness",
             Self::ImageBuild { .. } => "docker.image_build",
             Self::BuilderReadiness => "docker.builder_readiness",
+            Self::DiskUsage => "docker.disk_usage",
         }
     }
 
@@ -645,7 +683,8 @@ impl DockerCall {
             | Self::InspectNetwork { .. }
             | Self::ListImages
             | Self::InspectImage { .. }
-            | Self::BuilderReadiness => Permission::Read,
+            | Self::BuilderReadiness
+            | Self::DiskUsage => Permission::Read,
             Self::ContainerAction { .. }
             | Self::ClearLogs { .. }
             | Self::RemoveVolume { .. }

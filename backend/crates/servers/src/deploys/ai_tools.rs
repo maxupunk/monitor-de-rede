@@ -661,7 +661,7 @@ fn when_of(args: &ToolArgs) -> DeployWhen {
     }
 }
 
-async fn actor_name(ctx: &AppContext, args: &ToolArgs) -> String {
+pub(crate) async fn actor_name(ctx: &AppContext, args: &ToolArgs) -> String {
     let name = match args.actor().user_id {
         Some(id) => users::Entity::find_by_id(id)
             .one(&ctx.db)

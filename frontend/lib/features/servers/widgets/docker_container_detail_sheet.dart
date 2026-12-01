@@ -3,6 +3,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/areas/area_models.dart';
+import 'package:netmonitor_app/core/auth/area_access.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/file_download.dart';
@@ -10,7 +12,9 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_history_widgets.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_transfer_wizard.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -295,7 +299,9 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
   @override
   Widget build(BuildContext context) {
     final docker = ref.watch(dockerProvider);
-    final isAdmin = ref.watch(authProvider).isAdmin;
+    final auth = ref.watch(authProvider);
+    final isAdmin = auth.isAdmin;
+    final canMove = auth.roleIn(ProductArea.servers) == UserRole.admin;
     final liveSummary = docker.current.containers.firstWhere(
       (c) => c.id == widget.initialContainer.id,
       orElse: () => widget.initialContainer,
@@ -348,6 +354,19 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
                 label: Text(a.label),
               ),
             ),
+            if (canMove && !liveSummary.isProtected)
+              FilledButton.tonalIcon(
+                onPressed: () => showDockerTransferWizard(
+                  context,
+                  kind: 'container',
+                  sourceHost: docker.selectedHostKey,
+                  sourceRef: containerDisplayName(liveSummary),
+                  sourceHostName: docker.selectedHost?.name,
+                  partOfProject: liveSummary.projectName,
+                ),
+                icon: const Icon(Icons.move_up, size: 16),
+                label: const Text('Copiar para outro servidor'),
+              ),
           ],
         ),
         const SizedBox(height: 12),

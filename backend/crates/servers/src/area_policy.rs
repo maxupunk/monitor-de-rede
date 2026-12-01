@@ -69,6 +69,7 @@ impl AreaPolicy for ServersPolicy {
             "deploy_build_secrets",
             "deploy_builds",
             "deploy_runs",
+            "docker_transfers",
             "registry_repositories",
             "registry_blobs",
             "registry_repository_blobs",

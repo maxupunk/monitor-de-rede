@@ -8,7 +8,7 @@ use std::{
 use async_trait::async_trait;
 use bollard::image::ImportImageOptions;
 use futures::StreamExt;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -389,13 +389,5 @@ impl ImageHost for LocalEngine {
 pub async fn read_report<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<ImportReport, DockerError> {
-    let mut raw = Vec::new();
-    reader
-        .take(64 * 1024)
-        .read_to_end(&mut raw)
-        .await
-        .map_err(|_| DockerError::Engine)?;
-    serde_json::from_slice(&raw).map_err(|_| {
-        DockerError::Validation("O agente não confirmou o carregamento da imagem".into())
-    })
+    crate::docker::read_tail_json(reader, "O agente não confirmou o carregamento da imagem").await
 }

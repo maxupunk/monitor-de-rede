@@ -40,6 +40,8 @@ reqwest = { workspace = true }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
 # Ler o compose do repositório no assistente (as imagens e a variável da tag).
 serde_yaml = { version = "0.9" }
+# A imagem auxiliar do rsync que a central entrega aos hosts (ADR 026).
+tar = { version = "0.4", default-features = false }
 # A assinatura dos avisos do GitHub App (`X-Hub-Signature-256`, ADR 023).
 hmac = { version = "0.12" }
 # A Docker Engine do host — usada só no agente (ADR 014).

@@ -56,6 +56,84 @@ pub struct GitSource {
     pub token: Option<Secret>,
 }
 
+/// Um arquivo entregue pela central (ADR 026): o compose e o que ele monta,
+/// gravados na stack em vez de virem de um repositório.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StackFile {
+    /// Relativo ao diretório da stack.
+    pub path: String,
+    /// O conteúdo. O compose de uma migração leva o ambiente dos serviços:
+    /// viaja como segredo.
+    pub content: Secret,
+}
+
+/// Teto de cada arquivo entregue pela central.
+pub const MAX_INLINE_FILE_BYTES: usize = 1024 * 1024;
+
+/// De onde vêm os arquivos de orquestração da stack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StackSource {
+    /// O repositório, no commit exato da imagem (deploy contínuo, ADR 021).
+    Git(GitSource),
+    /// Os arquivos vêm no próprio pedido (migração entre servidores, ADR
+    /// 026): não há repositório, nem tag de imagem a trocar.
+    Inline { files: Vec<StackFile> },
+}
+
+impl From<GitSource> for StackSource {
+    fn from(source: GitSource) -> Self {
+        Self::Git(source)
+    }
+}
+
+impl StackSource {
+    /// Arquivos entregues pela central — vazio para o Git.
+    #[must_use]
+    pub fn inline_files(&self) -> &[StackFile] {
+        match self {
+            Self::Git(_) => &[],
+            Self::Inline { files } => files,
+        }
+    }
+
+    fn validate(&self) -> Result<(), DockerError> {
+        match self {
+            Self::Git(source) => {
+                validate_repository_url(&source.repository_url)?;
+                validate_commit(&source.commit)?;
+                if let Some(token) = &source.token {
+                    validate_env_secret("Token do repositório", token)?;
+                }
+            }
+            Self::Inline { files } => {
+                if files.is_empty() || files.len() > MAX_COMPOSE_FILES {
+                    return Err(invalid(format!(
+                        "Informe de 1 a {MAX_COMPOSE_FILES} arquivos para a stack"
+                    )));
+                }
+                for file in files {
+                    validate_relative_path_for(&file.path, "Arquivo da stack")?;
+                    if file.path == ".env" {
+                        return Err(invalid(
+                            "O .env vai no campo próprio do pedido, não entre os arquivos",
+                        ));
+                    }
+                    let content = file.content.expose();
+                    if content.len() > MAX_INLINE_FILE_BYTES || content.contains('\0') {
+                        return Err(invalid(format!(
+                            "Arquivo da stack inválido: \"{}\" (sem byte nulo, até 1 MiB)",
+                            file.path
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Login de uso único no registry, só para o `pull` deste deploy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,14 +150,16 @@ pub struct RegistryAuth {
 pub struct StackDeployRequest {
     /// Nome do projeto compose; também o diretório em `AGENT_STACKS_DIR`.
     pub project: String,
-    pub source: GitSource,
+    pub source: StackSource,
     /// Arquivos compose, relativos à raiz do repositório.
     pub compose_files: Vec<String>,
     /// Conteúdo do `.env`. `None` mantém o que estiver no diretório.
     pub env_file: Option<Secret>,
-    /// Variável que o compose usa na tag das imagens (`IMAGE_TAG`).
+    /// Variável que o compose usa na tag das imagens (`IMAGE_TAG`). Vazia
+    /// numa stack `Inline`, que não troca tag nenhuma.
     pub image_tag_variable: String,
-    /// A tag publicada pelo CI — o SHA do commit, imutável.
+    /// A tag publicada pelo CI — o SHA do commit, imutável. Vazia numa stack
+    /// `Inline`.
     pub image_tag: String,
     pub registry: Option<RegistryAuth>,
     /// Teto do `up --wait`: quanto esperar os healthchecks.
@@ -112,11 +192,7 @@ impl StackDeployRequest {
     /// `Validation` com o motivo, em português, para a tela.
     pub fn validate(&self) -> Result<(), DockerError> {
         validate_project(&self.project)?;
-        validate_repository_url(&self.source.repository_url)?;
-        validate_commit(&self.source.commit)?;
-        if let Some(token) = &self.source.token {
-            validate_env_secret("Token do repositório", token)?;
-        }
+        self.source.validate()?;
         if self.compose_files.is_empty() {
             return Err(invalid("Informe ao menos um arquivo compose"));
         }
@@ -138,8 +214,21 @@ impl StackDeployRequest {
                 return Err(invalid("Conteúdo do .env não pode conter byte nulo"));
             }
         }
-        validate_variable(&self.image_tag_variable)?;
-        validate_image_tag(&self.image_tag)?;
+        let inline = self.source.inline_files();
+        if inline.is_empty() || !self.image_tag_variable.is_empty() || !self.image_tag.is_empty() {
+            validate_variable(&self.image_tag_variable)?;
+            validate_image_tag(&self.image_tag)?;
+        }
+        if !inline.is_empty()
+            && !self
+                .compose_files
+                .iter()
+                .all(|file| inline.iter().any(|candidate| &candidate.path == file))
+        {
+            return Err(invalid(
+                "Os arquivos compose de uma stack entregue precisam estar entre os arquivos dela",
+            ));
+        }
         if let Some(registry) = &self.registry {
             validate_registry(&registry.registry)?;
             if registry.username.trim().is_empty()
@@ -427,7 +516,8 @@ mod tests {
                 repository_url: "https://github.com/master/sgcv4.git".into(),
                 commit: "a1b2c3d4e5f6".into(),
                 token: Some(Secret::new("ghp_segredo")),
-            },
+            }
+            .into(),
             compose_files: vec!["docker-compose.yml".into()],
             env_file: Some(Secret::new("APP_KEY=x")),
             image_tag_variable: "IMAGE_TAG".into(),
@@ -530,6 +620,58 @@ mod tests {
         let mut bad = request();
         bad.compose_files.clear();
         assert!(bad.validate().is_err());
+    }
+
+    fn inline() -> StackDeployRequest {
+        StackDeployRequest {
+            project: "sgc-novo".into(),
+            source: StackSource::Inline {
+                files: vec![StackFile {
+                    path: "compose.yml".into(),
+                    content: Secret::new("services: {}"),
+                }],
+            },
+            compose_files: vec!["compose.yml".into()],
+            env_file: Some(Secret::new("DB_PASSWORD=x")),
+            image_tag_variable: String::new(),
+            image_tag: String::new(),
+            registry: None,
+            wait_timeout_secs: 180,
+            keep_images: 0,
+            pull: false,
+        }
+    }
+
+    #[test]
+    fn stack_entregue_nao_precisa_de_repositorio_nem_tag() {
+        assert!(inline().validate().is_ok());
+        let json = serde_json::to_value(&inline().source).expect("json");
+        assert_eq!(json["kind"], "inline");
+        let git = serde_json::to_value(&request().source).expect("json");
+        assert_eq!(git["kind"], "git");
+        assert_eq!(git["commit"], "a1b2c3d4e5f6");
+    }
+
+    #[test]
+    fn stack_entregue_confere_os_arquivos() {
+        let mut bad = inline();
+        bad.compose_files = vec!["outro.yml".into()];
+        assert!(bad.validate().is_err(), "compose fora dos arquivos");
+        for path in ["../x.yml", "/etc/x", ".env"] {
+            let mut bad = inline();
+            if let StackSource::Inline { files } = &mut bad.source {
+                files[0].path = path.into();
+            }
+            bad.compose_files = vec![path.into()];
+            assert!(bad.validate().is_err(), "{path}");
+        }
+        let mut bad = inline();
+        if let StackSource::Inline { files } = &mut bad.source {
+            files.clear();
+        }
+        assert!(bad.validate().is_err(), "sem arquivo");
+        let shown = format!("{:?}", inline());
+        assert!(!shown.contains("services: {}"), "{shown}");
     }
 
     #[test]

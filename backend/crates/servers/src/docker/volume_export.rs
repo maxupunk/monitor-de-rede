@@ -13,7 +13,10 @@ use bollard::{
 use futures::StreamExt;
 use tokio::io::{AsyncRead, ReadBuf};
 
-use super::{call, client, engine, source::LocalEngine, DockerError};
+use super::{
+    call, client, engine, helper_call, remove_helper, source::LocalEngine, to_completion,
+    DockerError,
+};
 
 pub(crate) const EXPORT_IMAGE: &str = "alpine:latest";
 const MOUNT_POINT: &str = "/volume";
@@ -38,24 +41,24 @@ impl Drop for VolumeExport {
     fn drop(&mut self) {
         let id = self.container_id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = engine::container_action(
-                    &LocalEngine,
-                    &id,
-                    engine::ContainerAction::Remove { force: true },
-                )
-                .await;
-            });
+            handle.spawn(async move { remove_helper(&id).await });
         }
     }
 }
 
 pub async fn export(name: &str) -> Result<VolumeExport, DockerError> {
+    to_completion(start(name.to_string())).await
+}
+
+/// Cria o auxiliar e abre o tar — inteira, mesmo que a central desista (o
+/// [`VolumeExport`] descartado remove o auxiliar).
+async fn start(name: String) -> Result<VolumeExport, DockerError> {
+    let name = name.as_str();
     engine::inspect_volume(&LocalEngine, name).await?;
     let client = client()?;
     ensure_image(&client).await?;
 
-    let created = call(client.create_container(
+    let created = helper_call(client.create_container(
         Some(CreateContainerOptions {
             name: format!("netmonitor-volume-export-{}", uuid::Uuid::new_v4()),
             platform: None,

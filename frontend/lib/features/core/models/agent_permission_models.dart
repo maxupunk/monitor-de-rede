@@ -93,6 +93,13 @@ const List<AgentPermissionMeta> agentPermissionsCatalog = <AgentPermissionMeta>[
     description: 'Compilar imagens no builder dedicado.',
     sensitive: true,
   ),
+  AgentPermissionMeta(
+    key: 'migrate',
+    label: 'Migrar entre servidores',
+    description:
+        'Enviar imagens e receber volumes ao mover um projeto entre servidores.',
+    sensitive: true,
+  ),
 ];
 
 const String defaultDatabaseTargets =

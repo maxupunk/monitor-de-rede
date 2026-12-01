@@ -1,0 +1,300 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/network/api_client.dart';
+import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/json_parsers.dart';
+import 'package:netmonitor_app/features/servers/models/docker_transfer_models.dart';
+import 'package:netmonitor_app/features/servers/utils/collection_helpers.dart';
+import 'package:netmonitor_app/features/servers/utils/docker_transfer_presentation.dart';
+
+const int _maxConsoleLines = 4000;
+const int _pageSize = 20;
+
+/// A conferência reconstrói o projeto pela Engine dos dois hosts: dá tempo a
+/// ela.
+const Duration _planTimeout = Duration(minutes: 2);
+
+@immutable
+class DockerTransfersState {
+  const DockerTransfersState({
+    this.items = const <int, DockerTransferView>{},
+    this.consoles = const <int, List<String>>{},
+    this.busy = const <int>{},
+    this.loaded = false,
+    this.loading = false,
+    this.page = 0,
+    this.hasMore = false,
+    this.error,
+  });
+
+  final Map<int, DockerTransferView> items;
+  final Map<int, List<String>> consoles;
+
+  /// Migrações com uma ação pedida e ainda sem resposta.
+  final Set<int> busy;
+  final bool loaded;
+  final bool loading;
+  final int page;
+  final bool hasMore;
+  final String? error;
+
+  List<DockerTransferView> _sorted(bool Function(DockerTransferView) test) {
+    final list = items.values.where(test).toList()
+      ..sort((a, b) => b.id.compareTo(a.id));
+    return List<DockerTransferView>.unmodifiable(list);
+  }
+
+  /// As que pedem atenção: rodando, esperando a decisão, origem guardada.
+  List<DockerTransferView> get active =>
+      _sorted((t) => dockerTransferStatusMeta(t.status).active);
+
+  /// O histórico: concluídas, desfeitas e que falharam.
+  List<DockerTransferView> get past =>
+      _sorted((t) => !dockerTransferStatusMeta(t.status).active);
+
+  DockerTransfersState copyWith({
+    Map<int, DockerTransferView>? items,
+    Map<int, List<String>>? consoles,
+    Set<int>? busy,
+    bool? loaded,
+    bool? loading,
+    int? page,
+    bool? hasMore,
+    String? error,
+    bool clearError = false,
+  }) => DockerTransfersState(
+    items: items ?? this.items,
+    consoles: consoles ?? this.consoles,
+    busy: busy ?? this.busy,
+    loaded: loaded ?? this.loaded,
+    loading: loading ?? this.loading,
+    page: page ?? this.page,
+    hasMore: hasMore ?? this.hasMore,
+    error: clearError ? null : (error ?? this.error),
+  );
+}
+
+/// As migrações entre servidores (ADR 026). O andamento chega só pelo SSE
+/// (`docker:transfer`, `docker:transfer-log`); as chamadas HTTP são das ações
+/// do operador, da página do histórico e do console aberto sob demanda.
+class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
+  @override
+  DockerTransfersState build() => const DockerTransfersState();
+
+  ApiClient get _api => ref.read(apiClientProvider);
+
+  /// Primeira página (ou a seguinte, com `more`).
+  Future<void> fetch({bool more = false}) async {
+    if (state.loading) return;
+    final page = more ? state.page + 1 : 1;
+    state = state.copyWith(loading: true, clearError: true);
+    try {
+      final raw = await _api.get<Map<String, dynamic>>(
+        '/docker/transfers',
+        queryParameters: <String, dynamic>{'page': page, 'limit': _pageSize},
+      );
+      final data = asJsonList(raw['data'], DockerTransferView.fromJson);
+      final meta = asJsonMap(raw['meta']);
+      final lastPage = parseIntOrNull(meta['lastPage']) ?? page;
+      final next = Map<int, DockerTransferView>.from(more ? state.items : {});
+      // O que chegou pelo SSE enquanto a página carregava continua valendo.
+      if (!more) {
+        for (final live in state.items.values) {
+          if (dockerTransferStatusMeta(live.status).active) {
+            next[live.id] = live;
+          }
+        }
+      }
+      for (final transfer in data) {
+        next.putIfAbsent(transfer.id, () => transfer);
+      }
+      state = state.copyWith(
+        items: Map<int, DockerTransferView>.unmodifiable(next),
+        loaded: true,
+        loading: false,
+        page: page,
+        hasMore: page < lastPage,
+      );
+    } catch (err) {
+      state = state.copyWith(
+        loading: false,
+        error: describeError(err, fallback: 'Erro ao carregar as migrações'),
+      );
+    }
+  }
+
+  /// Confere a migração e devolve o compose e o `.env` propostos.
+  Future<DockerTransferPlan> plan(DockerTransferRequest request) async {
+    final raw = await _api.post<Map<String, dynamic>>(
+      '/docker/transfers/plan',
+      data: request.toJson(),
+      timeout: _planTimeout,
+    );
+    return DockerTransferPlan.fromJson(raw);
+  }
+
+  /// Confere de novo e começa. `retainDays: null` com `keepUntilCleared`
+  /// guarda a origem até o operador limpar.
+  Future<DockerTransferView> start(
+    DockerTransferRequest request, {
+    int? retainDays,
+    bool keepUntilCleared = false,
+    DateTime? scheduledFor,
+  }) async {
+    final raw = await _api.post<Map<String, dynamic>>(
+      '/docker/transfers',
+      data: <String, dynamic>{
+        ...request.toJson(),
+        'retainDays': ?retainDays,
+        'keepUntilCleared': keepUntilCleared,
+        'scheduledFor': ?scheduledFor?.toUtc().toIso8601String(),
+      },
+      timeout: _planTimeout,
+    );
+    final transfer = DockerTransferView.fromJson(raw);
+    applyTransfer(transfer);
+    state = state.copyWith(
+      consoles: Map<int, List<String>>.unmodifiable(<int, List<String>>{
+        ...state.consoles,
+        transfer.id: const <String>[],
+      }),
+    );
+    return transfer;
+  }
+
+  Future<void> _decide(int id, String action, [Object? body]) async {
+    state = state.copyWith(busy: <int>{...state.busy, id});
+    try {
+      await _api.post<Map<String, dynamic>>(
+        '/docker/transfers/$id/$action',
+        data: body ?? const <String, dynamic>{},
+      );
+      await openConsole(id);
+    } finally {
+      state = state.copyWith(busy: <int>{...state.busy}..remove(id));
+    }
+  }
+
+  /// Derrubar a origem: parada, sem reiniciar sozinha, guardada.
+  Future<void> retireSource(
+    int id, {
+    int? retainDays,
+    bool keepUntilCleared = false,
+  }) => _decide(id, 'retire-source', <String, dynamic>{
+    'retainDays': ?retainDays,
+    'keepUntilCleared': keepUntilCleared,
+  });
+
+  /// Cancelar uma migração agendada antes de começar.
+  Future<void> cancel(int id) => _decide(id, 'cancel');
+
+  /// Manter as duas no ar e encerrar.
+  Future<void> keepBoth(int id) => _decide(id, 'keep-both');
+
+  /// Tirar o destino e religar a origem.
+  Future<void> undo(int id) => _decide(id, 'undo');
+
+  /// Remover a origem guardada de vez (o nome digitado confirma).
+  Future<void> removeSource(
+    int id, {
+    required String confirm,
+    required bool removeVolumes,
+  }) => _decide(id, 'remove-source', <String, dynamic>{
+    'confirm': confirm,
+    'removeVolumes': removeVolumes,
+  });
+
+  /// O compose e o `.env` gravados (só o administrador).
+  Future<({String compose, String env})> files(int id) async {
+    final raw = await _api.get<Map<String, dynamic>>(
+      '/docker/transfers/$id/files',
+    );
+    return (
+      compose: (raw['compose'] as String?) ?? '',
+      env: (raw['env'] as String?) ?? '',
+    );
+  }
+
+  /// O que ainda aponta para a origem: monitores de container e o alvo do
+  /// deploy contínuo. Consulta sob demanda, ao abrir a decisão.
+  Future<DockerTransferFollowers> followers(int id) async {
+    final raw = await _api.get<Map<String, dynamic>>(
+      '/docker/transfers/$id/followers',
+    );
+    return DockerTransferFollowers.fromJson(raw);
+  }
+
+  /// Aponta os monitores e o alvo do deploy para o destino.
+  Future<DockerTransferFollowers> repoint(int id) async {
+    final raw = await _api.post<Map<String, dynamic>>(
+      '/docker/transfers/$id/repoint',
+    );
+    return DockerTransferFollowers.fromJson(raw);
+  }
+
+  /// Abre o console: o que já foi gravado, uma vez; o resto vem pelo SSE.
+  Future<void> openConsole(int id) async {
+    try {
+      final raw = await _api.get<Map<String, dynamic>>(
+        '/docker/transfers/$id/log',
+      );
+      final saved = ((raw['log'] as String?) ?? '')
+          .split('\n')
+          .where((line) => line.isNotEmpty)
+          .toList(growable: false);
+      state = state.copyWith(
+        consoles: Map<int, List<String>>.unmodifiable(<int, List<String>>{
+          ...state.consoles,
+          id: saved,
+        }),
+      );
+    } catch (_) {
+      // Sem o log gravado, o console mostra só o que chegar ao vivo.
+      if (!state.consoles.containsKey(id)) {
+        state = state.copyWith(
+          consoles: Map<int, List<String>>.unmodifiable(<int, List<String>>{
+            ...state.consoles,
+            id: const <String>[],
+          }),
+        );
+      }
+    }
+  }
+
+  // ── SSE ────────────────────────────────────────────────────────────────
+
+  void applyTransferPayload(Map<String, dynamic> data) {
+    final parsed = DockerTransferView.tryFromJson(data);
+    if (parsed != null) applyTransfer(parsed);
+  }
+
+  void applyTransfer(DockerTransferView transfer) {
+    state = state.copyWith(
+      items: Map<int, DockerTransferView>.unmodifiable(
+        <int, DockerTransferView>{...state.items, transfer.id: transfer},
+      ),
+    );
+  }
+
+  void applyLinesPayload(Map<String, dynamic> data) {
+    final id = parseIntOrNull(data['transferId']);
+    if (id == null || data['lines'] is! List) return;
+    final current = state.consoles[id];
+    if (current == null) return;
+    state = state.copyWith(
+      consoles: Map<int, List<String>>.unmodifiable(<int, List<String>>{
+        ...state.consoles,
+        id: appendBounded<String>(
+          current,
+          asStringList(data['lines']),
+          _maxConsoleLines,
+        ),
+      }),
+    );
+  }
+}
+
+final dockerTransfersProvider =
+    NotifierProvider<DockerTransfersNotifier, DockerTransfersState>(
+      DockerTransfersNotifier.new,
+    );

@@ -127,6 +127,8 @@ pub enum ResourceType {
     McpToken,
     /// Execução de ferramenta via servidor MCP (ADR 024).
     McpTool,
+    /// Migração de container ou projeto entre servidores (ADR 026).
+    DockerTransfer,
 }
 
 impl ResourceType {
@@ -160,6 +162,7 @@ impl ResourceType {
             ResourceType::SnmpCredential => "snmp_credential",
             ResourceType::McpToken => "mcp_token",
             ResourceType::McpTool => "mcp_tool",
+            ResourceType::DockerTransfer => "docker_transfer",
         }
     }
 }
@@ -202,6 +205,7 @@ impl std::str::FromStr for ResourceType {
             "snmp_credential" | "snmpcredential" => Ok(ResourceType::SnmpCredential),
             "mcp_token" | "mcptoken" => Ok(ResourceType::McpToken),
             "mcp_tool" | "mcptool" => Ok(ResourceType::McpTool),
+            "docker_transfer" | "dockertransfer" => Ok(ResourceType::DockerTransfer),
             _ => Err(AppError::validation(format!(
                 "Tipo de recurso inválido: {s}"
             ))),

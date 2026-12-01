@@ -198,4 +198,5 @@ Permissões do `AGENT_ALLOW`, para referência:
 | `database` | não | ponte TCP de backup de banco (ADR 013) |
 | `volume_export` | não | exportar o conteúdo de um volume (ADR 014) |
 | `throughput` | não | dirigir teste de vazão até equipamento do site (ADR 015) |
+| `migrate` | não | mover projeto entre servidores: entregar imagem local e gravar volume recebido (ADR 026) |
 
