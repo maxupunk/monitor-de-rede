@@ -401,7 +401,7 @@ pub(crate) async fn schedule_device_fdb_collection_with<F, Fut>(
             if changed {
                 coordinator.request_resolve(&bg_ctx);
             } else {
-                coordinator.request_confirming_resolve(&bg_ctx);
+                let _ = coordinator.request_confirming_resolve(&bg_ctx);
             }
         });
     } else {
@@ -410,8 +410,15 @@ pub(crate) async fn schedule_device_fdb_collection_with<F, Fut>(
             return;
         };
         let changed = collect(ctx.clone(), Utc::now()).await;
-        if changed {
+        // Sem worker: muda → resolve; sem mudança → a confirmação periódica
+        // (mantém o `last_seen_at` dos enlaces válidos em dia).
+        let resolve = if changed {
             coordinator.signal_resolve();
+            true
+        } else {
+            coordinator.request_confirming_resolve(ctx)
+        };
+        if resolve {
             if let Err(error) = coordinator.flush(ctx).await {
                 tracing::warn!(
                     %error,
@@ -555,13 +562,19 @@ pub async fn collect_ssh_only_fdb(
         .await;
 
     let changed_devices = updated_count.load(Ordering::Relaxed);
+    let background = trigger_debounced && coordinator.is_background_worker_active();
     if changed_devices > 0 {
-        if trigger_debounced && coordinator.is_background_worker_active() {
+        if background {
             coordinator.request_resolve(ctx);
         } else {
             coordinator.signal_resolve();
             let _ = coordinator.flush(ctx).await?;
         }
+    } else if coordinator.request_confirming_resolve(ctx) && !background {
+        // Retratos SSH sem mudança: a confirmação periódica também vale aqui,
+        // senão numa rede só com SSH a carência de 1 h contaria desde a
+        // última mudança, não desde a última vez que o enlace foi visto.
+        let _ = coordinator.flush(ctx).await?;
     }
     Ok(changed_devices)
 }

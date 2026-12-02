@@ -205,6 +205,12 @@ class _FleetItemCard extends StatelessWidget {
     final params = paramsFromItem(target, row.item);
     final divergent = divergentParams(target, row);
     final ready = isReadyAction(target);
+    final schema = deviceActionOf(
+      fleet.plugin,
+      fleetActionOf(fleet.plugin, target.action),
+    )?.paramsSchema;
+    // Direto só se o botão tem tudo o que a ação exige; senão, formulário.
+    final skipForm = (direct || ready) && coversRequired(target, schema);
     openFleetAction(
       context: context,
       fleet: fleet,
@@ -212,10 +218,13 @@ class _FleetItemCard extends StatelessWidget {
       title: title,
       params: params,
       devices: row.deviceIds,
-      direct: direct || ready,
+      direct: skipForm,
+      // Cada equipamento recebe o item como ele o tem: "Desativar" não leva
+      // as bandas de um roteador para o outro.
+      deviceParams: skipForm ? deviceParamsFromItem(target, row) : null,
       // O botão pronto mostra só o que muda; remover, o que sai.
-      summary: ready ? target.values : (direct ? params : null),
-      notice: divergent.isEmpty || ready || direct
+      summary: !skipForm ? null : (ready ? target.values : params),
+      notice: divergent.isEmpty || skipForm
           ? null
           : 'Os equipamentos que têm "${row.key}" diferem em: '
                 '${divergent.map(_paramTitle).join(', ')}. O que você salvar '

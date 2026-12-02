@@ -363,15 +363,28 @@ void main() {
       final schema = <String, dynamic>{
         'type': 'object',
         'properties': <String, dynamic>{
-          'radio_2g_channel': <String, dynamic>{'type': 'string'},
-          'radio_6g_channel': <String, dynamic>{'type': 'string'},
+          'radio_2g_channel': <String, dynamic>{'group': 'Rádio 2,4 GHz'},
+          'radio_2g_txpower': <String, dynamic>{'group': 'Rádio 2,4 GHz'},
+          'radio_6g_channel': <String, dynamic>{'group': 'Rádio 6 GHz'},
+          'mesh_id': <String, dynamic>{'type': 'string'},
         },
-        'required': <String>['radio_6g_channel'],
+        'required': <String>['radio_6g_channel', 'mesh_id'],
       };
-      final only = pluginSchemaOnly(schema, <String>{'radio_2g_channel'})!;
-      expect((only['properties'] as Map).keys, <String>['radio_2g_channel']);
-      expect(only['required'], isEmpty);
-      expect(pluginSchemaOnly(schema, null), same(schema));
+      final shown = pluginSchemaForPresentGroups(schema, <String>{
+        'radio_2g_channel',
+      })!;
+      expect((shown['properties'] as Map).keys, <String>[
+        'radio_2g_channel',
+        'radio_2g_txpower',
+        'mesh_id',
+      ], reason: 'o grupo presente vem inteiro; sem grupo nunca some');
+      expect(shown['required'], <String>['mesh_id']);
+      expect(pluginSchemaForPresentGroups(schema, null), same(schema));
+      expect(
+        pluginSchemaForPresentGroups(schema, <String>{'enabled'}),
+        isNot(same(schema)),
+        reason: 'mesh desligado: os rádios somem, o mesh fica',
+      );
     });
 
     test('prévia sem mudança em nenhum equipamento', () {

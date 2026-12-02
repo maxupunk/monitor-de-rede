@@ -20,6 +20,7 @@ Future<bool> openFleetAction({
   bool direct = false,
   Map<String, dynamic>? summary,
   String? notice,
+  Map<int, Map<String, dynamic>>? deviceParams,
 }) async {
   final fleetAction = fleetActionOf(fleet.plugin, actionId);
   if (fleetAction == null ||
@@ -65,6 +66,7 @@ Future<bool> openFleetAction({
     direct: direct,
     summary: summary,
     notice: notice,
+    deviceParams: deviceParams,
   );
   return true;
 }

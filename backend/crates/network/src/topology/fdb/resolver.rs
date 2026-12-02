@@ -450,7 +450,7 @@ struct PhaseAOverlap {
     accepted: bool,
 }
 
-/// MAC virtual de redundância de gateway (VRRP v4/v6, HSRP): o mesmo endereço
+/// MAC virtual de redundância de gateway (VRRP v4/v6, HSRP v1/v2): o mesmo endereço
 /// responde dos dois lados de um enlace por desenho, então não prova que há
 /// um equipamento entre eles.
 fn is_virtual_gateway_mac(mac: &str) -> bool {
@@ -458,6 +458,7 @@ fn is_virtual_gateway_mac(mac: &str) -> bool {
     mac.starts_with("00:00:5e:00:01:")
         || mac.starts_with("00:00:5e:00:02:")
         || mac.starts_with("00:00:0c:07:ac:")
+        || mac.starts_with("00:00:0c:9f:f")
 }
 
 /// Avalia a interseção AFT entre `a:pA` e `b:pB`: o par só é enlace direto se

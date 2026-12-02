@@ -34,6 +34,7 @@ class FleetItemRow {
     this.subtitle = const <String>[],
     this.detailTotal,
     this.divergent = const <String>{},
+    this.itemsByDevice = const <int, Map<String, dynamic>>{},
   });
 
   final String key;
@@ -56,6 +57,10 @@ class FleetItemRow {
   /// Campos do item que não são iguais em todos os equipamentos que o têm
   /// (ex.: as bandas da rede num roteador e no outro).
   final Set<String> divergent;
+
+  /// O item como cada equipamento o tem (os valores de um não valem para o
+  /// outro: as bandas da rede podem diferir).
+  final Map<int, Map<String, dynamic>> itemsByDevice;
 
   List<int> get deviceIds =>
       entries.map((entry) => entry.deviceId).toList(growable: false);
@@ -95,12 +100,12 @@ List<FleetItemRow> fleetRows({
   required List<FleetMember> members,
 }) {
   final outputs = outputsByDevice(batch);
-  final holders = <({int id, String name})>[
+  final holders = <({int id, String name, bool member})>[
     for (final member in members)
-      (id: member.deviceId, name: member.deviceName),
+      (id: member.deviceId, name: member.deviceName, member: true),
     for (final device in batch?.devices ?? const <BatchDevice>[])
       if (!members.any((member) => member.deviceId == device.deviceId))
-        (id: device.deviceId, name: device.deviceName),
+        (id: device.deviceId, name: device.deviceName, member: false),
   ];
   final keyField = spec.itemKey ?? 'id';
   final order = <String>[];
@@ -109,6 +114,9 @@ List<FleetItemRow> fleetRows({
   final active = <String, bool>{};
   final details = <String, num>{};
   final divergent = <String, Set<String>>{};
+  final byDevice = <String, Map<int, Map<String, dynamic>>>{};
+  // A divergência compara só os membros (quem saiu não dá para marcar).
+  final firstMemberItem = <String, Map<String, dynamic>>{};
   // O estado e o detalhe variam por natureza (ligada aqui, clientes lá).
   final ignored = <String>{?spec.stateField, ?spec.detailField};
   for (final holder in holders) {
@@ -122,11 +130,20 @@ List<FleetItemRow> fleetRows({
         entries[key] = <FleetItemEntry>[];
         active[key] = false;
         divergent[key] = <String>{};
-      } else {
-        final first = items[key]!;
-        for (final field in <String>{...first.keys, ...item.keys}) {
-          if (field.startsWith('_') || ignored.contains(field)) continue;
-          if ('${first[field]}' != '${item[field]}') divergent[key]!.add(field);
+        byDevice[key] = <int, Map<String, dynamic>>{};
+      }
+      byDevice[key]![holder.id] = item;
+      if (holder.member) {
+        final first = firstMemberItem[key];
+        if (first == null) {
+          firstMemberItem[key] = item;
+        } else {
+          for (final field in <String>{...first.keys, ...item.keys}) {
+            if (field.startsWith('_') || ignored.contains(field)) continue;
+            if ('${first[field]}' != '${item[field]}') {
+              divergent[key]!.add(field);
+            }
+          }
         }
       }
       final state = spec.stateField != null ? item[spec.stateField] : null;
@@ -154,6 +171,9 @@ List<FleetItemRow> fleetRows({
               .toList(growable: false),
           detailTotal: spec.detailField == null ? null : details[key] ?? 0,
           divergent: Set<String>.unmodifiable(divergent[key]!),
+          itemsByDevice: Map<int, Map<String, dynamic>>.unmodifiable(
+            byDevice[key]!,
+          ),
         ),
       )
       .toList(growable: false);
@@ -347,3 +367,21 @@ List<String> divergentParams(PluginItemAction target, FleetItemRow row) =>
       for (final entry in target.fields.entries)
         if (row.divergent.contains(entry.value)) entry.key,
     ];
+
+/// Os parâmetros de cada equipamento a partir do item **como ele o tem**:
+/// um botão pronto ("Desativar rede") não leva as bandas de um roteador para
+/// o outro.
+Map<int, Map<String, dynamic>> deviceParamsFromItem(
+  PluginItemAction target,
+  FleetItemRow row,
+) => <int, Map<String, dynamic>>{
+  for (final entry in row.itemsByDevice.entries)
+    entry.key: paramsFromItem(target, entry.value),
+};
+
+/// O botão tem tudo o que a ação exige (do item ou fixo): pode ir direto à
+/// revisão, sem formulário.
+bool coversRequired(PluginItemAction target, Map<String, dynamic>? schema) {
+  final provided = <String>{...target.fields.keys, ...target.values.keys};
+  return asStringList(schema?['required']).every(provided.contains);
+}

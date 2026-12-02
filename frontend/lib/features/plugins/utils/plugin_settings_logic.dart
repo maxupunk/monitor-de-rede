@@ -249,23 +249,38 @@ String pluginFieldValueLabel(PluginSchemaField field, Object? value) {
   return '$value';
 }
 
-/// O esquema só com os campos de `only` (ex.: sem os do rádio de 6 GHz quando
-/// nenhum equipamento marcado tem esse rádio). `null` = o esquema inteiro.
-Map<String, dynamic>? pluginSchemaOnly(
+/// O esquema sem os **grupos** que nenhum equipamento marcado tem (ex.: o
+/// "Rádio 6 GHz" quando nenhum tem esse rádio), pelos campos que aparecem nos
+/// valores atuais (`present`). Um grupo com algum campo presente aparece
+/// inteiro (a potência que ainda não foi definida também), e campo sem grupo
+/// nunca some (o mesh desligado, a senha). `null` = o esquema inteiro.
+Map<String, dynamic>? pluginSchemaForPresentGroups(
   Map<String, dynamic>? schema,
-  Set<String>? only,
+  Set<String>? present,
 ) {
   final properties = schema?['properties'];
-  if (schema == null || only == null || properties is! Map) return schema;
+  if (schema == null || present == null || properties is! Map) return schema;
+  final groupOf = <String, String?>{
+    for (final entry in properties.entries)
+      '${entry.key}': entry.value is Map
+          ? (entry.value as Map)['group'] as String?
+          : null,
+  };
+  final shownGroups = <String>{for (final name in present) ?groupOf[name]};
+  final kept = <String>{
+    for (final entry in groupOf.entries)
+      if (entry.value == null || shownGroups.contains(entry.value)) entry.key,
+  };
+  if (kept.length == groupOf.length) return schema;
   return <String, dynamic>{
     ...schema,
     'properties': <String, dynamic>{
       for (final entry in properties.entries)
-        if (only.contains('${entry.key}')) '${entry.key}': entry.value,
+        if (kept.contains('${entry.key}')) '${entry.key}': entry.value,
     },
     'required': asStringList(
       schema['required'],
-    ).where(only.contains).toList(growable: false),
+    ).where(kept.contains).toList(growable: false),
   };
 }
 

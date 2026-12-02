@@ -774,9 +774,20 @@ pub async fn collect_fdb(client: &SnmpClient) -> Result<Vec<SnmpFdbEntry>, SnmpE
 
 /// O retrato só vale se nenhuma tabela falhou ou se, mesmo com uma falha, ele
 /// trouxe dados.
-fn trusted_fdb<E>(entries: Vec<SnmpFdbEntry>, failed: Option<E>) -> Result<Vec<SnmpFdbEntry>, E> {
+fn trusted_fdb<E: std::fmt::Display>(
+    entries: Vec<SnmpFdbEntry>,
+    failed: Option<E>,
+) -> Result<Vec<SnmpFdbEntry>, E> {
     match failed {
-        Some(error) if entries.is_empty() => Err(error),
+        Some(error) if entries.is_empty() => {
+            // Se repetir a cada coleta (tabela grande demais, MIB que o
+            // equipamento recusa), o retrato envelhece e sai em 24 h.
+            tracing::warn!(
+                %error,
+                "tabela FDB do SNMP falhou e a outra veio vazia: retrato anterior mantido"
+            );
+            Err(error)
+        }
         _ => Ok(entries),
     }
 }

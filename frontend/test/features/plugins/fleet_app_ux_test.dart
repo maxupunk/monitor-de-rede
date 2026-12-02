@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
 import 'package:netmonitor_app/features/plugins/pages/plugin_app_page.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugin_apps_provider.dart';
+import 'package:netmonitor_app/features/plugins/widgets/plugin_settings_form.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// `/apps/:id` com o manifesto do Wi-Fi OpenWrt (o essencial): as redes,
@@ -200,7 +201,11 @@ PluginSummary _plugin() => PluginSummary.fromJson(<String, dynamic>{
         <String, dynamic>{
           'action': 'network',
           'label': 'Desativar rede',
-          'params': <String, String>{'ssid': 'ssid', 'original_ssid': 'ssid'},
+          'params': <String, String>{
+            'ssid': 'ssid',
+            'original_ssid': 'ssid',
+            'band_5g': 'band_5g',
+          },
           'values': <String, dynamic>{'enabled': false},
           'showWhen': 'enabled',
         },
@@ -323,6 +328,7 @@ class _FakeApps extends PluginAppsNotifier {
     final fleet = state.fleets[3]!;
     final preview = action.startsWith('preview');
     final running = _writes.contains(action);
+    if (running) debugMarkLaunched(id, pluginId, action);
     state = state.copyWith(
       fleets: <int, FleetView>{
         3: fleet.copyWith(
@@ -633,5 +639,60 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Aplicar o plano de canais'), findsWidgets);
     expect(tester.takeException(), isNull, reason: 'sem estouro de layout');
+  });
+
+  testWidgets('o fim de uma escrita que esta aba não lançou não relê', (
+    tester,
+  ) async {
+    final apps = await _pump(tester);
+    apps.applyBatchUpdated(<String, dynamic>{
+      'batch': <String, dynamic>{
+        'id': 999,
+        'pluginId': 3,
+        'action': 'network',
+        'status': 'succeeded',
+        'finishedAt': DateTime.now().toUtc().toIso8601String(),
+      },
+    });
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      apps.runs.where((run) => run.action == 'status'),
+      isEmpty,
+      reason: 'outra aba (ou outro admin) lançou: ela relê, não esta',
+    );
+  });
+
+  testWidgets('desativar manda a cada roteador a rede como ele a tem', (
+    tester,
+  ) async {
+    final apps = await _pump(tester);
+    await tester.tap(find.text('Mais').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Desativar rede').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Revisar alterações'));
+    await tester.pumpAndSettle();
+    final preview = apps.runs.single;
+    expect(preview.params['enabled'], isFalse);
+    expect(preview.deviceParams?[1]?['band_5g'], isTrue);
+    expect(
+      preview.deviceParams?[2]?['band_5g'],
+      isFalse,
+      reason: 'o AP assistencia não tem a Master em 5 GHz e continua sem',
+    );
+    expect(preview.deviceParams?[2]?['enabled'], isFalse);
+  });
+
+  testWidgets('digitar no formulário não o recria', (tester) async {
+    await _pump(tester);
+    await _openTab(tester, 'Rádios e canais');
+    await tester.tap(find.byKey(const ValueKey<String>('fleet-device-2')));
+    await tester.pumpAndSettle();
+    final before = tester.element(find.byType(PluginSettingsForm));
+    // Trocar a seleção de equipamentos reconstrói o fluxo.
+    await tester.tap(find.byType(CheckboxListTile).first);
+    await tester.pumpAndSettle();
+    final after = tester.element(find.byType(PluginSettingsForm));
+    expect(identical(before, after), isTrue, reason: 'mesmo formulário');
   });
 }

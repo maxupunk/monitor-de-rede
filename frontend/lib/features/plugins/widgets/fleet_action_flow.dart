@@ -34,6 +34,7 @@ Future<void> showFleetActionFlow({
   bool direct = false,
   Map<String, dynamic>? summary,
   String? notice,
+  Map<int, Map<String, dynamic>>? deviceParams,
 }) {
   return showAdaptiveFormSheet<void>(
     context: context,
@@ -49,6 +50,7 @@ Future<void> showFleetActionFlow({
       direct: direct,
       summary: summary,
       notice: notice,
+      deviceParams: deviceParams,
     ),
   );
 }
@@ -64,6 +66,7 @@ class _FleetActionFlowBody extends ConsumerStatefulWidget {
     this.direct = false,
     this.summary,
     this.notice,
+    this.deviceParams,
   });
 
   final FleetView fleet;
@@ -77,6 +80,21 @@ class _FleetActionFlowBody extends ConsumerStatefulWidget {
 
   /// Um aviso no topo do formulário (ex.: os roteadores diferem em algo).
   final String? notice;
+
+  /// Parâmetros de cada equipamento por cima dos comuns (o item como cada um
+  /// o tem).
+  final Map<int, Map<String, dynamic>>? deviceParams;
+
+  /// Os parâmetros por equipamento só dos marcados.
+  Map<int, Map<String, dynamic>>? deviceParamsFor(Iterable<int> ids) {
+    final all = deviceParams;
+    if (all == null) return null;
+    final picked = <int, Map<String, dynamic>>{
+      for (final id in ids)
+        if (all[id] != null) id: all[id]!,
+    };
+    return picked.isEmpty ? null : picked;
+  }
 
   @override
   ConsumerState<_FleetActionFlowBody> createState() =>
@@ -143,6 +161,7 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
               deviceIds: _selectedDevices.toList(growable: false),
               confirmWrite: false,
               params: normalized,
+              deviceParams: widget.deviceParamsFor(_selectedDevices),
             );
         if (mounted) {
           setState(() {
@@ -181,6 +200,7 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
             deviceIds: deviceIds,
             confirmWrite: _isWrite,
             params: params,
+            deviceParams: widget.deviceParamsFor(deviceIds),
           );
       if (mounted) {
         setState(() {
@@ -265,7 +285,7 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
       final current = currentPath == null
           ? const <int, Map<String, dynamic>>{}
           : currentByDevice(outputsByDevice(statusBatch), currentPath);
-      final formSchema = pluginSchemaOnly(
+      final formSchema = pluginSchemaForPresentGroups(
         _schema,
         onlyFieldsOf(
           _selectedDevices
@@ -337,7 +357,13 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
                   selected: _selectedDevices,
                 ),
               PluginSettingsForm(
-                key: ValueKey<int>(formSchema.hashCode),
+                // A chave é o conjunto de campos visíveis: estável entre as
+                // reconstruções (digitar não recria o formulário), muda só
+                // quando a seleção muda o que aparece.
+                key: ValueKey<String>(
+                  ((formSchema['properties'] as Map?)?.keys ?? const <Object>[])
+                      .join(','),
+                ),
                 schema: formSchema,
                 values: _params,
                 onChanged: (next) => setState(() => _params = next),

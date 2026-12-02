@@ -356,10 +356,15 @@ impl FdbCoordinator {
     /// enlaces que continuam valendo — sem isso, numa rede estável a carência
     /// de ausência seria medida desde a última mudança, não desde a última vez
     /// que o enlace foi visto.
-    pub fn request_confirming_resolve(&self, ctx: &AppContext) {
-        if self.take_confirming_slot(std::time::Instant::now()) {
+    ///
+    /// Devolve se pediu: sem worker em segundo plano (CLI de vida curta),
+    /// quem chamou drena com [`Self::flush`].
+    pub fn request_confirming_resolve(&self, ctx: &AppContext) -> bool {
+        let due = self.take_confirming_slot(std::time::Instant::now());
+        if due {
             self.request_resolve(ctx);
         }
+        due
     }
 
     /// Já passou [`CONFIRMING_RESOLVE_EVERY`] desde a última confirmação? Se

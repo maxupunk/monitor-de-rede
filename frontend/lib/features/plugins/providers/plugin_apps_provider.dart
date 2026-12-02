@@ -129,6 +129,10 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
   /// reenviado pelo SSE não relê de novo).
   final Set<int> _rereadAfter = <int>{};
 
+  /// A recarga mais recente de cada frota: uma resposta de recarga mais antiga
+  /// que chegue depois não sobrescreve a mais nova.
+  final Map<int, int> _fleetGeneration = <int, int>{};
+
   @override
   PluginAppsState build() => const PluginAppsState();
 
@@ -174,6 +178,8 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
   }
 
   Future<void> loadFleet(int pluginId) async {
+    final generation = (_fleetGeneration[pluginId] ?? 0) + 1;
+    _fleetGeneration[pluginId] = generation;
     final nextLoading = Set<int>.from(state.loadingFleets)..add(pluginId);
     final nextErrors = Map<int, String>.from(state.fleetErrors)
       ..remove(pluginId);
@@ -184,6 +190,8 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
     );
     try {
       final fleet = await _repo.fetchFleet(pluginId);
+      // Uma recarga mais nova já está a caminho: ela é que vale.
+      if (_fleetGeneration[pluginId] != generation) return;
       final remainingLoading = Set<int>.from(state.loadingFleets)
         ..remove(pluginId);
       final clearedErrors = Map<int, String>.from(state.fleetErrors)
@@ -195,6 +203,7 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
         loading: remainingLoading.isNotEmpty,
       );
     } catch (err) {
+      if (_fleetGeneration[pluginId] != generation) return;
       final remainingLoading = Set<int>.from(state.loadingFleets)
         ..remove(pluginId);
       state = state.copyWith(
@@ -402,10 +411,10 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
     }
     final batches = List<PluginBatchView>.from(fleet.batches);
     final idx = batches.indexWhere((b) => b.id == batch.id);
+    // Só a aba que lançou a escrita relê: o fim do lote chega a todas as
+    // abas, e cada uma releria os equipamentos.
     final justFinished =
-        batch.finishedAt != null &&
-        ((idx >= 0 && batches[idx].finishedAt == null) ||
-            _launched.containsKey(batch.id));
+        batch.finishedAt != null && _launched.containsKey(batch.id);
     if (idx >= 0) {
       batches[idx] = batch;
     } else {
@@ -450,6 +459,17 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
     if (batch.action == fleet.plugin.fleet?.statusAction) return false;
     final action = fleetActionOf(fleet.plugin, batch.action);
     return deviceActionOf(fleet.plugin, action)?.isWrite ?? false;
+  }
+
+  /// Nos testes, o lançamento de um lote sem passar pelo repositório.
+  @visibleForTesting
+  void debugMarkLaunched(int batchId, int pluginId, String action) {
+    _launched[batchId] = _LaunchedBatch(
+      pluginId: pluginId,
+      action: action,
+      params: const <String, dynamic>{},
+      devices: <int>{},
+    );
   }
 
   void _rereadStatus(FleetView fleet) {
