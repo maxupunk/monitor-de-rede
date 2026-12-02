@@ -463,4 +463,19 @@ void main() {
     );
     expect(coversRequired(fixed, schema, rows.single), isTrue);
   });
+
+  test('o vazio de um equipamento chega a ele (não vem do primeiro)', () {
+    const schema = <String, dynamic>{
+      'type': 'object',
+      'properties': <String, dynamic>{
+        'network': <String, dynamic>{'type': 'string'},
+        'enabled': <String, dynamic>{'type': 'boolean'},
+      },
+    };
+    final own = normalizePluginFormParams(schema, <String, dynamic>{
+      'network': '',
+      'enabled': false,
+    }, omitEmpty: false);
+    expect(own, <String, dynamic>{'network': '', 'enabled': false});
+  });
 }

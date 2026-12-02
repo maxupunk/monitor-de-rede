@@ -90,11 +90,13 @@ class _FleetActionFlowBody extends ConsumerStatefulWidget {
     final all = deviceParams;
     if (all == null) return null;
     // Os do item passam pela mesma normalização do formulário (tipos do
-    // esquema): o backend os põe por cima dos comuns.
+    // esquema), **sem** tirar os vazios: o backend os põe por cima dos
+    // comuns, e um campo que sumisse daqui viria do primeiro roteador.
     final schema = deviceActionOf(fleet.plugin, fleetAction)?.paramsSchema;
     final picked = <int, Map<String, dynamic>>{
       for (final id in ids)
-        if (all[id] != null) id: normalizePluginFormParams(schema, all[id]!),
+        if (all[id] != null)
+          id: normalizePluginFormParams(schema, all[id]!, omitEmpty: false),
     };
     return picked.isEmpty ? null : picked;
   }
