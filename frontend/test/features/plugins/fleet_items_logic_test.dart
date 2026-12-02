@@ -432,4 +432,35 @@ void main() {
       );
     });
   });
+
+  test('pular o formulário exige o campo no item de cada equipamento', () {
+    final rows = fleetRows(
+      batch: _status(<int, List<Map<String, dynamic>>>{
+        1: <Map<String, dynamic>>[_net('Master')],
+        2: <Map<String, dynamic>>[
+          <String, dynamic>{..._net('Master'), 'security': ''},
+        ],
+      }),
+      spec: _networks(),
+      members: _members,
+    );
+    const schema = <String, dynamic>{
+      'required': <String>['ssid', 'encryption'],
+    };
+    const byItem = PluginItemAction(
+      action: 'network',
+      fields: <String, String>{'ssid': 'ssid', 'encryption': 'security'},
+    );
+    expect(
+      coversRequired(byItem, schema, rows.single),
+      isFalse,
+      reason: 'no equipamento 2 o campo está vazio',
+    );
+    const fixed = PluginItemAction(
+      action: 'network',
+      fields: <String, String>{'ssid': 'ssid'},
+      values: <String, dynamic>{'encryption': 'psk2'},
+    );
+    expect(coversRequired(fixed, schema, rows.single), isTrue);
+  });
 }

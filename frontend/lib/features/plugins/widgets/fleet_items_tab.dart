@@ -210,7 +210,7 @@ class _FleetItemCard extends StatelessWidget {
       fleetActionOf(fleet.plugin, target.action),
     )?.paramsSchema;
     // Direto só se o botão tem tudo o que a ação exige; senão, formulário.
-    final skipForm = (direct || ready) && coversRequired(target, schema);
+    final skipForm = (direct || ready) && coversRequired(target, schema, row);
     openFleetAction(
       context: context,
       fleet: fleet,

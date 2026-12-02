@@ -379,9 +379,21 @@ Map<int, Map<String, dynamic>> deviceParamsFromItem(
     entry.key: paramsFromItem(target, entry.value),
 };
 
-/// O botão tem tudo o que a ação exige (do item ou fixo): pode ir direto à
-/// revisão, sem formulário.
-bool coversRequired(PluginItemAction target, Map<String, dynamic>? schema) {
-  final provided = <String>{...target.fields.keys, ...target.values.keys};
-  return asStringList(schema?['required']).every(provided.contains);
+/// O botão tem tudo o que a ação exige — fixo, ou vindo de um campo que o
+/// item de **cada** equipamento tem: pode ir direto à revisão, sem formulário.
+bool coversRequired(
+  PluginItemAction target,
+  Map<String, dynamic>? schema,
+  FleetItemRow row,
+) {
+  bool present(Object? value) =>
+      value != null && (value is! String || value.isNotEmpty);
+  final items = row.itemsByDevice.isEmpty
+      ? <Map<String, dynamic>>[row.item]
+      : row.itemsByDevice.values;
+  return asStringList(schema?['required']).every((param) {
+    if (target.values.containsKey(param)) return true;
+    final field = target.fields[param];
+    return field != null && items.every((item) => present(item[field]));
+  });
 }
