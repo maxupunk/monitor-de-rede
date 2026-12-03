@@ -427,6 +427,35 @@ async fn clear_all_items_limpa_cadastros_e_restaura_sistema_como_admin() {
     .await;
 }
 
+/// Apagar todos os itens recomeça os ids: o que a central lembra por id tem
+/// de ser esquecido junto, em todas as áreas (ADR 028). A cadência SNMP do
+/// dispositivo 1 de antes não pode segurar a coleta do dispositivo 1 novo.
+#[tokio::test]
+#[serial]
+async fn clear_all_items_esquece_as_memorias_chaveadas_por_id() {
+    use netmonitor_core::routines::cadence::DeviceCadence;
+
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        autenticado(&mut request, &ctx).await;
+        let cadencia = DeviceCadence::from_context(&ctx);
+        let agora = chrono::Utc::now();
+        assert!(cadencia.is_due(1, 3_600, agora));
+        assert!(
+            !cadencia.is_due(1, 3_600, agora),
+            "a coleta do dispositivo 1 ficou reservada para daqui a uma hora"
+        );
+
+        let resposta = request.post("/api/settings/clear-all-items").await;
+        assert_eq!(resposta.status_code(), 200, "{}", resposta.text());
+
+        assert!(
+            cadencia.is_due(1, 3_600, agora),
+            "o dispositivo 1 de depois não herda a espera do de antes"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial]
 async fn clear_all_items_exige_perfil_administrador() {

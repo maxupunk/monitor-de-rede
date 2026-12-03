@@ -24,6 +24,8 @@ use futures::TryStreamExt;
 use loco_rs::prelude::*;
 use tokio_util::io::StreamReader;
 
+use netmonitor_core::memory::IdKeyedMemories;
+
 use crate::{
     dtos::backup::{SystemBackupCopiesQuery, SystemBackupCopyInput, SystemBackupPlanInput},
     services::{
@@ -130,6 +132,7 @@ async fn restore(
     let restored = file_restore::restore(
         &ctx.db,
         logs.as_ref().map(LogsDb::connection),
+        &IdKeyedMemories::from_context(&ctx),
         body_reader(body),
         session.as_deref(),
     )
@@ -265,7 +268,13 @@ async fn restore_copy(
     Json(input): Json<SystemBackupCopyInput>,
 ) -> AppResult<Response> {
     let destination = source_destination(&ctx, Some(input.storage_destination_id)).await?;
-    let counts = copies::restore(&ctx.db, &destination, &input.key).await?;
+    let counts = copies::restore(
+        &ctx.db,
+        &IdKeyedMemories::from_context(&ctx),
+        &destination,
+        &input.key,
+    )
+    .await?;
     audit::record(
         &ctx.db,
         &headers,

@@ -6,7 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use chrono::{DateTime, Utc};
@@ -16,6 +16,7 @@ use serde_json::json;
 
 use netmonitor_core::{
     events::EventBus,
+    memory::IdKeyedMemory,
     models::{_entities::metrics as metrics_entity, metrics, monitors, vpn_peers, vpn_servers},
     shared::{errors::AppResult, transaction::begin_write},
 };
@@ -38,16 +39,6 @@ fn snapshot_key(vpn_server_id: i64) -> String {
     format!("vpn:peers:{vpn_server_id}")
 }
 
-/// Último quadro publicado por servidor, para não repetir um estado idêntico.
-///
-/// Um túnel parado produz exatamente o mesmo snapshot a cada ciclo de 10 s;
-/// sem esta comparação, o SSE inundaria a tela com eventos que não repintam
-/// nada.
-fn last_published() -> &'static Mutex<HashMap<i64, String>> {
-    static LAST: OnceLock<Mutex<HashMap<i64, String>>> = OnceLock::new();
-    LAST.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Última amostra de bytes gravada por dispositivo em memória, evitando `2*N`
 /// consultas em `metrics` a cada 30 s no processo único.
 #[derive(Clone, Copy)]
@@ -57,9 +48,90 @@ struct LastCounters {
     at: DateTime<Utc>,
 }
 
-fn last_counters() -> &'static Mutex<HashMap<i64, LastCounters>> {
-    static COUNTERS: OnceLock<Mutex<HashMap<i64, LastCounters>>> = OnceLock::new();
-    COUNTERS.get_or_init(|| Mutex::new(HashMap::new()))
+/// O que a telemetria dos túneis lembra entre um ciclo e outro (ADR 028).
+///
+/// * O último quadro publicado por servidor, para não repetir um estado
+///   idêntico: um túnel parado produz exatamente o mesmo snapshot a cada ciclo
+///   de 10 s, e sem a comparação o SSE inundaria a tela com eventos que não
+///   repintam nada.
+/// * A última amostra de bytes por dispositivo, base da taxa em bps.
+///
+/// As duas são chaveadas por id do banco. Depois de uma restauração, o
+/// dispositivo 1 novo herdaria a amostra do dispositivo 1 de antes e a taxa
+/// sairia do delta entre contadores de peers diferentes — por isso a memória
+/// mora no `shared_store` e esquece tudo quando os ids deixam de valer.
+#[derive(Clone, Default)]
+pub struct TrafficMemory {
+    published: Arc<Mutex<HashMap<i64, String>>>,
+    counters: Arc<Mutex<HashMap<i64, LastCounters>>>,
+}
+
+impl TrafficMemory {
+    /// Registra a memória do processo no `shared_store`.
+    pub fn install(ctx: &AppContext) -> Self {
+        let memory = Self::default();
+        ctx.shared_store.insert(memory.clone());
+        memory
+    }
+
+    /// A memória do processo (instalada no boot por `process_deps`).
+    #[must_use]
+    pub fn from_context(ctx: &AppContext) -> Self {
+        ctx.shared_store
+            .get::<Self>()
+            .unwrap_or_else(|| Self::install(ctx))
+    }
+
+    /// Guarda o quadro do servidor e devolve `false` quando ele é idêntico ao
+    /// último publicado (nada a publicar).
+    fn remember_frame(&self, vpn_server_id: i64, fingerprint: String) -> bool {
+        let mut published = lock(&self.published);
+        if published.get(&vpn_server_id) == Some(&fingerprint) {
+            return false;
+        }
+        published.insert(vpn_server_id, fingerprint);
+        true
+    }
+
+    fn forget_frame(&self, vpn_server_id: i64) {
+        lock(&self.published).remove(&vpn_server_id);
+    }
+
+    /// Esquece todos os quadros e devolve de quais servidores eram.
+    fn drain_frames(&self) -> Vec<i64> {
+        lock(&self.published)
+            .drain()
+            .map(|(server_id, _)| server_id)
+            .collect()
+    }
+
+    fn counters(&self) -> HashMap<i64, LastCounters> {
+        lock(&self.counters).clone()
+    }
+
+    fn store_counters(&self, updated: Vec<(i64, LastCounters)>) {
+        lock(&self.counters).extend(updated);
+    }
+
+    /// Despeja a última amostra de quem não foi lido nesta passada.
+    fn evict_absent_counters(&self, present: &HashSet<i64>) {
+        lock(&self.counters).retain(|device_id, _| present.contains(device_id));
+    }
+}
+
+impl IdKeyedMemory for TrafficMemory {
+    fn name(&self) -> &'static str {
+        "telemetria dos túneis"
+    }
+
+    fn reset(&self) {
+        lock(&self.published).clear();
+        lock(&self.counters).clear();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Invalida o cache do último snapshot publicado e avisa as abas conectadas
@@ -69,7 +141,7 @@ fn last_counters() -> &'static Mutex<HashMap<i64, LastCounters>> {
 /// logo depois da mudança receberia, ao conectar, a lista de antes dela.
 pub fn notify_peers_changed(ctx: &AppContext) {
     let bus = EventBus::from_context(ctx).ok();
-    forget_published(bus.as_ref());
+    forget_published(&TrafficMemory::from_context(ctx), bus.as_ref());
     if let Some(bus) = bus {
         bus.publish_ephemeral(PEERS_UPDATED_EVENT, json!({}));
     }
@@ -77,26 +149,13 @@ pub fn notify_peers_changed(ctx: &AppContext) {
 
 /// Esvazia o cache de quadros publicados e tira do barramento o snapshot de
 /// cada servidor que estava nele.
-fn forget_published(bus: Option<&EventBus>) {
-    let servers: Vec<i64> = last_published()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .drain()
-        .map(|(server_id, _)| server_id)
-        .collect();
+fn forget_published(memory: &TrafficMemory, bus: Option<&EventBus>) {
+    let servers = memory.drain_frames();
     if let Some(bus) = bus {
         for server_id in servers {
             bus.forget_snapshots(&snapshot_key(server_id));
         }
     }
-}
-
-/// Despeja da memória a última amostra de quem não foi lido nesta passada.
-fn evict_absent_counters(present: &HashSet<i64>) {
-    last_counters()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|device_id, _| present.contains(device_id));
 }
 
 /// Sincroniza o status de todos os servidores ativos e publica o quadro atual.
@@ -134,7 +193,7 @@ pub async fn record_all(ctx: &AppContext) -> AppResult<usize> {
     }
     // Peer revogado (ou servidor desativado) não volta a ser lido: sem o
     // despejo, a última amostra dele ficaria na memória para sempre.
-    evict_absent_counters(&present);
+    TrafficMemory::from_context(ctx).evict_absent_counters(&present);
     Ok(recorded)
 }
 
@@ -183,11 +242,9 @@ async fn publish_snapshot(
     vpn_server_id: i64,
     peers: &[vpn_peers::Model],
 ) -> AppResult<usize> {
+    let memory = TrafficMemory::from_context(ctx);
     if peers.is_empty() {
-        last_published()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&vpn_server_id);
+        memory.forget_frame(vpn_server_id);
         if let Ok(bus) = EventBus::from_context(ctx) {
             bus.forget_snapshots(&snapshot_key(vpn_server_id));
         }
@@ -226,14 +283,8 @@ async fn publish_snapshot(
         .collect();
 
     let fingerprint = serde_json::to_string(&snapshot).unwrap_or_default();
-    {
-        let mut last = last_published()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if last.get(&vpn_server_id) == Some(&fingerprint) {
-            return Ok(peers.len());
-        }
-        last.insert(vpn_server_id, fingerprint);
+    if !memory.remember_frame(vpn_server_id, fingerprint) {
+        return Ok(peers.len());
     }
 
     if let Ok(bus) = EventBus::from_context(ctx) {
@@ -256,10 +307,8 @@ async fn record_peers(ctx: &AppContext, peers: &[vpn_peers::Model]) -> AppResult
         return Ok(());
     }
     let now = Utc::now();
-    let cached: HashMap<i64, LastCounters> = last_counters()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let memory = TrafficMemory::from_context(ctx);
+    let cached = memory.counters();
 
     let mut rows = Vec::with_capacity(peers.len() * 4);
     let mut updated_cache = Vec::with_capacity(peers.len());
@@ -314,12 +363,7 @@ async fn record_peers(ctx: &AppContext, peers: &[vpn_peers::Model]) -> AppResult
     }
     txn.commit().await?;
 
-    let mut cache = last_counters()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    for (device_id, counters) in updated_cache {
-        cache.insert(device_id, counters);
-    }
+    memory.store_counters(updated_cache);
     Ok(())
 }
 
@@ -364,52 +408,70 @@ mod tests {
     use chrono::Duration;
 
     #[test]
-    #[serial_test::serial]
     fn mudanca_de_peers_esquece_o_snapshot_guardado_no_barramento() {
         let bus = EventBus::create();
+        let memory = TrafficMemory::default();
         bus.publish_snapshot(
             PEERS_UPDATED_EVENT,
-            snapshot_key(-7),
+            snapshot_key(7),
             json!({ "peers": [1] }),
         );
-        last_published()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(-7, "quadro".into());
+        memory.remember_frame(7, "quadro".into());
 
-        forget_published(Some(&bus));
+        forget_published(&memory, Some(&bus));
 
         assert!(
             bus.current_snapshots().is_empty(),
             "a aba aberta depois não pode receber a lista de antes"
         );
-        assert!(last_published()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty());
+        assert!(memory.drain_frames().is_empty());
     }
 
     #[test]
-    #[serial_test::serial]
+    fn quadro_identico_nao_e_republicado() {
+        let memory = TrafficMemory::default();
+        assert!(memory.remember_frame(1, "a".into()));
+        assert!(!memory.remember_frame(1, "a".into()));
+        assert!(memory.remember_frame(1, "b".into()));
+        memory.forget_frame(1);
+        assert!(memory.remember_frame(1, "b".into()));
+    }
+
+    #[test]
+    fn zerar_esquece_quadros_e_amostras_de_ids_que_deixaram_de_valer() {
+        // A amostra do dispositivo 1 de antes da restauração não pode virar a
+        // base da taxa do dispositivo 1 restaurado.
+        let memory = TrafficMemory::default();
+        let do_ciclo = memory.clone();
+        memory.remember_frame(1, "quadro".into());
+        memory.store_counters(vec![(
+            1,
+            LastCounters {
+                rx: 1.0,
+                tx: 2.0,
+                at: Utc::now(),
+            },
+        )]);
+
+        memory.reset();
+
+        assert!(do_ciclo.counters().is_empty());
+        assert!(do_ciclo.remember_frame(1, "quadro".into()));
+    }
+
+    #[test]
     fn amostra_de_peer_revogado_sai_da_memoria() {
         let sample = LastCounters {
             rx: 1.0,
             tx: 2.0,
             at: Utc::now(),
         };
-        {
-            let mut cache = last_counters()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            cache.insert(-1, sample);
-            cache.insert(-2, sample);
-        }
-        evict_absent_counters(&HashSet::from([-1]));
-        let cache = last_counters()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        assert!(cache.contains_key(&-1));
-        assert!(!cache.contains_key(&-2));
+        let memory = TrafficMemory::default();
+        memory.store_counters(vec![(1, sample), (2, sample)]);
+        memory.evict_absent_counters(&HashSet::from([1]));
+        let cache = memory.counters();
+        assert!(cache.contains_key(&1));
+        assert!(!cache.contains_key(&2));
     }
 
     #[test]

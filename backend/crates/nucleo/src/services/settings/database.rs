@@ -32,6 +32,7 @@ use crate::{
         shared::errors::{AppError, AppResult},
     },
 };
+use netmonitor_core::memory::IdKeyedMemories;
 use netmonitor_core::vpn_probe::probe_is_external;
 
 /// Tipo do banco de dados detectado.
@@ -216,6 +217,7 @@ pub async fn clear_history<C: ConnectionTrait + TransactionTrait>(
 pub async fn clear_all_items(
     db: &DatabaseConnection,
     logs_db: Option<&DatabaseConnection>,
+    memories: &IdKeyedMemories,
 ) -> AppResult<ClearAllItemsStats> {
     let txn = begin_write(db).await?;
 
@@ -343,9 +345,10 @@ pub async fn clear_all_items(
         0
     };
     total_deleted += logs_deleted;
-    // Os ids recomeçam: a linha de base guardada do monitor 1 de antes não
-    // pode valer para o monitor 1 que vier depois.
-    crate::services::alerts::baseline::clear_cache();
+    // Os ids recomeçam: o que a central lembra por id não pode valer para o
+    // monitor, a regra ou o dispositivo 1 que vier depois — aqui e nos outros
+    // processos (ADR 028).
+    memories.invalidate();
 
     devolver_disco_sqlite(db).await;
     if let Some(logs) = logs_db {

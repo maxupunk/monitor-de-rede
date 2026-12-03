@@ -760,7 +760,7 @@ async fn destroy(
     let old_type = row.r#type.clone();
     system_device::ensure_deletable(&row)?;
     ResourceCleanupService::delete_device(&ctx.db, id).await?;
-    netmonitor_core::routines::cadence::forget_device(id);
+    netmonitor_core::routines::cadence::DeviceCadence::from_context(&ctx).forget(id);
     emit_topology_updated(&ctx).await;
 
     let _ = AuditService::new(&ctx.db)

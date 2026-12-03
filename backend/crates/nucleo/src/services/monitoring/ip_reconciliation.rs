@@ -8,12 +8,13 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use chrono::Utc;
 use loco_rs::app::AppContext;
+use netmonitor_core::memory::IdKeyedMemory;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
@@ -34,9 +35,67 @@ use crate::{
 const MAC_LEARN_COOLDOWN: Duration = Duration::from_secs(600);
 const MAC_LEARN_CACHE_CAP: usize = 4_096;
 
-fn mac_learn_cache() -> &'static Mutex<HashMap<i64, Instant>> {
-    static CACHE: OnceLock<Mutex<HashMap<i64, Instant>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Quando cada dispositivo teve o MAC procurado na tabela ARP pela última vez.
+///
+/// Evita reler a tabela ARP a cada ping bem-sucedido de quem já foi conferido
+/// há menos de [`MAC_LEARN_COOLDOWN`]. Chaveado por id do banco: mora no
+/// `shared_store` e esquece tudo quando os ids deixam de valer (ADR 028).
+#[derive(Clone, Default)]
+pub struct MacLearnCooldown {
+    checked: Arc<Mutex<HashMap<i64, Instant>>>,
+}
+
+impl MacLearnCooldown {
+    /// Registra o cooldown do processo no `shared_store`.
+    pub fn install(ctx: &AppContext) -> Self {
+        let cooldown = Self::default();
+        ctx.shared_store.insert(cooldown.clone());
+        cooldown
+    }
+
+    /// O cooldown do processo (instalado no boot por `process_deps`).
+    #[must_use]
+    pub fn from_context(ctx: &AppContext) -> Self {
+        ctx.shared_store
+            .get::<Self>()
+            .unwrap_or_else(|| Self::install(ctx))
+    }
+
+    /// `true` enquanto o dispositivo foi conferido há menos do cooldown.
+    fn is_cooling(&self, device_id: i64, now: Instant) -> bool {
+        self.lock().get(&device_id).is_some_and(|checked_at| {
+            now.saturating_duration_since(*checked_at) < MAC_LEARN_COOLDOWN
+        })
+    }
+
+    /// Carimba a conferência do dispositivo em `now`.
+    ///
+    /// Cheio, primeiro descarta o que já esfriou e, se ainda assim não couber,
+    /// recomeça — nunca cresce além de [`MAC_LEARN_CACHE_CAP`].
+    fn mark(&self, device_id: i64, now: Instant) {
+        let mut checked = self.lock();
+        if checked.len() >= MAC_LEARN_CACHE_CAP && !checked.contains_key(&device_id) {
+            checked.retain(|_, at| now.saturating_duration_since(*at) < MAC_LEARN_COOLDOWN);
+            if checked.len() >= MAC_LEARN_CACHE_CAP {
+                checked.clear();
+            }
+        }
+        checked.insert(device_id, now);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Instant>> {
+        self.checked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl IdKeyedMemory for MacLearnCooldown {
+    fn name(&self) -> &'static str {
+        "aprendizado de MAC"
+    }
+
+    fn reset(&self) {
+        self.lock().clear();
+    }
 }
 
 pub use netmonitor_core::network_tools::nat::can_inspect_l2;
@@ -370,22 +429,12 @@ pub async fn try_reconcile_device_ip_on_failure(
 /// quando o dispositivo responde com sucesso ao ping e ainda não possui MAC cadastrado.
 pub async fn auto_learn_device_mac_if_missing(
     db: &sea_orm::DatabaseConnection,
+    cooldown: &MacLearnCooldown,
     device_id: i64,
     ip: &str,
 ) -> AppResult<()> {
-    if !can_inspect_l2() {
+    if !can_inspect_l2() || cooldown.is_cooling(device_id, Instant::now()) {
         return Ok(());
-    }
-    {
-        let cache = mac_learn_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache
-            .get(&device_id)
-            .is_some_and(|checked_at| checked_at.elapsed() < MAC_LEARN_COOLDOWN)
-        {
-            return Ok(());
-        }
     }
 
     let count = device_interfaces::Entity::find()
@@ -405,19 +454,7 @@ pub async fn auto_learn_device_mac_if_missing(
         associate_device_mac(db, device_id, &entry.mac_address).await?;
     }
 
-    {
-        let mut cache = mac_learn_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() >= MAC_LEARN_CACHE_CAP && !cache.contains_key(&device_id) {
-            cache.retain(|_, checked_at| checked_at.elapsed() < MAC_LEARN_COOLDOWN);
-            if cache.len() >= MAC_LEARN_CACHE_CAP {
-                cache.clear();
-            }
-        }
-        cache.insert(device_id, Instant::now());
-    }
-
+    cooldown.mark(device_id, Instant::now());
     Ok(())
 }
 
@@ -429,5 +466,45 @@ mod tests {
     fn deteccao_de_modo_host_funciona() {
         // can_inspect_l2 deve retornar boolean determinístico
         let _ = can_inspect_l2();
+    }
+
+    #[test]
+    fn o_dispositivo_conferido_esfria_pelo_cooldown_e_nao_depois() {
+        let cooldown = MacLearnCooldown::default();
+        let agora = Instant::now();
+        assert!(!cooldown.is_cooling(1, agora));
+
+        cooldown.mark(1, agora);
+        assert!(cooldown.is_cooling(1, agora + MAC_LEARN_COOLDOWN - Duration::from_secs(1)));
+        assert!(!cooldown.is_cooling(1, agora + MAC_LEARN_COOLDOWN));
+        assert!(
+            !cooldown.is_cooling(2, agora),
+            "o cooldown é por dispositivo"
+        );
+    }
+
+    #[test]
+    fn cheio_o_cooldown_descarta_o_que_esfriou_antes_de_crescer() {
+        let cooldown = MacLearnCooldown::default();
+        let agora = Instant::now();
+        let total = i64::try_from(MAC_LEARN_CACHE_CAP).unwrap();
+        for device_id in 0..total {
+            cooldown.mark(device_id, agora);
+        }
+        let depois = agora + MAC_LEARN_COOLDOWN;
+        cooldown.mark(total, depois);
+        assert_eq!(cooldown.lock().len(), 1, "só o novo continua quente");
+    }
+
+    #[test]
+    fn zerar_esquece_os_dispositivos_de_antes() {
+        let cooldown = MacLearnCooldown::default();
+        let do_executor = cooldown.clone();
+        let agora = Instant::now();
+        cooldown.mark(1, agora);
+
+        cooldown.reset();
+
+        assert!(!do_executor.is_cooling(1, agora));
     }
 }

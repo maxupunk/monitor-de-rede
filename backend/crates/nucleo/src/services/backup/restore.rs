@@ -18,6 +18,8 @@ use sea_orm::{
 };
 use tokio::io::AsyncRead;
 
+use netmonitor_core::memory::IdKeyedMemories;
+
 use super::{
     archive::{self, Event, FULL_EXPORT_SCOPE},
     catalog::{self, BackupScope, Rows, Store, KEPT_ON_FULL_RESTORE},
@@ -150,6 +152,7 @@ where
 pub async fn restore<R>(
     db: &DatabaseConnection,
     logs: Option<&DatabaseConnection>,
+    memories: &IdKeyedMemories,
     reader: R,
     session_pid: Option<&str>,
 ) -> AppResult<Restored>
@@ -193,7 +196,7 @@ where
     parsed?;
     loader
         .ok_or_else(not_a_backup)?
-        .finish(db, logs, session_pid, guard)
+        .finish(db, logs, memories, session_pid, guard)
         .await
 }
 
@@ -583,6 +586,7 @@ impl Loader {
         mut self,
         db: &DatabaseConnection,
         logs: Option<&DatabaseConnection>,
+        memories: &IdKeyedMemories,
         session_pid: Option<&str>,
         guard: RestoreGuard,
     ) -> AppResult<Restored> {
@@ -645,7 +649,7 @@ impl Loader {
                 )));
             }
         }
-        after_restore(db, if compact_logs { logs } else { None }, guard).await;
+        after_restore(db, if compact_logs { logs } else { None }, memories, guard).await;
 
         let session_kept = match session_pid {
             Some(pid) => session_still_valid(db, pid).await,
@@ -814,11 +818,14 @@ fn parents_first(rows: Rows) -> Rows {
 async fn after_restore(
     db: &DatabaseConnection,
     logs: Option<&DatabaseConnection>,
+    memories: &IdKeyedMemories,
     guard: RestoreGuard,
 ) {
-    // Os ids voltaram os do arquivo: a linha de base guardada do monitor 1 de
-    // antes não pode valer para o monitor 1 de agora.
-    crate::services::alerts::baseline::clear_cache();
+    // Os ids voltaram os do arquivo: o que a central lembra por id (a
+    // tolerância e a baseline dos alertas, a última amostra de um túnel, a
+    // posição de um aparelho Wi-Fi) não pode valer para o alvo de agora —
+    // aqui e nos outros processos (ADR 028).
+    memories.invalidate();
 
     // O ID cacheado do dispositivo do sistema passaria a apontar para outro
     // equipamento, e os logs internos iriam parar num roteador qualquer.
@@ -928,9 +935,16 @@ mod tests {
             .expect("export");
         let bytes = serde_json::to_vec(&arquivo).expect("serializa");
 
-        let restaurado = restore(&db, None, std::io::Cursor::new(bytes.clone()), None)
-            .await
-            .expect("o export do próprio sistema tem de voltar");
+        let memoria = IdKeyedMemories::default();
+        let restaurado = restore(
+            &db,
+            None,
+            &memoria,
+            std::io::Cursor::new(bytes.clone()),
+            None,
+        )
+        .await
+        .expect("o export do próprio sistema tem de voltar");
         assert_eq!(restaurado.scope, BackupScope::Config);
         assert_eq!(sites::Entity::find().count(&db).await.unwrap(), 3_000);
 
@@ -946,7 +960,7 @@ mod tests {
         // um editor) também volta: no escopo de configuração a espera cabe.
         let valor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let alfabetico = serde_json::to_vec(&valor).unwrap();
-        restore(&db, None, std::io::Cursor::new(alfabetico), None)
+        restore(&db, None, &memoria, std::io::Cursor::new(alfabetico), None)
             .await
             .expect("arquivo reordenado");
         assert_eq!(sites::Entity::find().count(&db).await.unwrap(), 3_000);

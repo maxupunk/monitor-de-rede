@@ -87,6 +87,14 @@ Ver `docs/adr/` para as decisões arquiteturais vigentes.
   monitor de ping gravando `unknown` ([ADR 007](../docs/adr/007-scheduler-processo-unico.md)).
   Regra prática: precisa no `task`? `after_context`. Só no servidor (laço de
   SSE, seed de boot)? `Initializer`.
+- **Estado de domínio do processo é objeto no `shared_store`, não `static`**
+  ([ADR 028](../docs/adr/028-hexagonal-onde-sim-onde-nao.md)): `install` no
+  boot, `from_context` para ler. Se é chaveado por id do banco, implementa
+  `IdKeyedMemory` e entra em `registries::install_id_keyed_memories` — a
+  restauração, o "apagar todos os itens" e o `truncate` chamam só
+  `IdKeyedMemories::invalidate` (que avisa os outros processos). Molde:
+  `alerts::memory::AlertMemory`. O instante (`now`) entra como parâmetro da
+  decisão; `Utc::now()` fica na borda.
 - **Teste de coisa que roda em `task` não pode bootar por `request_with_config`**:
   esse caminho passa pelo servidor e esconde exatamente essa classe de bug. Use
   `loco_rs::boot::create_context::<App>` — ver `tests/requests/process_deps.rs`.

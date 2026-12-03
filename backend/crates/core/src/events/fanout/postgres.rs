@@ -136,7 +136,8 @@ async fn send(db: &DatabaseConnection, notice: Notice) -> AppResult<()> {
             key,
             ..
         } => (event.clone(), Some(key.clone())),
-        // `Forget`/`Resync` sempre cabem; aviso sem evento não tem o que gravar.
+        // `Forget`/`Resync`/`MemoryReset` sempre cabem; aviso sem evento não
+        // tem o que gravar.
         _ => return Ok(()),
     };
     let txn = begin_write(db).await?;

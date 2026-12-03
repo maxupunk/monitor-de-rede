@@ -7,6 +7,8 @@
 use axum::http::HeaderMap;
 use loco_rs::prelude::*;
 
+use netmonitor_core::memory::IdKeyedMemories;
+
 use crate::{
     controllers::{areas, auth_guard::require_admin},
     dtos::areas::OnboardingIntentInput,
@@ -150,8 +152,12 @@ async fn clear_all_items(headers: HeaderMap, State(ctx): State<AppContext>) -> A
     .await?;
 
     let logs_db = LogsDb::from_context(&ctx).ok();
-    let stats =
-        database::clear_all_items(&ctx.db, logs_db.as_ref().map(LogsDb::connection)).await?;
+    let stats = database::clear_all_items(
+        &ctx.db,
+        logs_db.as_ref().map(LogsDb::connection),
+        &IdKeyedMemories::from_context(&ctx),
+    )
+    .await?;
 
     let _ = AuditService::new(&ctx.db)
         .log(

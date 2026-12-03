@@ -11,9 +11,7 @@ use chrono::{Duration, Utc};
 use loco_rs::{app::Hooks, testing::prelude::*, TestServer};
 use netmonitor_nucleo::{
     services::alerts::{
-        baseline::{self, MIN_BUCKETS_FOR_BASELINE},
-        datasets::monitor_result,
-        fields,
+        baseline::MIN_BUCKETS_FOR_BASELINE, datasets::monitor_result, fields, AlertMemory,
     },
     services::monitoring::contracts::{CheckMetric, CheckResult, MonitorStatus},
 };
@@ -84,10 +82,6 @@ async fn monitor_externo(request: &TestServer, policy: serde_json::Value) -> (i6
     (monitor_id, rule["id"].as_i64().unwrap())
 }
 
-fn limpar_cache() {
-    netmonitor_nucleo::services::alerts::baseline::clear_cache();
-}
-
 async fn buckets_de_baseline(ctx: &loco_rs::app::AppContext, monitor_id: i64) {
     let base = Utc::now() - Duration::hours((MIN_BUCKETS_FOR_BASELINE + 1) as i64);
     for hour in 0..MIN_BUCKETS_FOR_BASELINE {
@@ -124,7 +118,6 @@ async fn eventos_por_regra(ctx: &loco_rs::app::AppContext, rule_id: i64) -> usiz
 #[tokio::test]
 #[serial]
 async fn baseline_e_calculada_a_partir_dos_buckets_horarios() {
-    limpar_cache();
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let session = prepare_data::init_user_login(&request, &ctx).await;
         let (header, value) = prepare_data::auth_header(&session.token);
@@ -144,7 +137,11 @@ async fn baseline_e_calculada_a_partir_dos_buckets_horarios() {
 
         buckets_de_baseline(&ctx, monitor_id).await;
 
-        let baseline = baseline::for_monitor(&ctx.db, monitor_id).await.unwrap();
+        let baseline = AlertMemory::from_context(&ctx)
+            .baselines()
+            .for_monitor(&ctx.db, monitor_id)
+            .await
+            .unwrap();
         assert!(
             baseline
                 .latency_baseline_ms
@@ -168,7 +165,6 @@ async fn baseline_e_calculada_a_partir_dos_buckets_horarios() {
 #[tokio::test]
 #[serial]
 async fn zerar_o_banco_esquece_a_baseline_em_memoria() {
-    limpar_cache();
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let session = prepare_data::init_user_login(&request, &ctx).await;
         let (header, value) = prepare_data::auth_header(&session.token);
@@ -185,12 +181,20 @@ async fn zerar_o_banco_esquece_a_baseline_em_memoria() {
         let monitor: serde_json::Value = serde_json::from_str(&monitor.text()).unwrap();
         let monitor_id = monitor["id"].as_i64().unwrap();
         buckets_de_baseline(&ctx, monitor_id).await;
-        let antes = baseline::for_monitor(&ctx.db, monitor_id).await.unwrap();
+        let antes = AlertMemory::from_context(&ctx)
+            .baselines()
+            .for_monitor(&ctx.db, monitor_id)
+            .await
+            .unwrap();
         assert!(!antes.is_empty(), "a baseline entra no cache");
 
         <App as Hooks>::truncate(&ctx).await.expect("zerar o banco");
 
-        let depois = baseline::for_monitor(&ctx.db, monitor_id).await.unwrap();
+        let depois = AlertMemory::from_context(&ctx)
+            .baselines()
+            .for_monitor(&ctx.db, monitor_id)
+            .await
+            .unwrap();
         assert!(
             depois.is_empty(),
             "com o banco zerado, a baseline em memória não pode sobreviver"
@@ -202,7 +206,6 @@ async fn zerar_o_banco_esquece_a_baseline_em_memoria() {
 #[tokio::test]
 #[serial]
 async fn regra_de_desvio_de_latencia_dispara_quando_acima_da_baseline() {
-    limpar_cache();
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let session = prepare_data::init_user_login(&request, &ctx).await;
         let (header, value) = prepare_data::auth_header(&session.token);
@@ -239,7 +242,11 @@ async fn regra_de_desvio_de_latencia_dispara_quando_acima_da_baseline() {
         let dataset = monitor_result::build(
             "ping",
             &resultado(40.0, 0.0),
-            &baseline::for_monitor(&ctx.db, monitor_id).await.unwrap(),
+            &AlertMemory::from_context(&ctx)
+                .baselines()
+                .for_monitor(&ctx.db, monitor_id)
+                .await
+                .unwrap(),
         );
         assert_eq!(dataset[fields::LATENCY_BASELINE_MS], json!(20.0));
         assert!(
@@ -269,7 +276,6 @@ async fn regra_de_desvio_de_latencia_dispara_quando_acima_da_baseline() {
 #[tokio::test]
 #[serial]
 async fn regra_de_desvio_de_latencia_nao_dispara_abaixo_do_limiar() {
-    limpar_cache();
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let session = prepare_data::init_user_login(&request, &ctx).await;
         let (header, value) = prepare_data::auth_header(&session.token);
@@ -323,7 +329,6 @@ async fn regra_de_desvio_de_latencia_nao_dispara_abaixo_do_limiar() {
 #[tokio::test]
 #[serial]
 async fn regra_de_anomalia_estatistica_por_z_score_dispara_acima_de_3_sigmas() {
-    limpar_cache();
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let session = prepare_data::init_user_login(&request, &ctx).await;
         let (header, value) = prepare_data::auth_header(&session.token);
@@ -378,7 +383,6 @@ async fn regra_de_anomalia_estatistica_por_z_score_dispara_acima_de_3_sigmas() {
 #[tokio::test]
 #[serial]
 async fn endpoint_baseline_devolve_estatisticas_completas() {
-    limpar_cache();
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let session = prepare_data::init_user_login(&request, &ctx).await;
         let (header, value) = prepare_data::auth_header(&session.token);
@@ -415,7 +419,6 @@ async fn endpoint_baseline_devolve_estatisticas_completas() {
 #[tokio::test]
 #[serial]
 async fn alvo_externo_com_latencia_regional_alta_nao_dispara_regra_absoluta() {
-    limpar_cache();
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let session = prepare_data::init_user_login(&request, &ctx).await;
         let (header, value) = prepare_data::auth_header(&session.token);
@@ -423,7 +426,6 @@ async fn alvo_externo_com_latencia_regional_alta_nao_dispara_regra_absoluta() {
 
         let (monitor_id, rule_id) = monitor_externo(&request, json!({ "mode": "auto" })).await;
         buckets_de_baseline_com_latencia(&ctx, monitor_id, 220.0).await;
-        limpar_cache();
 
         netmonitor_nucleo::services::monitoring::result_processor::process_result(
             &ctx,
@@ -442,7 +444,6 @@ async fn alvo_externo_com_latencia_regional_alta_nao_dispara_regra_absoluta() {
 #[tokio::test]
 #[serial]
 async fn alvo_externo_exige_tres_desvios_consecutivos_antes_do_alerta() {
-    limpar_cache();
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let session = prepare_data::init_user_login(&request, &ctx).await;
         let (header, value) = prepare_data::auth_header(&session.token);
@@ -459,7 +460,6 @@ async fn alvo_externo_exige_tres_desvios_consecutivos_antes_do_alerta() {
         )
         .await;
         buckets_de_baseline_com_latencia(&ctx, monitor_id, 200.0).await;
-        limpar_cache();
         let start = Utc::now() - Duration::seconds(10);
 
         for occurrence in 0..3 {
@@ -484,7 +484,6 @@ async fn alvo_externo_exige_tres_desvios_consecutivos_antes_do_alerta() {
 #[tokio::test]
 #[serial]
 async fn saturacao_da_wan_quebra_a_sequencia_de_alerta_de_latencia() {
-    limpar_cache();
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let session = prepare_data::init_user_login(&request, &ctx).await;
         let (header, value) = prepare_data::auth_header(&session.token);
@@ -540,7 +539,6 @@ async fn saturacao_da_wan_quebra_a_sequencia_de_alerta_de_latencia() {
         )
         .await;
         buckets_de_baseline_com_latencia(&ctx, monitor_id, 200.0).await;
-        limpar_cache();
 
         for occurrence in 0..3 {
             let observed_at = now + Duration::seconds(occurrence);

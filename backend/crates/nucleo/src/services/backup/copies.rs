@@ -17,6 +17,8 @@ use super::{
     plan::PLAN_ID,
     service::{self as backup, BackupFile, TableCounts},
 };
+use netmonitor_core::memory::IdKeyedMemories;
+
 use crate::{
     models::system_backup_plan,
     services::{
@@ -364,11 +366,12 @@ pub async fn preview(destination: &Destination, key: &str) -> AppResult<TableCou
 /// Ver [`read`] e [`backup::restore`]; o banco fica intocado em qualquer falha.
 pub async fn restore(
     db: &DatabaseConnection,
+    memories: &IdKeyedMemories,
     destination: &Destination,
     key: &str,
 ) -> AppResult<TableCounts> {
     let file = read(destination, key).await?;
-    backup::restore(db, &file).await
+    backup::restore(db, memories, &file).await
 }
 
 #[cfg(test)]

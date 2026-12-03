@@ -402,6 +402,18 @@ Cada item carrega severidade, esforço, responsável sugerido e critério de ace
     - Frontend deriva perfis, rótulos, ícones, QR Code e seleção inicial da API.
     - Validação de MAC-Telnet no backend e testes unitários/de convenção impedem regressão arquitetural.
 
+- [x] **ARQ-07 — Estado de processo injetado, não `static` ([ADR 028](adr/028-hexagonal-onde-sim-onde-nao.md))** 🟢 Concluído
+  - **Severidade:** 🟡 Média
+  - **Esforço:** Médio
+  - **Descrição:** a hexagonal só rende aqui em dependência escondida — estado de domínio em `static` e relógio lido dentro da regra. Repositório por agregado sobre o banco foi descartado (o `C: ConnectionTrait` já é a porta).
+  - **Implementado:**
+    - Contrato no `core` (`memory.rs`): trait `IdKeyedMemory` e registro `IdKeyedMemories` com `invalidate()` único, montado em `registries::install_id_keyed_memories`.
+    - Memórias migradas: `AlertMemory` (tolerância + baseline), `MacLearnCooldown`, `DeviceCadence`, `FdbCoordinator` (cooldown), `TrafficMemory` (VPN) e `RoamingMemory` (Wi-Fi).
+    - Restauração de backup (arquivo e cópia), "apagar todos os itens" e `truncate` chamam o mesmo `invalidate` — antes esqueciam a tolerância dos alertas e todas as memórias das áreas.
+    - Aviso entre processos: `Notice::MemoryReset` pelo `LISTEN`/`NOTIFY` (ADR 025); quem recebe zera só a própria memória, sem reavisar.
+    - `silence::window_open` no lugar de três cópias da regra; TTLs testados com o instante injetado; `#[serial]`, ids "únicos" e limpezas manuais que só existiam pelos `static` removidos.
+    - `vpn::peer_status` e `routines::cadence::is_due` reclassificados: chave por nome, não por id — continuam `static`.
+
 ---
 
 ## 6. Fase 3 — Evolução de produto (planejado)

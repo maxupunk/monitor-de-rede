@@ -25,7 +25,7 @@ use netmonitor_core::{
     models::{devices, monitors},
     monitoring::{execution_guard::try_acquire_snmp_device, MonitorGroup},
     routines::{
-        cadence::{is_device_collection_due, is_due},
+        cadence::{is_due, DeviceCadence},
         Cycle, RetentionJob, Routine,
     },
     shared::errors::{AppError, AppResult},
@@ -127,6 +127,7 @@ pub async fn due_unmonitored_snmp_devices(
         .filter(devices::Column::IsMonitored.eq(true))
         .all(&ctx.db)
         .await?;
+    let cadence = DeviceCadence::from_context(ctx);
     Ok(candidatos
         .into_iter()
         .filter(|device| {
@@ -137,7 +138,7 @@ pub async fn due_unmonitored_snmp_devices(
         })
         .filter(|device| !agendados.contains(&device.id))
         .filter(|device| {
-            is_device_collection_due(device.id, i64::from(device.snmp_poll_interval_seconds), now)
+            cadence.is_due(device.id, i64::from(device.snmp_poll_interval_seconds), now)
         })
         .collect())
 }

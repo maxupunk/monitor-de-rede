@@ -41,6 +41,8 @@ use super::{
     catalog::{BackupScope, Store},
     restore::{Loader, RestoreGuard},
 };
+use netmonitor_core::memory::IdKeyedMemories;
+
 use crate::{
     models::_entities::{
         alert_rules, device_interfaces, device_links, devices, dns_servers, monitors, networks,
@@ -235,7 +237,11 @@ pub fn inspect(file: &BackupFile) -> AppResult<TableCounts> {
 /// Falha quando o formato é desconhecido, quando alguma linha do arquivo não
 /// casa com o esquema atual, ou em qualquer erro do banco. Em todos os casos o
 /// banco fica intocado.
-pub async fn restore(db: &DatabaseConnection, file: &BackupFile) -> AppResult<TableCounts> {
+pub async fn restore(
+    db: &DatabaseConnection,
+    memories: &IdKeyedMemories,
+    file: &BackupFile,
+) -> AppResult<TableCounts> {
     let guard = RestoreGuard::acquire()?;
     validate_version(file)?;
     // Falha cedo, fora da transação: um arquivo ilegível não merece o custo de
@@ -251,7 +257,7 @@ pub async fn restore(db: &DatabaseConnection, file: &BackupFile) -> AppResult<Ta
         loader.rows(Store::Main, table, rows).await?;
         loader.table_end(Store::Main, table).await?;
     }
-    Ok(loader.finish(db, None, None, guard).await?.counts)
+    Ok(loader.finish(db, None, memories, None, guard).await?.counts)
 }
 
 fn validate_version(file: &BackupFile) -> AppResult<()> {

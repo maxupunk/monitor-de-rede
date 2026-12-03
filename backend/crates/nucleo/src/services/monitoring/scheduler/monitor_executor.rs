@@ -103,7 +103,10 @@ pub async fn execute_one(ctx: &AppContext, monitor: &monitors::Model) -> AppResu
             if let Some(host) = execution_configuration.get("host").and_then(|h| h.as_str()) {
                 let _ =
                     crate::services::monitoring::ip_reconciliation::auto_learn_device_mac_if_missing(
-                        &ctx.db, device_id, host,
+                        &ctx.db,
+                        &crate::services::monitoring::ip_reconciliation::MacLearnCooldown::from_context(ctx),
+                        device_id,
+                        host,
                     )
                     .await;
             }

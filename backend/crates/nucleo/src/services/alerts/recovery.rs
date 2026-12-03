@@ -129,7 +129,7 @@ pub async fn note_degraded_scope(
             condition_matched: false,
             degraded: true,
             recovered: false,
-            silenced_now: silence::silenced_until(&event).is_some_and(|until| until > now),
+            silenced_now: silence::window_open(&event, now),
             now,
         });
 
@@ -334,7 +334,7 @@ async fn run(
         // O silêncio é lido pelo prazo, não pelo status: um alerta silenciado
         // que entrou em `recovering` perdeu o rótulo mas não o pedido do
         // operador — era por aí que o ✅ furava o silêncio (F8 da análise).
-        let silenced = silence::silenced_until(&event).is_some_and(|until| until > now);
+        let silenced = silence::window_open(&event, now);
         let transition = state_machine::decide(&EpisodeInput {
             status,
             data: event.data.as_ref().and_then(Value::as_object),

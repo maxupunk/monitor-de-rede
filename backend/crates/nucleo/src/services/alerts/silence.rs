@@ -21,9 +21,17 @@ pub const DEFAULT_SILENCE_MINUTES: i64 = 60;
 /// que "silenciar por 60 minutos" vire "silenciar para sempre".
 #[must_use]
 pub fn is_silenced(event: &alert_events::Model, now: DateTime<Utc>) -> bool {
-    if event.status != AlertStatus::Silenced.as_str() {
-        return false;
-    }
+    event.status == AlertStatus::Silenced.as_str() && window_open(event, now)
+}
+
+/// `true` enquanto o prazo gravado em `data.silencedUntil` não venceu, seja
+/// qual for o status atual.
+///
+/// É a pergunta de quem decide o que fazer com um alerta que **foi**
+/// silenciado (a recaída, a recuperação): o status pode já ter mudado, mas a
+/// janela que o operador pediu continua valendo até o prazo.
+#[must_use]
+pub fn window_open(event: &alert_events::Model, now: DateTime<Utc>) -> bool {
     silenced_until(event).is_some_and(|until| until > now)
 }
 
@@ -163,6 +171,24 @@ mod tests {
             &evento("active", Some(json!({ "silencedUntil": futuro }))),
             Utc::now()
         ));
+    }
+
+    #[test]
+    fn a_janela_vale_pelo_prazo_mesmo_depois_de_o_status_mudar() {
+        // A recaída de um alerta silenciado volta a `active`, mas o prazo que
+        // o operador pediu continua de pé até vencer.
+        let agora = Utc::now();
+        let futuro = (agora + Duration::minutes(30)).to_rfc3339();
+        let passado = (agora - Duration::minutes(1)).to_rfc3339();
+        assert!(window_open(
+            &evento("active", Some(json!({ "silencedUntil": futuro }))),
+            agora
+        ));
+        assert!(!window_open(
+            &evento("active", Some(json!({ "silencedUntil": passado }))),
+            agora
+        ));
+        assert!(!window_open(&evento("active", None), agora));
     }
 
     #[test]

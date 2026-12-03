@@ -66,6 +66,7 @@ pub async fn deliver<C: ConnectionTrait>(
         }
         Notice::Forget { origin, key } => bus.apply_remote_forget(&origin, &key),
         Notice::Resync { .. } => bus.reannounce_local_snapshots(),
+        Notice::MemoryReset { .. } => bus.apply_remote_memory_reset(),
     }
     Ok(())
 }
@@ -306,6 +307,43 @@ mod tests {
             &announced[0],
             Notice::Snapshot { key, origin, .. } if key == "vpn-1" && origin == bus.origin()
         ));
+    }
+
+    #[tokio::test]
+    async fn reset_de_memoria_de_outro_processo_zera_aqui_sem_reavisar() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Contador(AtomicUsize);
+        impl crate::memory::IdKeyedMemory for Contador {
+            fn name(&self) -> &'static str {
+                "contador"
+            }
+            fn reset(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let db = outbox().await;
+        let recorder = Arc::new(Recorder::default());
+        let bus = EventBus::with_fanout(recorder.clone());
+        let memoria = Arc::new(Contador(AtomicUsize::new(0)));
+        bus.attach_memory(memoria.clone());
+        let mut seen = RecentIds::with_capacity(8);
+
+        // O próprio aviso volta pelo `LISTEN` e não pode zerar duas vezes.
+        let proprio = Notice::MemoryReset {
+            origin: bus.origin().to_string(),
+        };
+        deliver(&db, &bus, proprio, &mut seen).await.unwrap();
+        assert_eq!(memoria.0.load(Ordering::SeqCst), 0);
+
+        let de_outro = Notice::MemoryReset { origin: "b".into() };
+        deliver(&db, &bus, de_outro, &mut seen).await.unwrap();
+        assert_eq!(memoria.0.load(Ordering::SeqCst), 1);
+        assert!(
+            recorder.0.lock().unwrap().is_empty(),
+            "quem recebe não reavisa: dois processos não podem trocar resets para sempre"
+        );
     }
 
     #[tokio::test]

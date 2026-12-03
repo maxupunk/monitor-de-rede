@@ -6,8 +6,12 @@ use netmonitor_core::routines::{cadence::is_due, AreaRoutines};
 
 use super::{DATA_PRUNE_INTERVAL_SECONDS, ROLLUP_INTERVAL_SECONDS};
 use crate::services::{
-    alerts::hysteresis, maintenance::data_pruner, monitoring::rollup, notifications::outbox,
-    shared::errors::AppResult, syslog,
+    alerts::{hysteresis, AlertMemory},
+    maintenance::data_pruner,
+    monitoring::rollup,
+    notifications::outbox,
+    shared::errors::AppResult,
+    syslog,
 };
 
 /// Despacha notificações pendentes no outbox respeitando agrupamento e higiene.
@@ -68,7 +72,7 @@ pub async fn run_data_pruner_if_due(ctx: &AppContext) -> AppResult<()> {
             Err(error) => tracing::warn!(%error, "falha ao purgar o banco de logs"),
         }
     }
-    let esquecidas = hysteresis::sweep(
+    let esquecidas = AlertMemory::from_context(ctx).tolerance().sweep(
         Utc::now(),
         chrono::Duration::hours(hysteresis::IDLE_TTL_HOURS),
     );

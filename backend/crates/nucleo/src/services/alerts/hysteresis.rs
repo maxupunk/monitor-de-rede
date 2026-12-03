@@ -27,10 +27,15 @@
 //! A contagem em memória continua sendo o caminho quente: sem ela, cada
 //! checagem de cada monitor saudável viraria escrita no banco. O banco entra
 //! só quando a memória não sabe.
+//!
+//! **A memória é um objeto, não um `static`** (ADR 028): o
+//! [`ToleranceTracker`] mora na [`super::memory::AlertMemory`] do processo,
+//! instalada no `shared_store`. Cada contexto (cada teste) tem a sua, e quem
+//! zera o banco zera a memória pelo mesmo `reset`.
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 use chrono::{DateTime, Duration, Utc};
@@ -78,120 +83,145 @@ struct PendingCondition {
     last_seen_at: DateTime<Utc>,
 }
 
-fn pending() -> &'static Mutex<HashMap<(i64, String), PendingCondition>> {
-    static PENDING: OnceLock<Mutex<HashMap<(i64, String), PendingCondition>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+/// A chave de uma contagem: (regra, alvo).
+type Key = (i64, String);
+
+/// As contagens de tolerância em andamento, por (regra, alvo).
+///
+/// Clonar compartilha o mesmo mapa: é o que deixa o `shared_store` entregar a
+/// mesma memória a todo chamador do processo.
+#[derive(Clone, Default)]
+pub struct ToleranceTracker {
+    pending: Arc<Mutex<HashMap<Key, PendingCondition>>>,
 }
 
-/// Registra que a condição bateu e devolve `true` quando a tolerância da regra
-/// já se cumpriu.
-///
-/// `monitor_id` é o que permite a reconstrução; alvos sem monitor (interface,
-/// túnel) não têm histórico equivalente e caem no comportamento anterior —
-/// contagem a partir da primeira observação deste processo.
-///
-/// # Errors
-///
-/// Propaga erro do banco na reconstrução.
-pub async fn observe<C: ConnectionTrait>(
-    db: &C,
-    rule_id: i64,
-    tolerance_seconds: i64,
-    scope_key: &str,
-    monitor_id: Option<i64>,
-    condition: &AlertRuleCondition,
-    now: DateTime<Utc>,
-) -> AppResult<bool> {
-    // Sem tolerância não há o que lembrar: a condição batendo já basta.
-    if tolerance_seconds <= 0 {
-        return Ok(true);
-    }
-    let tolerance = Duration::seconds(tolerance_seconds);
-    let key = (rule_id, scope_key.to_string());
+impl ToleranceTracker {
+    /// Registra que a condição bateu e devolve `true` quando a tolerância da
+    /// regra já se cumpriu.
+    ///
+    /// `monitor_id` é o que permite a reconstrução; alvos sem monitor
+    /// (interface, túnel) não têm histórico equivalente e caem no
+    /// comportamento anterior — contagem a partir da primeira observação deste
+    /// processo.
+    ///
+    /// # Errors
+    ///
+    /// Propaga erro do banco na reconstrução.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn observe<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        rule_id: i64,
+        tolerance_seconds: i64,
+        scope_key: &str,
+        monitor_id: Option<i64>,
+        condition: &AlertRuleCondition,
+        now: DateTime<Utc>,
+    ) -> AppResult<bool> {
+        // Sem tolerância não há o que lembrar: a condição batendo já basta.
+        if tolerance_seconds <= 0 {
+            return Ok(true);
+        }
+        let tolerance = Duration::seconds(tolerance_seconds);
+        let key = (rule_id, scope_key.to_string());
 
-    match remembered(&key, now, tolerance) {
-        Some(since) => Ok(now - since >= tolerance),
-        None => {
-            // Memória vazia: ou é a primeira ocorrência, ou o processo
-            // reiniciou. O histórico sabe a diferença.
-            let since = match monitor_id {
-                Some(monitor_id) => rebuilt_since(db, monitor_id, condition, now).await?,
-                None => None,
+        match self.remembered(&key, now, tolerance) {
+            Some(since) => Ok(now - since >= tolerance),
+            None => {
+                // Memória vazia: ou é a primeira ocorrência, ou o processo
+                // reiniciou. O histórico sabe a diferença.
+                let since = match monitor_id {
+                    Some(monitor_id) => rebuilt_since(db, monitor_id, condition, now).await?,
+                    None => None,
+                }
+                .unwrap_or(now);
+                self.remember(key, since, now);
+                Ok(now - since >= tolerance)
             }
-            .unwrap_or(now);
-            remember(key, since, now);
-            Ok(now - since >= tolerance)
         }
     }
-}
 
-/// A condição parou de bater (ou a regra disparou e o episódio se encerrou): a
-/// contagem recomeça do zero.
-pub fn forget(rule_id: i64, scope_key: &str) {
-    if let Ok(mut map) = pending().lock() {
-        map.remove(&(rule_id, scope_key.to_string()));
+    /// A condição parou de bater (ou a regra disparou e o episódio se
+    /// encerrou): a contagem recomeça do zero.
+    pub fn forget(&self, rule_id: i64, scope_key: &str) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&(rule_id, scope_key.to_string()));
+        }
     }
-}
 
-/// Descarta as contagens que ninguém mais alimenta e devolve quantas saíram.
-///
-/// Chamada junto da purga de dados antigos. Uma entrada só envelhece quando o
-/// par (regra, alvo) deixa de ser avaliado — regra apagada, monitor removido,
-/// dispositivo que saiu do inventário.
-pub fn sweep(now: DateTime<Utc>, max_idle: Duration) -> usize {
-    let Ok(mut map) = pending().lock() else {
-        return 0;
-    };
-    let before = map.len();
-    map.retain(|_, entry| now - entry.last_seen_at <= max_idle);
-    before - map.len()
-}
-
-/// Esquece todas as contagens. É para quando o banco foi zerado
-/// (`Hooks::truncate`): os ids de regra recomeçam, e uma contagem antiga
-/// passaria a valer para uma regra que não é a mesma.
-pub fn clear() {
-    if let Ok(mut map) = pending().lock() {
-        map.clear();
+    /// Descarta as contagens que ninguém mais alimenta e devolve quantas
+    /// saíram.
+    ///
+    /// Chamada junto da purga de dados antigos. Uma entrada só envelhece
+    /// quando o par (regra, alvo) deixa de ser avaliado — regra apagada,
+    /// monitor removido, dispositivo que saiu do inventário.
+    #[must_use]
+    pub fn sweep(&self, now: DateTime<Utc>, max_idle: Duration) -> usize {
+        let Ok(mut map) = self.pending.lock() else {
+            return 0;
+        };
+        let before = map.len();
+        map.retain(|_, entry| now - entry.last_seen_at <= max_idle);
+        before - map.len()
     }
-}
 
-/// A contagem em memória, se ainda valer.
-///
-/// Uma tolerância inteira sem observação rompe a continuidade: o que quer que
-/// tenha acontecido nesse intervalo, ninguém viu. A entrada é descartada e a
-/// contagem recomeça — é a mesma exigência de "continuidade observada" que a
-/// reconstrução aplica ao histórico.
-fn remembered(
-    key: &(i64, String),
-    now: DateTime<Utc>,
-    tolerance: Duration,
-) -> Option<DateTime<Utc>> {
-    let mut map = pending().lock().ok()?;
-    let entry = *map.get(key)?;
-    if now - entry.last_seen_at > tolerance {
-        map.remove(key);
-        return None;
+    /// Esquece todas as contagens: os ids de regra do banco recomeçaram, e
+    /// uma contagem antiga passaria a valer para uma regra que não é a mesma.
+    pub fn clear(&self) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.clear();
+        }
     }
-    map.insert(
-        key.clone(),
-        PendingCondition {
-            since: entry.since,
-            last_seen_at: now,
-        },
-    );
-    Some(entry.since)
-}
 
-fn remember(key: (i64, String), since: DateTime<Utc>, now: DateTime<Utc>) {
-    if let Ok(mut map) = pending().lock() {
+    /// A contagem em memória, se ainda valer.
+    ///
+    /// Uma tolerância inteira sem observação rompe a continuidade: o que quer
+    /// que tenha acontecido nesse intervalo, ninguém viu. A entrada é
+    /// descartada e a contagem recomeça — é a mesma exigência de
+    /// "continuidade observada" que a reconstrução aplica ao histórico.
+    fn remembered(
+        &self,
+        key: &Key,
+        now: DateTime<Utc>,
+        tolerance: Duration,
+    ) -> Option<DateTime<Utc>> {
+        let mut map = self.pending.lock().ok()?;
+        let entry = *map.get(key)?;
+        if now - entry.last_seen_at > tolerance {
+            map.remove(key);
+            return None;
+        }
         map.insert(
-            key,
+            key.clone(),
             PendingCondition {
-                since,
+                since: entry.since,
                 last_seen_at: now,
             },
         );
+        Some(entry.since)
+    }
+
+    /// Quantas contagens estão em andamento (para os testes da memória).
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.pending.lock().map_or(0, |map| map.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn start(&self, rule_id: i64, scope_key: &str, now: DateTime<Utc>) {
+        self.remember((rule_id, scope_key.to_string()), now, now);
+    }
+
+    fn remember(&self, key: Key, since: DateTime<Utc>, now: DateTime<Utc>) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(
+                key,
+                PendingCondition {
+                    since,
+                    last_seen_at: now,
+                },
+            );
+        }
     }
 }
 
@@ -357,118 +387,141 @@ mod tests {
     }
 
     // --- Contagem em memória --------------------------------------------------
+    //
+    // Cada teste tem o seu `ToleranceTracker`: nenhum id precisa ser "único"
+    // para não colidir com outro teste, e nada precisa ser esquecido no fim.
+
+    fn chave(regra: i64, alvo: &str) -> Key {
+        (regra, alvo.to_string())
+    }
 
     #[test]
     fn a_varredura_descarta_so_o_que_ninguem_mais_alimenta() {
-        let chave_viva = (900_101, "monitor:900101".to_string());
-        let chave_morta = (900_102, "monitor:900102".to_string());
-        remember(chave_viva.clone(), t0(), t0());
-        remember(chave_morta.clone(), t0(), t0() - Duration::hours(48));
+        let memoria = ToleranceTracker::default();
+        let viva = chave(1, "monitor:1");
+        let morta = chave(2, "monitor:2");
+        memoria.remember(viva.clone(), t0(), t0());
+        memoria.remember(morta.clone(), t0(), t0() - Duration::hours(48));
 
-        let removidas = sweep(t0(), Duration::hours(IDLE_TTL_HOURS));
-        assert!(removidas >= 1, "a entrada ociosa deveria ter saído");
+        assert_eq!(memoria.sweep(t0(), Duration::hours(IDLE_TTL_HOURS)), 1);
         assert!(
-            remembered(&chave_viva, t0(), Duration::seconds(300)).is_some(),
+            memoria
+                .remembered(&viva, t0(), Duration::seconds(300))
+                .is_some(),
             "a entrada viva não pode ser varrida"
         );
-        assert!(remembered(&chave_morta, t0(), Duration::seconds(300)).is_none());
-        forget(chave_viva.0, &chave_viva.1);
+        assert!(memoria
+            .remembered(&morta, t0(), Duration::seconds(300))
+            .is_none());
     }
 
     #[test]
     fn uma_tolerancia_inteira_sem_observacao_reinicia_a_contagem() {
-        let chave = (900_103, "monitor:900103".to_string());
+        let memoria = ToleranceTracker::default();
+        let alvo = chave(1, "monitor:1");
         let tolerancia = Duration::seconds(300);
-        remember(chave.clone(), t0(), t0());
+        memoria.remember(alvo.clone(), t0(), t0());
 
         // Dentro da tolerância: a contagem original sobrevive.
         assert_eq!(
-            remembered(&chave, t0() + Duration::seconds(300), tolerancia),
+            memoria.remembered(&alvo, t0() + Duration::seconds(300), tolerancia),
             Some(t0())
         );
         // Além dela: ninguém viu o que aconteceu no intervalo.
-        remember(chave.clone(), t0(), t0());
+        memoria.remember(alvo.clone(), t0(), t0());
         assert_eq!(
-            remembered(&chave, t0() + Duration::seconds(301), tolerancia),
+            memoria.remembered(&alvo, t0() + Duration::seconds(301), tolerancia),
             None
         );
-        forget(chave.0, &chave.1);
     }
 
     #[test]
     fn a_primeira_ocorrencia_apenas_inicia_a_contagem() {
         // Matriz de paridade #24: `durationSeconds` só dispara depois de a
         // condição se sustentar — a primeira passagem nunca alerta.
-        let chave = (900_105, "monitor:900105".to_string());
+        let memoria = ToleranceTracker::default();
+        let alvo = chave(1, "monitor:1");
         let tolerancia = Duration::seconds(300);
-        assert!(remembered(&chave, t0(), tolerancia).is_none());
+        assert!(memoria.remembered(&alvo, t0(), tolerancia).is_none());
 
-        remember(chave.clone(), t0(), t0());
-        let since = remembered(&chave, t0(), tolerancia).expect("contagem iniciada");
+        memoria.remember(alvo.clone(), t0(), t0());
+        let since = memoria
+            .remembered(&alvo, t0(), tolerancia)
+            .expect("contagem iniciada");
         assert!(t0() - since < tolerancia, "ainda não cumpriu a tolerância");
 
         // Só com a tolerância inteira cumprida o disparo é liberado.
         let depois = t0() + tolerancia;
-        assert!(depois - remembered(&chave, depois, tolerancia).unwrap() >= tolerancia);
-        forget(chave.0, &chave.1);
+        assert!(depois - memoria.remembered(&alvo, depois, tolerancia).unwrap() >= tolerancia);
     }
 
     #[test]
     fn a_condicao_que_deixa_de_bater_reinicia_a_contagem() {
-        let chave = (900_106, "monitor:900106".to_string());
-        remember(chave.clone(), t0(), t0());
-        forget(chave.0, &chave.1);
+        let memoria = ToleranceTracker::default();
+        let alvo = chave(1, "monitor:1");
+        memoria.remember(alvo.clone(), t0(), t0());
+        memoria.forget(alvo.0, &alvo.1);
         assert!(
-            remembered(&chave, t0(), Duration::seconds(300)).is_none(),
+            memoria
+                .remembered(&alvo, t0(), Duration::seconds(300))
+                .is_none(),
             "esquecer é recomeçar do zero"
         );
     }
 
     #[test]
     fn a_contagem_e_por_regra_e_por_alvo() {
-        let regra = 900_107;
-        remember((regra, "monitor:10".to_string()), t0(), t0());
-        assert!(remembered(
-            &(regra, "monitor:10".to_string()),
-            t0(),
-            Duration::seconds(300)
-        )
-        .is_some());
+        let memoria = ToleranceTracker::default();
+        let tolerancia = Duration::seconds(300);
+        memoria.remember(chave(7, "monitor:10"), t0(), t0());
+        assert!(memoria
+            .remembered(&chave(7, "monitor:10"), t0(), tolerancia)
+            .is_some());
         // Alvo diferente da mesma regra tem contagem própria.
-        assert!(remembered(
-            &(regra, "monitor:11".to_string()),
-            t0(),
-            Duration::seconds(300)
-        )
-        .is_none());
+        assert!(memoria
+            .remembered(&chave(7, "monitor:11"), t0(), tolerancia)
+            .is_none());
         // E regra diferente do mesmo alvo, também.
-        assert!(remembered(
-            &(regra + 1, "monitor:10".to_string()),
-            t0(),
-            Duration::seconds(300)
-        )
-        .is_none());
-        forget(regra, "monitor:10");
+        assert!(memoria
+            .remembered(&chave(8, "monitor:10"), t0(), tolerancia)
+            .is_none());
     }
 
     #[test]
     fn observar_renova_o_ultimo_avistamento_sem_mexer_no_inicio() {
-        let chave = (900_104, "monitor:900104".to_string());
-        remember(chave.clone(), t0(), t0());
+        let memoria = ToleranceTracker::default();
+        let alvo = chave(1, "monitor:1");
+        memoria.remember(alvo.clone(), t0(), t0());
         let depois = t0() + Duration::seconds(120);
         assert_eq!(
-            remembered(&chave, depois, Duration::seconds(300)),
+            memoria.remembered(&alvo, depois, Duration::seconds(300)),
             Some(t0())
         );
         // O `last_seen_at` avançou: 300 s depois de `depois` ainda vale.
         assert_eq!(
-            remembered(
-                &chave,
+            memoria.remembered(
+                &alvo,
                 depois + Duration::seconds(300),
                 Duration::seconds(300)
             ),
             Some(t0())
         );
-        forget(chave.0, &chave.1);
+    }
+
+    #[test]
+    fn limpar_esquece_tudo_e_os_clones_veem_a_mesma_memoria() {
+        // O `shared_store` entrega clones: um `clear` feito por um deles tem
+        // de valer para o motor, que segura outro.
+        let memoria = ToleranceTracker::default();
+        let do_motor = memoria.clone();
+        memoria.remember(chave(1, "monitor:1"), t0(), t0());
+        assert!(do_motor
+            .remembered(&chave(1, "monitor:1"), t0(), Duration::seconds(300))
+            .is_some());
+
+        memoria.clear();
+        assert!(do_motor
+            .remembered(&chave(1, "monitor:1"), t0(), Duration::seconds(300))
+            .is_none());
     }
 }

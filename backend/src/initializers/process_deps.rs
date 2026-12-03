@@ -57,6 +57,11 @@ pub fn install(ctx: &AppContext) {
     // O que as abas estão olhando: decide se os agentes mandam o estado ao
     // vivo do Docker (ARQ-05).
     Interests::install(ctx);
+    // O que a central lembra entre ciclos por id do banco — a tolerância e a
+    // baseline dos alertas, a telemetria dos túneis, o roaming Wi-Fi, a
+    // cadência SNMP — e o `invalidate` único que as esquece (ADR 028). Depois
+    // do barramento (o aviso entre processos) e do coordenador FDB.
+    crate::registries::install_id_keyed_memories(ctx);
     ApprovalDesk::install(ctx);
     DeciderRuntime::install(ctx);
     // Os tipos de monitor das áreas (ADR 017, `MonitorChecker`). Na central

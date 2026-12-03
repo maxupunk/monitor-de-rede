@@ -16,6 +16,7 @@ pub mod hysteresis;
 pub mod inhibition;
 pub mod instability;
 pub mod manager;
+pub mod memory;
 pub mod problem_kind;
 pub mod recovery;
 pub mod repository;
@@ -27,3 +28,4 @@ pub mod state_machine;
 pub use netmonitor_core::alerts::{contracts, feed, fields};
 
 pub use contracts::{AlertEvaluationContext, AlertEvaluationScope, AlertScopeKey};
+pub use memory::AlertMemory;

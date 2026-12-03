@@ -17,7 +17,7 @@ use netmonitor_core::models::{
 use chrono::{Duration, Utc};
 use loco_rs::{testing::prelude::*, TestServer};
 use netmonitor_nucleo::{
-    services::alerts::hysteresis,
+    services::alerts::AlertMemory,
     services::monitoring::{
         contracts::{CheckResult, MonitorStatus},
         result_processor::process_result,
@@ -137,7 +137,9 @@ async fn a_tolerancia_de_disparo_sobrevive_ao_restart_do_processo() {
         let monitor_id = monitor_quebrado(&request, 0).await;
         let scope_key = format!("monitor:{monitor_id}");
         // O processo "acabou de subir": nenhuma contagem em memória.
-        hysteresis::forget(rule_id, &scope_key);
+        AlertMemory::from_context(&ctx)
+            .tolerance()
+            .forget(rule_id, &scope_key);
 
         // Seis observações de 1 em 1 minuto: o alvo está caído há 6 min, mais
         // que a tolerância de 5. Antes da Fase 5 isso não valia nada — a
@@ -152,7 +154,9 @@ async fn a_tolerancia_de_disparo_sobrevive_ao_restart_do_processo() {
             1,
             "o histórico provava 6 min de queda contínua: o alerta devia disparar já"
         );
-        hysteresis::forget(rule_id, &scope_key);
+        AlertMemory::from_context(&ctx)
+            .tolerance()
+            .forget(rule_id, &scope_key);
     })
     .await;
 }
@@ -168,7 +172,9 @@ async fn sem_historico_a_contagem_recomeca_e_a_primeira_queda_nao_dispara() {
         let rule_id = regra_com_tolerancia(&request).await;
         let monitor_id = monitor_quebrado(&request, 0).await;
         let scope_key = format!("monitor:{monitor_id}");
-        hysteresis::forget(rule_id, &scope_key);
+        AlertMemory::from_context(&ctx)
+            .tolerance()
+            .forget(rule_id, &scope_key);
 
         // Matriz de paridade #24: a reconstrução não afrouxa a tolerância —
         // sem passado que a prove, o relógio começa agora.
@@ -182,7 +188,9 @@ async fn sem_historico_a_contagem_recomeca_e_a_primeira_queda_nao_dispara() {
             0,
             "três checagens seguidas não somam cinco minutos"
         );
-        hysteresis::forget(rule_id, &scope_key);
+        AlertMemory::from_context(&ctx)
+            .tolerance()
+            .forget(rule_id, &scope_key);
     })
     .await;
 }

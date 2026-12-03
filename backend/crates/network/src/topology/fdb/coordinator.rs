@@ -22,7 +22,7 @@ use std::{
 
 use chrono::{DateTime, Duration, Utc};
 use loco_rs::{app::AppContext, environment::Environment};
-use netmonitor_core::{events::EventBus, shared::errors::AppResult};
+use netmonitor_core::{events::EventBus, memory::IdKeyedMemory, shared::errors::AppResult};
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -502,6 +502,20 @@ impl FdbCoordinator {
     /// Encerra o worker em segundo plano.
     pub fn shutdown(&self) {
         self.cancel.cancel();
+    }
+}
+
+/// O cooldown de tentativas é por id de dispositivo: quando os ids do banco
+/// deixam de valer (ADR 028), o dispositivo restaurado não herda a espera do
+/// de antes. O conjunto em voo não entra — ele protege a coleta que está
+/// rodando agora contra uma segunda simultânea, e se esvazia sozinho.
+impl IdKeyedMemory for FdbCoordinator {
+    fn name(&self) -> &'static str {
+        "coleta FDB"
+    }
+
+    fn reset(&self) {
+        self.cooldown.clear();
     }
 }
 

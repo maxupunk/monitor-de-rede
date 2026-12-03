@@ -24,8 +24,8 @@ use crate::{
     models::{_entities::alert_events, devices, monitor_results, monitors},
     services::{
         alerts::{
-            baseline,
             correlation::{self, DependencyNodeSummary, ImpactedDeviceSummary},
+            AlertMemory,
         },
         monitoring::heatmap::calculate_hourly_heatmap,
         shared::errors::AppResult,
@@ -188,7 +188,10 @@ impl AiToolHandler for BaselineComparison {
             Ok(monitor) => monitor,
             Err(message) => return Ok(ToolOutput::not_found(message)),
         };
-        let snapshot = baseline::snapshot(&ctx.db, monitor.id).await?;
+        let snapshot = AlertMemory::from_context(ctx)
+            .baselines()
+            .snapshot(&ctx.db, monitor.id)
+            .await?;
         let enriched = snapshot.enriched;
         if enriched.is_empty() {
             return Ok(ToolOutput::data(json!({

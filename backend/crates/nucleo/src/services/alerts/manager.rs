@@ -17,12 +17,15 @@ use crate::{
     models::{_entities::alert_events as alert_events_entity, alert_events, alert_rules, monitors},
     services::{
         alerts::{
-            adaptive_latency, baseline,
+            adaptive_latency,
             contracts::{AlertEvaluationContext, AlertEvaluationScope, AlertScopeKey, AlertStatus},
             datasets::monitor_result,
             episode,
             evaluator::{self, AlertRuleCondition},
-            feed, hysteresis, problem_kind, recovery, repository, silence,
+            feed,
+            hysteresis::ToleranceTracker,
+            memory::AlertMemory,
+            problem_kind, recovery, repository, silence,
             state_machine::{self, EpisodeInput, EpisodePolicy, Transition},
         },
         monitoring::contracts::{CheckResult, MonitorStatus},
@@ -43,6 +46,7 @@ use crate::{
 /// Propaga erro do banco. Falha de notificação nunca sobe (§8.9).
 pub async fn evaluate(ctx: &AppContext, context: &AlertEvaluationContext) -> AppResult<()> {
     let rules = repository::find_enabled_for_scope(&ctx.db, context.scope).await?;
+    let tolerance = AlertMemory::from_context(ctx).tolerance().clone();
     let mut has_triggered_rule = false;
 
     for rule in rules {
@@ -55,12 +59,12 @@ pub async fn evaluate(ctx: &AppContext, context: &AlertEvaluationContext) -> App
         };
 
         if !evaluator::evaluate(&condition, &context.dataset) {
-            hysteresis::forget(rule.id, &context.scope_key);
+            tolerance.forget(rule.id, &context.scope_key);
             continue;
         }
 
         has_triggered_rule = true;
-        if has_sustained_condition(ctx, &rule, &condition, context).await? {
+        if has_sustained_condition(ctx, &tolerance, &rule, &condition, context).await? {
             trigger_alert(ctx, &rule, &condition, context).await?;
         }
     }
@@ -111,7 +115,10 @@ pub async fn evaluate_monitor_result_with_device(
     device: Option<&crate::models::devices::Model>,
     result: &CheckResult,
 ) -> AppResult<adaptive_latency::Assessment> {
-    let baseline = baseline::for_monitor(&ctx.db, monitor.id).await?;
+    let baseline = AlertMemory::from_context(ctx)
+        .baselines()
+        .for_monitor(&ctx.db, monitor.id)
+        .await?;
     let mut dataset = monitor_result::build(&monitor.r#type, result, &baseline);
     let current_latency_ms = dataset
         .get(crate::services::alerts::fields::LATENCY_MS)
@@ -171,11 +178,12 @@ pub async fn evaluate_monitor_result_with_device(
 /// Só libera o disparo quando a condição se mantém pelo tempo configurado em
 /// `duration_seconds`, evitando alertas por oscilações momentâneas.
 ///
-/// A contagem em si vive em [`hysteresis`], que desde a Fase 5 a reconstrói a
+/// A contagem em si vive em [`super::hysteresis`], que desde a Fase 5 a reconstrói a
 /// partir de `monitor_results` quando a memória do processo não a tem — um
 /// restart do scheduler deixou de zerar a tolerância de todo mundo.
 async fn has_sustained_condition(
     ctx: &AppContext,
+    tolerance: &ToleranceTracker,
     rule: &alert_rules::Model,
     condition: &AlertRuleCondition,
     context: &AlertEvaluationContext,
@@ -195,16 +203,17 @@ async fn has_sustained_condition(
     if adaptive_confirmed {
         return Ok(true);
     }
-    hysteresis::observe(
-        &ctx.db,
-        rule.id,
-        i64::from(rule.duration_seconds),
-        &context.scope_key,
-        context.scope.monitor_id,
-        condition,
-        Utc::now(),
-    )
-    .await
+    tolerance
+        .observe(
+            &ctx.db,
+            rule.id,
+            i64::from(rule.duration_seconds),
+            &context.scope_key,
+            context.scope.monitor_id,
+            condition,
+            Utc::now(),
+        )
+        .await
 }
 
 /// Cria o evento, notifica os canais e publica no feed.
@@ -404,7 +413,7 @@ async fn update_open_event_in_txn<C: sea_orm::ConnectionTrait>(
         recovered: false,
         // Um silêncio pedido pelo operador sobrevive à entrada em recovering:
         // a recaída devolve o alerta a silenced enquanto o prazo vigorar.
-        silenced_now: silence::silenced_until(open).is_some_and(|until| until > now),
+        silenced_now: silence::window_open(open, now),
         now,
     });
 

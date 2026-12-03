@@ -15,10 +15,15 @@
 //! O resultado é publicado no dataset de alertas como campos auxiliares; o
 //! avaliador continua usando operadores simples (`gt`, `gte`), o que mantém a
 //! compatibilidade com regras manuais e com o catálogo.
+//!
+//! **O cache é um objeto, não um `static`** (ADR 028): o [`BaselineCache`]
+//! mora na [`super::memory::AlertMemory`] do processo. A decisão de validade
+//! recebe o instante (`now`) de quem chama e é testável sem banco e sem
+//! esperar o TTL passar.
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -102,20 +107,136 @@ struct CacheEntry {
     fetched_at: Instant,
 }
 
-fn cache() -> &'static Mutex<HashMap<(i64, i64), CacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<(i64, i64), CacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// A chave do cache: (monitor, janela em dias).
+type CacheKey = (i64, i64);
+
+/// As baselines já calculadas, por monitor e janela, válidas por
+/// [`CACHE_TTL_SECONDS`].
+///
+/// Clonar compartilha o mesmo mapa: é o que deixa o `shared_store` entregar a
+/// mesma memória a todo chamador do processo.
+#[derive(Clone, Default)]
+pub struct BaselineCache {
+    entries: Arc<Mutex<HashMap<CacheKey, CacheEntry>>>,
 }
 
-/// Limpa o cache de baseline.
-///
-/// Expõe principalmente para testes: o cache é process-global, mas os bancos de
-/// dados dos testes de integração são recriados a cada caso, então limpar entre
-/// eles evita baseline vazia de um caso anterior contaminar o seguinte.
-pub fn clear_cache() {
-    if let Ok(mut cache) = cache().lock() {
-        cache.clear();
+impl BaselineCache {
+    /// Lê a baseline de um monitor, usando o cache quando possível.
+    ///
+    /// # Errors
+    ///
+    /// Propaga erro do banco.
+    pub async fn for_monitor<C>(&self, db: &C, monitor_id: i64) -> AppResult<MonitorBaseline>
+    where
+        C: ConnectionTrait,
+    {
+        let days = window_days();
+        let key = (monitor_id, days);
+        if let Some(baseline) = self.fresh(key, Instant::now())? {
+            return Ok(baseline);
+        }
+        let baseline = compute_for_monitor(db, monitor_id, days).await?;
+        self.store(key, baseline, Instant::now())?;
+        Ok(baseline)
     }
+
+    /// A baseline do monitor comparada com a checagem mais recente.
+    ///
+    /// # Errors
+    ///
+    /// Propaga erro do banco.
+    pub async fn snapshot<C>(&self, db: &C, monitor_id: i64) -> AppResult<BaselineSnapshot>
+    where
+        C: ConnectionTrait,
+    {
+        let baseline = self.for_monitor(db, monitor_id).await?;
+        let latest = monitor_results::Entity::find()
+            .filter(monitor_results::Column::MonitorId.eq(monitor_id))
+            .order_by_desc(monitor_results::Column::StartedAt)
+            .one(db)
+            .await?;
+        let current = CurrentReading::from_result(latest.as_ref());
+        let enriched = with_current_value(
+            &baseline,
+            current.latency_ms,
+            current.packet_loss_percent,
+            current.uptime_percent,
+        );
+        Ok(BaselineSnapshot {
+            baseline,
+            enriched,
+            current,
+            latest,
+        })
+    }
+
+    /// Esquece todas as baselines: os ids de monitor do banco recomeçaram, e a
+    /// baseline do monitor 1 de antes não pode valer para o monitor 1 de agora.
+    pub fn clear(&self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.clear();
+        }
+    }
+
+    /// A baseline guardada para `key`, se ainda estiver dentro do TTL em `now`.
+    fn fresh(&self, key: CacheKey, now: Instant) -> AppResult<Option<MonitorBaseline>> {
+        let entries = self.lock()?;
+        Ok(entries
+            .get(&key)
+            .filter(|entry| is_fresh(entry, now))
+            .map(|entry| entry.baseline))
+    }
+
+    /// Guarda a baseline de `key` calculada em `now`.
+    ///
+    /// Cheio, o cache primeiro descarta o que venceu e, se ainda assim não
+    /// couber, a entrada mais antiga — nunca cresce além de
+    /// [`MAX_CACHE_ENTRIES`].
+    fn store(&self, key: CacheKey, baseline: MonitorBaseline, now: Instant) -> AppResult<()> {
+        let mut entries = self.lock()?;
+        if entries.len() >= MAX_CACHE_ENTRIES && !entries.contains_key(&key) {
+            entries.retain(|_, entry| is_fresh(entry, now));
+            if entries.len() >= MAX_CACHE_ENTRIES {
+                if let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.fetched_at)
+                    .map(|(key, _)| *key)
+                {
+                    entries.remove(&oldest);
+                }
+            }
+        }
+        entries.insert(
+            key,
+            CacheEntry {
+                baseline,
+                fetched_at: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// Quantas baselines estão guardadas (para os testes da memória).
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.lock().map_or(0, |entries| entries.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn put(&self, monitor_id: i64, baseline: MonitorBaseline) {
+        self.store((monitor_id, DEFAULT_WINDOW_DAYS), baseline, Instant::now())
+            .expect("guardar baseline");
+    }
+
+    fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, HashMap<CacheKey, CacheEntry>>> {
+        self.entries
+            .lock()
+            .map_err(|error| AppError::Internal(anyhow::anyhow!(error.to_string())))
+    }
+}
+
+fn is_fresh(entry: &CacheEntry, now: Instant) -> bool {
+    now.saturating_duration_since(entry.fetched_at) < Duration::from_secs(CACHE_TTL_SECONDS)
 }
 
 fn window_days() -> i64 {
@@ -124,60 +245,6 @@ fn window_days() -> i64 {
         .and_then(|value| value.trim().parse::<i64>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_WINDOW_DAYS)
-}
-
-/// Lê a baseline de um monitor, usando cache quando possível.
-///
-/// # Errors
-///
-/// Propaga erro do banco.
-pub async fn for_monitor<C>(db: &C, monitor_id: i64) -> AppResult<MonitorBaseline>
-where
-    C: ConnectionTrait,
-{
-    let days = window_days();
-    let key = (monitor_id, days);
-
-    {
-        let cache = cache()
-            .lock()
-            .map_err(|error| AppError::Internal(anyhow::anyhow!(error.to_string())))?;
-        if let Some(entry) = cache.get(&key) {
-            if entry.fetched_at.elapsed() < Duration::from_secs(CACHE_TTL_SECONDS) {
-                return Ok(entry.baseline);
-            }
-        }
-    }
-
-    let baseline = compute_for_monitor(db, monitor_id, days).await?;
-
-    {
-        let mut cache = cache()
-            .lock()
-            .map_err(|error| AppError::Internal(anyhow::anyhow!(error.to_string())))?;
-        if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&key) {
-            let ttl = Duration::from_secs(CACHE_TTL_SECONDS);
-            cache.retain(|_, entry| entry.fetched_at.elapsed() < ttl);
-            if cache.len() >= MAX_CACHE_ENTRIES {
-                if let Some(oldest_key) = cache
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.fetched_at)
-                    .map(|(k, _)| *k)
-                {
-                    cache.remove(&oldest_key);
-                }
-            }
-        }
-        cache.insert(
-            key,
-            CacheEntry {
-                baseline,
-                fetched_at: Instant::now(),
-            },
-        );
-    }
-
-    Ok(baseline)
 }
 
 /// Calcula a média aritmética de um vetor de valores.
@@ -460,34 +527,6 @@ pub struct BaselineSnapshot {
     pub latest: Option<monitor_results::Model>,
 }
 
-/// # Errors
-///
-/// Propaga erro do banco.
-pub async fn snapshot<C>(db: &C, monitor_id: i64) -> AppResult<BaselineSnapshot>
-where
-    C: ConnectionTrait,
-{
-    let baseline = for_monitor(db, monitor_id).await?;
-    let latest = monitor_results::Entity::find()
-        .filter(monitor_results::Column::MonitorId.eq(monitor_id))
-        .order_by_desc(monitor_results::Column::StartedAt)
-        .one(db)
-        .await?;
-    let current = CurrentReading::from_result(latest.as_ref());
-    let enriched = with_current_value(
-        &baseline,
-        current.latency_ms,
-        current.packet_loss_percent,
-        current.uptime_percent,
-    );
-    Ok(BaselineSnapshot {
-        baseline,
-        enriched,
-        current,
-        latest,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,5 +637,87 @@ mod tests {
         let enriched = with_current_value(&empty, Some(150.0), Some(5.0), Some(98.0));
         assert!(enriched.is_empty());
         assert_eq!(enriched.is_latency_anomaly, None);
+    }
+
+    // --- Cache em memória ------------------------------------------------------
+    //
+    // A validade recebe o instante de quem chama: o TTL de uma hora é testado
+    // sem esperar uma hora.
+
+    fn com_latencia(ms: f64) -> MonitorBaseline {
+        MonitorBaseline {
+            latency_baseline_ms: Some(ms),
+            ..MonitorBaseline::default()
+        }
+    }
+
+    #[test]
+    fn a_baseline_guardada_vale_ate_o_ttl_e_nao_depois() {
+        let cache = BaselineCache::default();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(CACHE_TTL_SECONDS);
+        cache.store((1, 7), com_latencia(20.0), t0).unwrap();
+
+        assert_eq!(
+            cache
+                .fresh((1, 7), t0 + ttl - Duration::from_secs(1))
+                .unwrap(),
+            Some(com_latencia(20.0))
+        );
+        assert_eq!(cache.fresh((1, 7), t0 + ttl).unwrap(), None);
+    }
+
+    #[test]
+    fn a_janela_faz_parte_da_chave() {
+        // Trocar `BASELINE_WINDOW_DAYS` não pode servir a baseline de 7 dias
+        // como se fosse a de 30.
+        let cache = BaselineCache::default();
+        let t0 = Instant::now();
+        cache.store((1, 7), com_latencia(20.0), t0).unwrap();
+        assert_eq!(cache.fresh((1, 30), t0).unwrap(), None);
+    }
+
+    #[test]
+    fn cheio_o_cache_descarta_primeiro_o_vencido_e_depois_o_mais_antigo() {
+        let cache = BaselineCache::default();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(CACHE_TTL_SECONDS);
+        let total = i64::try_from(MAX_CACHE_ENTRIES).unwrap();
+        // A entrada 0 é a mais antiga; as outras nascem um segundo depois.
+        cache.store((0, 7), com_latencia(1.0), t0).unwrap();
+        for monitor in 1..total {
+            cache
+                .store((monitor, 7), com_latencia(1.0), t0 + Duration::from_secs(1))
+                .unwrap();
+        }
+
+        // Ninguém venceu: sai a mais antiga para a nova caber.
+        cache
+            .store((total, 7), com_latencia(2.0), t0 + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(cache.lock().unwrap().len(), MAX_CACHE_ENTRIES);
+        assert_eq!(
+            cache.fresh((0, 7), t0 + Duration::from_secs(2)).unwrap(),
+            None
+        );
+
+        // Todas venceram: a varredura abre espaço sem descartar a esmo.
+        let depois = t0 + ttl + Duration::from_secs(10);
+        cache
+            .store((total + 1, 7), com_latencia(3.0), depois)
+            .unwrap();
+        assert_eq!(cache.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn limpar_esquece_tudo_e_os_clones_veem_o_mesmo_cache() {
+        let cache = BaselineCache::default();
+        let do_motor = cache.clone();
+        let t0 = Instant::now();
+        cache.store((1, 7), com_latencia(20.0), t0).unwrap();
+        assert!(do_motor.fresh((1, 7), t0).unwrap().is_some());
+
+        cache.clear();
+        assert_eq!(do_motor.fresh((1, 7), t0).unwrap(), None);
     }
 }

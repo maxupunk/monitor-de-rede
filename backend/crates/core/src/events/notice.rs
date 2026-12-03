@@ -53,6 +53,10 @@ pub enum Notice {
     /// Um processo acabou de (re)começar a escutar: os outros reenviam os
     /// snapshots que eles mesmos produziram.
     Resync { origin: String },
+    /// Os ids do banco deixaram de valer (restauração de backup, "apagar
+    /// todos os itens"): quem recebe esquece as memórias chaveadas por id
+    /// (ADR 028).
+    MemoryReset { origin: String },
 }
 
 impl Notice {
@@ -62,7 +66,8 @@ impl Notice {
             Self::Event { origin, .. }
             | Self::Snapshot { origin, .. }
             | Self::Forget { origin, .. }
-            | Self::Resync { origin } => origin,
+            | Self::Resync { origin }
+            | Self::MemoryReset { origin } => origin,
         }
     }
 
@@ -84,8 +89,8 @@ impl Notice {
     }
 
     /// O mesmo aviso sem o evento, apontando a linha `id` do outbox — o que
-    /// vai no `NOTIFY` quando o evento inteiro não cabe. `Forget` e `Resync`
-    /// não carregam evento e ficam como estão.
+    /// vai no `NOTIFY` quando o evento inteiro não cabe. `Forget`, `Resync` e
+    /// `MemoryReset` não carregam evento e ficam como estão.
     #[must_use]
     pub fn by_row(self, row_id: i64) -> Self {
         match self {
@@ -222,6 +227,15 @@ mod tests {
                 .origin(),
             "b"
         );
+    }
+
+    #[test]
+    fn aviso_de_reset_de_memoria_vai_inteiro_e_volta_igual() {
+        let notice = Notice::MemoryReset { origin: "a".into() };
+        let text = notice.encode().expect("cabe no NOTIFY");
+        assert_eq!(text, "{\"kind\":\"memoryReset\",\"origin\":\"a\"}");
+        assert_eq!(Notice::decode(&text).unwrap(), notice);
+        assert_eq!(notice.clone().by_row(1), notice);
     }
 
     #[test]

@@ -507,7 +507,10 @@ async fn baseline_stats(State(ctx): State<AppContext>, Path(id): Path<i64>) -> A
         enriched,
         current,
         latest: latest_result,
-    } = crate::services::alerts::baseline::snapshot(&ctx.db, id).await?;
+    } = crate::services::alerts::AlertMemory::from_context(&ctx)
+        .baselines()
+        .snapshot(&ctx.db, id)
+        .await?;
     let latency_ms = current.latency_ms;
     let packet_loss = current.packet_loss_percent;
     let uptime_percent = current.uptime_percent;

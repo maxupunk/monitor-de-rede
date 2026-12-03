@@ -7,15 +7,17 @@
 //! (`wifi:roamed`, que o mapa anima) e um fato para o motor de alertas — o
 //! ping-pong (trocas demais na janela) é a regra `wifi_roaming_ping_pong`.
 //!
-//! Onde cada aparelho estava fica na memória do processo: depois de um
-//! restart, a primeira rodada só reaprende a posição de cada um.
+//! Onde cada aparelho estava fica na memória do processo ([`RoamingMemory`],
+//! no `shared_store`): depois de um restart, a primeira rodada só reaprende a
+//! posição de cada um. A posição guarda o id do AP, então a memória esquece
+//! tudo quando os ids do banco deixam de valer (ADR 028).
 
 pub mod detect;
 pub mod facts;
 
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use chrono::{DateTime, Duration, FixedOffset, Utc};
@@ -37,6 +39,7 @@ use crate::{
 use netmonitor_core::{
     alerts::contracts::{AlertEvaluationContext, AlertEvaluationScope, AlertScopeKey, AlertTarget},
     events::EventBus,
+    memory::IdKeyedMemory,
     models::{devices, wifi_roaming_events, wifi_watched_clients},
     network_tools::neighbor_cache::normalize_mac,
     shared::{
@@ -57,17 +60,59 @@ const HISTORY_MAX: u64 = 200;
 /// até estabilizar (o alerta precisa saber que ele parou de pular).
 const PING_PONG_MEMORY: Duration = Duration::hours(24);
 
-/// Onde cada aparelho foi visto por último (MAC → AP).
-static KNOWN: LazyLock<Mutex<HashMap<String, Seen>>> = LazyLock::new(Mutex::default);
+/// O que o roaming lembra entre uma rodada e outra.
+///
+/// Clonar compartilha o mesmo estado: é o que deixa o `shared_store` entregar
+/// a mesma memória a todo chamador do processo.
+#[derive(Clone, Default)]
+pub struct RoamingMemory {
+    /// Onde cada aparelho foi visto por último (MAC → AP).
+    known: Arc<Mutex<HashMap<String, Seen>>>,
+    /// Quem está em ping-pong, para reavaliar até sair. `None` até a primeira
+    /// rodada, que o recupera do banco (sobrevive a restart).
+    flagged: Arc<Mutex<Option<BTreeSet<String>>>>,
+    /// Serializa a detecção/gravação de roaming no processo para que duas
+    /// rodadas simultâneas (ex.: "Ler agora" + rotina) não corram em `known`,
+    /// `flagged` ou na contagem de ping-pong no PostgreSQL (`READ COMMITTED`).
+    round: Arc<tokio::sync::Mutex<()>>,
+}
 
-/// Quem está em ping-pong, para reavaliar até sair. `None` até a primeira
-/// rodada, que o recupera do banco (sobrevive a restart).
-static FLAGGED: LazyLock<Mutex<Option<BTreeSet<String>>>> = LazyLock::new(Mutex::default);
+impl RoamingMemory {
+    /// Registra a memória do processo no `shared_store`.
+    pub fn install(ctx: &AppContext) -> Self {
+        let memory = Self::default();
+        ctx.shared_store.insert(memory.clone());
+        memory
+    }
 
-/// Serializa a detecção/gravação de roaming no processo para que duas rodadas
-/// simultâneas (ex.: "Ler agora" + rotina) não corram em `KNOWN`, `FLAGGED` ou
-/// na contagem de ping-pong no PostgreSQL (`READ COMMITTED`).
-static TRACK_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+    /// A memória do processo (instalada no boot por `process_deps`).
+    #[must_use]
+    pub fn from_context(ctx: &AppContext) -> Self {
+        ctx.shared_store
+            .get::<Self>()
+            .unwrap_or_else(|| Self::install(ctx))
+    }
+
+    fn flagged_set(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<String>>> {
+        self.flagged.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl IdKeyedMemory for RoamingMemory {
+    fn name(&self) -> &'static str {
+        "roaming Wi-Fi"
+    }
+
+    /// Esquece onde cada aparelho estava e quem estava em ping-pong; a próxima
+    /// rodada recupera o ping-pong do banco.
+    fn reset(&self) {
+        self.known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        *self.flagged_set() = None;
+    }
+}
 
 /// Uma rodada de leitura terminou: grava as trocas de AP, publica e avalia o
 /// ping-pong. Devolve as trocas gravadas.
@@ -93,14 +138,15 @@ pub async fn track_with_settings(
     round: &[WifiDeviceSnapshot],
     settings: &WifiSettings,
 ) -> AppResult<Vec<WifiRoamEvent>> {
-    let _track_guard = TRACK_LOCK.lock().await;
+    let memory = RoamingMemory::from_context(ctx);
+    let _round_guard = memory.round.lock().await;
     let now = Utc::now();
     let current = detect::locate(round);
     let roams = {
-        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut known = memory.known.lock().unwrap_or_else(PoisonError::into_inner);
         detect::detect(&mut known, &current, now)
     };
-    let flagged = flagged(&ctx.db, now).await?;
+    let flagged = flagged(&memory, &ctx.db, now).await?;
     if roams.is_empty() && flagged.is_empty() {
         return Ok(Vec::new());
     }
@@ -181,7 +227,7 @@ pub async fn track_with_settings(
             settings,
         )
         .await?;
-        let mut guard = FLAGGED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = memory.flagged_set();
         let set = guard.get_or_insert_with(BTreeSet::new);
         if ping_pong {
             set.insert(mac);
@@ -193,12 +239,12 @@ pub async fn track_with_settings(
 }
 
 /// Os aparelhos em ping-pong; na primeira vez, os do banco (últimas 24 h).
-async fn flagged(db: &DatabaseConnection, now: DateTime<Utc>) -> AppResult<BTreeSet<String>> {
-    if let Some(set) = FLAGGED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-    {
+async fn flagged(
+    memory: &RoamingMemory,
+    db: &DatabaseConnection,
+    now: DateTime<Utc>,
+) -> AppResult<BTreeSet<String>> {
+    if let Some(set) = memory.flagged_set().as_ref() {
         return Ok(set.clone());
     }
     let since: DateTime<FixedOffset> = (now - PING_PONG_MEMORY).into();
@@ -212,7 +258,7 @@ async fn flagged(db: &DatabaseConnection, now: DateTime<Utc>) -> AppResult<BTree
         .all(db)
         .await?;
     let set: BTreeSet<String> = macs.into_iter().collect();
-    *FLAGGED.lock().unwrap_or_else(PoisonError::into_inner) = Some(set.clone());
+    *memory.flagged_set() = Some(set.clone());
     Ok(set)
 }
 
@@ -380,11 +426,4 @@ fn to_dto(row: wifi_roaming_events::Model) -> WifiRoamEvent {
         occurred_at: row.created_at.to_rfc3339(),
         ping_pong: row.ping_pong,
     }
-}
-
-/// Esquece onde cada aparelho estava (testes de integração, que simulam
-/// rodadas seguidas no mesmo processo).
-pub fn forget() {
-    KNOWN.lock().unwrap_or_else(PoisonError::into_inner).clear();
-    *FLAGGED.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }

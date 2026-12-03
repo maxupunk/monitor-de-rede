@@ -132,9 +132,9 @@ async fn ap_with_wifi(
 }
 
 /// O plugin de teste, validado e promovido; devolve o id. Cada teste começa
-/// sem memória de onde os aparelhos estavam (o roaming é do processo).
+/// sem memória de onde os aparelhos estavam: o roaming é do contexto, e cada
+/// teste tem o seu (ADR 028).
 async fn wifi_plugin(request: &loco_rs::TestServer) -> i64 {
-    wifi::roaming::forget();
     let created = json_of(
         &request
             .post("/api/plugins")

@@ -9,7 +9,10 @@ use super::{
     fanout::{EventFanout, Standalone},
     notice::Notice,
 };
-use crate::shared::errors::{AppError, AppResult};
+use crate::{
+    memory::IdKeyedMemory,
+    shared::errors::{AppError, AppResult},
+};
 
 /// Evento de domínio no formato exato que o `EventSource` do frontend lê.
 ///
@@ -53,6 +56,9 @@ struct StoredSnapshot {
     origin: Option<String>,
 }
 
+/// As memórias do processo que o aviso de reset de outro processo zera.
+type AttachedMemory = Arc<std::sync::Mutex<Option<Arc<dyn IdKeyedMemory>>>>;
+
 /// Último estado de cada recurso em tempo real, por `(tipo, chave)`.
 type SnapshotMap = std::collections::BTreeMap<(String, String), StoredSnapshot>;
 
@@ -69,6 +75,7 @@ pub struct EventBus {
     origin: String,
     snapshots: Arc<std::sync::Mutex<SnapshotMap>>,
     fanout: Arc<dyn EventFanout>,
+    memory: AttachedMemory,
 }
 
 impl EventBus {
@@ -89,6 +96,7 @@ impl EventBus {
             origin: Uuid::new_v4().to_string(),
             snapshots: Arc::default(),
             fanout,
+            memory: Arc::default(),
         }
     }
 
@@ -237,6 +245,39 @@ impl EventBus {
                 event: Some(event),
             });
         }
+    }
+
+    /// As memórias do processo chaveadas por id do banco, que o aviso de reset
+    /// de outro processo zera (ADR 028). Registrar de novo substitui.
+    pub fn attach_memory(&self, memory: Arc<dyn IdKeyedMemory>) {
+        *self.lock_memory() = Some(memory);
+    }
+
+    /// Avisa os outros processos de que os ids do banco deixaram de valer —
+    /// cada um zera as próprias memórias ao receber.
+    pub fn announce_memory_reset(&self) {
+        self.fanout.announce(Notice::MemoryReset {
+            origin: self.origin.clone(),
+        });
+    }
+
+    /// Outro processo invalidou os ids do banco: zera as memórias daqui, sem
+    /// reavisar (o aviso já chegou a todos).
+    pub fn apply_remote_memory_reset(&self) {
+        let memory = self.lock_memory().clone();
+        if let Some(memory) = memory {
+            memory.reset();
+            tracing::info!(
+                memoria = memory.name(),
+                "memórias esquecidas a pedido de outro processo"
+            );
+        }
+    }
+
+    fn lock_memory(&self) -> std::sync::MutexGuard<'_, Option<Arc<dyn IdKeyedMemory>>> {
+        self.memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Anuncia um aviso aos outros processos (o `Resync` do ouvinte).

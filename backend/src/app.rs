@@ -32,7 +32,7 @@ use crate::{
 };
 use netmonitor_core::{models::_entities::users, models::tables};
 #[allow(unused_imports)]
-use netmonitor_nucleo::{controllers, services::alerts, services::syslog};
+use netmonitor_nucleo::{controllers, services::syslog};
 
 /// Os crates do workspace cujo log o filtro padrão precisa liberar.
 const WORKSPACE_CRATES: &[&str] = &[
@@ -334,11 +334,12 @@ impl Hooks for App {
     /// As memórias do processo chaveadas por id do banco vão junto: com o
     /// banco zerado, o monitor e a regra do próximo teste ganham os mesmos ids,
     /// e a baseline (ou a contagem de tolerância) do teste anterior batia uma
-    /// regra que o teste novo nem criou.
+    /// regra que o teste novo nem criou. Saem pelo mesmo `invalidate` da
+    /// restauração de backup (ADR 028); o estado em voo da coleta FDB, que em
+    /// produção se esvazia sozinho, sai à parte.
     async fn truncate(ctx: &AppContext) -> Result<()> {
         tables::truncate_all(&ctx.db).await?;
-        alerts::baseline::clear_cache();
-        alerts::hysteresis::clear();
+        netmonitor_core::memory::IdKeyedMemories::from_context(ctx).invalidate();
         netmonitor_network::topology::fdb::coordinator::FdbCoordinator::from_context(ctx)
             .clear_state();
         netmonitor_network::topology::fdb::coordinator::clear_for_tests();

@@ -13,7 +13,8 @@ use loco_rs::{
     app::Hooks, boot::create_context, environment::Environment, testing::prelude::*, Result,
 };
 use netmonitor_nucleo::{
-    services::events::EventBus, services::monitoring::checkers::ping::PingClientCell,
+    services::alerts::AlertMemory, services::events::EventBus,
+    services::monitoring::checkers::ping::PingClientCell,
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
 use serial_test::serial;
@@ -64,6 +65,28 @@ async fn contexto_de_tarefa_tem_as_dependencias_de_processo() {
         ctx.shared_store
             .contains::<netmonitor_core::cluster::leadership::Leadership>(),
         "liderança ausente num contexto de tarefa"
+    );
+    // O scheduler avalia os alertas: a memória deles (tolerância de disparo e
+    // baselines) tem de existir instalada, e não nascer de novo a cada
+    // `from_context` — uma memória nova por chamada faria a tolerância nunca
+    // se cumprir (ADR 028).
+    assert!(
+        ctx.shared_store.contains::<AlertMemory>(),
+        "memória do motor de alertas ausente num contexto de tarefa"
+    );
+    // E todas as memórias por id entram no `invalidate` único: a restauração
+    // feita na API avisa este processo, e ele tem de saber o que esquecer.
+    assert_eq!(
+        netmonitor_core::memory::IdKeyedMemories::from_context(&ctx).names(),
+        vec![
+            "motor de alertas",
+            "aprendizado de MAC",
+            "cadência SNMP por dispositivo",
+            "coleta FDB",
+            "telemetria dos túneis",
+            "roaming Wi-Fi",
+        ],
+        "memória por id fora do registro: a restauração não a esqueceria"
     );
 }
 

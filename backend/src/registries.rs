@@ -21,10 +21,11 @@ use netmonitor_core::{
     areas::AreaPolicy,
     classifier::Classifier,
     devices::access::DeviceAccess,
+    memory::{IdKeyedMemories, IdKeyedMemory},
     models::devices,
     monitoring::{CheckDeps, MonitorCheckers, MonitorGroups},
     notifications::NotificationMessage,
-    routines::AreaRoutines,
+    routines::{cadence::DeviceCadence, AreaRoutines},
     shared::errors::AppError,
 };
 use netmonitor_network::central as network;
@@ -327,6 +328,32 @@ pub fn image_stores() -> netmonitor_servers::deploys::images::ImageStores {
     netmonitor_servers::deploys::images::ImageStores(Arc::new(
         netmonitor_servers_registry::Registry,
     ))
+}
+
+/// As memórias do processo chaveadas por id do banco (ADR 028): cada uma é
+/// instalada no `shared_store` pela dona e entra no registro do `invalidate`
+/// único — o que a restauração de backup, o "apagar todos os itens" e o
+/// `truncate` chamam sem conhecer área nenhuma. Memória nova entra aqui.
+pub fn install_id_keyed_memories(ctx: &AppContext) {
+    use netmonitor_network::topology::fdb::coordinator::FdbCoordinator;
+    use netmonitor_nucleo::services::{
+        alerts::AlertMemory, monitoring::ip_reconciliation::MacLearnCooldown,
+    };
+
+    let memories: Vec<Arc<dyn IdKeyedMemory>> = vec![
+        Arc::new(AlertMemory::install(ctx)),
+        Arc::new(MacLearnCooldown::install(ctx)),
+        Arc::new(DeviceCadence::install(ctx)),
+        // Instalado antes, com o worker de resolução da topologia.
+        Arc::new(FdbCoordinator::from_context(ctx)),
+        Arc::new(netmonitor_vpn::traffic_recorder::TrafficMemory::install(
+            ctx,
+        )),
+        Arc::new(netmonitor_network_wifi::roaming::RoamingMemory::install(
+            ctx,
+        )),
+    ];
+    IdKeyedMemories::install(ctx, memories);
 }
 
 /// As rotinas que as áreas contribuem ao ciclo do scheduler e à purga

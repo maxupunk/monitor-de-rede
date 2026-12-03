@@ -254,6 +254,9 @@
     - **D — Inversão de Dependência (Dependency Inversion)**:
       - Dependa de abstrações, não de implementações concretas: serviços de banco operam sobre generic `C: ConnectionTrait`, permitindo testes unitários com SQLite em memória (`sqlite::memory:`).
       - Serviços e clientes externos (SNMP, ICMP, Docker) são providos via contexto injetado (`AppContext.shared_store`).
+      - **Estado de domínio do processo não mora em `static`** ([ADR 028](docs/adr/028-hexagonal-onde-sim-onde-nao.md)): vira um objeto `Clone` (com `Arc`) no `shared_store`, lido por `from_context`. Memória chaveada por id do banco implementa `netmonitor_core::memory::IdKeyedMemory` e entra em `registries::install_id_keyed_memories`; quem invalida ids (`truncate`, restauração de backup, "apagar todos os itens") chama só `IdKeyedMemories::invalidate`, que também avisa os outros processos. Molde: `alerts::memory::AlertMemory`. `static` continua valendo para regex, cliente HTTP, catálogo imutável, guarda de recurso do processo e estado chaveado por nome fixo.
+      - **O instante entra como parâmetro (`now`) na decisão**; `Utc::now()`/`Instant::now()` ficam na borda (controller, rotina, quem faz E/S). Decisão pura recebe os dados já carregados, e uma função fina busca e grava — assim TTL, tolerância e janelas são testados sem `sleep`.
+      - **Não** se cria repositório por agregado sobre o banco: `C: ConnectionTrait` já é a porta, e o SQLite da suíte é o adaptador que prova a paridade com o PostgreSQL.
     - **Clean Code & Programação Defensiva**:
       - Erros devem ser tipados e propagados com `AppResult<T>` / `AppError`, nunca suprimidos nem transformados em `unwrap()` soltos em caminhos de produção.
       - No TypeScript: utilize tipagem forte, programação defensiva e evite `any` ou type-assertions forçadas (`as unknown as ...`).
