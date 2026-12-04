@@ -8,8 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rand::{distributions::Alphanumeric, Rng};
-
 /// Uma instalação lenta (índice grande, rádio fraco) cabe com folga.
 pub const TTL: Duration = Duration::from_secs(20 * 60);
 const TOKEN_CHARS: usize = 32;
@@ -52,11 +50,7 @@ fn store() -> &'static Mutex<HashMap<String, Instant>> {
 /// Emite um token válido por [`TTL`].
 #[must_use]
 pub fn issue() -> String {
-    let token: String = rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(TOKEN_CHARS)
-        .map(char::from)
-        .collect();
+    let token = netmonitor_core::shared::crypto::random_alphanumeric(TOKEN_CHARS);
     let now = Instant::now();
     let mut grants = store().lock().unwrap_or_else(PoisonError::into_inner);
     grants.retain(|_, expires| *expires > now);

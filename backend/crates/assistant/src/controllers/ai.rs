@@ -155,7 +155,7 @@ async fn execute_tool(
     .await?;
     Ok(format::json(ExecuteToolResponse {
         result: output.data,
-        chart: output.chart,
+        chart: output.chart.map(|chart| *chart),
     })?)
 }
 
@@ -171,7 +171,7 @@ async fn confirm_approval(
     let output = confirmation::confirm_pending(&ctx, &settings, &call_id, actor).await?;
     Ok(format::json(ExecuteToolResponse {
         result: output.data,
-        chart: output.chart,
+        chart: output.chart.map(|chart| *chart),
     })?)
 }
 

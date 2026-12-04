@@ -464,8 +464,10 @@ pub struct ToolOutput {
     /// O que a IA recebe: compacto, só o necessário para o diagnóstico.
     pub data: Value,
     /// O que a tela desenha. Não volta para a IA — os pontos custariam tokens
-    /// sem acrescentar ao resumo que já está em `data`.
-    pub chart: Option<AiChart>,
+    /// sem acrescentar ao resumo que já está em `data`. Numa caixa porque a
+    /// maioria das respostas não tem gráfico: sem ela, toda `ToolOutput`
+    /// carregaria o espaço de um.
+    pub chart: Option<Box<AiChart>>,
     /// A resposta agora é do usuário: o agente encerra a rodada sem chamar o
     /// provedor de novo.
     pub ends_turn: bool,
@@ -482,10 +484,10 @@ impl ToolOutput {
     }
 
     #[must_use]
-    pub const fn with_chart(data: Value, chart: AiChart) -> Self {
+    pub fn with_chart(data: Value, chart: AiChart) -> Self {
         Self {
             data,
-            chart: Some(chart),
+            chart: Some(Box::new(chart)),
             ends_turn: false,
         }
     }

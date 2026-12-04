@@ -90,7 +90,7 @@ class LogsNotifier extends Notifier<LogsState> {
 
   @override
   LogsState build() {
-    ref.onDispose(stopTail);
+    ref.onDispose(_closeTail);
     return const LogsState();
   }
 
@@ -235,15 +235,20 @@ class LogsNotifier extends Notifier<LogsState> {
   }
 
   void stopTail() {
+    _closeTail();
+    if (state.tailing) {
+      state = state.copyWith(tailing: false);
+    }
+  }
+
+  /// Fecha o stream sem tocar no `state` (seguro no `onDispose`).
+  void _closeTail() {
     _tailSub?.cancel();
     _tailStateSub?.cancel();
     _tailClient?.dispose();
     _tailSub = null;
     _tailStateSub = null;
     _tailClient = null;
-    if (state.tailing) {
-      state = state.copyWith(tailing: false);
-    }
   }
 
   void toggleTail() {

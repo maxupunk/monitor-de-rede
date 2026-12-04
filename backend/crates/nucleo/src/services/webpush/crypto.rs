@@ -6,13 +6,13 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hkdf::Hkdf;
+use netmonitor_core::shared::crypto::random_bytes;
 use p256::{
     ecdh::EphemeralSecret,
     ecdsa::{signature::Signer, SigningKey},
     elliptic_curve::Generate,
     PublicKey, Sec1Point,
 };
-use rand::{rngs::OsRng, RngCore};
 use serde_json::json;
 use sha2::Sha256;
 
@@ -188,8 +188,7 @@ pub fn encrypt_payload(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Erro no HKDF IKM: {e}")))?;
 
     // 4. Sal aleatório de 16 bytes para RFC 8188
-    let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
+    let salt = random_bytes::<16>();
 
     // 5. Derivação do Content Encryption Key (CEK) e Nonce
     let hkdf_salt = Hkdf::<Sha256>::new(Some(&salt), &ikm);
@@ -280,8 +279,7 @@ mod tests {
         // Gera par de teste simulando o navegador
         let client_secret = SigningKey::generate();
         let client_pub = Sec1Point::from(client_secret.verifying_key());
-        let mut client_auth = [0u8; 16];
-        OsRng.fill_bytes(&mut client_auth);
+        let client_auth = random_bytes::<16>();
 
         let sub = SubscriptionKeys {
             p256dh: base64url_encode(client_pub.as_bytes()),
@@ -303,8 +301,7 @@ mod tests {
     fn recusa_payload_acima_do_limite_de_registro_unico() {
         let client_secret = SigningKey::generate();
         let client_pub = Sec1Point::from(client_secret.verifying_key());
-        let mut client_auth = [0u8; 16];
-        OsRng.fill_bytes(&mut client_auth);
+        let client_auth = random_bytes::<16>();
         let sub = SubscriptionKeys {
             p256dh: base64url_encode(client_pub.as_bytes()),
             auth: base64url_encode(&client_auth),

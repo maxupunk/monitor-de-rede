@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 import 'package:netmonitor_app/features/servers/widgets/registry/registry_vulnerability_alerts_card.dart';

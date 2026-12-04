@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/provider_retry.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/models/diagnostics_models.dart';
 
@@ -211,7 +212,7 @@ final devicesProvider = NotifierProvider<DevicesNotifier, DevicesState>(
 final topologyNodeInterfacesProvider = FutureProvider.autoDispose
     .family<List<DeviceInterfaceModel>, int>((ref, deviceId) {
       return ref.read(devicesProvider.notifier).fetchDeviceInterfaces(deviceId);
-    });
+    }, retry: noProviderRetry);
 
 @immutable
 class DeviceDetailState {

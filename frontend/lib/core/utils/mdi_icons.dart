@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Traduz nomes de ícones Material Design Icons (`mdi-*`) vindos do backend
 /// (catálogo do Dashboard, presets de VPN, áreas, etc.) em `IconData` nativo.

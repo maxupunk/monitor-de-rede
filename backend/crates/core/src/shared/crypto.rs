@@ -11,7 +11,7 @@
 
 use base64::Engine as _;
 use chacha20poly1305::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, Generate, KeyInit},
     XChaCha20Poly1305, XNonce,
 };
 use sha2::{Digest, Sha256};
@@ -93,7 +93,7 @@ fn cipher() -> AppResult<XChaCha20Poly1305> {
 /// Falha se a cifra não conseguir alocar/autenticar o bloco (na prática, só
 /// por falta de memória).
 pub fn encrypt(plain: &str) -> AppResult<String> {
-    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let nonce = XNonce::generate();
     let ciphertext = cipher()?
         .encrypt(&nonce, plain.as_bytes())
         .map_err(|e| AppError::Internal(anyhow::anyhow!("falha ao cifrar: {e}")))?;
@@ -149,10 +149,30 @@ pub fn sha256_hex(input: &str) -> String {
 /// enrollment. Um ponto só, para que todo token emitido tenha a mesma entropia.
 #[must_use]
 pub fn random_token() -> String {
-    use rand::RngCore;
-    let mut bytes = [0_u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
+    hex::encode(random_bytes::<32>())
+}
+
+/// `N` bytes do gerador do sistema operacional: a fonte de todo segredo
+/// emitido pela central (token, chave, sal). Falhar em obter entropia do
+/// sistema derruba a operação em vez de emitir um segredo previsível.
+#[must_use]
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
+    let mut bytes = [0_u8; N];
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
+    bytes
+}
+
+/// Texto aleatório de `len` caracteres `[A-Za-z0-9]`, do mesmo gerador de
+/// [`random_bytes`]: senha descartável, token de concessão, credencial de teste.
+#[must_use]
+pub fn random_alphanumeric(len: usize) -> String {
+    use rand::{distr::Alphanumeric, rand_core::UnwrapErr, rngs::SysRng, RngExt};
+    UnwrapErr(SysRng)
+        .sample_iter(Alphanumeric)
+        .take(len)
+        .map(char::from)
+        .collect()
 }
 
 /// Compara dois segredos sem vazar, pelo tempo gasto, o quanto eles se parecem.

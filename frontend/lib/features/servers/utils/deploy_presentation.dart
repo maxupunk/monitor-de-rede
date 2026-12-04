@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/features/servers/utils/status_visual.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 

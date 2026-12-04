@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/areas/area_contribution.dart';
 import 'package:netmonitor_app/core/navigation/nav_models.dart';
@@ -191,7 +191,7 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
     try {
       final fleet = await _repo.fetchFleet(pluginId);
       // Uma recarga mais nova já está a caminho: ela é que vale.
-      if (_fleetGeneration[pluginId] != generation) return;
+      if (!ref.mounted || _fleetGeneration[pluginId] != generation) return;
       final remainingLoading = Set<int>.from(state.loadingFleets)
         ..remove(pluginId);
       final clearedErrors = Map<int, String>.from(state.fleetErrors)
@@ -203,7 +203,7 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
         loading: remainingLoading.isNotEmpty,
       );
     } catch (err) {
-      if (_fleetGeneration[pluginId] != generation) return;
+      if (!ref.mounted || _fleetGeneration[pluginId] != generation) return;
       final remainingLoading = Set<int>.from(state.loadingFleets)
         ..remove(pluginId);
       state = state.copyWith(

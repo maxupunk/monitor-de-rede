@@ -1,8 +1,7 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
@@ -331,7 +330,7 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
                   );
                   final preview = NestedPanel(
                     child: SingleChildScrollView(
-                      child: MarkdownBody(data: _usageCtrl.text),
+                      child: AppMarkdown(data: _usageCtrl.text),
                     ),
                   );
                   if (constraints.maxWidth < 520) {

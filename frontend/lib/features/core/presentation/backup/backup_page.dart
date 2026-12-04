@@ -1,5 +1,5 @@
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/areas/composition_registries.dart';
@@ -638,16 +638,16 @@ class BackupFileRestoreCard extends ConsumerWidget {
               onPressed: state.upload != null
                   ? null
                   : () async {
-                      final picked = await FilePicker.platform.pickFiles(
-                        withData: true,
+                      final file = await FilePicker.pickFile(
                         type: FileType.custom,
                         allowedExtensions: <String>['json', 'gz'],
                       );
-                      final file = picked?.files.firstOrNull;
-                      if (file == null || file.bytes == null) return;
+                      if (file == null) return;
+                      final bytes = await file.readAsBytes();
+                      if (!context.mounted) return;
                       await ref
                           .read(backupProvider.notifier)
-                          .previewUploadedFile(file.bytes!, file.name);
+                          .previewUploadedFile(bytes, file.name);
                     },
               icon: const Icon(Icons.folder_open_outlined, size: 18),
               label: const Text('Escolher arquivo de backup'),

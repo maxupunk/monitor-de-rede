@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Delegate canônico para fixar `TabBar` ou barras compactas de filtro/abas no
 /// topo de um `NestedScrollView` / `CustomScrollView` com superfície limpa (DRY).

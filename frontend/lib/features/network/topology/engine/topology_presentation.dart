@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart' show IconData, Icons, immutable;
+import 'package:material_ui/material_ui.dart' show IconData, Icons, immutable;
 import 'package:netmonitor_app/core/utils/device_presentation.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/topology_models.dart';

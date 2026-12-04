@@ -6,7 +6,7 @@
 //! descartado. Só compila push em branch ou tag que algum alvo ativo da
 //! aplicação acompanha; branch apagada e qualquer outro evento são ignorados.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use loco_rs::app::AppContext;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;

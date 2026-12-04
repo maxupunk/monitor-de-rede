@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/areas/area_contribution.dart';
+import 'package:netmonitor_app/core/utils/provider_retry.dart';
 import 'package:netmonitor_app/features/ai/data/ai_repository.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 
@@ -11,4 +12,4 @@ final aiLogAnalysisProvider = FutureProvider.autoDispose
       return ref
           .read(aiRepositoryProvider)
           .analyzeLog(source: request.source, content: request.content);
-    });
+    }, retry: noProviderRetry);

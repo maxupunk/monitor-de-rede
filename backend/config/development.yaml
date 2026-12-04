@@ -31,7 +31,7 @@ server:
     cors:
       enable: true
       allow_origins:
-        - "{{ get_env(name="FRONTEND_ORIGIN", default="http://localhost:5173") }}"
+        - "<%= get_env(name="FRONTEND_ORIGIN", default="http://localhost:5173") %>"
       allow_headers: [content-type, authorization, accept, x-probe-token]
       allow_methods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
       # `retry-after` é lido pelo frontend nos 429 dos endpoints de VPN (§7.13).
@@ -78,7 +78,7 @@ database:
   # PostgreSQL do `docker-compose.dev.yml` (`docker compose -f
   # docker-compose.dev.yml up -d` na raiz). Fora dos testes o NetMonitor roda
   # só em PostgreSQL: o boot recusa uma URL SQLite (`app::database_allowed`).
-  uri: {{ get_env(name="DATABASE_URL", default="postgres://netmonitor:netmonitor@127.0.0.1:15432/netmonitor_dev") }}
+  uri: <%= get_env(name="DATABASE_URL", default="postgres://netmonitor:netmonitor@127.0.0.1:15432/netmonitor_dev") %>
   # When enabled, the sql query will be logged.
   enable_logging: false
   # ⚠️ Os dois tempos abaixo são em **milissegundos** — o Loco os passa a
@@ -88,16 +88,16 @@ database:
   # os processos — inclusive no `probe`, que nunca consulta o banco mas ganha um
   # pool assim mesmo. O Postgres registrava cada queda ("could not receive data
   # from client: Connection reset by peer") e o log virava ruído contínuo.
-  connect_timeout: {{ get_env(name="DB_CONNECT_TIMEOUT", default="5000") }}
-  idle_timeout: {{ get_env(name="DB_IDLE_TIMEOUT", default="300000") }}
+  connect_timeout: <%= get_env(name="DB_CONNECT_TIMEOUT", default="5000") %>
+  idle_timeout: <%= get_env(name="DB_IDLE_TIMEOUT", default="300000") %>
   # Minimum number of connections for a pool.
-  min_connections: {{ get_env(name="DB_MIN_CONNECTIONS", default="1") }}
+  min_connections: <%= get_env(name="DB_MIN_CONNECTIONS", default="1") %>
   # Um pool de **uma** conexão fazia toda requisição disputar a mesma conexão
   # com o scheduler, os polls SNMP e a ingestão de syslog, e quem esperasse
   # mais que o `connect_timeout` recebia "Connection pool timed out" — que vira
   # **500** no cliente. O PostgreSQL atende escritas em paralelo; o pool só
   # cresce sob disputa e `min_connections` mantém uma.
-  max_connections: {{ get_env(name="DB_MAX_CONNECTIONS", default="10") }}
+  max_connections: <%= get_env(name="DB_MAX_CONNECTIONS", default="10") %>
   # Run migration up when application loaded
   auto_migrate: true
   # Truncate database when application loaded. This is a dangerous operation, make sure that you using this flag only on dev environments or test mode
@@ -119,6 +119,6 @@ auth:
     # dev funcionar numa cópia recém-clonada. Em produção a variável é
     # obrigatória e o boot falha se não estiver definida.
     # ⚠️ Precisa ser base64 válido (`EncodingKey::from_base64_secret`, HS512).
-    secret: {{ get_env(name="JWT_SECRET", default="v06Wz0VIum5J6JzeKtFl") }}
+    secret: <%= get_env(name="JWT_SECRET", default="v06Wz0VIum5J6JzeKtFl") %>
     # Token expiration time in seconds
     expiration: 604800 # 7 days

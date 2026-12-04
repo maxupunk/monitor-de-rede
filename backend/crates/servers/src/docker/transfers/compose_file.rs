@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use serde_yaml::{Mapping, Value as Yaml};
+use serde_yaml_ng::{Mapping, Value as Yaml};
 
 use netmonitor_core::shared::errors::{AppError, AppResult};
 
@@ -201,7 +201,7 @@ fn declared(document: &Mapping, section: &str) -> Vec<(String, Option<String>, b
 }
 
 fn document(compose: &str) -> AppResult<Mapping> {
-    match serde_yaml::from_str::<Yaml>(compose) {
+    match serde_yaml_ng::from_str::<Yaml>(compose) {
         Ok(Yaml::Mapping(document)) => Ok(document),
         Ok(_) => Err(AppError::validation(
             "O compose precisa ser um documento YAML com `services:`",
@@ -297,7 +297,7 @@ pub fn pin_local(compose: &str, references: &[String]) -> AppResult<String> {
         .take_while(|line| line.starts_with('#'))
         .map(|line| format!("{line}\n"))
         .collect();
-    serde_yaml::to_string(&Yaml::Mapping(document))
+    serde_yaml_ng::to_string(&Yaml::Mapping(document))
         .map(|body| format!("{header}{body}"))
         .map_err(|error| AppError::Internal(anyhow::anyhow!("compose não serializou: {error}")))
 }

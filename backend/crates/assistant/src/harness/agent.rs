@@ -842,7 +842,7 @@ async fn handle_tool_call(
                     if output.ends_turn {
                         flow = ToolFlow::EndTurn;
                     }
-                    (output.data, output.chart)
+                    (output.data, output.chart.map(|chart| *chart))
                 }
                 Err(err) => (tool_error(session.central.as_ref(), &err), None),
             };

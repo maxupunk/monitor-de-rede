@@ -15,7 +15,7 @@
 //! * os fluxos recebem ids 1, 3, 4, 5… (`iperf_add_stream`, mantido assim por
 //!   compatibilidade entre versões) — os resultados citam esses ids.
 
-use rand::Rng;
+use rand::RngExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -88,10 +88,10 @@ impl State {
 
 /// Cookie novo: identifica o teste no controle e em cada fluxo de dados.
 pub(super) fn make_cookie() -> [u8; COOKIE_SIZE] {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut cookie = [0u8; COOKIE_SIZE];
     for byte in cookie.iter_mut().take(COOKIE_SIZE - 1) {
-        *byte = COOKIE_ALPHABET[rng.gen_range(0..COOKIE_ALPHABET.len())];
+        *byte = COOKIE_ALPHABET[rng.random_range(0..COOKIE_ALPHABET.len())];
     }
     cookie
 }

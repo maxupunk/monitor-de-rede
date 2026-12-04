@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
@@ -875,8 +875,7 @@ class _TopologyInterfacePickerField extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = context.colorScheme;
     final asyncIfaces = ref.watch(topologyNodeInterfacesProvider(deviceId));
-    final interfaces =
-        asyncIfaces.valueOrNull ?? const <DeviceInterfaceModel>[];
+    final interfaces = asyncIfaces.value ?? const <DeviceInterfaceModel>[];
     final selected = selectedInterfaceId != null
         ? interfaces.where((i) => i.id == selectedInterfaceId).firstOrNull
         : null;

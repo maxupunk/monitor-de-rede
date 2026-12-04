@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart' show Offset, Path, Rect, Size, immutable;
+import 'package:material_ui/material_ui.dart'
+    show Offset, Path, Rect, Size, immutable;
 import 'package:netmonitor_app/features/network/models/topology_models.dart';
 import 'package:netmonitor_app/features/network/topology/engine/topology_layouts.dart';
 import 'package:netmonitor_app/features/network/topology/engine/topology_presentation.dart';

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/core/utils/mdi_icons.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';

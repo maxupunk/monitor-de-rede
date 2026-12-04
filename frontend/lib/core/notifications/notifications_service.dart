@@ -212,8 +212,9 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
   }
 
   Future<void> _syncBrowserSubscription() async {
+    if (_disposed) return;
     if (!state.isWebPushSupported) {
-      if (!_disposed && state.isSubscribed) {
+      if (state.isSubscribed) {
         state = state.copyWith(isSubscribed: false);
       }
       return;

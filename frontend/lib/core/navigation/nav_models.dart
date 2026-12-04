@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
 
 /// Ações que o shell sabe disparar a partir do menu lateral.

@@ -1,5 +1,5 @@
 import 'package:fl_chart/fl_chart.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/utils/stacked_usage.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -243,7 +243,7 @@ class _StackedContainerUsageChartState
                 },
                 touchTooltipData: LineTouchTooltipData(
                   maxContentWidth: 240,
-                  tooltipRoundedRadius: 10,
+                  tooltipBorderRadius: BorderRadius.circular(10),
                   tooltipPadding: const EdgeInsets.symmetric(
                     horizontal: 10,
                     vertical: 8,

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Tokens semânticos obrigatórios do NetMonitor (AGENTS.md §12).
 /// Sem cinza desbotado para estado ou ação; `plugin` é token fixo de produto.

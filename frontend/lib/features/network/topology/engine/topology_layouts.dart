@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart'
+import 'package:material_ui/material_ui.dart'
     show EdgeInsets, IconData, Icons, Matrix4, Offset, Rect, Size, immutable;
 import 'package:netmonitor_app/features/network/models/topology_models.dart';
 import 'package:netmonitor_app/features/network/topology/engine/topology_presentation.dart';

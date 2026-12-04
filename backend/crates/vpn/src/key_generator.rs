@@ -6,7 +6,7 @@
 //! escalar de 32 bytes.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use rand::RngCore;
+use netmonitor_core::shared::crypto::random_bytes;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use netmonitor_core::shared::errors::{AppError, AppResult};
@@ -23,8 +23,7 @@ pub struct WireGuardKeyPair {
 /// Equivalente a `wg genkey` + `wg pubkey`.
 #[must_use]
 pub fn generate_key_pair() -> WireGuardKeyPair {
-    let mut bytes = [0_u8; WG_KEY_BYTES];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    let bytes = random_bytes::<WG_KEY_BYTES>();
     // `StaticSecret::from` aplica o clamping da Curve25519 (zera 3 bits baixos,
     // fixa os dois altos) — é o que `wg genkey` também faz. Sem ele, a chave
     // privada exportada não corresponderia à pública derivada pelo peer.
@@ -51,9 +50,7 @@ pub fn derive_public_key(private_key_b64: &str) -> AppResult<String> {
 /// Equivalente a `wg genpsk`.
 #[must_use]
 pub fn generate_preshared_key() -> String {
-    let mut bytes = [0_u8; WG_KEY_BYTES];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    BASE64.encode(bytes)
+    BASE64.encode(random_bytes::<WG_KEY_BYTES>())
 }
 
 /// `true` quando a string é uma chave WireGuard válida (32 bytes em base64).

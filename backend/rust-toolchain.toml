@@ -6,6 +6,6 @@
 # um PR próprio: troque aqui, rode `cargo clippy --all-targets -- -D warnings`
 # e corrija o que aparecer.
 [toolchain]
-channel = "1.96.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

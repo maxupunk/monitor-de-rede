@@ -8,5 +8,7 @@ Future<void> platformSaveOrShareBytes({
   required String mimeType,
 }) async {
   final xfile = XFile.fromData(bytes, name: filename, mimeType: mimeType);
-  await Share.shareXFiles(<XFile>[xfile], subject: filename);
+  await SharePlus.instance.share(
+    ShareParams(files: <XFile>[xfile], subject: filename),
+  );
 }

@@ -133,9 +133,11 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
     });
 
     ref.onDispose(() {
-      disconnect(clearFeed: true);
+      // No descarte o `state` não pode mais ser lido nem escrito (Riverpod 3):
+      // solta os ouvintes antes e só então fecha as conexões.
       _eventSub?.cancel();
       _stateSub?.cancel();
+      _closeConnections();
       _client.dispose();
     });
 
@@ -254,6 +256,13 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
   }
 
   void disconnect({bool clearFeed = false}) {
+    _closeConnections();
+    if (clearFeed && state.recentEvents.isNotEmpty) {
+      state = const RealtimeState();
+    }
+  }
+
+  void _closeConnections() {
     _interestTimer?.cancel();
     _interestTimer = null;
     for (final timer in _pendingRefreshes.values) {
@@ -265,9 +274,6 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
     }
     _customClients.clear();
     _client.disconnect();
-    if (clearFeed && state.recentEvents.isNotEmpty) {
-      state = const RealtimeState();
-    }
   }
 
   /// Cria um `SseClient` dedicado para streams secundários autorizados (ex.: `GET /api/logs/stream`).

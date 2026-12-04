@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
@@ -51,15 +51,14 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
   }
 
   Future<void> _importPluginFile() async {
-    final picked = await FilePicker.platform.pickFiles(
+    final file = await FilePicker.pickFile(
       type: FileType.custom,
       allowedExtensions: const <String>['json'],
-      withData: true,
     );
-    if (picked == null || picked.files.isEmpty) return;
-    final bytes = picked.files.first.bytes;
-    if (bytes == null) return;
+    if (file == null) return;
     try {
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
       final raw = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
       final pkg = PluginPackage.fromJson(raw);
       // Importa SEMPRE em quarentena e abre revisão de segurança imediatamente (ADR 012).

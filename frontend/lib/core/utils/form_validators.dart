@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Validadores compartilhados para formulários (DRY — paridade com `formRules.ts`).
 class FormValidators {

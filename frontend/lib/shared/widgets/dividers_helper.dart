@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Intercala `divider` entre os elementos de `items` sem adicionar divisor no fim.
 List<Widget> intersperseDividers(

@@ -1,5 +1,4 @@
-import 'package:flutter/material.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
@@ -248,28 +247,27 @@ class _AiMessageBubbleState extends ConsumerState<AiMessageBubble> {
           ],
           if (msg.content.isNotEmpty) ...<Widget>[
             const SizedBox(height: 8),
-            MarkdownBody(
+            AppMarkdown(
               data: msg.content,
               selectable: true,
               onTapLink: (_, href, _) => _handleLinkTap(href),
-              styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context))
-                  .copyWith(
-                    p: context.textTheme.bodyMedium?.copyWith(
-                      height: 1.48,
-                      color: scheme.onSurface,
-                    ),
-                    code: TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 12.5,
-                      color: scheme.onSurface,
-                      backgroundColor: scheme.surfaceContainerHigh,
-                    ),
-                    codeblockDecoration: BoxDecoration(
-                      color: scheme.surfaceContainerLowest,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: scheme.outlineVariant),
-                    ),
-                  ),
+              styleSheet: AppMarkdown.styleSheetOf(context).copyWith(
+                p: context.textTheme.bodyMedium?.copyWith(
+                  height: 1.48,
+                  color: scheme.onSurface,
+                ),
+                code: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 12.5,
+                  color: scheme.onSurface,
+                  backgroundColor: scheme.surfaceContainerHigh,
+                ),
+                codeblockDecoration: BoxDecoration(
+                  color: scheme.surfaceContainerLowest,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: scheme.outlineVariant),
+                ),
+              ),
             ),
           ],
           if (msg.error != null && msg.error!.isNotEmpty) ...<Widget>[

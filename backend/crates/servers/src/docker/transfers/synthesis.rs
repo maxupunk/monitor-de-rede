@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use serde_yaml::{Mapping, Value as Yaml};
+use serde_yaml_ng::{Mapping, Value as Yaml};
 
 use netmonitor_core::shared::errors::{AppError, AppResult};
 
@@ -1061,7 +1061,7 @@ pub fn synthesize(
             ),
         );
     }
-    let body = serde_yaml::to_string(&Yaml::Mapping(document))
+    let body = serde_yaml_ng::to_string(&Yaml::Mapping(document))
         .map_err(|error| AppError::Internal(anyhow::anyhow!("compose não serializou: {error}")))?;
     let compose = format!("{header}{body}");
 

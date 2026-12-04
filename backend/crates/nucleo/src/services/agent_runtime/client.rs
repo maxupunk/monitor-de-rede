@@ -17,7 +17,7 @@ use crate::services::agents::{
     send_bounded,
 };
 use futures::{SinkExt, StreamExt};
-use rand::Rng;
+use rand::RngExt;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest,
@@ -93,7 +93,7 @@ pub fn next_backoff(current: Duration) -> Duration {
 
 fn jitter(base: Duration) -> Duration {
     let millis = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
-    Duration::from_millis(rand::thread_rng().gen_range(millis / 2..=millis.max(1)))
+    Duration::from_millis(rand::rng().random_range(millis / 2..=millis.max(1)))
 }
 
 async fn read_token_file(path: std::path::PathBuf) -> Option<String> {

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Grade responsiva baseada em breakpoints de largura (mobile-first).
 class ResponsiveGrid extends StatelessWidget {

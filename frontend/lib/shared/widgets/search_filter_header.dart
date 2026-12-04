@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Cabeçalho responsivo com campo de busca, filtros e ações principais.
 /// Empilha verticalmente em telas compactas (< 680px) e fica em linha em telas amplas.

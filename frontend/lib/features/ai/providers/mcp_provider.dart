@@ -84,6 +84,8 @@ class McpNotifier extends Notifier<McpState> {
         _api.get<Map<String, dynamic>>('/mcp/overview'),
         _api.get<List<dynamic>>('/mcp/tokens'),
       ]);
+      // Um evento SSE pode pedir a recarga logo antes do descarte.
+      if (!ref.mounted) return;
       final overview = McpOverview.fromJson(asJsonMap(results[0]));
       final tokens = List<McpTokenView>.unmodifiable(
         asJsonList(results[1], McpTokenView.fromJson),
@@ -97,6 +99,7 @@ class McpNotifier extends Notifier<McpState> {
         tokensLoaded: true,
       );
     } catch (err) {
+      if (!ref.mounted) return;
       state = state.copyWith(
         loading: false,
         loadingTokens: false,

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
@@ -145,7 +145,7 @@ class _TopologyNodeInterfacesSectionState
         .firstOrNull;
     final uplinkName = device?.linkInterfaceName?.trim().toLowerCase();
 
-    final loaded = asyncIfaces.valueOrNull;
+    final loaded = asyncIfaces.value;
     final totalCount = loaded?.length ?? widget.node.interfaceCount;
     final upCount = loaded?.where((i) => i.isUp).length;
 

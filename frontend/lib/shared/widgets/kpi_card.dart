@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// Card de KPI de alto contraste para dashboards e resumos de domínio.

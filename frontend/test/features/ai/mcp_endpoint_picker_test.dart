@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:netmonitor_app/features/ai/widgets/mcp_endpoint_picker.dart';
 import 'package:netmonitor_app/features/ai/widgets/mcp_snippets.dart';

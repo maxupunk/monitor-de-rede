@@ -154,6 +154,27 @@ Este documento consolida a auditoria de arquitetura, código-fonte, padrões de 
   - Imagens base (`node`, `rust`, `debian`, `postgres`) pinadas por digest.
   - Compose com `read_only: true`, `tmpfs`, `security_opt: [no-new-privileges:true]` e rotação de logs.
 
+### 🟡 INF-03: Dependências Rust que ficaram de fora da atualização de 2026-12-03 — Aberto
+Rust 1.100.1, Debian 13 (trixie), Alpine 3.24, Flutter 3.50.1 e as demais
+dependências subiram para a versão mais nova. `cargo audit` sem
+vulnerabilidade. Ficaram para trás, de propósito:
+
+- **Presas ao Loco 1.4** — `validator` 0.20, `tower-http` 0.6, `reqwest` 0.12,
+  `base64` 0.22. Sobem junto com o Loco: subir só do nosso lado põe duas
+  versões na árvore (no `validator`, dois traits `Validate` que não se
+  reconhecem; no `reqwest`, duas pilhas HTTP no binário).
+- **`async-snmp` 0.16 → 0.19** — três versões com quebra (0.17–0.19) no
+  transporte (`UdpTransport` → `UdpEndpoint`), na autenticação SNMPv3 e no
+  agente usado pelos testes. PR próprio, validado contra equipamento real
+  (MikroTik, OpenWrt) antes de entrar.
+- **`bollard` 0.18 → 0.22** — opções e modelos mudaram de lugar
+  (`query_parameters`, `ContainerCreateBody`) em todas as operações Docker do
+  agente, inclusive migração e import de volume. PR próprio, validado contra
+  uma Engine real (proteção de container, migração ponta a ponta).
+
+Nenhum dos dois tem alerta de segurança nas versões atuais; o
+`security-audit.yml` avisa se aparecer.
+
 ---
 
 ## 5. Débitos de Segurança Identificados na Auditoria de 2026-08-20

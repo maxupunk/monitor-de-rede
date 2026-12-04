@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/areas/area_contribution.dart';
@@ -56,7 +56,7 @@ class AiLogAnalysisBody extends ConsumerWidget {
         : ref.watch(aiLogAnalysisProvider(request));
     final loading = analysis?.isLoading ?? false;
     final failed = analysis?.hasError == true && !loading;
-    final report = loading ? null : analysis?.valueOrNull;
+    final report = loading ? null : analysis?.value;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

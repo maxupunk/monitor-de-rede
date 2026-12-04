@@ -25,7 +25,7 @@
 # O Flutter entra na versão exata de `environment.flutter` do `pubspec.yaml` —
 # a mesma do CI e do ambiente local. Uma imagem `:stable` trocaria de versão
 # sozinha (e a do cirruslabs parou de publicar versões novas).
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS web
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS web
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git curl unzip xz-utils ca-certificates \
@@ -59,7 +59,7 @@ RUN find dist -type f \
 # ------------------------------------------------------------- rust-base ----
 # Fonte e toolchain, sem compilar nada: `builder` (a central) e
 # `agent-builder` (o agente) partem daqui, e cada `--target` compila só o seu.
-FROM rust:slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS rust-base
+FROM rust:slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS rust-base
 
 WORKDIR /usr/src/app
 
@@ -153,7 +153,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
           target/release/examples/spike_async_snmp \
           /usr/local/bin/
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS spike
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS spike
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates iputils-ping \
@@ -177,7 +177,7 @@ CMD ["spike_icmp_dgram", "1.1.1.1"]
 # únicos que o auxiliar usa. Cada par é `<arquitetura no Alpine>:<nome que a
 # Engine informa>` (`uname -m`), e o tar leva o segundo: é por ele que a
 # central escolhe o arquivo do host.
-FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS rsync-rootfs
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rsync-rootfs
 RUN set -e; mkdir -p /rsync; \
     for pair in x86_64:x86_64 aarch64:aarch64 armv7:armv7l armhf:armv6l \
                 ppc64le:ppc64le s390x:s390x riscv64:riscv64; do \
@@ -197,7 +197,7 @@ RUN set -e; mkdir -p /rsync; \
     done
 
 # --------------------------------------------------------------- runtime ----
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
 # `wireguard-tools` traz `wg` e `wg-quick`; `iproute2` e `iptables` são o que o
 # `wg-quick` chama para criar a interface e aplicar as regras de `PostUp`.

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/features/core/models/log_models.dart';
 import 'package:netmonitor_app/features/core/models/settings_models.dart'
     show ServerAddressEntry;

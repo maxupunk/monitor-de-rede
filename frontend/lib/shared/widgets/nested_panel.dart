@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// Painel interno (border flat, sem elevação, raio 12) para uso dentro de cards ou diálogos.

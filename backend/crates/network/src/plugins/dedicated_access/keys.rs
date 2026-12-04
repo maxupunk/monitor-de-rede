@@ -4,7 +4,7 @@
 //! aceitam como chave de usuário sem configuração, e gerá-lo não pede mais que
 //! 32 bytes do gerador do sistema.
 
-use rand::{rngs::OsRng, Rng, RngCore};
+use netmonitor_core::shared::crypto::{random_alphanumeric, random_bytes};
 use russh::keys::{
     ssh_key::{private::Ed25519Keypair, LineEnding},
     PrivateKey,
@@ -39,9 +39,11 @@ fn infra(error: impl std::fmt::Display) -> AppError {
 ///
 /// Falha ao codificar a chave (não deveria acontecer).
 pub fn generate() -> AppResult<GeneratedKey> {
-    let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
-    let comment = format!("{COMMENT_PREFIX}{:012x}", OsRng.gen::<u64>() >> 16);
+    let seed = random_bytes::<32>();
+    let comment = format!(
+        "{COMMENT_PREFIX}{:012x}",
+        u64::from_le_bytes(random_bytes()) >> 16
+    );
     let mut private = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
     private.set_comment(comment.as_str());
     let private_openssh = private
@@ -62,11 +64,7 @@ pub fn generate() -> AppResult<GeneratedKey> {
 /// senha seria um convite.
 #[must_use]
 pub fn throwaway_password() -> String {
-    OsRng
-        .sample_iter(&rand::distributions::Alphanumeric)
-        .take(32)
-        .map(char::from)
-        .collect()
+    random_alphanumeric(32)
 }
 
 #[cfg(test)]

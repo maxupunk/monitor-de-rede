@@ -14,7 +14,7 @@ pub mod layout;
 
 use chrono::Utc;
 use loco_rs::prelude::AppContext;
-use rand::Rng;
+use rand::RngExt;
 use sea_orm::ConnectionTrait;
 use serde_json::{json, Value};
 
@@ -106,9 +106,9 @@ pub async fn save(
 #[must_use]
 pub fn new_instance_id(kind: DashboardWidgetType) -> String {
     const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let suffix: String = (0..5)
-        .map(|_| char::from(ALPHABET[rng.gen_range(0..ALPHABET.len())]))
+        .map(|_| char::from(ALPHABET[rng.random_range(0..ALPHABET.len())]))
         .collect();
     format!("{}_{}_{suffix}", kind.id(), Utc::now().timestamp_millis())
 }

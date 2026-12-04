@@ -23,7 +23,6 @@ use std::{
 };
 
 use chrono::Utc;
-use rand::{distributions::Alphanumeric, Rng};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -104,13 +103,7 @@ struct TestAuth {
 
 impl TestAuth {
     fn generate() -> Self {
-        let random = |len: usize| -> String {
-            rand::thread_rng()
-                .sample_iter(&Alphanumeric)
-                .take(len)
-                .map(char::from)
-                .collect()
-        };
+        let random = netmonitor_core::shared::crypto::random_alphanumeric;
         Self {
             // Os plugins conferem: `^nm-test-[A-Za-z0-9_-]{1,40}$`.
             user: format!("nm-test-{}", random(12)),

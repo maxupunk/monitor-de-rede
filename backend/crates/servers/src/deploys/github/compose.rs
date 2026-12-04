@@ -10,7 +10,7 @@
 //!   publicada (no servidor nada é compilado), imagem fora do ghcr.io.
 
 use crate::deploys::images::component;
-use serde_yaml::Value;
+use serde_yaml_ng::Value;
 
 use crate::dtos::deploys::BuildImage;
 
@@ -143,7 +143,7 @@ fn parse_build(build: &Value, compose_dir: &str) -> Option<(String, String, Opti
 ///
 /// YAML inválido ou sem `services`.
 pub fn analyze(content: &str, path: &str, repository: &str) -> Result<ComposeAnalysis, String> {
-    let document: Value = serde_yaml::from_str(content)
+    let document: Value = serde_yaml_ng::from_str(content)
         .map_err(|error| format!("{path} não é um YAML válido: {error}"))?;
     let services = document
         .get("services")
