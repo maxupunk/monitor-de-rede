@@ -2,12 +2,15 @@ name: Android APK
 
 # Compila o aplicativo Android (Flutter) e publica o APK + checksum SHA-256.
 #
-# - Push de tag `v*.*.*`: compila com a versão da tag, anexa o artefato ao run
-#   e cria/atualiza a GitHub Release com `netmonitor-<tag>.apk` e `.sha256`.
-# - Push em `main` (alterando `frontend/**` ou este workflow): verifica a
-#   compilação Android e publica o APK como artefato do workflow.
-# - `workflow_dispatch`: gera artefato ou, se `release_tag` for informada,
-#   publica/atualiza a GitHub Release correspondente.
+# - Push em `main` (alterando `frontend/**` ou este workflow): incrementa
+#   automaticamente o patch da última tag estável `vX.Y.Z` (ou avança para a
+#   versão de `frontend/pubspec.yaml` se for maior), compila o APK assinado e
+#   publica uma nova GitHub Release para o auto-updater do app.
+# - Push de tag `v*.*.*`: compila com a versão exata da tag e cria/atualiza a
+#   GitHub Release com `netmonitor-<tag>.apk` e `.sha256`.
+# - `workflow_dispatch`: por padrão (`publish_release=true`) publica uma
+#   release usando `release_tag` (se informada) ou o próximo patch automático;
+#   com `publish_release=false` e `release_tag` vazia, gera apenas o artefato.
 #
 # Assinatura de release: configure os 4 secrets (`ANDROID_KEYSTORE_BASE64`,
 # `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`)
@@ -26,13 +29,19 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag de release opcional (ex.: v1.0.2). Se preenchida, publica no GitHub Releases."
+        description: "Tag de release opcional (ex.: v1.0.2). Se vazia e publish_release=true, incrementa o patch automaticamente."
         required: false
         type: string
+      publish_release:
+        description: "Publicar no GitHub Releases"
+        required: false
+        default: true
+        type: boolean
 
+# Serializa execuções para evitar colisão de tag em pushes consecutivos na main.
 concurrency:
-  group: android-apk-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+  group: android-apk-release
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -45,41 +54,93 @@ jobs:
     permissions:
       contents: read
     outputs:
-      should_release: ${{ steps.meta.outputs.should_release }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
       apk_name: ${{ steps.meta.outputs.apk_name }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Checkout the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Resolve version and release metadata
         id: meta
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
+
+          git fetch --tags --force --quiet
+
+          compare_semver() {
+            local a1=$1 a2=$2 a3=$3 b1=$4 b2=$5 b3=$6
+            if (( a1 != b1 )); then
+              (( a1 > b1 )) && echo 1 || echo -1
+            elif (( a2 != b2 )); then
+              (( a2 > b2 )) && echo 1 || echo -1
+            elif (( a3 != b3 )); then
+              (( a3 > b3 )) && echo 1 || echo -1
+            else
+              echo 0
+            fi
+          }
+
+          pubspec_version=$(awk -F':' '/^version:[[:space:]]*/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' frontend/pubspec.yaml)
+          pubspec_base="${pubspec_version%%+*}"
+          pubspec_base="${pubspec_base%%-*}"
+          if [[ "${pubspec_base}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            pub_major=$(( 10#${BASH_REMATCH[1]} ))
+            pub_minor=$(( 10#${BASH_REMATCH[2]} ))
+            pub_patch=$(( 10#${BASH_REMATCH[3]} ))
+          else
+            pub_major=1
+            pub_minor=0
+            pub_patch=0
+          fi
 
           trim_tag="${INPUT_RELEASE_TAG#"${INPUT_RELEASE_TAG%%[![:space:]]*}"}"
           trim_tag="${trim_tag%"${trim_tag##*[![:space:]]}"}"
 
-          should_release="false"
+          should_publish="false"
           release_tag=""
           is_prerelease="false"
 
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            should_release="true"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            should_publish="true"
             release_tag="${GITHUB_REF_NAME}"
           elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${trim_tag}" ]]; then
             if [[ ! "${trim_tag}" =~ ^[A-Za-z0-9._-]+$ || "${trim_tag}" == *".."* ]]; then
               echo "::error::release_tag inválida: use apenas letras, números, '.', '-' ou '_' (ex.: v1.0.2)."
               exit 1
             fi
-            should_release="true"
+            should_publish="true"
             release_tag="${trim_tag}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" || "${INPUT_PUBLISH_RELEASE}" != "false" ]]; then
+            should_publish="true"
+            head_tag=$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | awk 'NR==1 { print }')
+            if [[ -n "${head_tag}" ]]; then
+              release_tag="${head_tag}"
+            else
+              latest_tag=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { if (!found) { print; found=1 } }')
+              if [[ -n "${latest_tag}" && "${latest_tag}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+                tag_major=$(( 10#${BASH_REMATCH[1]} ))
+                tag_minor=$(( 10#${BASH_REMATCH[2]} ))
+                tag_patch=$(( 10#${BASH_REMATCH[3]} ))
+                cmp=$(compare_semver "${pub_major}" "${pub_minor}" "${pub_patch}" "${tag_major}" "${tag_minor}" "${tag_patch}")
+                if (( cmp > 0 )); then
+                  release_tag="v${pub_major}.${pub_minor}.${pub_patch}"
+                else
+                  release_tag="v${tag_major}.${tag_minor}.$(( tag_patch + 1 ))"
+                fi
+              else
+                release_tag="v${pub_major}.${pub_minor}.${pub_patch}"
+              fi
+            fi
           fi
 
-          if [[ "${should_release}" == "true" ]]; then
+          if [[ "${should_publish}" == "true" ]]; then
             build_name="${release_tag#v}"
             core_version="${build_name%%-*}"
             core_version="${core_version%%+*}"
@@ -101,18 +162,14 @@ jobs:
 
             apk_name="netmonitor-${release_tag}.apk"
           else
-            pubspec_version=$(awk -F':' '/^version:[[:space:]]*/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' frontend/pubspec.yaml)
-            build_name="${pubspec_version%%+*}"
-            if [[ -z "${build_name}" ]]; then
-              build_name="1.0.0"
-            fi
+            build_name="${pub_major}.${pub_minor}.${pub_patch}"
             build_number="${GITHUB_RUN_NUMBER}"
             short_sha="${GITHUB_SHA:0:7}"
             apk_name="netmonitor-dev-${short_sha}.apk"
           fi
 
           {
-            echo "should_release=${should_release}"
+            echo "should_publish=${should_publish}"
             echo "release_tag=${release_tag}"
             echo "build_name=${build_name}"
             echo "build_number=${build_number}"
@@ -120,7 +177,7 @@ jobs:
             echo "is_prerelease=${is_prerelease}"
           } >> "${GITHUB_OUTPUT}"
 
-          echo "Resolved: should_release=${should_release} release_tag=${release_tag:-<none>} build_name=${build_name} build_number=${build_number} apk_name=${apk_name}"
+          echo "Resolved: should_publish=${should_publish} release_tag=${release_tag:-<none>} build_name=${build_name} build_number=${build_number} apk_name=${apk_name} is_prerelease=${is_prerelease}"
 
       - name: Setup Java 17
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -208,7 +265,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: needs.build.outputs.should_release == 'true'
+    if: needs.build.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

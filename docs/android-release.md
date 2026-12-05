@@ -4,32 +4,37 @@ O aplicativo Android do NetMonitor é compilado automaticamente pelo GitHub Acti
 
 ## 1. Como publicar uma nova versão
 
-### Por tag Git (fluxo padrão)
+### Automático em cada push na `main` (fluxo padrão)
 
-Crie e envie uma tag SemVer no formato `vX.Y.Z`:
+Todo push na branch `main` que altere `frontend/**` (ou o próprio workflow `.github/workflows/android-apk.yml`) dispara automaticamente o workflow `Android APK`, que:
+
+1. Serializa execuções (`concurrency: android-apk-release`, `cancel-in-progress: false`) para evitar colisão de tags em pushes consecutivos.
+2. Calcula a próxima versão SemVer comparando as tags estáveis existentes (`vMAJOR.MINOR.PATCH`) com `version` em `frontend/pubspec.yaml`:
+   - Se o commit `HEAD` já tiver uma tag `v*.*.*`, reutiliza essa tag (execução idempotente).
+   - Se já existir tag estável igual ou superior ao `pubspec.yaml` (ex.: última tag `v1.0.1` e `pubspec.yaml` em `1.0.0+1`), incrementa o patch automaticamente (`v1.0.2`, depois `v1.0.3`, ...).
+   - Se o `pubspec.yaml` avançar a série (ex.: subir para `1.1.0+1` ou `2.0.0+1`), a próxima release assume `v1.1.0` / `v2.0.0` automaticamente.
+3. Calcula `--build-name` (ex.: `1.0.2`) e `--build-number` estritamente crescente (`major * 1000000 + minor * 1000 + patch`, ex.: `1000002`).
+4. Compila `flutter build apk --release` assinado com a keystore de release e `APP_UPDATE_REPO` apontando para o repositório atual.
+5. Gera `netmonitor-<tag>.apk` e `netmonitor-<tag>.apk.sha256` e publica (ou atualiza com `--clobber`) a GitHub Release naquele commit (`--target "$GITHUB_SHA"`), disponibilizando a atualização imediatamente para o auto-updater do app.
+
+### Por tag Git manual (`vX.Y.Z`)
+
+Tags manuais continuam suportadas (inclusive para pré-lançamentos):
 
 ```bash
-git tag v1.0.2
-git push origin v1.0.2
+git tag v1.2.0
+git push origin v1.2.0
 ```
 
-O workflow `Android APK` faz automaticamente:
-
-1. Calcula `--build-name` (ex.: `1.0.2`) e `--build-number` estritamente crescente (`major * 1000000 + minor * 1000 + patch`, ex.: `1000002`).
-2. Compila `flutter build apk --release` apontando `APP_UPDATE_REPO` para o repositório atual.
-3. Gera `netmonitor-v1.0.2.apk` e `netmonitor-v1.0.2.apk.sha256`.
-4. Publica (ou atualiza com `--clobber`) a GitHub Release `v1.0.2` com ambos os arquivos e notas de release geradas automaticamente.
-
-> Tags com sufixo de pré-lançamento (ex.: `v1.1.0-rc.1`) são publicadas como **Pre-release** no GitHub e não substituem a versão estável retornada por `/releases/latest`.
+> Tags com sufixo de pré-lançamento (ex.: `v1.2.0-rc.1`) são publicadas como **Pre-release** no GitHub e não substituem a versão estável retornada por `/releases/latest`.
 
 ### Disparo manual (`workflow_dispatch`)
 
 Na aba **Actions → Android APK → Run workflow**:
 
-- **Sem `release_tag`**: compila o APK a partir da branch selecionada e disponibiliza `netmonitor-dev-<sha>.apk` + `.sha256` como artefato do run (sem criar release).
-- **Com `release_tag`** (ex.: `v1.0.2`): compila com essa versão e cria/atualiza a GitHub Release correspondente.
-
-Em pushes na branch `main` que alterem `frontend/**` ou o próprio workflow, o APK também é compilado e salvo como artefato para validação contínua.
+- **`publish_release = true` (padrão) e `release_tag` vazia**: incrementa o patch automaticamente e publica uma nova GitHub Release.
+- **`release_tag` preenchida** (ex.: `v1.0.2`): compila com essa versão exata e cria/atualiza a GitHub Release correspondente.
+- **`publish_release = false` e `release_tag` vazia**: compila apenas o artefato `netmonitor-dev-<sha>.apk` + `.sha256` no run, sem publicar release.
 
 ## 2. Configurar a assinatura de release (obrigatório para atualização in-place)
 
