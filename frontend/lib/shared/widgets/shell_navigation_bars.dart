@@ -155,6 +155,7 @@ class ShellNavigationDrawer extends StatelessWidget {
     required this.onNavigate,
     required this.onAction,
     required this.onCustomizeMenu,
+    this.appVersionLabel,
   });
 
   final List<NavSection> sections;
@@ -164,6 +165,7 @@ class ShellNavigationDrawer extends StatelessWidget {
   final ValueChanged<String> onNavigate;
   final ValueChanged<NavAction> onAction;
   final VoidCallback onCustomizeMenu;
+  final String? appVersionLabel;
 
   bool _isActive(String? to) {
     if (to == null) return false;
@@ -208,7 +210,9 @@ class ShellNavigationDrawer extends StatelessWidget {
                         ),
                       ),
                       Text(
-                        'Monitor de Rede v1.0',
+                        appVersionLabel != null && appVersionLabel!.isNotEmpty
+                            ? 'Monitor de Rede $appVersionLabel'
+                            : 'Monitor de Rede v1.0',
                         style: context.textTheme.bodySmall?.copyWith(
                           color: scheme.onSurfaceVariant,
                           fontWeight: FontWeight.w600,

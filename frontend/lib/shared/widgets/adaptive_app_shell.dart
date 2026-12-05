@@ -12,6 +12,8 @@ import 'package:netmonitor_app/core/navigation/nav_models.dart';
 import 'package:netmonitor_app/core/notifications/notifications_service.dart';
 import 'package:netmonitor_app/core/pwa/pwa_install_service.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
+import 'package:netmonitor_app/core/update/app_update_provider.dart';
+import 'package:netmonitor_app/shared/widgets/app_update_banner.dart';
 import 'package:netmonitor_app/shared/widgets/menu_customize_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/nested_panel.dart';
 import 'package:netmonitor_app/shared/widgets/semantic_chip.dart';
@@ -39,17 +41,21 @@ class AdaptiveAppShell extends ConsumerStatefulWidget {
   ConsumerState<AdaptiveAppShell> createState() => _AdaptiveAppShellState();
 }
 
-class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell> {
+class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
+    with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final Set<String> _expandedGroups = <String>{};
   SseService? _sseNotifier;
+  AppUpdateNotifier? _updateNotifier;
 
   String? _lastAutoExpandedLocation;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _sseNotifier = ref.read(sseServiceProvider.notifier);
+    _updateNotifier = ref.read(appUpdateProvider.notifier);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       // Garante rotas SSE das áreas registradas antes de conectar o stream.
@@ -57,8 +63,16 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell> {
       ref.read(notificationsProvider.notifier).ensureInitialized();
       ref.read(authProvider.notifier).fetchMe();
       _sseNotifier?.connect();
+      _updateNotifier?.initializeAndCheckIfNeeded();
       _syncCurrentArea(widget.location);
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _updateNotifier?.onAppResumed();
+    }
   }
 
   @override
@@ -74,6 +88,7 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     try {
       _sseNotifier?.disconnect();
     } catch (_) {
@@ -97,6 +112,9 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell> {
     final visibleAreas = ref.watch(visibleAreasProvider);
     final realtime = ref.watch(sseServiceProvider);
     final pwa = ref.watch(pwaInstallProvider);
+    final appVersionLabel = ref.watch(
+      appUpdateProvider.select((s) => s.installedVersion?.shortLabel),
+    );
     final apps = ref.watch(pluginAppsNavProvider);
     final aiOpen = ref.watch(aiDrawerOpenProvider);
     final aiBuilder = ref.watch(aiDrawerBuilderProvider);
@@ -179,10 +197,12 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell> {
         }
         showMenuCustomizeSheet(context, ref, baseSections: baseSections);
       },
+      appVersionLabel: appVersionLabel,
     );
 
     final bodyContent = Column(
       children: <Widget>[
+        if (!fullBleed) const AppUpdateBanner(),
         if (!auth.canWrite && !fullBleed)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
