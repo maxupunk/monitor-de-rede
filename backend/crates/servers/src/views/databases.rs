@@ -9,7 +9,8 @@ use ts_rs::TS;
 use netmonitor_core::models::{database_backups, database_connections};
 
 use crate::databases::{
-    follow::ContainerLink, schedule, service::databases_of, DatabaseEngine, Probe, SslMode,
+    follow::ContainerLink, import::Imported, schedule, service::databases_of, DatabaseEngine,
+    Probe, SslMode,
 };
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -136,10 +137,35 @@ pub struct DatabaseBackupResponse {
     pub status: String,
     pub error: Option<String>,
     pub warnings: Vec<String>,
-    /// `manual` | `scheduled` | `pre_deploy`.
+    /// `manual` | `scheduled` | `pre_deploy` | `imported`.
     pub trigger: String,
     pub started_at: String,
     pub finished_at: Option<String>,
+}
+
+/// Resultado de "Importar cópia": a linha nova do histórico e o que o
+/// cabeçalho do arquivo diz sobre a origem dele.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct DatabaseBackupImportResponse {
+    pub backup: DatabaseBackupResponse,
+    /// SGBD do arquivo (`PostgreSQL`, `MySQL`, `MariaDB`).
+    pub engine_label: String,
+    pub server_version: Option<String>,
+    /// Quando o dump foi gerado na origem.
+    pub generated_at: Option<String>,
+}
+
+impl From<Imported> for DatabaseBackupImportResponse {
+    fn from(imported: Imported) -> Self {
+        Self {
+            backup: imported.row.into(),
+            engine_label: imported.header.engine.label().to_string(),
+            server_version: imported.header.server_version,
+            generated_at: imported.header.generated_at.map(|at| at.to_rfc3339()),
+        }
+    }
 }
 
 impl From<database_backups::Model> for DatabaseBackupResponse {

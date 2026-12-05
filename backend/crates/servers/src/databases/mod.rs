@@ -28,6 +28,7 @@
 //! | [`restore`] | o laço que lê o arquivo e executa comando a comando |
 //! | [`service`] | o cadastro das conexões, com a senha cifrada |
 //! | [`backups`] | uma execução: dump de cada banco, envio, histórico, retenção |
+//! | [`import`] | a cópia baixada antes que volta ao histórico para ser restaurada |
 //! | [`jobs`] | o andamento ao vivo, pelo SSE |
 //! | [`schedule`] | o ciclo que dispara os backups automáticos |
 //! | [`discovery`] | os bancos em contêineres dos agentes e por qual endereço chegar |
@@ -37,6 +38,7 @@ pub mod backups;
 pub mod discovery;
 pub mod dump;
 pub mod follow;
+pub mod import;
 pub mod jobs;
 pub mod mysql;
 pub mod notify;

@@ -17,7 +17,7 @@ use netmonitor_core::{
     agents::{identity, routes::route_options, HostKey},
     audit::{AuditAction, ResourceType},
     models::{database_connections, probes, storage_destinations},
-    shared::errors::AppResult,
+    shared::{body::stream_reader, errors::AppResult},
     storage,
 };
 
@@ -26,13 +26,16 @@ use crate::{
         backups::{self, Trigger},
         discovery,
         follow::{self, Followed},
-        service, DatabaseEngine,
+        import, service, DatabaseEngine,
     },
     dtos::databases::{
         DatabaseConnectionInput, DatabaseContainerLinkInput, DatabaseContainerResolveInput,
         DatabaseProbeInput, DatabaseRestoreInput,
     },
-    views::databases::{DatabaseBackupResponse, DatabaseConnectionResponse, DatabaseProbeResponse},
+    views::databases::{
+        DatabaseBackupImportResponse, DatabaseBackupResponse, DatabaseConnectionResponse,
+        DatabaseProbeResponse,
+    },
 };
 
 /// Registra uma ação sobre uma conexão de banco.
@@ -332,6 +335,35 @@ async fn history(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResul
     )?)
 }
 
+/// "Importar cópia": o `.sql.gz` baixado antes volta ao histórico, cru no
+/// corpo (como o `/backup/restore`), e dali se restaura como qualquer cópia.
+async fn import_backup(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    body: axum::body::Body,
+) -> AppResult<Response> {
+    let imported =
+        import::import_copy(&ctx.db, id, stream_reader(body), chrono::Utc::now()).await?;
+    let row = &imported.connection;
+    audit(
+        &ctx,
+        &headers,
+        AuditAction::Create,
+        (row.id, &row.name),
+        format!(
+            "Cópia do banco '{}' importada para o histórico da conexão '{}' (#{})",
+            imported.row.database_name, row.name, imported.row.id
+        ),
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(DatabaseBackupImportResponse::from(imported)),
+    )
+        .into_response())
+}
+
 async fn run_backup(
     State(ctx): State<AppContext>,
     headers: HeaderMap,
@@ -395,6 +427,7 @@ pub fn routes() -> Routes {
         .add("/containers/resolve", post(resolve_container))
         .add("/{id}", get(show).put(update).delete(destroy))
         .add("/{id}/backups", get(history).post(run_backup))
+        .add("/{id}/backups/import", post(import_backup))
         .add(
             "/{id}/container",
             put(link_container).delete(unlink_container),

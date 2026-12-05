@@ -286,6 +286,22 @@ class DatabasesNotifier extends Notifier<DatabasesState> {
     );
   }
 
+  /// "Importar cópia": envia o `.sql.gz` cru (NÃO multipart) para o histórico
+  /// da conexão; dali ele se restaura como qualquer cópia.
+  Future<DatabaseBackupImportResult> importBackup(
+    int connectionId,
+    Uint8List bytes, {
+    void Function(int sent, int total)? onSendProgress,
+  }) async {
+    final raw = await _api.postRawBytes<Map<String, dynamic>>(
+      '/databases/$connectionId/backups/import',
+      bytes,
+      contentType: 'application/gzip',
+      onSendProgress: onSendProgress,
+    );
+    return DatabaseBackupImportResult.fromJson(raw);
+  }
+
   Future<DatabaseJobSnapshot?> restore(
     int backupId,
     DatabaseRestoreInput input,

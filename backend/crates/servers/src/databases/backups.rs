@@ -705,7 +705,7 @@ async fn download_private(
     Ok(temp)
 }
 
-async fn open_local(path: &std::path::Path) -> AppResult<storage::ObjectReader> {
+pub(crate) async fn open_local(path: &std::path::Path) -> AppResult<storage::ObjectReader> {
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|error| AppError::from(DatabaseError::io(error)))?;

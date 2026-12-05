@@ -1,3 +1,5 @@
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
@@ -9,6 +11,30 @@ import 'package:netmonitor_app/features/servers/providers/storages_provider.dart
 import 'package:netmonitor_app/features/servers/widgets/database_restore_dialog.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
+
+/// Arquivo escolhido para "Importar cópia".
+typedef PickedDatabaseBackupFile = ({String name, Uint8List bytes});
+
+/// Quem escolhe o arquivo (o seletor do sistema; trocável nos testes).
+typedef DatabaseBackupFilePicker = Future<PickedDatabaseBackupFile?> Function();
+
+/// O seletor do sistema, restrito ao `.sql.gz` que o "Baixar" entrega.
+Future<PickedDatabaseBackupFile?> pickDatabaseBackupFile() async {
+  final file = await FilePicker.pickFile(
+    type: FileType.custom,
+    allowedExtensions: <String>['gz'],
+  );
+  if (file == null) return null;
+  // Arquivo que não é cópia nem é lido: quem chama recusa pelo nome.
+  if (!isDatabaseBackupFileName(file.name)) {
+    return (name: file.name, bytes: Uint8List(0));
+  }
+  return (name: file.name, bytes: await file.readAsBytes());
+}
+
+/// As cópias baixadas do histórico são `.sql.gz`.
+bool isDatabaseBackupFileName(String name) =>
+    name.toLowerCase().endsWith('.gz');
 
 /// Abre o histórico de cópias de uma conexão de banco de dados.
 Future<void> showDatabaseBackupHistorySheet(
@@ -26,8 +52,13 @@ Future<void> showDatabaseBackupHistorySheet(
 }
 
 class DatabaseBackupHistoryBody extends ConsumerStatefulWidget {
-  const DatabaseBackupHistoryBody({super.key, required this.connection});
+  const DatabaseBackupHistoryBody({
+    super.key,
+    required this.connection,
+    this.pickFile = pickDatabaseBackupFile,
+  });
   final DatabaseConnectionResponse connection;
+  final DatabaseBackupFilePicker pickFile;
 
   @override
   ConsumerState<DatabaseBackupHistoryBody> createState() =>
@@ -40,6 +71,17 @@ class _DatabaseBackupHistoryBodyState
   bool _loading = true;
   String? _error;
   String _statusFilter = 'all';
+
+  // "Importar cópia": envio em curso, falha ou o resultado para restaurar.
+  String? _importName;
+  int _importSent = 0;
+  int _importTotal = 0;
+  String? _importError;
+  DatabaseBackupImportResult? _imported;
+
+  bool _picking = false;
+  bool get _importing => _picking || _importName != null;
+  bool get _hasStorage => widget.connection.storageDestinationId != null;
 
   @override
   void initState() {
@@ -95,6 +137,183 @@ class _DatabaseBackupHistoryBodyState
     }
   }
 
+  Future<void> _import() async {
+    setState(() {
+      _picking = true;
+      _importError = null;
+    });
+    final PickedDatabaseBackupFile? chosen;
+    try {
+      chosen = await widget.pickFile();
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _picking = false;
+          _importError = describeError(
+            err,
+            fallback: 'Não foi possível abrir o arquivo escolhido.',
+          );
+        });
+      }
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _picking = false);
+    if (chosen == null) return;
+    final picked = chosen;
+    if (!isDatabaseBackupFileName(picked.name)) {
+      setState(() {
+        _imported = null;
+        _importError =
+            'Escolha o arquivo .sql.gz baixado do histórico de cópias.';
+      });
+      return;
+    }
+    setState(() {
+      _importName = picked.name;
+      _importSent = 0;
+      _importTotal = picked.bytes.length;
+      _importError = null;
+      _imported = null;
+    });
+    try {
+      final result = await ref
+          .read(databasesProvider.notifier)
+          .importBackup(
+            widget.connection.id,
+            picked.bytes,
+            onSendProgress: (sent, total) {
+              if (!mounted) return;
+              setState(() {
+                _importSent = sent;
+                _importTotal = total > 0 ? total : picked.bytes.length;
+              });
+            },
+          );
+      if (!mounted) return;
+      setState(() {
+        _importName = null;
+        _imported = result;
+        _statusFilter = 'all';
+      });
+      await _load();
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _importName = null;
+        _importError = describeError(
+          err,
+          fallback: 'Não foi possível importar a cópia.',
+        );
+      });
+    }
+  }
+
+  Future<void> _restore(DatabaseBackupResponse item) =>
+      showDatabaseRestoreDialog(
+        context,
+        backupId: item.id,
+        sourceDatabaseName: item.databaseName,
+        sourceConnectionId: widget.connection.id,
+        sourceEngine: widget.connection.engine,
+      );
+
+  Widget _buildImportFeedback(BuildContext context) {
+    if (_importing) {
+      final fraction = _importTotal > 0
+          ? (_importSent / _importTotal).clamp(0.0, 1.0)
+          : null;
+      return NestedPanel(
+        tone: SemanticTone.info,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              'Importando $_importName',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            LinearProgressIndicator(value: fraction),
+            const SizedBox(height: 6),
+            Text(
+              '${formatBytes(_importSent)} / ${formatBytes(_importTotal)} · '
+              'o servidor confere o arquivo inteiro antes de guardá-lo',
+              style: context.textTheme.bodySmall,
+            ),
+          ],
+        ),
+      );
+    }
+    if (_importError != null) {
+      return NestedPanel(
+        tone: SemanticTone.error,
+        child: Row(
+          children: <Widget>[
+            Expanded(child: Text(_importError!)),
+            IconButton(
+              tooltip: 'Fechar aviso',
+              onPressed: () => setState(() => _importError = null),
+              icon: const Icon(Icons.close, size: 18),
+            ),
+          ],
+        ),
+      );
+    }
+    final imported = _imported;
+    if (imported == null) return const SizedBox.shrink();
+    final backup = imported.backup;
+    final origin = <String>[
+      imported.engineLabel,
+      if (imported.serverVersion != null) imported.serverVersion!,
+    ].where((part) => part.isNotEmpty).join(' ');
+    return NestedPanel(
+      tone: SemanticTone.success,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            'Cópia de ${backup.databaseName} importada para o histórico',
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            <String>[
+              if (origin.isNotEmpty) 'Origem: $origin',
+              if (imported.generatedAt != null)
+                'gerada em ${formatDateTime(imported.generatedAt)}',
+              '${formatInteger(backup.tables)} tabelas',
+              formatBytes(backup.sizeBytes),
+            ].join(' · '),
+            style: context.textTheme.bodySmall,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Nada foi alterado no banco ainda. Ao restaurar, você escolhe '
+            'entre criar um banco novo ou substituir o atual — a substituição '
+            'pede o nome do banco digitado.',
+            style: context.textTheme.bodySmall,
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              FilledButton.icon(
+                onPressed: () => _restore(backup),
+                icon: const Icon(Icons.settings_backup_restore, size: 16),
+                label: const Text('Restaurar agora'),
+              ),
+              TextButton(
+                onPressed: () => setState(() => _imported = null),
+                child: const Text('Restaurar depois'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final filtered = _items
@@ -138,8 +357,30 @@ class _DatabaseBackupHistoryBodyState
               icon: const Icon(Icons.refresh, size: 16),
               label: const Text('Atualizar'),
             ),
+            FilledButton.tonalIcon(
+              onPressed: _importing || !_hasStorage ? null : _import,
+              icon: const Icon(Icons.upload_file_outlined, size: 16),
+              label: const Text('Importar cópia'),
+            ),
           ],
         ),
+        if (!_hasStorage) ...<Widget>[
+          const SizedBox(height: 10),
+          const NestedPanel(
+            tone: SemanticTone.warning,
+            child: Text(
+              'Para importar uma cópia, escolha antes um destino de '
+              'armazenamento em "Configurar backup" desta conexão — é lá que '
+              'o arquivo fica guardado.',
+            ),
+          ),
+        ],
+        if (_importing ||
+            _importError != null ||
+            _imported != null) ...<Widget>[
+          const SizedBox(height: 10),
+          _buildImportFeedback(context),
+        ],
         const SizedBox(height: 10),
         SegmentedButton<String>(
           showSelectedIcon: false,
@@ -171,7 +412,13 @@ class _DatabaseBackupHistoryBodyState
         else if (_error != null)
           ErrorStateView(message: _error!, onRetry: _load)
         else if (filtered.isEmpty)
-          const EmptyStateView(title: 'Nenhuma cópia registrada')
+          EmptyStateView(
+            title: 'Nenhuma cópia registrada',
+            description: _hasStorage
+                ? 'Tem um .sql.gz baixado antes? Use "Importar cópia" para '
+                      'trazê-lo de volta e restaurar.'
+                : null,
+          )
         else
           ...filtered.map(
             (item) => Padding(
@@ -189,6 +436,14 @@ class _DatabaseBackupHistoryBodyState
                             style: const TextStyle(fontWeight: FontWeight.w700),
                           ),
                         ),
+                        if (item.isImported) ...<Widget>[
+                          const SemanticChip(
+                            label: 'Importada',
+                            tone: SemanticTone.info,
+                            compact: true,
+                          ),
+                          const SizedBox(width: 6),
+                        ],
                         SemanticChip(
                           label: item.status == 'success'
                               ? 'Concluído'
@@ -206,8 +461,11 @@ class _DatabaseBackupHistoryBodyState
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '${formatDateTime(item.startedAt)} · ${formatBytes(item.sizeBytes)} · '
-                      '${formatInteger(item.tables)} tabelas · ${formatElapsedMs(item.durationMs)}',
+                      item.isImported
+                          ? 'Importada em ${formatDateTime(item.startedAt)} · '
+                                '${formatBytes(item.sizeBytes)} · ${formatInteger(item.tables)} tabelas'
+                          : '${formatDateTime(item.startedAt)} · ${formatBytes(item.sizeBytes)} · '
+                                '${formatInteger(item.tables)} tabelas · ${formatElapsedMs(item.durationMs)}',
                       style: context.textTheme.bodySmall,
                     ),
                     if (item.error != null &&
@@ -233,13 +491,7 @@ class _DatabaseBackupHistoryBodyState
                               label: const Text('Baixar .sql.gz'),
                             ),
                           FilledButton.tonalIcon(
-                            onPressed: () => showDatabaseRestoreDialog(
-                              context,
-                              backupId: item.id,
-                              sourceDatabaseName: item.databaseName,
-                              sourceConnectionId: widget.connection.id,
-                              sourceEngine: widget.connection.engine,
-                            ),
+                            onPressed: () => _restore(item),
                             icon: const Icon(
                               Icons.settings_backup_restore,
                               size: 16,

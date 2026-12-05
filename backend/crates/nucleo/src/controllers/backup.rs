@@ -20,11 +20,9 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use futures::TryStreamExt;
 use loco_rs::prelude::*;
-use tokio_util::io::StreamReader;
 
-use netmonitor_core::memory::IdKeyedMemories;
+use netmonitor_core::{memory::IdKeyedMemories, shared::body::stream_reader as body_reader};
 
 use crate::{
     dtos::backup::{SystemBackupCopiesQuery, SystemBackupCopyInput, SystemBackupPlanInput},
@@ -104,11 +102,6 @@ async fn export_full(State(ctx): State<AppContext>, headers: HeaderMap) -> AppRe
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from_stream(stream))
         .map_err(|err| AppError::Internal(err.into()))
-}
-
-/// O corpo da requisição como leitura em fluxo.
-fn body_reader(body: Body) -> impl tokio::io::AsyncRead + Send + Unpin + 'static {
-    StreamReader::new(body.into_data_stream().map_err(std::io::Error::other))
 }
 
 /// Lê o arquivo e diz o que ele contém, sem escrever nada.

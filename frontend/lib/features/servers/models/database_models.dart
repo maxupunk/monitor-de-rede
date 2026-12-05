@@ -496,6 +496,35 @@ class DatabaseBackupResponse {
       finishedAt: json['finishedAt'] as String?,
     );
   }
+
+  /// Cópia que voltou ao histórico por "Importar cópia".
+  bool get isImported => trigger == 'imported';
+}
+
+/// Resposta de `POST /databases/{id}/backups/import`: a linha nova do
+/// histórico e o que o cabeçalho do arquivo diz sobre a origem.
+@immutable
+class DatabaseBackupImportResult {
+  const DatabaseBackupImportResult({
+    required this.backup,
+    required this.engineLabel,
+    this.serverVersion,
+    this.generatedAt,
+  });
+
+  final DatabaseBackupResponse backup;
+  final String engineLabel;
+  final String? serverVersion;
+  final String? generatedAt;
+
+  factory DatabaseBackupImportResult.fromJson(Map<String, dynamic> json) {
+    return DatabaseBackupImportResult(
+      backup: DatabaseBackupResponse.fromJson(asJsonMap(json['backup'])),
+      engineLabel: (json['engineLabel'] as String?) ?? '',
+      serverVersion: json['serverVersion'] as String?,
+      generatedAt: json['generatedAt'] as String?,
+    );
+  }
 }
 
 @immutable

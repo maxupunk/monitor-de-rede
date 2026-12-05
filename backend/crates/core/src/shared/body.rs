@@ -1,9 +1,18 @@
-//! Corpo de requisição: o JSON obrigatório com erro legível ([`AppJson`]) e o
-//! opcional ([`optional_body`]).
+//! Corpo de requisição: o JSON obrigatório com erro legível ([`AppJson`]), o
+//! opcional ([`optional_body`]) e o arquivo cru lido em fluxo
+//! ([`stream_reader`]).
 
 use axum::extract::{FromRequest, Request};
+use futures::TryStreamExt;
+use tokio_util::io::StreamReader;
 
 use super::errors::AppError;
+
+/// O corpo cru como leitura em fluxo — para arquivos enviados com
+/// `--data-binary`, sem `multipart` e sem carregá-los na memória.
+pub fn stream_reader(body: axum::body::Body) -> impl tokio::io::AsyncRead + Send + Unpin + 'static {
+    StreamReader::new(body.into_data_stream().map_err(std::io::Error::other))
+}
 
 /// O `Json` do axum com a rejeição em [`AppError`]: um campo que o DTO não
 /// aceita volta como `{"message": "Dados inválidos na requisição: <campo>: <motivo>"}`

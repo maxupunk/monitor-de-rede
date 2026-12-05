@@ -102,6 +102,13 @@ impl LineReader {
         self.bytes
     }
 
+    /// SHA-256 hex do que foi lido até agora — no fim do arquivo, a mesma soma
+    /// que o backup grava.
+    #[must_use]
+    pub fn checksum(&self) -> String {
+        hex::encode(self.hasher.clone().finalize())
+    }
+
     /// Confere a soma do que foi lido.
     ///
     /// # Errors
@@ -109,9 +116,7 @@ impl LineReader {
     /// [`DatabaseError::Checksum`] quando não confere.
     pub fn verify(&self) -> Result<(), DatabaseError> {
         match &self.expected_checksum {
-            Some(expected) if *expected != hex::encode(self.hasher.clone().finalize()) => {
-                Err(DatabaseError::Checksum)
-            }
+            Some(expected) if *expected != self.checksum() => Err(DatabaseError::Checksum),
             _ => Ok(()),
         }
     }

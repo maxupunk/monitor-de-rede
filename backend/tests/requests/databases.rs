@@ -326,6 +326,126 @@ async fn falha_no_backup_registra_erro_e_publica_aviso_sem_laco_curto() {
     std::env::remove_var("STORAGE_LOCAL_ROOT");
 }
 
+/// Um `.sql.gz` como o que o backup grava (e o "Baixar .sql.gz" entrega).
+async fn dump_file(
+    engine: netmonitor_servers::databases::DatabaseEngine,
+    database: &str,
+) -> Vec<u8> {
+    use netmonitor_servers::databases::dump::DumpWriter;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copia.sql.gz");
+    let mut writer = DumpWriter::create(&path).await.unwrap();
+    writer.header(engine, "16.2", database).await.unwrap();
+    writer.section("Tabelas").await.unwrap();
+    writer.statement("CREATE TABLE t (id int)").await.unwrap();
+    writer.finish().await.unwrap();
+    std::fs::read(&path).unwrap()
+}
+
+/// "Importar cópia": o arquivo baixado volta ao histórico da conexão, no
+/// armazenamento dela, pronto para a restauração de sempre. Arquivo de outro
+/// SGBD, que não é do NetMonitor ou vazio é recusado sem gravar nada.
+#[tokio::test]
+#[serial]
+async fn copia_baixada_volta_ao_historico_pela_importacao() {
+    use netmonitor_servers::databases::DatabaseEngine;
+    let root = tempfile::tempdir().unwrap();
+    std::env::set_var("STORAGE_LOCAL_ROOT", root.path());
+
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let storage = request
+            .post("/api/storages")
+            .json(&json!({
+                "name": "Local",
+                "provider": "local",
+                "config": { "type": "local", "basePath": "copias" }
+            }))
+            .await;
+        assert_eq!(storage.status_code(), 201, "{}", storage.text());
+        let storage_id = body(&storage.text())["id"].as_i64().unwrap();
+        let created = request
+            .post("/api/databases")
+            .json(&connection("ERP", 5432, "x", Some(storage_id)))
+            .await;
+        let id = body(&created.text())["id"].as_i64().unwrap();
+        let url = format!("/api/databases/{id}/backups/import");
+
+        let file = dump_file(DatabaseEngine::Postgres, "vendas").await;
+        let imported = request.post(&url).bytes(file.clone().into()).await;
+        assert_eq!(imported.status_code(), 201, "{}", imported.text());
+        let imported = body(&imported.text());
+        assert_eq!(imported["engineLabel"], json!("PostgreSQL"));
+        assert_eq!(imported["serverVersion"], json!("16.2"));
+        assert!(imported["generatedAt"].is_string(), "{imported}");
+        let backup = &imported["backup"];
+        assert_eq!(backup["databaseName"], json!("vendas"));
+        assert_eq!(backup["trigger"], json!("imported"));
+        assert_eq!(backup["status"], json!("success"));
+        assert_eq!(backup["tables"], json!(1));
+        assert_eq!(backup["sizeBytes"], json!(file.len()));
+        let key = backup["objectKey"].as_str().unwrap();
+        assert!(
+            key.contains("-importado-") && key.ends_with(".sql.gz"),
+            "{key}"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("copias").join(key)).unwrap(),
+            file,
+            "o arquivo guardado é o enviado"
+        );
+
+        let history = body(
+            &request
+                .get(&format!("/api/databases/{id}/backups"))
+                .await
+                .text(),
+        );
+        assert_eq!(history[0]["id"], backup["id"]);
+
+        let mysql = dump_file(DatabaseEngine::Mysql, "loja").await;
+        let refused = request.post(&url).bytes(mysql.into()).await;
+        assert_eq!(refused.status_code(), 422, "{}", refused.text());
+        assert!(refused.text().contains("MySQL"), "{}", refused.text());
+
+        let garbage = request.post(&url).bytes(b"SELECT 1;".to_vec().into()).await;
+        assert_eq!(garbage.status_code(), 422, "{}", garbage.text());
+
+        let empty = request.post(&url).bytes(Vec::new().into()).await;
+        assert_eq!(empty.status_code(), 422, "{}", empty.text());
+
+        let history = body(
+            &request
+                .get(&format!("/api/databases/{id}/backups"))
+                .await
+                .text(),
+        );
+        assert_eq!(
+            history.as_array().unwrap().len(),
+            1,
+            "recusa não grava: {history}"
+        );
+
+        let without_storage = request
+            .post("/api/databases")
+            .json(&connection("Sem destino", 5432, "x", None))
+            .await;
+        let other = body(&without_storage.text())["id"].as_i64().unwrap();
+        let no_storage = request
+            .post(&format!("/api/databases/{other}/backups/import"))
+            .bytes(file.into())
+            .await;
+        assert_eq!(no_storage.status_code(), 422, "{}", no_storage.text());
+        assert!(
+            no_storage.text().contains("armazenamento"),
+            "{}",
+            no_storage.text()
+        );
+    })
+    .await;
+    std::env::remove_var("STORAGE_LOCAL_ROOT");
+}
+
 /// Ponta a ponta com um PostgreSQL local (`NETMONITOR_TEST_POSTGRES`).
 #[tokio::test]
 #[serial]
