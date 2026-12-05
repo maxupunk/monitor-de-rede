@@ -127,7 +127,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # o socket da Engine já é equivalente a root no host, e o GID do grupo docker
 # muda de servidor para servidor. O `git` é do deploy contínuo (ADR 021): o
 # agente sincroniza o repositório da stack no commit da imagem.
-FROM docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d AS agent
+FROM docker:29-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25 AS agent
 RUN apk add --no-cache tini ca-certificates git
 COPY --from=agent-builder /usr/local/bin/netmonitor-agent /usr/local/bin/netmonitor-agent
 # O registro do builder dedicado do buildx (ADR 023) mora no volume do
