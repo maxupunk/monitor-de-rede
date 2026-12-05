@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/utils/clipboard_utils.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
@@ -361,7 +362,7 @@ class _DeployBuildBodyState extends ConsumerState<_DeployBuildBody> {
         ),
         if (build.error != null && build.error!.isNotEmpty) ...<Widget>[
           const SizedBox(height: 12),
-          NestedPanel(tone: SemanticTone.error, child: Text(build.error!)),
+          _BuildErrorPanel(message: build.error!),
         ],
         if (build.images.isNotEmpty) ...<Widget>[
           const SizedBox(height: 12),
@@ -420,6 +421,69 @@ class _DeployBuildBodyState extends ConsumerState<_DeployBuildBody> {
           actions: <Widget>[_analyzeButton(build.application, lines)],
         ),
       ],
+    );
+  }
+}
+
+class _BuildErrorPanel extends StatelessWidget {
+  const _BuildErrorPanel({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final errorColors = context.semanticColors.resolve(
+      SemanticTone.error,
+      context.colorScheme,
+    );
+
+    return NestedPanel(
+      tone: SemanticTone.error,
+      padding: const EdgeInsets.fromLTRB(14, 8, 14, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                Icons.error_outline,
+                size: 16,
+                color: errorColors.foreground,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Erro na compilação',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: context.textTheme.labelMedium?.copyWith(
+                    color: errorColors.onContainer,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              TextButton.icon(
+                onPressed: () => copyToClipboardWithFeedback(
+                  context,
+                  message,
+                  message: 'Erro copiado para a área de transferência.',
+                ),
+                icon: const Icon(Icons.copy, size: 15),
+                label: const Text('Copiar erro'),
+                style: TextButton.styleFrom(
+                  foregroundColor: errorColors.onContainer,
+                  visualDensity: VisualDensity.compact,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          SelectableText(message),
+        ],
+      ),
     );
   }
 }
