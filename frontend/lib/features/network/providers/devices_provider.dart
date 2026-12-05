@@ -329,9 +329,14 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
       final rawMetrics = results[3] is Map
           ? (results[3] as Map)['data']
           : results[3];
-      final metrics = asJsonMapList(
-        rawMetrics,
-      ).map(DeviceMetricModel.fromJson).toList(growable: false);
+      // A API devolve a mais recente primeiro; a store guarda em ordem
+      // crescente (o SSE acrescenta no fim, o KPI lê a última e o gráfico
+      // desenha da esquerda para a direita).
+      final metrics = asJsonMapList(rawMetrics)
+          .map(DeviceMetricModel.fromJson)
+          .toList(growable: false)
+          .reversed
+          .toList(growable: false);
       final rawEvents = results[4] is Map
           ? (results[4] as Map)['data']
           : results[4];

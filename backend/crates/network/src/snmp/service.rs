@@ -554,7 +554,26 @@ pub async fn poll_device(
             interface_rates: HashMap::new(),
         });
     }
+    apply_reading(ctx, device, scan, Some(config)).await
+}
 
+/// Grava uma leitura do equipamento: interfaces, alertas de interface, taxas,
+/// reinício, métricas, o retrato `interface:traffic`, o estado e a topologia.
+/// Separada da varredura ([`poll_device`]) para que a gravação seja um caminho
+/// só, testável e reaproveitável por outra fonte de leitura.
+///
+/// `fdb_config` é a credencial SNMP para a coleta da tabela de MACs; sem ela,
+/// a coleta FDB fica com o caminho SSH da rotina própria.
+///
+/// # Errors
+///
+/// Erro do banco.
+pub async fn apply_reading(
+    ctx: &loco_rs::app::AppContext,
+    device: &devices::Model,
+    scan: SnmpScanResult,
+    fdb_config: Option<SnmpConfig>,
+) -> AppResult<SnmpPollResult> {
     // Carrega interfaces já conhecidas de uma vez para evitar SELECT N+1 no
     // loop de sincronização (QUA-04).
     let existing_interfaces = device_interfaces::Entity::find()
@@ -702,8 +721,15 @@ pub async fn poll_device(
     // fora do tempo medido do monitor SNMP (`poll_device_monitors`, M6), ou de
     // forma aguardada em processos de vida curta (CLI / `scheduler_run`, B6).
     let interfaces_synced = interfaces.len();
-    topology::fdb::service::schedule_device_fdb_collection(ctx, device.clone(), config, interfaces)
+    if let Some(config) = fdb_config {
+        topology::fdb::service::schedule_device_fdb_collection(
+            ctx,
+            device.clone(),
+            config,
+            interfaces,
+        )
         .await;
+    }
     Ok(SnmpPollResult {
         scan,
         interfaces_synced,
@@ -738,16 +764,7 @@ pub async fn poll_device_monitors(
     let finished_at = Utc::now();
     match poll {
         Ok(poll) => {
-            sync_migrated_monitor_indexes(ctx, monitored_items, &poll).await;
-            monitored_items
-                .iter()
-                .map(|monitor| {
-                    (
-                        monitor.id,
-                        monitor_result_from_poll(monitor, &poll, started_at, finished_at),
-                    )
-                })
-                .collect()
+            monitor_results_from_poll(ctx, monitored_items, &poll, started_at, finished_at).await
         }
         Err(error) => monitored_items
             .iter()
@@ -759,6 +776,26 @@ pub async fn poll_device_monitors(
             })
             .collect(),
     }
+}
+
+/// O resultado de cada monitor SNMP a partir de uma leitura já gravada.
+pub async fn monitor_results_from_poll(
+    ctx: &loco_rs::app::AppContext,
+    monitored_items: &[monitors::Model],
+    poll: &SnmpPollResult,
+    started_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+) -> Vec<(i64, CheckResult)> {
+    sync_migrated_monitor_indexes(ctx, monitored_items, poll).await;
+    monitored_items
+        .iter()
+        .map(|monitor| {
+            (
+                monitor.id,
+                monitor_result_from_poll(monitor, poll, started_at, finished_at),
+            )
+        })
+        .collect()
 }
 
 /// Sincroniza no banco o ifIndex de monitores cujas interfaces migraram dinamicamente no roteador.
@@ -1799,7 +1836,12 @@ fn build_traffic_metrics(
 
 /// Constrói as métricas de sistema (CPU, memória, uptime) para inserção em massa.
 fn build_system_metrics(device_id: i64, scan: &SnmpScanResult) -> Vec<PendingMetric> {
-    let recorded_at = Utc::now();
+    // O instante da leitura é o dos contadores — o momento em que ela foi
+    // tirada, não o da gravação.
+    let recorded_at = scan
+        .traffic
+        .first()
+        .map_or_else(Utc::now, |traffic| traffic.recorded_at);
     let mut pending = Vec::with_capacity(3 + scan.sensors.len());
     for (name, value, unit) in [
         ("cpu_usage", scan.cpu_info.usage_percent, "percent"),
