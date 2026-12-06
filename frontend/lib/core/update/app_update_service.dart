@@ -3,6 +3,9 @@ import 'package:netmonitor_app/core/update/app_update_models.dart';
 import 'package:netmonitor_app/core/update/app_update_platform.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 
+export 'package:netmonitor_app/core/update/app_update_models.dart'
+    show AppUpdateException;
+
 /// Repositório GitHub padrão consultado para atualizações do APK Android.
 const String defaultAppUpdateRepo = String.fromEnvironment(
   'APP_UPDATE_REPO',
@@ -21,16 +24,6 @@ typedef ApkFileDownloader =
       CancelToken? cancelToken,
     });
 
-/// Erro de domínio para falhas de verificação, download ou integridade do APK.
-class AppUpdateException implements Exception {
-  const AppUpdateException(this.message);
-
-  final String message;
-
-  @override
-  String toString() => message;
-}
-
 /// Serviço de verificação e download de atualizações Android via GitHub Releases.
 ///
 /// Usa uma instância dedicada de [Dio] (nunca `apiClientProvider`, para não
@@ -42,10 +35,12 @@ class AppUpdateService {
     String repo = defaultAppUpdateRepo,
     this.downloader,
   }) : _repo = repo.trim().isEmpty ? defaultAppUpdateRepo : repo.trim(),
+       _ownsDio = dio == null,
        _dio = dio ?? _createDefaultDio();
 
   final AppUpdatePlatform platform;
   final String _repo;
+  final bool _ownsDio;
   final Dio _dio;
   final ApkFileDownloader? downloader;
 
@@ -55,12 +50,16 @@ class AppUpdateService {
         connectTimeout: const Duration(seconds: 15),
         receiveTimeout: const Duration(seconds: 30),
         sendTimeout: const Duration(seconds: 15),
-        headers: const <String, Object?>{
-          'Accept': 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-        },
+        headers: const <String, Object?>{'User-Agent': 'NetMonitor-Android'},
       ),
     );
+  }
+
+  /// Fecha o cliente HTTP dedicado quando criado internamente pelo serviço.
+  void close() {
+    if (_ownsDio) {
+      _dio.close(force: true);
+    }
   }
 
   String get latestReleaseEndpoint =>
@@ -95,6 +94,12 @@ class AppUpdateService {
       final response = await _dio.get<dynamic>(
         latestReleaseEndpoint,
         cancelToken: cancelToken,
+        options: Options(
+          headers: const <String, Object?>{
+            'Accept': 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+          },
+        ),
       );
       final data = asJsonMap(response.data);
       final release = AppUpdateRelease.tryFromGitHubJson(data);
@@ -136,6 +141,9 @@ class AppUpdateService {
 
   /// Resolve o hash SHA-256 esperado usando primeiro o `digest` nativo do asset
   /// no GitHub e, como fallback, baixando o arquivo `<apk>.sha256`.
+  ///
+  /// Se a release anunciar um arquivo `.sha256` e o download falhar ou retornar
+  /// conteúdo inválido, lança [AppUpdateException] em vez de ignorar a checagem.
   Future<String?> resolveExpectedSha256(
     AppUpdateRelease release, {
     CancelToken? cancelToken,
@@ -155,21 +163,44 @@ class AppUpdateService {
         options: Options(
           responseType: ResponseType.plain,
           receiveTimeout: const Duration(seconds: 20),
+          headers: const <String, Object?>{'Accept': 'text/plain, */*'},
         ),
       );
-      final body = response.data ?? '';
-      return AppUpdateRelease.parseSha256Text(body);
+      final parsed = AppUpdateRelease.parseSha256Text(response.data ?? '');
+      if (parsed == null) {
+        throw const AppUpdateException(
+          'O arquivo de verificação SHA-256 da release está inválido ou corrompido.',
+        );
+      }
+      return parsed;
     } on DioException catch (err) {
       if (CancelToken.isCancel(err)) rethrow;
-      if (err.response?.statusCode == 404) return null;
       throw const AppUpdateException(
         'Não foi possível baixar o arquivo de verificação SHA-256 da release.',
       );
     }
   }
 
-  /// Limpa APKs antigos em cache, baixa o novo APK com progresso e valida o
-  /// SHA-256 quando disponível. Retorna o caminho local pronto para instalação.
+  /// Verifica a integridade de um APK local contra o SHA-256 anunciado pela
+  /// release. Retorna `true` se a release não anunciou checksum ou se o hash
+  /// conferir; retorna `false` se o hash divergir.
+  Future<bool> verifyApkIntegrity(
+    String filePath,
+    AppUpdateRelease release, {
+    CancelToken? cancelToken,
+  }) async {
+    final expectedSha256 = await resolveExpectedSha256(
+      release,
+      cancelToken: cancelToken,
+    );
+    if (expectedSha256 == null) {
+      return true;
+    }
+    return platform.verifySha256(filePath, expectedSha256);
+  }
+
+  /// Limpa APKs antigos em cache, baixa o novo APK de forma atômica em `.part`,
+  /// valida o SHA-256 em `.part` quando anunciado e só então renomeia para `.apk`.
   Future<String> downloadAndVerifyApk(
     AppUpdateRelease release, {
     required AppUpdateProgressCallback onProgress,
@@ -187,12 +218,23 @@ class AppUpdateService {
 
     final fileName = sanitizeApkFileName(release.apkAssetName);
     final targetPath = platform.joinPath(updatesDir, fileName);
+    final partPath = '$targetPath.part';
+    var promoted = false;
+
+    void throwIfCancelled() {
+      if (cancelToken?.isCancelled ?? false) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: release.apkDownloadUrl),
+          reason: 'cancelled',
+        );
+      }
+    }
 
     try {
       final activeDownloader = downloader ?? _defaultDownload;
       await activeDownloader(
         url: release.apkDownloadUrl,
-        savePath: targetPath,
+        savePath: partPath,
         cancelToken: cancelToken,
         onProgress: (received, total) {
           final effectiveTotal = total > 0
@@ -201,36 +243,44 @@ class AppUpdateService {
           onProgress(received, effectiveTotal);
         },
       );
+
+      throwIfCancelled();
+
+      final expectedSha256 = await resolveExpectedSha256(
+        release,
+        cancelToken: cancelToken,
+      );
+      throwIfCancelled();
+
+      if (expectedSha256 != null) {
+        onVerifying?.call();
+        final valid = await platform.verifySha256(partPath, expectedSha256);
+        throwIfCancelled();
+        if (!valid) {
+          throw const AppUpdateException(
+            'A verificação de integridade (SHA-256) do APK falhou. Tente baixar novamente.',
+          );
+        }
+      }
+
+      await platform.renameFile(partPath, targetPath);
+      promoted = true;
+      return targetPath;
     } on DioException catch (err) {
-      await platform.deleteFileIfExists(targetPath);
       if (CancelToken.isCancel(err)) rethrow;
       throw const AppUpdateException(
         'Falha ao baixar o arquivo de atualização (APK). Verifique sua conexão.',
       );
     } catch (err) {
-      await platform.deleteFileIfExists(targetPath);
       if (err is AppUpdateException) rethrow;
       throw const AppUpdateException(
         'Falha ao baixar o arquivo de atualização (APK).',
       );
-    }
-
-    final expectedSha256 = await resolveExpectedSha256(
-      release,
-      cancelToken: cancelToken,
-    );
-    if (expectedSha256 != null) {
-      onVerifying?.call();
-      final valid = await platform.verifySha256(targetPath, expectedSha256);
-      if (!valid) {
-        await platform.deleteFileIfExists(targetPath);
-        throw const AppUpdateException(
-          'A verificação de integridade (SHA-256) do APK falhou. Tente baixar novamente.',
-        );
+    } finally {
+      if (!promoted) {
+        await platform.deleteFileIfExists(partPath);
       }
     }
-
-    return targetPath;
   }
 
   Future<void> _defaultDownload({

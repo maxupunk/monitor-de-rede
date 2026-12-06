@@ -51,62 +51,65 @@ class AppUpdateBanner extends ConsumerWidget {
 
     return Padding(
       padding: padding,
-      child: NestedPanel(
-        tone: SemanticTone.primary,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        child: Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 10,
-          runSpacing: 8,
-          children: <Widget>[
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Icon(
-                  Icons.system_update_outlined,
-                  size: 18,
-                  color: colors.onContainer,
-                ),
-                const SizedBox(width: 10),
-                Flexible(
-                  child: Text(
-                    headline,
-                    style: context.textTheme.bodySmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                      color: colors.onContainer,
+      child: SizedBox(
+        width: double.infinity,
+        child: NestedPanel(
+          tone: SemanticTone.primary,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
+            runSpacing: 8,
+            children: <Widget>[
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(
+                    Icons.system_update_outlined,
+                    size: 18,
+                    color: colors.onContainer,
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      headline,
+                      style: context.textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: colors.onContainer,
+                      ),
                     ),
                   ),
-                ),
-              ],
-            ),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: <Widget>[
-                FilledButton(
-                  onPressed: () => showAppUpdateDialog(context),
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                  ),
-                  child: Text(primaryActionLabel),
-                ),
-                if (!state.isBusy)
-                  TextButton(
-                    onPressed: () =>
-                        ref.read(appUpdateProvider.notifier).dismissBanner(),
-                    style: TextButton.styleFrom(
-                      foregroundColor: colors.onContainer,
+                ],
+              ),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  FilledButton(
+                    onPressed: () => showAppUpdateDialog(context),
+                    style: FilledButton.styleFrom(
                       visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
                     ),
-                    child: const Text('Depois'),
+                    child: Text(primaryActionLabel),
                   ),
-              ],
-            ),
-          ],
+                  if (!state.isBusy)
+                    TextButton(
+                      onPressed: () =>
+                          ref.read(appUpdateProvider.notifier).dismissBanner(),
+                      style: TextButton.styleFrom(
+                        foregroundColor: colors.onContainer,
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      child: const Text('Depois'),
+                    ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );

@@ -36,6 +36,9 @@ class _UnsupportedAppUpdatePlatform extends AppUpdatePlatform {
   Future<void> deleteFileIfExists(String filePath) async {}
 
   @override
+  Future<void> renameFile(String fromPath, String toPath) async {}
+
+  @override
   Future<bool> fileExists(String filePath) async => false;
 
   @override

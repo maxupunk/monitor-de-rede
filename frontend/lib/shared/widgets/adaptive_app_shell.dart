@@ -70,7 +70,7 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (mounted && state == AppLifecycleState.resumed) {
       _updateNotifier?.onAppResumed();
     }
   }

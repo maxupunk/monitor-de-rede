@@ -33,23 +33,26 @@ git push origin v1.2.0
 Na aba **Actions → Android APK → Run workflow**:
 
 - **`publish_release = true` (padrão) e `release_tag` vazia**: incrementa o patch automaticamente e publica uma nova GitHub Release.
-- **`release_tag` preenchida** (ex.: `v1.0.2`): compila com essa versão exata e cria/atualiza a GitHub Release correspondente.
-- **`publish_release = false` e `release_tag` vazia**: compila apenas o artefato `netmonitor-dev-<sha>.apk` + `.sha256` no run, sem publicar release.
+- **`release_tag` preenchida** (ex.: `v1.0.2`) com **`publish_release = true`**: compila com essa versão exata e cria/atualiza a GitHub Release correspondente (inclusive promovendo automaticamente caso já exista como *Draft*).
+- **`publish_release = false`**: compila apenas o artefato no run (dry-run, usando `release_tag` se informada ou `netmonitor-dev-<sha>.apk`), sem publicar release.
 
 ## 2. Configurar a assinatura de release (obrigatório para atualização in-place)
 
-O Android só permite atualizar um aplicativo instalado sem desinstalá-lo quando o APK novo é assinado com a **mesma chave** da versão instalada. Se os secrets abaixo não estiverem configurados, o workflow conclui com aviso usando a chave de debug (útil para testes, mas inadequado para distribuição).
+O Android só permite atualizar um aplicativo instalado sem desinstalá-lo quando o APK novo é assinado com a **mesma chave** da versão instalada. Se nenhum dos 4 secrets abaixo estiver configurado, o workflow conclui com aviso usando a chave de debug (útil para testes, mas inadequado para distribuição). Se a configuração estiver parcial, a keystore for inválida ou o `apksigner` detectar chave de debug quando a assinatura de release estiver ativa, o workflow falha explicitamente para impedir a publicação de um APK incompatível.
 
 ### 2.1 Gerar a keystore (uma única vez)
 
 ```bash
 keytool -genkeypair -v \
   -keystore netmonitor-release.jks \
+  -storetype PKCS12 \
   -keyalg RSA \
   -keysize 2048 \
   -validity 10000 \
-  -alias netmonitor
+  -alias netmonitor-release-key
 ```
+
+> **Dica de alias**: o pipeline não trafega o nome do APK em outputs de job, então aliases curtos (como `netmonitor`) não quebram o workflow; ainda assim, usar um alias específico como `netmonitor-release-key` evita que o mascarador de segredos do GitHub Actions oculte a palavra `netmonitor` nos logs.
 
 Guarde o arquivo `netmonitor-release.jks` e as senhas em local seguro (cofre de senhas). **Nunca faça commit da keystore nem do `key.properties` no repositório** (ambos já estão no `.gitignore`).
 
@@ -72,7 +75,7 @@ Em **Settings → Secrets and variables → Actions → New repository secret**,
 | --- | --- |
 | `ANDROID_KEYSTORE_BASE64` | Conteúdo do arquivo `.jks` codificado em Base64 |
 | `ANDROID_KEYSTORE_PASSWORD` | Senha da keystore (`storePassword`) |
-| `ANDROID_KEY_ALIAS` | Alias da chave (ex.: `netmonitor`) |
+| `ANDROID_KEY_ALIAS` | Alias da chave (ex.: `netmonitor-release-key` ou `netmonitor`) |
 | `ANDROID_KEY_PASSWORD` | Senha da chave privada (`keyPassword`) |
 
 ### 2.4 Assinatura em builds locais (opcional)

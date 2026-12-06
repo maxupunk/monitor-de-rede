@@ -10,12 +10,12 @@ name: Android APK
 #   GitHub Release com `netmonitor-<tag>.apk` e `.sha256`.
 # - `workflow_dispatch`: por padrão (`publish_release=true`) publica uma
 #   release usando `release_tag` (se informada) ou o próximo patch automático;
-#   com `publish_release=false` e `release_tag` vazia, gera apenas o artefato.
+#   com `publish_release=false`, gera apenas o artefato (dry-run).
 #
 # Assinatura de release: configure os 4 secrets (`ANDROID_KEYSTORE_BASE64`,
 # `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`)
-# descritos em `docs/android-release.md`. Sem eles, o APK usa chave de debug
-# com aviso no log.
+# descritos em `docs/android-release.md`. Sem nenhum deles, o APK usa chave
+# de debug com aviso no log; configuração parcial ou inválida falha o build.
 
 on:
   push:
@@ -53,10 +53,11 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    # Nota: não exportar nomes contendo "netmonitor" em outputs de job, pois um
+    # secret ANDROID_KEY_ALIAS="netmonitor" faria o runner descartar o output.
     outputs:
       should_publish: ${{ steps.meta.outputs.should_publish }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
-      apk_name: ${{ steps.meta.outputs.apk_name }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Checkout the code
@@ -87,7 +88,17 @@ jobs:
             fi
           }
 
-          pubspec_version=$(awk -F':' '/^version:[[:space:]]*/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' frontend/pubspec.yaml)
+          pubspec_version=$(awk '
+            /^[[:space:]]*version:[[:space:]]*/ {
+              line = $0
+              sub(/^[[:space:]]*version:[[:space:]]*/, "", line)
+              sub(/[[:space:]]*#.*$/, "", line)
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+              gsub(/^["\047]|["\047]$/, "", line)
+              print line
+              exit
+            }
+          ' frontend/pubspec.yaml)
           pubspec_base="${pubspec_version%%+*}"
           pubspec_base="${pubspec_base%%-*}"
           if [[ "${pubspec_base}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
@@ -115,11 +126,13 @@ jobs:
               echo "::error::release_tag inválida: use apenas letras, números, '.', '-' ou '_' (ex.: v1.0.2)."
               exit 1
             fi
-            should_publish="true"
             release_tag="${trim_tag}"
+            if [[ "${INPUT_PUBLISH_RELEASE}" != "false" ]]; then
+              should_publish="true"
+            fi
           elif [[ "${GITHUB_EVENT_NAME}" == "push" || "${INPUT_PUBLISH_RELEASE}" != "false" ]]; then
             should_publish="true"
-            head_tag=$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | awk 'NR==1 { print }')
+            head_tag=$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { if (!found) { print; found=1 } }')
             if [[ -n "${head_tag}" ]]; then
               release_tag="${head_tag}"
             else
@@ -140,7 +153,7 @@ jobs:
             fi
           fi
 
-          if [[ "${should_publish}" == "true" ]]; then
+          if [[ -n "${release_tag}" ]]; then
             build_name="${release_tag#v}"
             core_version="${build_name%%-*}"
             core_version="${core_version%%+*}"
@@ -149,10 +162,14 @@ jobs:
             fi
 
             if [[ "${core_version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-              major="${BASH_REMATCH[1]}"
-              minor="${BASH_REMATCH[2]}"
-              patch="${BASH_REMATCH[3]}"
-              build_number=$(( 10#${major} * 1000000 + 10#${minor} * 1000 + 10#${patch} ))
+              major=$(( 10#${BASH_REMATCH[1]} ))
+              minor=$(( 10#${BASH_REMATCH[2]} ))
+              patch=$(( 10#${BASH_REMATCH[3]} ))
+              if (( minor >= 1000 || patch >= 1000 )); then
+                echo "::error::Versão ${release_tag} excede o limite de 999 para minor/patch na fórmula de build-number."
+                exit 1
+              fi
+              build_number=$(( major * 1000000 + minor * 1000 + patch ))
               if (( build_number < 1 )); then
                 build_number="${GITHUB_RUN_NUMBER}"
               fi
@@ -160,12 +177,12 @@ jobs:
               build_number="${GITHUB_RUN_NUMBER}"
             fi
 
-            apk_name="netmonitor-${release_tag}.apk"
+            artifact_suffix="${release_tag}"
           else
             build_name="${pub_major}.${pub_minor}.${pub_patch}"
             build_number="${GITHUB_RUN_NUMBER}"
             short_sha="${GITHUB_SHA:0:7}"
-            apk_name="netmonitor-dev-${short_sha}.apk"
+            artifact_suffix="dev-${short_sha}"
           fi
 
           {
@@ -173,11 +190,11 @@ jobs:
             echo "release_tag=${release_tag}"
             echo "build_name=${build_name}"
             echo "build_number=${build_number}"
-            echo "apk_name=${apk_name}"
+            echo "artifact_suffix=${artifact_suffix}"
             echo "is_prerelease=${is_prerelease}"
           } >> "${GITHUB_OUTPUT}"
 
-          echo "Resolved: should_publish=${should_publish} release_tag=${release_tag:-<none>} build_name=${build_name} build_number=${build_number} apk_name=${apk_name} is_prerelease=${is_prerelease}"
+          echo "Resolved: should_publish=${should_publish} release_tag=${release_tag:-<none>} build_name=${build_name} build_number=${build_number} artifact_suffix=${artifact_suffix} is_prerelease=${is_prerelease}"
 
       - name: Setup Java 17
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -202,17 +219,52 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+          trim() {
+            local s="$1"
+            s="${s#"${s%%[![:space:]]*}"}"
+            s="${s%"${s##*[![:space:]]}"}"
+            printf '%s' "$s"
+          }
+
+          b64_clean=$(printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]')
+          store_pass=$(trim "${ANDROID_KEYSTORE_PASSWORD}")
+          key_alias=$(trim "${ANDROID_KEY_ALIAS}")
+          key_pass=$(trim "${ANDROID_KEY_PASSWORD}")
+
+          configured_count=0
+          [[ -n "${b64_clean}" ]] && (( configured_count += 1 ))
+          [[ -n "${store_pass}" ]] && (( configured_count += 1 ))
+          [[ -n "${key_alias}" ]] && (( configured_count += 1 ))
+          [[ -n "${key_pass}" ]] && (( configured_count += 1 ))
+
+          if (( configured_count == 4 )); then
             keystore_path="${RUNNER_TEMP}/release-keystore.jks"
-            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${keystore_path}"
+            printf '%s' "${b64_clean}" | base64 --decode > "${keystore_path}"
             chmod 600 "${keystore_path}"
+
+            if [[ ! -s "${keystore_path}" ]]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 decodificou um arquivo vazio."
+              exit 1
+            fi
+
+            if ! NM_STORE_PASS="${store_pass}" keytool -list \
+              -keystore "${keystore_path}" \
+              -storepass:env NM_STORE_PASS \
+              -alias "${key_alias}" >/dev/null 2>&1; then
+              echo "::error::Falha ao validar keystore de release (verifique ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD e ANDROID_KEY_ALIAS)."
+              exit 1
+            fi
+
             echo "keystore_path=${keystore_path}" >> "${GITHUB_OUTPUT}"
             echo "signed=true" >> "${GITHUB_OUTPUT}"
-            echo "Keystore de release decodificada com sucesso."
+            echo "Keystore de release decodificada e validada com sucesso."
+          elif (( configured_count > 0 )); then
+            echo "::error::Configuração parcial de assinatura Android release (${configured_count}/4 secrets preenchidos). Configure todos os 4 secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS e ANDROID_KEY_PASSWORD) ou remova todos para fallback de debug."
+            exit 1
           else
             echo "keystore_path=" >> "${GITHUB_OUTPUT}"
             echo "signed=false" >> "${GITHUB_OUTPUT}"
-            echo "::warning::APK será assinado com a chave de debug (secrets de assinatura ausentes ou incompletos). Para atualizações in-place no Android sem desinstalar o app, configure os 4 secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS e ANDROID_KEY_PASSWORD (veja docs/android-release.md)."
+            echo "::warning::APK será assinado com a chave de debug (nenhum secret de assinatura configurado). Para atualizações in-place no Android sem desinstalar o app, configure os 4 secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS e ANDROID_KEY_PASSWORD (veja docs/android-release.md)."
           fi
 
       - name: Install Flutter dependencies
@@ -226,13 +278,42 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_REQUIRE_RELEASE_SIGNING: ${{ steps.signing.outputs.signed }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
           BUILD_NAME: ${{ steps.meta.outputs.build_name }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: |
+          set -euo pipefail
+
+          if [[ -z "${BUILD_NAME}" || -z "${BUILD_NUMBER}" ]]; then
+            echo "::error::BUILD_NAME ou BUILD_NUMBER vazio; abortando compilação."
+            exit 1
+          fi
+
           flutter build apk --release \
             --build-name="${BUILD_NAME}" \
             --build-number="${BUILD_NUMBER}" \
             --dart-define="APP_UPDATE_REPO=${GITHUB_REPOSITORY}"
+
+          apk_out="build/app/outputs/flutter-apk/app-release.apk"
+          if [[ ! -s "${apk_out}" ]]; then
+            echo "::error::APK compilado ausente ou vazio em ${apk_out}."
+            exit 1
+          fi
+
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          apksigner_bin=$(find "${sdk_root}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | awk '{ last = $0 } END { print last }')
+          if [[ -n "${apksigner_bin}" ]]; then
+            certs=$("${apksigner_bin}" verify --print-certs "${apk_out}")
+            echo "${certs}"
+            if [[ "${SIGNED}" == "true" ]] && grep -qi "CN=Android Debug" <<< "${certs}"; then
+              echo "::error::APK final foi assinado com chave de debug apesar da assinatura de release estar ativa."
+              exit 1
+            fi
+          elif [[ "${SIGNED}" == "true" ]]; then
+            echo "::error::apksigner não encontrado em ${sdk_root}/build-tools para validar a assinatura do APK."
+            exit 1
+          fi
 
       - name: Clean up temporary keystore
         if: always()
@@ -240,16 +321,22 @@ jobs:
 
       - name: Package APK and SHA-256 checksum
         env:
-          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          ARTIFACT_SUFFIX: ${{ steps.meta.outputs.artifact_suffix }}
         run: |
           set -euo pipefail
+          if [[ -z "${ARTIFACT_SUFFIX}" ]]; then
+            echo "::error::ARTIFACT_SUFFIX vazio; abortando empacotamento."
+            exit 1
+          fi
+          apk_name="netmonitor-${ARTIFACT_SUFFIX}.apk"
           dist_dir="${RUNNER_TEMP}/apk-dist"
           mkdir -p "${dist_dir}"
-          cp "frontend/build/app/outputs/flutter-apk/app-release.apk" "${dist_dir}/${APK_NAME}"
+          cp "frontend/build/app/outputs/flutter-apk/app-release.apk" "${dist_dir}/${apk_name}"
           (
             cd "${dist_dir}"
-            sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
-            cat "${APK_NAME}.sha256"
+            sha256sum "${apk_name}" > "${apk_name}.sha256"
+            sha256sum -c "${apk_name}.sha256"
+            cat "${apk_name}.sha256"
           )
 
       - name: Upload APK artifact
@@ -257,8 +344,8 @@ jobs:
         with:
           name: android-apk
           path: |
-            ${{ runner.temp }}/apk-dist/${{ steps.meta.outputs.apk_name }}
-            ${{ runner.temp }}/apk-dist/${{ steps.meta.outputs.apk_name }}.sha256
+            ${{ runner.temp }}/apk-dist/netmonitor-${{ steps.meta.outputs.artifact_suffix }}.apk
+            ${{ runner.temp }}/apk-dist/netmonitor-${{ steps.meta.outputs.artifact_suffix }}.apk.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -282,26 +369,70 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
-          APK_NAME: ${{ needs.build.outputs.apk_name }}
           IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          cd "${RUNNER_TEMP}/apk-dist"
-          apk_file="${APK_NAME}"
-          sha_file="${APK_NAME}.sha256"
 
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+          if [[ -z "${RELEASE_TAG}" ]]; then
+            echo "::error::RELEASE_TAG vazio; abortando publicação da GitHub Release."
+            exit 1
+          fi
+
+          cd "${RUNNER_TEMP}/apk-dist"
+          apk_file="netmonitor-${RELEASE_TAG}.apk"
+          sha_file="${apk_file}.sha256"
+
+          shopt -s nullglob
+          apk_matches=(*.apk)
+          shopt -u nullglob
+          if (( ${#apk_matches[@]} != 1 )) || [[ "${apk_matches[0]}" != "${apk_file}" ]]; then
+            echo "::error::Esperado exatamente 1 APK (${apk_file}), encontrado: ${apk_matches[*]:-<nenhum>}"
+            exit 1
+          fi
+
+          if [[ ! -s "${apk_file}" || ! -s "${sha_file}" ]]; then
+            echo "::error::Artefatos de release ausentes ou vazios (${apk_file}, ${sha_file})."
+            exit 1
+          fi
+
+          sha256sum -c "${sha_file}"
+
+          view_err_file="${RUNNER_TEMP}/gh-view-stderr.txt"
+          set +e
+          view_json=$(gh release view "${RELEASE_TAG}" --json isDraft,isPrerelease 2>"${view_err_file}")
+          view_rc=$?
+          set -e
+          view_err=$(cat "${view_err_file}")
+          rm -f "${view_err_file}"
+
+          if (( view_rc == 0 )); then
             gh release upload "${RELEASE_TAG}" "${apk_file}" "${sha_file}" --clobber
-          else
-            extra_args=()
-            if [[ "${IS_PRERELEASE}" == "true" ]]; then
-              extra_args+=(--prerelease)
+            is_draft=$(jq -r '.isDraft' <<< "${view_json}")
+            if [[ "${is_draft}" == "true" ]]; then
+              edit_cmd=(gh release edit "${RELEASE_TAG}" --draft=false)
+              if [[ "${IS_PRERELEASE}" == "true" ]]; then
+                edit_cmd+=(--prerelease)
+              else
+                edit_cmd+=(--prerelease=false --latest)
+              fi
+              "${edit_cmd[@]}"
             fi
-            gh release create "${RELEASE_TAG}" \
-              "${apk_file}" \
-              "${sha_file}" \
-              --target "${GITHUB_SHA}" \
-              --title "${RELEASE_TAG}" \
-              --generate-notes \
-              "${extra_args[@]}"
+          elif grep -qi "release not found" <<< "${view_err}"; then
+            create_cmd=(
+              gh release create "${RELEASE_TAG}"
+              "${apk_file}"
+              "${sha_file}"
+              --target "${GITHUB_SHA}"
+              --title "${RELEASE_TAG}"
+              --generate-notes
+            )
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              create_cmd+=(--prerelease)
+            else
+              create_cmd+=(--latest)
+            fi
+            "${create_cmd[@]}"
+          else
+            echo "::error::Falha ao consultar release ${RELEASE_TAG}: ${view_err}"
+            exit "${view_rc}"
           fi

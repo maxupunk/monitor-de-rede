@@ -18,20 +18,36 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private var updaterChannel: MethodChannel? = null
+
+    @Volatile
+    private var isEngineAttached: Boolean = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(
+        isEngineAttached = true
+        updaterChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             UPDATER_CHANNEL,
-        ).setMethodCallHandler(::handleUpdaterCall)
+        ).also { channel ->
+            channel.setMethodCallHandler(::handleUpdaterCall)
+        }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        isEngineAttached = false
+        updaterChannel?.setMethodCallHandler(null)
+        updaterChannel = null
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun onDestroy() {
+        isEngineAttached = false
         ioExecutor.shutdown()
         super.onDestroy()
     }
@@ -96,29 +112,33 @@ class MainActivity : FlutterActivity() {
             result.error("INVALID_ARGUMENT", "Parâmetros filePath e expectedSha256 são obrigatórios.", null)
             return
         }
-        if (ioExecutor.isShutdown) {
+        if (ioExecutor.isShutdown || !isEngineAttached) {
             result.error("UNAVAILABLE", "Atividade em encerramento.", null)
             return
         }
 
-        ioExecutor.execute {
-            try {
-                val targetFile = resolveSafeUpdateFile(filePath)
-                if (targetFile == null) {
-                    postError(result, "INVALID_PATH", "Arquivo fora do diretório de atualizações.")
-                    return@execute
-                }
-                if (!targetFile.isFile) {
-                    postError(result, "FILE_NOT_FOUND", "Arquivo APK não encontrado para verificação.")
-                    return@execute
-                }
+        try {
+            ioExecutor.execute {
+                try {
+                    val targetFile = resolveSafeUpdateFile(filePath)
+                    if (targetFile == null) {
+                        postError(result, "INVALID_PATH", "Arquivo fora do diretório de atualizações.")
+                        return@execute
+                    }
+                    if (!targetFile.isFile) {
+                        postError(result, "FILE_NOT_FOUND", "Arquivo APK não encontrado para verificação.")
+                        return@execute
+                    }
 
-                val actualSha256 = computeSha256Hex(targetFile)
-                val matches = actualSha256.equals(expectedSha256, ignoreCase = true)
-                mainHandler.post { result.success(matches) }
-            } catch (e: Exception) {
-                postError(result, "VERIFY_ERROR", e.message ?: "Falha ao verificar SHA-256.")
+                    val actualSha256 = computeSha256Hex(targetFile)
+                    val matches = actualSha256.equals(expectedSha256, ignoreCase = true)
+                    postSuccess(result, matches)
+                } catch (e: Exception) {
+                    postError(result, "VERIFY_ERROR", e.message ?: "Falha ao verificar SHA-256.")
+                }
             }
+        } catch (_: RejectedExecutionException) {
+            result.error("UNAVAILABLE", "Atividade em encerramento.", null)
         }
     }
 
@@ -133,26 +153,43 @@ class MainActivity : FlutterActivity() {
             result.success(true)
             return
         }
-        try {
-            val intent = Intent(
+
+        val candidates = listOf(
+            Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:$packageName"),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
-            result.success(true)
-        } catch (e: ActivityNotFoundException) {
-            result.error(
-                "SETTINGS_UNAVAILABLE",
-                e.message ?: "Tela de permissão de fontes desconhecidas indisponível.",
-                null,
-            )
-        } catch (e: Exception) {
-            result.error(
-                "SETTINGS_ERROR",
-                e.message ?: "Falha ao abrir configurações de instalação.",
-                null,
-            )
+            ),
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:$packageName"),
+            ),
+        )
+
+        var lastNotFound: ActivityNotFoundException? = null
+        for (intent in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                startActivity(intent)
+                result.success(true)
+                return
+            } catch (e: ActivityNotFoundException) {
+                lastNotFound = e
+            } catch (e: Exception) {
+                result.error(
+                    "SETTINGS_ERROR",
+                    e.message ?: "Falha ao abrir configurações de instalação.",
+                    null,
+                )
+                return
+            }
         }
+
+        result.error(
+            "SETTINGS_UNAVAILABLE",
+            lastNotFound?.message ?: "Tela de permissão de fontes desconhecidas indisponível.",
+            null,
+        )
     }
 
     private fun handleInstallApk(call: MethodCall, result: MethodChannel.Result) {
@@ -170,6 +207,10 @@ class MainActivity : FlutterActivity() {
             }
             if (!targetFile.isFile) {
                 result.error("FILE_NOT_FOUND", "Arquivo APK não encontrado.", null)
+                return
+            }
+            if (targetFile.length() <= 0L) {
+                result.error("INVALID_FILE", "Arquivo APK vazio ou corrompido.", null)
                 return
             }
             if (!targetFile.name.endsWith(".apk", ignoreCase = true)) {
@@ -213,8 +254,10 @@ class MainActivity : FlutterActivity() {
             val buffer = ByteArray(HASH_BUFFER_BYTES)
             while (true) {
                 val bytesRead = input.read(buffer)
-                if (bytesRead <= 0) break
-                digest.update(buffer, 0, bytesRead)
+                if (bytesRead == -1) break
+                if (bytesRead > 0) {
+                    digest.update(buffer, 0, bytesRead)
+                }
             }
         }
         return bytesToHex(digest.digest())
@@ -230,8 +273,18 @@ class MainActivity : FlutterActivity() {
         return String(chars)
     }
 
+    private fun postSuccess(result: MethodChannel.Result, value: Any?) {
+        mainHandler.post {
+            if (!isEngineAttached || isDestroyed || isFinishing) return@post
+            result.success(value)
+        }
+    }
+
     private fun postError(result: MethodChannel.Result, code: String, message: String) {
-        mainHandler.post { result.error(code, message, null) }
+        mainHandler.post {
+            if (!isEngineAttached || isDestroyed || isFinishing) return@post
+            result.error(code, message, null)
+        }
     }
 
     companion object {

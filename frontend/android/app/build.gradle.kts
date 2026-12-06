@@ -1,5 +1,6 @@
 import java.io.File
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
@@ -43,7 +44,24 @@ val hasPartialSigning =
         listOf(releaseStorePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
             .any { it != null }
 
+val requireReleaseSigning =
+    System.getenv("ANDROID_REQUIRE_RELEASE_SIGNING").equals("true", ignoreCase = true)
+val isCi = System.getenv("CI").equals("true", ignoreCase = true)
+
+if (requireReleaseSigning && !hasReleaseSigning) {
+    throw GradleException(
+        "ANDROID_REQUIRE_RELEASE_SIGNING=true, mas a assinatura de release Android não está " +
+            "completa ou o arquivo keystore não existe.",
+    )
+}
+
 if (hasPartialSigning) {
+    if (isCi) {
+        throw GradleException(
+            "Configuração parcial de assinatura Android release detectada no CI; " +
+                "abortando para evitar fallback silencioso para chave debug.",
+        )
+    }
     logger.warn(
         "Configuração de assinatura Android release incompleta ou keystore ausente; " +
             "usando assinatura debug como fallback.",

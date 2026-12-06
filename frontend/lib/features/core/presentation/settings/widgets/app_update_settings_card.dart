@@ -71,7 +71,7 @@ class _AppUpdateSettingsCardState extends ConsumerState<AppUpdateSettingsCard> {
         icon: Icons.install_mobile_outlined,
       ),
       AppUpdateStatus.error => (
-        label: 'Erro na verificação',
+        label: 'Erro na atualização',
         tone: SemanticTone.error,
         icon: Icons.error_outline,
       ),

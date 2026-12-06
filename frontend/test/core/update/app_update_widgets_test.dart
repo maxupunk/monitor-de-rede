@@ -88,6 +88,7 @@ Future<_FakeUpdateNotifier> _pumpWithState(
   AppUpdateState initialState,
   Widget child, {
   Size size = const Size(420, 860),
+  bool settle = true,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -103,7 +104,11 @@ Future<_FakeUpdateNotifier> _pumpWithState(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+  }
   return notifier;
 }
 
@@ -131,6 +136,27 @@ void main() {
         await tester.pumpAndSettle();
         expect(notifier.dismissCalls, 1);
         expect(find.text('Nova versão disponível: v1.2.0'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'ocupa largura total em tela larga dentro de Column centralizada',
+      (tester) async {
+        await _pumpWithState(
+          tester,
+          AppUpdateState(
+            isSupported: true,
+            status: AppUpdateStatus.available,
+            installedVersion: _installed,
+            availableRelease: _sampleRelease,
+          ),
+          const Column(children: <Widget>[AppUpdateBanner()]),
+          size: const Size(1000, 800),
+        );
+
+        final panelSize = tester.getSize(find.byType(NestedPanel));
+        // Padding horizontal padrão de 16 + 16 = 32 px -> largura total 968 px.
+        expect(panelSize.width, closeTo(968, 1));
       },
     );
 
@@ -239,6 +265,31 @@ void main() {
       expect(notifier.openSettingsCalls, 1);
     });
 
+    testWidgets('exibe estado checking sem afirmar que já está atualizado', (
+      tester,
+    ) async {
+      await _pumpWithState(
+        tester,
+        const AppUpdateState(
+          isSupported: true,
+          status: AppUpdateStatus.checking,
+          installedVersion: _installed,
+        ),
+        const Padding(
+          padding: EdgeInsets.all(16),
+          child: AppUpdateDialogBody(),
+        ),
+        settle: false,
+      );
+
+      expect(find.text('Verificando atualizações...'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      expect(
+        find.text('Você já está usando a versão mais recente do aplicativo.'),
+        findsNothing,
+      );
+    });
+
     testWidgets('exibe erro e botão Tentar novamente no estado error', (
       tester,
     ) async {
@@ -299,6 +350,28 @@ void main() {
         expect(notifier.checkCalls, 1);
       },
     );
+
+    testWidgets('exibe selo genérico Erro na atualização quando há erro', (
+      tester,
+    ) async {
+      await _pumpWithState(
+        tester,
+        const AppUpdateState(
+          isSupported: true,
+          status: AppUpdateStatus.error,
+          installedVersion: _installed,
+          errorMessage: 'Falha ao verificar SHA-256.',
+        ),
+        const Padding(
+          padding: EdgeInsets.all(16),
+          child: AppUpdateSettingsCard(),
+        ),
+      );
+
+      expect(find.text('Erro na atualização'), findsOneWidget);
+      expect(find.text('Erro na verificação'), findsNothing);
+      expect(find.text('Falha ao verificar SHA-256.'), findsOneWidget);
+    });
 
     testWidgets('fica oculto quando não suportado (Web)', (tester) async {
       await _pumpWithState(

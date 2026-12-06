@@ -22,13 +22,24 @@ Future<void> showAppUpdateDialog(BuildContext context) {
 }
 
 /// Corpo reativo do diálogo de atualização (exposto para testes de widget).
-class AppUpdateDialogBody extends ConsumerWidget {
+class AppUpdateDialogBody extends ConsumerStatefulWidget {
   const AppUpdateDialogBody({super.key});
 
-  Future<void> _openInGitHub(BuildContext context, String rawUrl) async {
+  @override
+  ConsumerState<AppUpdateDialogBody> createState() =>
+      _AppUpdateDialogBodyState();
+}
+
+class _AppUpdateDialogBodyState extends ConsumerState<AppUpdateDialogBody> {
+  String? _linkError;
+
+  Future<void> _openInGitHub(String rawUrl) async {
     final uri = Uri.tryParse(rawUrl);
     if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) {
       return;
+    }
+    if (_linkError != null) {
+      setState(() => _linkError = null);
     }
     var opened = false;
     try {
@@ -36,24 +47,46 @@ class AppUpdateDialogBody extends ConsumerWidget {
     } catch (_) {
       opened = false;
     }
-    if (!opened && context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Não foi possível abrir a página da release no GitHub.',
-          ),
-        ),
+    if (!mounted) return;
+    if (!opened) {
+      setState(
+        () => _linkError =
+            'Não foi possível abrir a página da release no navegador.',
       );
     }
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final state = ref.watch(appUpdateProvider);
     final notifier = ref.read(appUpdateProvider.notifier);
     final release = state.availableRelease;
 
     if (release == null) {
+      if (state.status == AppUpdateStatus.checking) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            NestedPanel(
+              tone: SemanticTone.info,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(
+                    'Verificando atualizações...',
+                    style: context.textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const LinearProgressIndicator(),
+                ],
+              ),
+            ),
+          ],
+        );
+      }
+
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -157,7 +190,7 @@ class AppUpdateDialogBody extends ConsumerWidget {
                 child: AppMarkdown(
                   data: release.body,
                   onTapLink: (text, href, title) {
-                    if (href != null) _openInGitHub(context, href);
+                    if (href != null) _openInGitHub(href);
                   },
                 ),
               ),
@@ -291,6 +324,18 @@ class AppUpdateDialogBody extends ConsumerWidget {
             child: Text(state.errorMessage!),
           ),
         ],
+        if (_linkError != null) ...<Widget>[
+          const SizedBox(height: 12),
+          NestedPanel(
+            tone: SemanticTone.warning,
+            child: Text(
+              _linkError!,
+              style: context.textTheme.bodySmall?.copyWith(
+                color: warningColors.onContainer,
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
         Wrap(
           alignment: WrapAlignment.end,
@@ -299,7 +344,7 @@ class AppUpdateDialogBody extends ConsumerWidget {
           children: <Widget>[
             if (release.htmlUrl.isNotEmpty)
               OutlinedButton.icon(
-                onPressed: () => _openInGitHub(context, release.htmlUrl),
+                onPressed: () => _openInGitHub(release.htmlUrl),
                 icon: const Icon(Icons.open_in_new, size: 17),
                 label: const Text('Abrir no GitHub'),
               ),

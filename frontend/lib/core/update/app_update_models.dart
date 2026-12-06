@@ -2,6 +2,16 @@ import 'package:flutter/foundation.dart';
 import 'package:netmonitor_app/core/update/app_version.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 
+/// Erro de domínio para falhas de verificação, download, plataforma ou integridade do APK.
+class AppUpdateException implements Exception {
+  const AppUpdateException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// Versão atualmente instalada no dispositivo Android.
 @immutable
 class InstalledAppVersion {
@@ -77,18 +87,28 @@ class AppUpdateRelease {
       (sha256AssetUrl != null && sha256AssetUrl!.isNotEmpty);
 
   static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-fA-F]{64}$');
+  static final RegExp _sha256PrefixPattern = RegExp(
+    r'^sha256:\s*',
+    caseSensitive: false,
+  );
+
+  static bool _isHttpsUrl(String raw) {
+    final uri = Uri.tryParse(raw);
+    return uri != null &&
+        uri.scheme.toLowerCase() == 'https' &&
+        uri.host.isNotEmpty;
+  }
 
   /// Extrai um hash SHA-256 de 64 caracteres hex de um arquivo `.sha256`
-  /// (`<hash>  netmonitor-v1.0.2.apk`) ou de uma string `sha256:<hash>`.
+  /// (`<hash>  netmonitor-v1.0.2.apk`) ou de uma string `sha256: <hash>`.
   static String? parseSha256Text(String content) {
     final trimmed = content.trim();
     if (trimmed.isEmpty) return null;
-    final firstToken = trimmed.split(RegExp(r'\s+')).first;
-    final normalized = firstToken.toLowerCase().startsWith('sha256:')
-        ? firstToken.substring('sha256:'.length)
-        : firstToken;
-    if (!_sha256HexPattern.hasMatch(normalized)) return null;
-    return normalized.toLowerCase();
+    final withoutPrefix = trimmed.replaceFirst(_sha256PrefixPattern, '');
+    if (withoutPrefix.isEmpty) return null;
+    final firstToken = withoutPrefix.split(RegExp(r'\s+')).first;
+    if (!_sha256HexPattern.hasMatch(firstToken)) return null;
+    return firstToken.toLowerCase();
   }
 
   /// Extrai o SHA-256 do campo nativo `digest` da GitHub Releases API
@@ -99,10 +119,10 @@ class AppUpdateRelease {
   }
 
   /// Faz parsing do JSON retornado por `GET /repos/{owner}/{repo}/releases/latest`.
-  /// Retorna `null` se a release for rascunho, não tiver versão válida ou não
-  /// possuir asset `.apk`.
+  /// Retorna `null` se a release for rascunho/pré-release, não tiver versão válida
+  /// ou não possuir asset `.apk` com URL HTTPS válida.
   static AppUpdateRelease? tryFromGitHubJson(Map<String, dynamic> json) {
-    if (parseBool(json['draft'])) return null;
+    if (parseBool(json['draft']) || parseBool(json['prerelease'])) return null;
 
     final tagName = ((json['tag_name'] as String?) ?? '').trim();
     final version = AppVersion.tryParse(tagName);
@@ -123,7 +143,7 @@ class AppUpdateRelease {
       final assetName = ((asset['name'] as String?) ?? '').trim();
       final downloadUrl = ((asset['browser_download_url'] as String?) ?? '')
           .trim();
-      if (assetName.isEmpty || downloadUrl.isEmpty) continue;
+      if (assetName.isEmpty || !_isHttpsUrl(downloadUrl)) continue;
 
       final lower = assetName.toLowerCase();
       if (!lower.endsWith('.apk')) continue;
@@ -149,7 +169,7 @@ class AppUpdateRelease {
       final assetName = ((asset['name'] as String?) ?? '').trim().toLowerCase();
       if (assetName != expectedChecksumName) continue;
       final url = ((asset['browser_download_url'] as String?) ?? '').trim();
-      if (url.isNotEmpty) {
+      if (_isHttpsUrl(url)) {
         sha256AssetUrl = url;
         break;
       }
@@ -157,7 +177,8 @@ class AppUpdateRelease {
 
     final rawName = ((json['name'] as String?) ?? '').trim();
     final rawBody = (json['body'] as String?) ?? '';
-    final htmlUrl = ((json['html_url'] as String?) ?? '').trim();
+    final rawHtmlUrl = ((json['html_url'] as String?) ?? '').trim();
+    final htmlUrl = _isHttpsUrl(rawHtmlUrl) ? rawHtmlUrl : '';
     final publishedRaw = json['published_at'] as String?;
     final publishedAt = publishedRaw != null
         ? DateTime.tryParse(publishedRaw)?.toLocal()

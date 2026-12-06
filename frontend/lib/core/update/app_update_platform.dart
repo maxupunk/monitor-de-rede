@@ -29,6 +29,8 @@ abstract class AppUpdatePlatform {
 
   Future<void> deleteFileIfExists(String filePath);
 
+  Future<void> renameFile(String fromPath, String toPath);
+
   Future<bool> fileExists(String filePath);
 
   String joinPath(String dir, String fileName);

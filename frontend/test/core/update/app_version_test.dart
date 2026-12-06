@@ -153,37 +153,89 @@ void main() {
       },
     );
 
-    test('ignora release rascunho ou sem asset .apk', () {
-      expect(
-        AppUpdateRelease.tryFromGitHubJson(<String, dynamic>{
-          'tag_name': 'v1.0.5',
-          'draft': true,
-          'assets': <Map<String, dynamic>>[
-            <String, dynamic>{
-              'name': 'netmonitor-v1.0.5.apk',
-              'browser_download_url': 'https://example.test/a.apk',
-            },
-          ],
-        }),
-        isNull,
-      );
+    test(
+      'ignora release rascunho, pré-release, URL não-HTTPS ou sem asset .apk',
+      () {
+        expect(
+          AppUpdateRelease.tryFromGitHubJson(<String, dynamic>{
+            'tag_name': 'v1.0.5',
+            'draft': true,
+            'assets': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'name': 'netmonitor-v1.0.5.apk',
+                'browser_download_url': 'https://example.test/a.apk',
+              },
+            ],
+          }),
+          isNull,
+        );
 
-      expect(
-        AppUpdateRelease.tryFromGitHubJson(<String, dynamic>{
-          'tag_name': 'v1.0.5',
-          'assets': <Map<String, dynamic>>[
-            <String, dynamic>{
-              'name': 'checksums.txt',
-              'browser_download_url': 'https://example.test/checksums.txt',
-            },
-          ],
-        }),
-        isNull,
-      );
-    });
+        expect(
+          AppUpdateRelease.tryFromGitHubJson(<String, dynamic>{
+            'tag_name': 'v1.0.5-rc.1',
+            'prerelease': true,
+            'assets': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'name': 'netmonitor-v1.0.5-rc.1.apk',
+                'browser_download_url': 'https://example.test/a.apk',
+              },
+            ],
+          }),
+          isNull,
+        );
+
+        expect(
+          AppUpdateRelease.tryFromGitHubJson(<String, dynamic>{
+            'tag_name': 'v1.0.5',
+            'assets': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'name': 'netmonitor-v1.0.5.apk',
+                'browser_download_url': 'http://insecure.example.test/a.apk',
+              },
+            ],
+          }),
+          isNull,
+        );
+
+        final withInsecureChecksum = AppUpdateRelease.tryFromGitHubJson(
+          <String, dynamic>{
+            'tag_name': 'v1.0.5',
+            'html_url': 'http://insecure.example.test/release',
+            'assets': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'name': 'netmonitor-v1.0.5.apk',
+                'browser_download_url':
+                    'https://example.test/netmonitor-v1.0.5.apk',
+              },
+              <String, dynamic>{
+                'name': 'netmonitor-v1.0.5.apk.sha256',
+                'browser_download_url':
+                    'http://insecure.example.test/netmonitor-v1.0.5.apk.sha256',
+              },
+            ],
+          },
+        );
+        expect(withInsecureChecksum, isNotNull);
+        expect(withInsecureChecksum!.sha256AssetUrl, isNull);
+        expect(withInsecureChecksum.htmlUrl, isEmpty);
+
+        expect(
+          AppUpdateRelease.tryFromGitHubJson(<String, dynamic>{
+            'tag_name': 'v1.0.5',
+            'assets': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'name': 'checksums.txt',
+                'browser_download_url': 'https://example.test/checksums.txt',
+              },
+            ],
+          }),
+          isNull,
+        );
+      },
+    );
 
     test(
-      'parseSha256Text extrai hash de saída do sha256sum e formato digest',
+      'parseSha256Text extrai hash de sha256sum e formato digest com espaços',
       () {
         expect(
           AppUpdateRelease.parseSha256Text(
@@ -193,6 +245,12 @@ void main() {
         );
         expect(
           AppUpdateRelease.parseSha256Text('sha256:$validHash'),
+          validHash,
+        );
+        expect(
+          AppUpdateRelease.parseSha256Text(
+            'SHA256:   $validHash  netmonitor.apk',
+          ),
           validHash,
         );
         expect(AppUpdateRelease.parseSha256Text('not-a-hash'), isNull);

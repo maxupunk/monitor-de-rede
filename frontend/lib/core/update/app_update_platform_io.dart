@@ -21,11 +21,29 @@ class AndroidAppUpdatePlatform extends AppUpdatePlatform {
       isSupportedOverride ??
       (!kIsWeb && defaultTargetPlatform == TargetPlatform.android);
 
+  Future<T> _invokeChannel<T>(
+    Future<T> Function() call, {
+    required String fallbackMessage,
+  }) async {
+    try {
+      return await call();
+    } on PlatformException catch (err) {
+      final msg = err.message?.trim();
+      throw AppUpdateException(
+        (msg != null && msg.isNotEmpty) ? msg : fallbackMessage,
+      );
+    } on MissingPluginException {
+      throw AppUpdateException(fallbackMessage);
+    }
+  }
+
   @override
   Future<InstalledAppVersion?> getInstalledVersion() async {
     if (!isSupported) return null;
-    final raw = await channel.invokeMapMethod<Object?, Object?>(
-      'getInstalledVersion',
+    final raw = await _invokeChannel(
+      () => channel.invokeMapMethod<Object?, Object?>('getInstalledVersion'),
+      fallbackMessage:
+          'Não foi possível ler a versão instalada do aplicativo no Android.',
     );
     if (raw == null) return null;
     final versionName = (raw['versionName'] as String?)?.trim() ?? '';
@@ -43,7 +61,11 @@ class AndroidAppUpdatePlatform extends AppUpdatePlatform {
   @override
   Future<String?> getUpdatesDir() async {
     if (!isSupported) return null;
-    final dir = await channel.invokeMethod<String>('getUpdatesDir');
+    final dir = await _invokeChannel(
+      () => channel.invokeMethod<String>('getUpdatesDir'),
+      fallbackMessage:
+          'Não foi possível acessar o diretório temporário de atualizações.',
+    );
     if (dir == null || dir.trim().isEmpty) return null;
     return dir;
   }
@@ -51,9 +73,13 @@ class AndroidAppUpdatePlatform extends AppUpdatePlatform {
   @override
   Future<bool> verifySha256(String filePath, String expectedSha256) async {
     if (!isSupported) return false;
-    final ok = await channel.invokeMethod<bool>(
-      'verifySha256',
-      <String, Object?>{'filePath': filePath, 'expectedSha256': expectedSha256},
+    final ok = await _invokeChannel(
+      () => channel.invokeMethod<bool>('verifySha256', <String, Object?>{
+        'filePath': filePath,
+        'expectedSha256': expectedSha256,
+      }),
+      fallbackMessage:
+          'Não foi possível verificar a integridade (SHA-256) do APK.',
     );
     return ok ?? false;
   }
@@ -61,8 +87,10 @@ class AndroidAppUpdatePlatform extends AppUpdatePlatform {
   @override
   Future<bool> canRequestPackageInstalls() async {
     if (!isSupported) return false;
-    final allowed = await channel.invokeMethod<bool>(
-      'canRequestPackageInstalls',
+    final allowed = await _invokeChannel(
+      () => channel.invokeMethod<bool>('canRequestPackageInstalls'),
+      fallbackMessage:
+          'Não foi possível verificar a permissão de instalação de aplicativos.',
     );
     return allowed ?? false;
   }
@@ -70,8 +98,10 @@ class AndroidAppUpdatePlatform extends AppUpdatePlatform {
   @override
   Future<bool> openUnknownSourcesSettings() async {
     if (!isSupported) return false;
-    final opened = await channel.invokeMethod<bool>(
-      'openUnknownSourcesSettings',
+    final opened = await _invokeChannel(
+      () => channel.invokeMethod<bool>('openUnknownSourcesSettings'),
+      fallbackMessage:
+          'Não foi possível abrir as configurações de instalação do Android.',
     );
     return opened ?? false;
   }
@@ -79,9 +109,11 @@ class AndroidAppUpdatePlatform extends AppUpdatePlatform {
   @override
   Future<bool> installApk(String filePath) async {
     if (!isSupported) return false;
-    final started = await channel.invokeMethod<bool>(
-      'installApk',
-      <String, Object?>{'filePath': filePath},
+    final started = await _invokeChannel(
+      () => channel.invokeMethod<bool>('installApk', <String, Object?>{
+        'filePath': filePath,
+      }),
+      fallbackMessage: 'Não foi possível abrir o instalador do Android.',
     );
     return started ?? false;
   }
@@ -121,6 +153,22 @@ class AndroidAppUpdatePlatform extends AppUpdatePlatform {
       }
     } catch (_) {
       // Ignora erro de remoção em arquivo temporário.
+    }
+  }
+
+  @override
+  Future<void> renameFile(String fromPath, String toPath) async {
+    if (!isSupported) return;
+    try {
+      final destination = File(toPath);
+      if (await destination.exists()) {
+        await destination.delete();
+      }
+      await File(fromPath).rename(toPath);
+    } catch (_) {
+      throw const AppUpdateException(
+        'Não foi possível finalizar o arquivo de atualização no armazenamento temporário.',
+      );
     }
   }
 
