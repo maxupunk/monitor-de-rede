@@ -17,10 +17,12 @@ Future<Map<String, dynamic>?> showPluginActionRunnerSheet({
   required PluginSummary plugin,
   required PluginAction action,
   required Future<void> Function(Future<void> Function() op) runProtectedOp,
+  Map<String, dynamic>? initialValues,
+  String? titleOverride,
 }) {
   return showAdaptiveFormSheet<Map<String, dynamic>>(
     context: context,
-    title: action.title,
+    title: titleOverride ?? action.title,
     subtitle: plugin.name,
     maxWidth: 560,
     builder: (_) => _PluginActionRunnerSheetBody(
@@ -28,6 +30,7 @@ Future<Map<String, dynamic>?> showPluginActionRunnerSheet({
       plugin: plugin,
       action: action,
       runProtectedOp: runProtectedOp,
+      initialValues: initialValues,
     ),
   );
 }
@@ -38,12 +41,14 @@ class _PluginActionRunnerSheetBody extends ConsumerStatefulWidget {
     required this.plugin,
     required this.action,
     required this.runProtectedOp,
+    this.initialValues,
   });
 
   final int deviceId;
   final PluginSummary plugin;
   final PluginAction action;
   final Future<void> Function(Future<void> Function() op) runProtectedOp;
+  final Map<String, dynamic>? initialValues;
 
   @override
   ConsumerState<_PluginActionRunnerSheetBody> createState() =>
@@ -59,7 +64,10 @@ class _PluginActionRunnerSheetBodyState
   @override
   void initState() {
     super.initState();
-    _values = pluginSchemaDefaults(widget.action.paramsSchema);
+    _values = <String, dynamic>{
+      ...pluginSchemaDefaults(widget.action.paramsSchema),
+      ...?widget.initialValues,
+    };
   }
 
   @override

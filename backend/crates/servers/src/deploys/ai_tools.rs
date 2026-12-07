@@ -1209,6 +1209,8 @@ mod tests {
             allowed_application_ids: allowed,
             respect_target_approval: true,
             can_approve_deploys: can_approve,
+            can_read_plugins: false,
+            can_write_plugins: false,
         }
     }
 

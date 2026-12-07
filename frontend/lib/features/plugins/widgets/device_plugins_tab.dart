@@ -103,7 +103,12 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
     });
   }
 
-  Future<void> _executeAction(PluginSummary plugin, PluginAction action) async {
+  Future<void> _executeAction(
+    PluginSummary plugin,
+    PluginAction action, {
+    Map<String, dynamic>? initialValues,
+    String? titleOverride,
+  }) async {
     final hasParams = parsePluginSchemaFields(action.paramsSchema).isNotEmpty;
     if (action.reveals && !hasParams) {
       await showEphemeralRevealDialog(
@@ -111,12 +116,12 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
         deviceId: widget.deviceId,
         pluginId: plugin.id,
         actionName: action.name,
-        actionTitle: action.title,
+        actionTitle: titleOverride ?? action.title,
       );
       return;
     }
 
-    if (!hasParams && !action.isWrite) {
+    if (!hasParams && !action.isWrite && initialValues == null) {
       await _runPluginOp(() async {
         final runId = await withDeviceAccess<int>(
           context: context,
@@ -142,6 +147,8 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
       plugin: plugin,
       action: action,
       runProtectedOp: (op) => _runPluginOp(op),
+      initialValues: initialValues,
+      titleOverride: titleOverride,
     );
     if (normalized == null || !mounted) return;
 
@@ -150,7 +157,7 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
         context: context,
         ref: ref,
         retryAuto: !action.isWrite,
-        actionLabel: action.title,
+        actionLabel: titleOverride ?? action.title,
         action: () => ref
             .read(pluginsProvider.notifier)
             .runAction(

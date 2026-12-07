@@ -212,6 +212,7 @@ const Map<String, SemanticPresentation> _batchStatusMap =
 const Map<String, String> _originMap = <String, String>{
   'user': 'Operador',
   'ai': 'IA',
+  'mcp': 'MCP',
   'validation': 'Validação',
   'fleet': 'Frota',
   'link_test': 'Teste de velocidade',
@@ -221,9 +222,11 @@ const Map<String, String> _originMap = <String, String>{
 
 const Map<String, SemanticTone> _stateTones = <String, SemanticTone>{
   'ok': SemanticTone.success,
+  'up': SemanticTone.success,
   'sincronizado': SemanticTone.success,
   'ativo': SemanticTone.success,
   'online': SemanticTone.success,
+  'fixo': SemanticTone.plugin,
   'no_ar': SemanticTone.success,
   'ativa': SemanticTone.success,
   'criar': SemanticTone.success,

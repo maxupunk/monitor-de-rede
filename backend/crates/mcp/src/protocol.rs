@@ -19,7 +19,7 @@ use uuid::Uuid;
 use netmonitor_core::{
     ai::{
         args::{McpToolContext, ToolArgs},
-        tools::{all_handlers, AiToolHandler, ToolKind},
+        tools::{all_handlers, AiToolHandler, McpExposure, ToolKind},
     },
     areas::{self, AreaSet},
     audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType, VIA_MCP},
@@ -72,7 +72,7 @@ impl RequestCache {
     }
 }
 
-const SERVER_INSTRUCTIONS: &str = "Servidor MCP do NetMonitor. Use tools/list para ver as ferramentas autorizadas para o seu token. Para deploy contínuo, consulte get_deploys e get_deploy_readiness antes de executar deploy_action.";
+const SERVER_INSTRUCTIONS: &str = "Servidor MCP do NetMonitor. Use tools/list para ver as ferramentas autorizadas para o seu token. Para deploy contínuo, consulte get_deploys e get_deploy_readiness antes de executar deploy_action. Para plugins de dispositivo, consulte list_device_plugins e get_plugin antes de chamar run_plugin_action.";
 
 #[derive(Debug, Serialize)]
 struct JsonRpcSuccess {
@@ -130,7 +130,8 @@ fn negotiate_protocol_version(params: &Value) -> &'static str {
 fn tool_descriptor(handler: &dyn AiToolHandler) -> Value {
     let kind = handler.kind();
     let read_only = kind == ToolKind::Passive;
-    let destructive = matches!(kind, ToolKind::Action | ToolKind::ContainerAction);
+    let destructive = matches!(kind, ToolKind::Action | ToolKind::ContainerAction)
+        || handler.mcp_exposure() == McpExposure::PluginAction;
     let idempotent = kind == ToolKind::Passive;
     let open_world = matches!(kind, ToolKind::Active) || handler.name() == "web_search";
 
@@ -255,6 +256,9 @@ async fn handle_tools_call(
         allowed_application_ids: principal.allowed_application_ids.clone(),
         respect_target_approval: true,
         can_approve_deploys: principal.scopes.contains(&McpScope::DeploysApprove),
+        can_read_plugins: principal.scopes.contains(&McpScope::PluginsRead)
+            || principal.scopes.contains(&McpScope::PluginsWrite),
+        can_write_plugins: principal.scopes.contains(&McpScope::PluginsWrite),
     };
     let tool_args = ToolArgs::from_value(arguments)
         .with_actor(actor.clone())

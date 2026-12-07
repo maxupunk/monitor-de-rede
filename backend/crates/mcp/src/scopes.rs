@@ -34,11 +34,15 @@ pub enum McpScope {
     DockerWrite,
     #[serde(rename = "operations:write")]
     OperationsWrite,
+    #[serde(rename = "plugins:read")]
+    PluginsRead,
+    #[serde(rename = "plugins:write")]
+    PluginsWrite,
 }
 
 impl McpScope {
     /// Todos os escopos na ordem estável apresentada pela API e pela tela.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Read,
         Self::Diagnostics,
         Self::DeploysRead,
@@ -46,6 +50,8 @@ impl McpScope {
         Self::DeploysApprove,
         Self::DockerWrite,
         Self::OperationsWrite,
+        Self::PluginsRead,
+        Self::PluginsWrite,
     ];
 
     #[must_use]
@@ -58,6 +64,8 @@ impl McpScope {
             Self::DeploysApprove => "deploys:approve",
             Self::DockerWrite => "docker:write",
             Self::OperationsWrite => "operations:write",
+            Self::PluginsRead => "plugins:read",
+            Self::PluginsWrite => "plugins:write",
         }
     }
 
@@ -71,6 +79,8 @@ impl McpScope {
             "deploys:approve" => Some(Self::DeploysApprove),
             "docker:write" => Some(Self::DockerWrite),
             "operations:write" => Some(Self::OperationsWrite),
+            "plugins:read" => Some(Self::PluginsRead),
+            "plugins:write" => Some(Self::PluginsWrite),
             _ => None,
         }
     }
@@ -85,6 +95,8 @@ impl McpScope {
             Self::DeploysApprove => "Deploys (aprovação)",
             Self::DockerWrite => "Containers Docker",
             Self::OperationsWrite => "Operações no núcleo",
+            Self::PluginsRead => "Plugins (leitura)",
+            Self::PluginsWrite => "Plugins (escrita)",
         }
     }
 
@@ -110,6 +122,12 @@ impl McpScope {
             Self::OperationsWrite => {
                 "Reconhecer/silenciar alertas, criar monitores, regras, janelas de manutenção, tarefas agendadas e layout."
             }
+            Self::PluginsRead => {
+                "Executar ações de leitura de plugins ativos nos equipamentos (ex.: listar leases DHCP e status)."
+            }
+            Self::PluginsWrite => {
+                "Executar ações que alteram equipamentos por meio de plugins ativos (ex.: fixar ou remover IP fixo)."
+            }
         }
     }
 
@@ -118,7 +136,11 @@ impl McpScope {
     pub const fn requires_admin(self) -> bool {
         matches!(
             self,
-            Self::DeploysWrite | Self::DeploysApprove | Self::DockerWrite
+            Self::DeploysWrite
+                | Self::DeploysApprove
+                | Self::DockerWrite
+                | Self::PluginsRead
+                | Self::PluginsWrite
         )
     }
 
@@ -131,6 +153,9 @@ impl McpScope {
             Self::DeploysWrite | Self::DeploysApprove | Self::DockerWrite => {
                 access.role_in(Area::Servers) == Some(Role::Admin)
             }
+            Self::PluginsRead | Self::PluginsWrite => {
+                access.role_in(Area::Network) == Some(Role::Admin)
+            }
             Self::OperationsWrite => access.global().can_write(),
         }
     }
@@ -138,19 +163,26 @@ impl McpScope {
 
 /// Camada 1: a ferramenta é elegível para exposição via MCP?
 ///
-/// Nunca expõe `ToolKind::Interactive` (`ask_user`), `ToolKind::DeviceAccess`
-/// (ADR 012) nem o que a própria ferramenta declara [`McpExposure::Hidden`].
+/// Nunca expõe `ToolKind::Interactive` (`ask_user`), acesso ad-hoc a
+/// equipamentos (`ToolKind::DeviceAccess` com [`McpExposure::ByKind`], ADR 012)
+/// nem o que a própria ferramenta declara [`McpExposure::Hidden`]. Apenas
+/// [`McpExposure::PluginAction`] atravessa essa barreira com validação de
+/// plugin ativo + escopos `plugins:read` / `plugins:write`.
 #[must_use]
 pub fn is_mcp_safe(handler: &dyn AiToolHandler) -> bool {
-    !matches!(
-        handler.kind(),
-        ToolKind::Interactive | ToolKind::DeviceAccess
-    ) && handler.mcp_exposure() != McpExposure::Hidden
+    match handler.mcp_exposure() {
+        McpExposure::Hidden => false,
+        McpExposure::PluginAction => true,
+        McpExposure::ByKind | McpExposure::DeploysRead | McpExposure::DeploysAction => !matches!(
+            handler.kind(),
+            ToolKind::Interactive | ToolKind::DeviceAccess
+        ),
+    }
 }
 
-/// Escopo MCP exigido para uma ferramenta (exceto a ação de deploy, que
-/// depende da subação). Retorna `None` para ferramentas excluídas ou não
-/// mapeadas (fail-closed).
+/// Escopo MCP exigido para uma ferramenta (exceto ações que dependem do
+/// argumento, como `deploy_action` e `run_plugin_action`). Retorna `None` para
+/// ferramentas excluídas ou não mapeadas (fail-closed).
 #[must_use]
 pub fn scope_for_tool(handler: &dyn AiToolHandler) -> Option<McpScope> {
     if !is_mcp_safe(handler) {
@@ -160,6 +192,7 @@ pub fn scope_for_tool(handler: &dyn AiToolHandler) -> Option<McpScope> {
         McpExposure::Hidden => None,
         McpExposure::DeploysRead => Some(McpScope::DeploysRead),
         McpExposure::DeploysAction => Some(McpScope::DeploysWrite),
+        McpExposure::PluginAction => Some(McpScope::PluginsRead),
         McpExposure::ByKind => match handler.kind() {
             ToolKind::Passive => Some(McpScope::Read),
             ToolKind::Active => Some(McpScope::Diagnostics),
@@ -206,6 +239,10 @@ fn is_deploy_action(handler: &dyn AiToolHandler) -> bool {
     handler.mcp_exposure() == McpExposure::DeploysAction
 }
 
+fn is_plugin_action(handler: &dyn AiToolHandler) -> bool {
+    handler.mcp_exposure() == McpExposure::PluginAction
+}
+
 /// Camada 3 (listagem): o token possui escopo para enxergar esta ferramenta?
 #[must_use]
 pub fn token_allows_listing(handler: &dyn AiToolHandler, token_scopes: &[McpScope]) -> bool {
@@ -215,6 +252,10 @@ pub fn token_allows_listing(handler: &dyn AiToolHandler, token_scopes: &[McpScop
     if is_deploy_action(handler) {
         return token_scopes.contains(&McpScope::DeploysWrite)
             || token_scopes.contains(&McpScope::DeploysApprove);
+    }
+    if is_plugin_action(handler) {
+        return token_scopes.contains(&McpScope::PluginsRead)
+            || token_scopes.contains(&McpScope::PluginsWrite);
     }
     scope_for_tool(handler).is_some_and(|scope| token_scopes.contains(&scope))
 }
@@ -287,6 +328,14 @@ pub fn authorize_call(
                 )));
             }
         }
+    }
+    if is_plugin_action(handler) {
+        if !token_allows_listing(handler, token_scopes) {
+            return Err(AppError::forbidden(
+                "Este token MCP não possui os escopos 'plugins:read' ou 'plugins:write' para executar ações de plugin.",
+            ));
+        }
+        return Ok(());
     }
     if !token_allows_listing(handler, token_scopes) {
         let needed = scope_for_tool(handler).map_or("desconhecido", McpScope::id);
@@ -583,6 +632,8 @@ mod tests {
         assert!(!McpScope::DeploysWrite.granted_by_access(&viewer));
         assert!(!McpScope::DeploysApprove.granted_by_access(&viewer));
         assert!(!McpScope::DockerWrite.granted_by_access(&viewer));
+        assert!(!McpScope::PluginsRead.granted_by_access(&viewer));
+        assert!(!McpScope::PluginsWrite.granted_by_access(&viewer));
 
         let op_servers = access(Role::Operator, &[(Area::Servers, Role::Operator)]);
         assert!(McpScope::DeploysRead.granted_by_access(&op_servers));
@@ -590,10 +641,90 @@ mod tests {
         assert!(!McpScope::DeploysWrite.granted_by_access(&op_servers));
         assert!(!McpScope::DeploysApprove.granted_by_access(&op_servers));
         assert!(!McpScope::DockerWrite.granted_by_access(&op_servers));
+        assert!(!McpScope::PluginsRead.granted_by_access(&op_servers));
+        assert!(!McpScope::PluginsWrite.granted_by_access(&op_servers));
+
+        let admin_network = access(Role::Operator, &[(Area::Network, Role::Admin)]);
+        assert!(McpScope::PluginsRead.granted_by_access(&admin_network));
+        assert!(McpScope::PluginsWrite.granted_by_access(&admin_network));
+        assert!(!McpScope::DeploysWrite.granted_by_access(&admin_network));
 
         let admin = access(Role::Admin, &[]);
         for scope in McpScope::ALL {
             assert!(scope.granted_by_access(&admin), "{scope:?}");
         }
+    }
+
+    #[test]
+    fn expoe_run_plugin_action_com_escopos_dedicados_sem_liberar_ssh_ad_hoc() {
+        let admin = access(Role::Admin, &[]);
+        let op_network = access(Role::Operator, &[(Area::Network, Role::Operator)]);
+        let plugin_action = StubTool {
+            name: "run_plugin_action",
+            area: Area::Network,
+            kind: ToolKind::DeviceAccess,
+            admin: true,
+            exposure: McpExposure::PluginAction,
+        };
+        let ssh_ad_hoc = StubTool {
+            name: "device_ssh_exec",
+            area: Area::Network,
+            kind: ToolKind::DeviceAccess,
+            admin: true,
+            exposure: McpExposure::ByKind,
+        };
+
+        assert!(is_mcp_safe(&plugin_action));
+        assert!(!is_mcp_safe(&ssh_ad_hoc));
+
+        // Sem escopo de plugin não aparece nem executa
+        assert!(!authorize_listing(
+            &plugin_action,
+            true,
+            &admin,
+            AreaSet::ALL,
+            &[McpScope::Read],
+        ));
+        assert!(authorize_call(
+            &plugin_action,
+            &ToolArgs::from_value(json!({})),
+            true,
+            &admin,
+            AreaSet::ALL,
+            &[McpScope::Read],
+        )
+        .is_err());
+
+        // Com plugins:read ou plugins:write aparece para Admin de Network, nunca para Operator
+        assert!(authorize_listing(
+            &plugin_action,
+            true,
+            &admin,
+            AreaSet::ALL,
+            &[McpScope::PluginsRead],
+        ));
+        assert!(authorize_listing(
+            &plugin_action,
+            true,
+            &admin,
+            AreaSet::ALL,
+            &[McpScope::PluginsWrite],
+        ));
+        assert!(!authorize_listing(
+            &plugin_action,
+            true,
+            &op_network,
+            AreaSet::ALL,
+            &[McpScope::PluginsRead, McpScope::PluginsWrite],
+        ));
+
+        // SSH ad-hoc continua bloqueado mesmo com ambos os escopos de plugin
+        assert!(!authorize_listing(
+            &ssh_ad_hoc,
+            true,
+            &admin,
+            AreaSet::ALL,
+            &[McpScope::PluginsRead, McpScope::PluginsWrite],
+        ));
     }
 }

@@ -1,0 +1,752 @@
+{
+  "format": 1,
+  "manifest": {
+    "slug": "openwrt-dhcp",
+    "name": "DHCP e IPs fixos (OpenWrt)",
+    "version": "1.0.0",
+    "description": "Lista todos os endereços IP da rede (leases DHCP, reservas estáticas e vizinhos ARP), mostra o resumo dos pools e permite fixar, editar ou remover IPs fixos no OpenWrt via UCI/dnsmasq.",
+    "author": "NetMonitor",
+    "transports": [
+      "ssh"
+    ],
+    "match": {
+      "platforms": [
+        "openwrt"
+      ],
+      "firmware": ">=19.07"
+    },
+    "surfaces": [
+      "device",
+      "topology"
+    ],
+    "uses": [
+      "openwrt-packages"
+    ],
+    "topology": {
+      "nodeActions": [
+        "status",
+        "list_leases",
+        "pin_ip",
+        "unpin_ip"
+      ]
+    },
+    "actions": [
+      {
+        "id": "detect",
+        "title": "Detectar servidor DHCP",
+        "effect": "read",
+        "output": "kv",
+        "description": "Lê versão/modelo do OpenWrt (via Gerenciador de pacotes) e confere se o dnsmasq e o serviço DHCP estão ativos neste roteador.",
+        "labels": {
+          "firmware": "Versão do OpenWrt",
+          "model": "Modelo",
+          "package_manager": "Gerenciador de pacotes",
+          "dhcp_active": "Servidor DHCP ativo",
+          "pools_count": "Pools configurados",
+          "fixed_count": "IPs fixos cadastrados"
+        },
+        "order": [
+          "firmware",
+          "model",
+          "dhcp_active",
+          "pools_count",
+          "fixed_count",
+          "package_manager"
+        ]
+      },
+      {
+        "id": "status",
+        "title": "Resumo do servidor DHCP",
+        "effect": "read",
+        "output": "report",
+        "description": "Mostra o estado do dnsmasq, os pools DHCP configurados e a contagem de endereços ativos, fixos e dinâmicos.",
+        "labels": {
+          "state": "Estado",
+          "dhcp_active": "Serviço dnsmasq",
+          "active_count": "IPs ativos",
+          "fixed_count": "IPs fixos",
+          "dynamic_count": "IPs dinâmicos",
+          "arp_only_count": "Somente ARP",
+          "pools": "Pools DHCP",
+          "section": "Seção UCI",
+          "interface": "Interface",
+          "start": "Início da faixa",
+          "limit": "Limite de IPs",
+          "leasetime": "Validade padrão",
+          "ignored": "DHCP desligado"
+        },
+        "formats": {
+          "state": "state",
+          "active_count": "count",
+          "fixed_count": "count",
+          "dynamic_count": "count",
+          "arp_only_count": "count"
+        },
+        "order": [
+          "state",
+          "active_count",
+          "fixed_count",
+          "dynamic_count",
+          "arp_only_count",
+          "pools",
+          "interface",
+          "start",
+          "limit",
+          "leasetime",
+          "ignored"
+        ]
+      },
+      {
+        "id": "list_leases",
+        "title": "Listar endereços IP",
+        "effect": "read",
+        "output": "table",
+        "description": "Unifica leases DHCP ativas (/tmp/dhcp.leases), reservas estáticas (uci show dhcp) e tabela ARP (ip neigh) numa lista única com busca e filtro.",
+        "params": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "title": "Buscar",
+              "default": "",
+              "description": "Filtra por IP, endereço MAC ou nome do dispositivo.",
+              "pattern": "[A-Za-z0-9.:_-]{0,64}"
+            },
+            "filter": {
+              "type": "string",
+              "title": "Filtro",
+              "enum": [
+                "all",
+                "fixed",
+                "dynamic",
+                "online"
+              ],
+              "enumTitles": [
+                "Todos os endereços",
+                "Somente IPs fixos",
+                "Somente IPs dinâmicos",
+                "Somente ativos agora"
+              ],
+              "default": "all"
+            }
+          },
+          "order": [
+            "query",
+            "filter"
+          ]
+        },
+        "labels": {
+          "ip": "Endereço IP",
+          "name": "Nome",
+          "mac": "Endereço MAC",
+          "kind": "Tipo",
+          "state": "Estado",
+          "lease_time": "Validade",
+          "fixed": "Fixo"
+        },
+        "formats": {
+          "state": "state"
+        },
+        "order": [
+          "ip",
+          "name",
+          "mac",
+          "kind",
+          "state",
+          "lease_time",
+          "fixed"
+        ]
+      },
+      {
+        "id": "pin_ip",
+        "title": "Fixar IP",
+        "effect": "write",
+        "output": "text",
+        "description": "Cria ou atualiza uma reserva estática (dhcp.host) no OpenWrt e recarrega o dnsmasq com cópia de segurança e volta atrás em caso de falha.",
+        "params": {
+          "type": "object",
+          "properties": {
+            "ip": {
+              "type": "string",
+              "title": "Endereço IP",
+              "widget": "ip",
+              "description": "Endereço IPv4 que o dispositivo deve receber sempre (ex.: 10.0.0.122)."
+            },
+            "mac": {
+              "type": "string",
+              "title": "Endereço MAC",
+              "widget": "mac",
+              "description": "Endereço MAC do dispositivo (ex.: AA:BB:CC:DD:EE:FF)."
+            },
+            "name": {
+              "type": "string",
+              "title": "Nome do dispositivo",
+              "default": "",
+              "pattern": "[A-Za-z0-9._-]{0,63}",
+              "description": "Nome opcional para identificação e DNS local (letras, números, hífen, ponto ou sublinhado)."
+            },
+            "leasetime": {
+              "type": "string",
+              "title": "Validade da concessão",
+              "default": "",
+              "pattern": "(infinite|[0-9]+[smhd])?",
+              "advanced": true,
+              "description": "Opcional (ex.: 12h, 24h ou infinite). Vazio usa o padrão do pool DHCP."
+            }
+          },
+          "required": [
+            "ip",
+            "mac"
+          ],
+          "order": [
+            "ip",
+            "mac",
+            "name",
+            "leasetime"
+          ]
+        }
+      },
+      {
+        "id": "unpin_ip",
+        "title": "Remover IP fixo",
+        "effect": "write",
+        "output": "text",
+        "description": "Remove a reserva estática (dhcp.host) correspondente ao MAC ou IP informado e recarrega o dnsmasq.",
+        "params": {
+          "type": "object",
+          "properties": {
+            "mac": {
+              "type": "string",
+              "title": "Endereço MAC",
+              "widget": "mac",
+              "description": "MAC da reserva a remover (opcional se o IP for informado)."
+            },
+            "ip": {
+              "type": "string",
+              "title": "Endereço IP",
+              "widget": "ip",
+              "description": "IP da reserva a remover (opcional se o MAC for informado)."
+            }
+          },
+          "order": [
+            "mac",
+            "ip"
+          ]
+        }
+      }
+    ],
+    "list": {
+      "title": "Endereços IP (DHCP)",
+      "itemName": "IP fixo",
+      "icon": "mdi-ip-network-outline",
+      "source": "list_leases",
+      "key": "mac",
+      "layout": "table",
+      "columns": [
+        {
+          "key": "ip",
+          "label": "Endereço IP"
+        },
+        {
+          "key": "name",
+          "label": "Nome"
+        },
+        {
+          "key": "mac",
+          "label": "Endereço MAC"
+        },
+        {
+          "key": "kind",
+          "label": "Tipo"
+        },
+        {
+          "key": "state",
+          "label": "Estado"
+        },
+        {
+          "key": "lease_time",
+          "label": "Validade"
+        }
+      ],
+      "searchParam": "query",
+      "toolbar": [
+        "status"
+      ],
+      "add": "pin_ip",
+      "edit": {
+        "action": "pin_ip",
+        "label": "Editar IP fixo",
+        "icon": "mdi-pencil-outline",
+        "params": {
+          "ip": "ip",
+          "mac": "mac",
+          "name": "name"
+        },
+        "showWhen": "fixed"
+      },
+      "rowActions": [
+        {
+          "action": "pin_ip",
+          "label": "Fixar IP",
+          "icon": "mdi-pin-outline",
+          "params": {
+            "ip": "ip",
+            "mac": "mac",
+            "name": "name"
+          },
+          "hideWhen": "fixed"
+        },
+        {
+          "action": "unpin_ip",
+          "label": "Remover fixação",
+          "icon": "mdi-pin-off-outline",
+          "params": {
+            "mac": "mac",
+            "ip": "ip"
+          },
+          "showWhen": "fixed"
+        }
+      ]
+    }
+  },
+  "script": "// OpenWrt – DHCP e IPs fixos (dnsmasq / UCI).\n//\n// Princípios: fonte única da verdade no próprio roteador (`uci show dhcp`,\n// `/tmp/dhcp.leases` e `ip -4 neigh show`), validação estrita contra conflito\n// de IP, idempotência e cópia de segurança com rollback automático em falha.\n\nfn norm_mac(raw) {\n    if raw == () { return \"\"; }\n    let s = trimmed(raw.to_string());\n    s.replace(\"-\", \":\");\n    s.to_lower()\n}\n\nfn strip_quotes(raw) {\n    let s = trimmed(raw);\n    if s.len() >= 2 {\n        let first = s.sub_string(0, 1);\n        let last = s.sub_string(s.len() - 1, 1);\n        if (first == \"'\" && last == \"'\") || (first == \"\\\"\" && last == \"\\\"\") {\n            return s.sub_string(1, s.len() - 2);\n        }\n    }\n    s\n}\n\nfn clean_name(raw) {\n    if raw == () { return \"\"; }\n    let s = trimmed(raw.to_string());\n    if s == \"*\" || s == \"-\" { \"\" } else { s }\n}\n\n// Chave numérica para ordenar IPv4 de forma natural (10.0.0.2 antes de 10.0.0.10).\nfn ip_sort_key(ip) {\n    let parts = ip.split(\".\");\n    if parts.len() != 4 { return 999999999999; }\n    let acc = 0;\n    for p in parts {\n        let n = 0;\n        try { n = parse_int(p); } catch (e) { return 999999999999; }\n        acc = acc * 256 + n;\n    }\n    acc\n}\n\nfn format_remaining(expiry, now) {\n    if expiry == 0 { return \"infinito\"; }\n    let diff = expiry - now;\n    if diff <= 0 { return \"expirado\"; }\n    let hours = diff / 3600;\n    let mins = (diff % 3600) / 60;\n    if hours >= 24 {\n        let days = hours / 24;\n        let rem_h = hours % 24;\n        return days.to_string() + \"d \" + rem_h.to_string() + \"h\";\n    }\n    if hours > 0 {\n        return hours.to_string() + \"h \" + mins.to_string() + \"m\";\n    }\n    mins.to_string() + \"m\"\n}\n\n// Interpreta `uci show dhcp` separando pools (`dhcp`) e reservas (`host`).\nfn parse_uci_dhcp(raw) {\n    let types = #{};\n    let sections = #{};\n    let order = [];\n    for line in lines(raw) {\n        let eq = line.index_of(\"=\");\n        if eq < 0 { continue; }\n        let lhs = line.sub_string(0, eq);\n        let rhs = strip_quotes(line.sub_string(eq + 1));\n        let parts = lhs.split(\".\");\n        if parts.len() < 2 || parts[0] != \"dhcp\" { continue; }\n        let sec = parts[1];\n        if parts.len() == 2 {\n            types[sec] = rhs;\n            if !sections.contains(sec) {\n                sections[sec] = #{ section: sec };\n                order.push(sec);\n            }\n        } else if parts.len() >= 3 {\n            let key = parts[2];\n            if !sections.contains(sec) {\n                sections[sec] = #{ section: sec };\n                order.push(sec);\n            }\n            let entry = sections[sec];\n            if key == \"mac\" {\n                // `option mac` ou `list mac` pode conter vários MACs separados por espaço.\n                let existing = entry[\"macs\"];\n                if existing == () { existing = []; }\n                for m in words(rhs) {\n                    let nm = norm_mac(m);\n                    if nm != \"\" { existing.push(nm); }\n                }\n                entry[\"macs\"] = existing;\n            } else {\n                entry[key] = rhs;\n            }\n            sections[sec] = entry;\n        }\n    }\n    let pools = [];\n    let hosts = [];\n    for sec in order {\n        let kind = types[sec];\n        let entry = sections[sec];\n        if kind == \"dhcp\" {\n            let ignored = entry[\"ignore\"] == \"1\";\n            pools.push(#{\n                section: sec,\n                interface: entry[\"interface\"] ?? sec,\n                start: entry[\"start\"] ?? \"-\",\n                limit: entry[\"limit\"] ?? \"-\",\n                leasetime: entry[\"leasetime\"] ?? \"12h\",\n                ignored: ignored\n            });\n        } else if kind == \"host\" {\n            let ip = trimmed(entry[\"ip\"] ?? \"\");\n            let macs = entry[\"macs\"] ?? [];\n            let name = clean_name(entry[\"name\"] ?? \"\");\n            let leasetime = trimmed(entry[\"leasetime\"] ?? \"\");\n            let primary_mac = if macs.len() > 0 { macs[0] } else { \"\" };\n            if primary_mac != \"\" || ip != \"\" {\n                hosts.push(#{\n                    section: sec,\n                    mac: primary_mac,\n                    macs: macs,\n                    ip: ip,\n                    name: name,\n                    leasetime: leasetime\n                });\n            }\n        }\n    }\n    #{ pools: pools, hosts: hosts }\n}\n\nfn read_uci_dhcp(device) {\n    let r = device.ssh(\"uci show dhcp 2>/dev/null || true\");\n    parse_uci_dhcp(r.stdout)\n}\n\n// Lê `/tmp/dhcp.leases`: `<expiry> <mac> <ip> <hostname> <client_id>`.\nfn read_leases(device) {\n    let now_r = device.ssh(\"date +%s\");\n    let now = 0;\n    if now_r.exit == 0 {\n        try { now = parse_int(trimmed(now_r.stdout)); } catch (e) { now = 0; }\n    }\n    let r = device.ssh(\"cat /tmp/dhcp.leases 2>/dev/null || true\");\n    let leases = [];\n    for line in lines(r.stdout) {\n        let parts = words(line);\n        if parts.len() < 4 { continue; }\n        let expiry = 0;\n        try { expiry = parse_int(parts[0]); } catch (e) { expiry = 0; }\n        let mac = norm_mac(parts[1]);\n        let ip = parts[2];\n        let name = clean_name(parts[3]);\n        if mac == \"\" || ip == \"\" { continue; }\n        leases.push(#{\n            mac: mac,\n            ip: ip,\n            name: name,\n            expiry: expiry,\n            lease_time: if now > 0 { format_remaining(expiry, now) } else { \"ativo\" }\n        });\n    }\n    leases\n}\n\n// Lê tabela ARP IPv4 (`ip -4 neigh show`) para detectar dispositivos ativos.\nfn read_neighbors(device) {\n    let r = device.ssh(\"ip -4 neigh show 2>/dev/null || true\");\n    let neigh = [];\n    for line in lines(r.stdout) {\n        let parts = words(line);\n        if parts.len() < 5 { continue; }\n        let ip = parts[0];\n        let mac = \"\";\n        let status = parts[parts.len() - 1];\n        for i in 0..parts.len() {\n            if parts[i] == \"lladdr\" && i + 1 < parts.len() {\n                mac = norm_mac(parts[i + 1]);\n            }\n        }\n        if mac == \"\" || status == \"FAILED\" || status == \"INCOMPLETE\" { continue; }\n        let active = status == \"REACHABLE\" || status == \"DELAY\" || status == \"PROBE\" || status == \"PERMANENT\";\n        neigh.push(#{ ip: ip, mac: mac, active: active, arp_state: status });\n    }\n    neigh\n}\n\nfn is_dnsmasq_up(device) {\n    let r = device.ssh(\"pidof dnsmasq >/dev/null 2>&1 && echo up || echo down\");\n    trimmed(r.stdout) == \"up\"\n}\n\n// Unifica reservas UCI + leases ativas + vizinhos ARP numa visão única por MAC.\nfn build_inventory(cfg, leases, neigh) {\n    let by_mac = #{};\n    let keys = [];\n\n    // 1. Reservas estáticas (fonte de verdade de IPs fixos).\n    for h in cfg.hosts {\n        let key = if h.mac != \"\" { h.mac } else { h.ip };\n        if key == \"\" { continue; }\n        if !by_mac.contains(key) { keys.push(key); }\n        by_mac[key] = #{\n            ip: h.ip,\n            name: h.name,\n            mac: h.mac,\n            kind: \"fixo\",\n            state: \"offline\",\n            lease_time: if h.leasetime != \"\" { h.leasetime } else { \"reservado\" },\n            fixed: true\n        };\n    }\n\n    // 2. Leases DHCP ativas (enriquecem fixos e adicionam dinâmicos).\n    for l in leases {\n        if by_mac.contains(l.mac) {\n            let cur = by_mac[l.mac];\n            if cur.name == \"\" && l.name != \"\" { cur.name = l.name; }\n            if cur.ip == \"\" { cur.ip = l.ip; }\n            cur.state = \"ativo\";\n            cur.lease_time = l.lease_time;\n            by_mac[l.mac] = cur;\n        } else {\n            keys.push(l.mac);\n            by_mac[l.mac] = #{\n                ip: l.ip,\n                name: l.name,\n                mac: l.mac,\n                kind: \"dinâmico\",\n                state: \"ativo\",\n                lease_time: l.lease_time,\n                fixed: false\n            };\n        }\n    }\n\n    // 3. Vizinhos ARP (marcam online e mostram IPs estáticos fora do DHCP).\n    for n in neigh {\n        if by_mac.contains(n.mac) {\n            let cur = by_mac[n.mac];\n            if n.active { cur.state = \"ativo\"; }\n            if cur.ip == \"\" { cur.ip = n.ip; }\n            by_mac[n.mac] = cur;\n        } else {\n            keys.push(n.mac);\n            by_mac[n.mac] = #{\n                ip: n.ip,\n                name: \"\",\n                mac: n.mac,\n                kind: \"arp\",\n                state: if n.active { \"ativo\" } else { \"offline\" },\n                lease_time: \"-\",\n                fixed: false\n            };\n        }\n    }\n\n    // Ordenação simples por IPv4 numérico crescente (selection sort estável em Rhai).\n    let rows = [];\n    for k in keys { rows.push(by_mac[k]); }\n    let count = rows.len();\n    for i in 0..count {\n        let best = i;\n        let best_k = ip_sort_key(rows[i].ip);\n        let j = i + 1;\n        while j < count {\n            let jk = ip_sort_key(rows[j].ip);\n            if jk < best_k {\n                best = j;\n                best_k = jk;\n            }\n            j += 1;\n        }\n        if best != i {\n            let tmp = rows[i];\n            rows[i] = rows[best];\n            rows[best] = tmp;\n        }\n    }\n    rows\n}\n\nfn find_host_by_mac(hosts, mac) {\n    for h in hosts {\n        if h.mac == mac { return h; }\n        for m in h.macs {\n            if m == mac { return h; }\n        }\n    }\n    ()\n}\n\nfn find_host_by_ip(hosts, ip) {\n    for h in hosts {\n        if h.ip == ip { return h; }\n    }\n    ()\n}\n\n// Aplica alterações no UCI dhcp com cópia de segurança e volta atrás em erro.\nfn commit_dhcp(device, commands) {\n    let bak = \"/tmp/nm-dhcp-bak\";\n    device.run(\"cp /etc/config/dhcp \" + bak);\n    let ok = true;\n    let err_msg = \"\";\n    for cmd in commands {\n        let r = device.ssh(cmd);\n        if r.exit != 0 {\n            ok = false;\n            err_msg = \"Falha ao executar `\" + cmd + \"`: \" + trimmed(r.stderr);\n            break;\n        }\n    }\n    if ok {\n        let c = device.ssh(\"uci commit dhcp && /etc/init.d/dnsmasq reload\");\n        if c.exit != 0 {\n            ok = false;\n            err_msg = \"Falha ao aplicar configuração do dnsmasq: \" + trimmed(c.stderr);\n        }\n    }\n    if !ok {\n        device.ssh(\"uci revert dhcp 2>/dev/null || true; cp \" + bak + \" /etc/config/dhcp && /etc/init.d/dnsmasq reload; rm -f \" + bak);\n        throw err_msg;\n    }\n    device.ssh(\"rm -f \" + bak);\n}\n\nfn detect(device, params) {\n    let base = device.use_plugin(\"openwrt-packages\", \"detect\", #{});\n    let cfg = read_uci_dhcp(device);\n    let up = is_dnsmasq_up(device);\n    let active_pools = 0;\n    for p in cfg.pools {\n        if !p.ignored { active_pools += 1; }\n    }\n    #{\n        firmware: base.firmware,\n        model: base.model,\n        package_manager: base.package_manager,\n        dhcp_active: up && active_pools > 0,\n        pools_count: active_pools,\n        fixed_count: cfg.hosts.len()\n    }\n}\n\nfn status(device, params) {\n    let cfg = read_uci_dhcp(device);\n    let leases = read_leases(device);\n    let neigh = read_neighbors(device);\n    let up = is_dnsmasq_up(device);\n    let rows = build_inventory(cfg, leases, neigh);\n\n    let active_count = 0;\n    let fixed_count = 0;\n    let dynamic_count = 0;\n    let arp_only_count = 0;\n    for r in rows {\n        if r.state == \"ativo\" { active_count += 1; }\n        if r.fixed { fixed_count += 1; }\n        else if r.kind == \"dinâmico\" { dynamic_count += 1; }\n        else { arp_only_count += 1; }\n    }\n    let active_pools = 0;\n    for p in cfg.pools {\n        if !p.ignored { active_pools += 1; }\n    }\n    let state = if up && active_pools > 0 { \"up\" } else { \"disabled\" };\n    #{\n        state: state,\n        dhcp_active: up && active_pools > 0,\n        active_count: active_count,\n        fixed_count: fixed_count,\n        dynamic_count: dynamic_count,\n        arp_only_count: arp_only_count,\n        pools: cfg.pools,\n        \"_card\": [\n            #{ label: \"Serviço DHCP\", value: if state == \"up\" { \"Ativo\" } else { \"Desligado\" } },\n            #{ label: \"IPs ativos\", value: active_count.to_string() },\n            #{ label: \"IPs fixos\", value: fixed_count.to_string() },\n            #{ label: \"Dinâmicos\", value: dynamic_count.to_string() }\n        ]\n    }\n}\n\nfn list_leases(device, params) {\n    let cfg = read_uci_dhcp(device);\n    let leases = read_leases(device);\n    let neigh = read_neighbors(device);\n    let rows = build_inventory(cfg, leases, neigh);\n    let q = trimmed(params.query ?? \"\").to_lower();\n    let filter = params.filter ?? \"all\";\n    let out = [];\n    for r in rows {\n        if filter == \"fixed\" && !r.fixed { continue; }\n        if filter == \"dynamic\" && (r.fixed || r.kind != \"dinâmico\") { continue; }\n        if filter == \"online\" && r.state != \"ativo\" { continue; }\n        if q != \"\" {\n            let ip_l = r.ip.to_string().to_lower();\n            let mac_l = r.mac.to_string().to_lower();\n            let name_l = r.name.to_string().to_lower();\n            if !ip_l.contains(q) && !mac_l.contains(q) && !name_l.contains(q) {\n                continue;\n            }\n        }\n        out.push(r);\n    }\n    out\n}\n\nfn pin_ip(device, params) {\n    let mac = norm_mac(params.mac);\n    let ip = trimmed(params.ip);\n    let name = clean_name(params.name ?? \"\");\n    let leasetime = trimmed(params.leasetime ?? \"\");\n    if mac == \"\" || ip == \"\" {\n        throw \"Informe o endereço IP e o endereço MAC para fixar a reserva.\";\n    }\n\n    let cfg = read_uci_dhcp(device);\n    let by_ip = find_host_by_ip(cfg.hosts, ip);\n    if by_ip != () && by_ip.mac != mac {\n        let owner = if by_ip.name != \"\" { by_ip.name + \" (\" + by_ip.mac + \")\" } else { by_ip.mac };\n        throw \"Conflito de IP: o endereço \" + ip + \" já está fixado para \" + owner + \". Remova ou altere a reserva existente antes.\";\n    }\n\n    let existing = find_host_by_mac(cfg.hosts, mac);\n    if existing != () && existing.ip == ip && existing.name == name && existing.leasetime == leasetime {\n        return \"O IP \" + ip + \" já está fixado para \" + mac + (if name != \"\" { \" (\" + name + \")\" } else { \"\" }) + \". Nada foi alterado.\";\n    }\n\n    let commands = [];\n    let sec = \"\";\n    let verb = \"fixado\";\n    if existing != () {\n        sec = existing.section;\n        verb = \"atualizado\";\n        commands.push(\"uci set dhcp.\" + shell_quote(sec) + \".ip=\" + shell_quote(ip));\n        commands.push(\"uci set dhcp.\" + shell_quote(sec) + \".mac=\" + shell_quote(mac));\n        if name != \"\" {\n            commands.push(\"uci set dhcp.\" + shell_quote(sec) + \".name=\" + shell_quote(name));\n        } else {\n            commands.push(\"uci -q delete dhcp.\" + shell_quote(sec) + \".name || true\");\n        }\n        if leasetime != \"\" {\n            commands.push(\"uci set dhcp.\" + shell_quote(sec) + \".leasetime=\" + shell_quote(leasetime));\n        } else {\n            commands.push(\"uci -q delete dhcp.\" + shell_quote(sec) + \".leasetime || true\");\n        }\n    } else {\n        let added = device.run(\"uci add dhcp host\");\n        sec = trimmed(added);\n        if sec == \"\" {\n            throw \"O OpenWrt não devolveu o identificador da nova seção dhcp.host.\";\n        }\n        commands.push(\"uci set dhcp.\" + shell_quote(sec) + \".mac=\" + shell_quote(mac));\n        commands.push(\"uci set dhcp.\" + shell_quote(sec) + \".ip=\" + shell_quote(ip));\n        if name != \"\" {\n            commands.push(\"uci set dhcp.\" + shell_quote(sec) + \".name=\" + shell_quote(name));\n        }\n        if leasetime != \"\" {\n            commands.push(\"uci set dhcp.\" + shell_quote(sec) + \".leasetime=\" + shell_quote(leasetime));\n        }\n    }\n\n    commit_dhcp(device, commands);\n\n    // Confere pós-commit para garantir consistência.\n    let after = read_uci_dhcp(device);\n    let saved = find_host_by_mac(after.hosts, mac);\n    if saved == () || saved.ip != ip {\n        throw \"A reserva foi aplicada, mas não apareceu na leitura pós-commit do UCI.\";\n    }\n    \"IP \" + ip + \" \" + verb + \" para \" + mac + (if name != \"\" { \" (\" + name + \")\" } else { \"\" }) + \". dnsmasq recarregado.\"\n}\n\nfn unpin_ip(device, params) {\n    let mac = norm_mac(params.mac ?? \"\");\n    let ip = trimmed(params.ip ?? \"\");\n    if mac == \"\" && ip == \"\" {\n        throw \"Informe o endereço MAC ou o endereço IP da reserva que deseja remover.\";\n    }\n\n    let cfg = read_uci_dhcp(device);\n    let matches = [];\n    for h in cfg.hosts {\n        let hit_mac = mac != \"\" && (h.mac == mac || h.macs.contains(mac));\n        let hit_ip = ip != \"\" && h.ip == ip;\n        if hit_mac || hit_ip {\n            matches.push(h);\n        }\n    }\n    if matches.len() == 0 {\n        let target = if ip != \"\" { ip } else { mac };\n        return \"Nenhuma reserva fixa encontrada para \" + target + \". Nada foi alterado.\";\n    }\n\n    let commands = [];\n    for h in matches {\n        commands.push(\"uci delete dhcp.\" + shell_quote(h.section));\n    }\n    commit_dhcp(device, commands);\n\n    let first = matches[0];\n    let label = if first.name != \"\" { first.ip + \" (\" + first.name + \", \" + first.mac + \")\" } else { first.ip + \" (\" + first.mac + \")\" };\n    \"Fixação removida para \" + label + \". dnsmasq recarregado.\"\n}\n",
+  "usage": "# DHCP e IPs fixos (OpenWrt)\n\nGerencia os endereços IP e reservas estáticas (Static Leases) de um roteador\nOpenWrt com `dnsmasq` por SSH.\n\n## Detectar servidor DHCP\nReaproveita a detecção do OpenWrt (`openwrt-packages`) e confere se o serviço\n`dnsmasq` e ao menos um pool DHCP estão ativos neste equipamento. Não altera nada.\n\n## Resumo do servidor DHCP\nExibe o estado do `dnsmasq`, os pools configurados em `/etc/config/dhcp` e as\ncontagens de IPs ativos, fixos, dinâmicos e somente ARP. Não altera nada.\n\n## Listar endereços IP\nJunta numa tabela única as leases DHCP ativas (`/tmp/dhcp.leases`), as reservas\nestáticas (`uci show dhcp`) e a tabela ARP (`ip -4 neigh show`), com busca por\nIP, MAC ou nome e filtro por tipo/estado. Não altera nada.\n\n## Fixar IP\nCria ou atualiza uma reserva estática (`dhcp.host`) em `/etc/config/dhcp`, faz\ncópia de segurança antes de aplicar, valida conflito de IP com outro MAC e\nrecarrega apenas o `dnsmasq`. **Altera o roteador.** Em caso de erro, desfaz as\nalterações automaticamente.\n\n## Remover IP fixo\nRemove a reserva estática (`dhcp.host`) pelo MAC ou pelo IP e recarrega o\n`dnsmasq`. **Altera o roteador.** Se a reserva já não existir, nada é alterado.\n\n## Cuidados\nO dispositivo só passa a usar um novo IP fixo diferente do atual quando renovar\na concessão DHCP (ou ao reconectar na rede). Não altera firewall nem o IP da\nLAN de gerência do roteador.\n",
+  "compatibility": [],
+  "tests": {
+    "unit": [
+      {
+        "name": "detecta OpenWrt com dnsmasq ativo e 2 reservas",
+        "action": "detect",
+        "fixtures": [
+          {
+            "ssh": "cat /etc/openwrt_release",
+            "stdout": "DISTRIB_RELEASE='24.10.0'\nDISTRIB_TARGET='mediatek/filogic'\nDISTRIB_DESCRIPTION='OpenWrt 24.10.0'\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "ubus call system board",
+            "stdout": "{\"model\": \"Bananapi BPI-R3\"}",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.lan=dhcp\ndhcp.lan.interface='lan'\ndhcp.lan.start='100'\ndhcp.lan.limit='150'\ndhcp.lan.leasetime='12h'\ndhcp.cfg01=host\ndhcp.cfg01.name='geral-casa-medidor'\ndhcp.cfg01.mac='aa:bb:cc:dd:ee:01'\ndhcp.cfg01.ip='10.0.0.120'\ndhcp.cfg02=host\ndhcp.cfg02.name='gas-cozinha'\ndhcp.cfg02.mac='aa:bb:cc:dd:ee:02'\ndhcp.cfg02.ip='10.0.0.122'\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "pidof dnsmasq >/dev/null 2>&1 && echo up || echo down",
+            "stdout": "up\n",
+            "stderr": "",
+            "exit": 0
+          }
+        ],
+        "expect": {
+          "firmware": "24.10.0",
+          "model": "Bananapi BPI-R3",
+          "dhcp_active": true,
+          "pools_count": 1,
+          "fixed_count": 2
+        }
+      },
+      {
+        "name": "status resume pools e contagens de IPs",
+        "action": "status",
+        "fixtures": [
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.lan=dhcp\ndhcp.lan.interface='lan'\ndhcp.lan.start='100'\ndhcp.lan.limit='150'\ndhcp.lan.leasetime='12h'\ndhcp.cfg01=host\ndhcp.cfg01.name='geral-casa'\ndhcp.cfg01.mac='aa:bb:cc:dd:ee:01'\ndhcp.cfg01.ip='10.0.0.120'\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "date +%s",
+            "stdout": "1700000000\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "cat /tmp/dhcp.leases 2>/dev/null || true",
+            "stdout": "1700010800 aa:bb:cc:dd:ee:01 10.0.0.120 geral-casa *\n1700007200 aa:bb:cc:dd:ee:03 10.0.0.142 sala-entrada *\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "ip -4 neigh show 2>/dev/null || true",
+            "stdout": "10.0.0.120 dev br-lan lladdr aa:bb:cc:dd:ee:01 REACHABLE\n10.0.0.200 dev br-lan lladdr aa:bb:cc:dd:ee:99 REACHABLE\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "pidof dnsmasq >/dev/null 2>&1 && echo up || echo down",
+            "stdout": "up\n",
+            "stderr": "",
+            "exit": 0
+          }
+        ],
+        "expect": {
+          "state": "up",
+          "dhcp_active": true,
+          "active_count": 3,
+          "fixed_count": 1,
+          "dynamic_count": 1,
+          "arp_only_count": 1
+        }
+      },
+      {
+        "name": "list_leases unifica fixos, dinâmicos e ARP ordenados por IP",
+        "action": "list_leases",
+        "fixtures": [
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.cfg01=host\ndhcp.cfg01.name='geral-casa'\ndhcp.cfg01.mac='AA:BB:CC:DD:EE:01'\ndhcp.cfg01.ip='10.0.0.120'\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "date +%s",
+            "stdout": "1700000000\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "cat /tmp/dhcp.leases 2>/dev/null || true",
+            "stdout": "1700010800 aa:bb:cc:dd:ee:01 10.0.0.120 geral-casa *\n1700003600 aa:bb:cc:dd:ee:02 10.0.0.50 * *\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "ip -4 neigh show 2>/dev/null || true",
+            "stdout": "10.0.0.200 dev br-lan lladdr aa:bb:cc:dd:ee:99 REACHABLE\n",
+            "stderr": "",
+            "exit": 0
+          }
+        ],
+        "expect": [
+          {
+            "ip": "10.0.0.50",
+            "mac": "aa:bb:cc:dd:ee:02",
+            "name": "",
+            "kind": "dinâmico",
+            "state": "ativo",
+            "fixed": false
+          },
+          {
+            "ip": "10.0.0.120",
+            "mac": "aa:bb:cc:dd:ee:01",
+            "name": "geral-casa",
+            "kind": "fixo",
+            "state": "ativo",
+            "fixed": true
+          },
+          {
+            "ip": "10.0.0.200",
+            "mac": "aa:bb:cc:dd:ee:99",
+            "kind": "arp",
+            "state": "ativo",
+            "fixed": false
+          }
+        ]
+      },
+      {
+        "name": "list_leases filtra somente fixos e busca por texto",
+        "action": "list_leases",
+        "params": {
+          "query": "120",
+          "filter": "fixed"
+        },
+        "fixtures": [
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.cfg01=host\ndhcp.cfg01.name='geral-casa'\ndhcp.cfg01.mac='aa:bb:cc:dd:ee:01'\ndhcp.cfg01.ip='10.0.0.120'\ndhcp.cfg02=host\ndhcp.cfg02.name='gas-cozinha'\ndhcp.cfg02.mac='aa:bb:cc:dd:ee:02'\ndhcp.cfg02.ip='10.0.0.122'\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "date +%s",
+            "stdout": "1700000000\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "cat /tmp/dhcp.leases 2>/dev/null || true",
+            "stdout": "1700010800 aa:bb:cc:dd:ee:03 10.0.0.129 outro *\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "ip -4 neigh show 2>/dev/null || true",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          }
+        ],
+        "expect": [
+          {
+            "ip": "10.0.0.120",
+            "mac": "aa:bb:cc:dd:ee:01",
+            "name": "geral-casa",
+            "fixed": true
+          }
+        ]
+      },
+      {
+        "name": "pin_ip cria nova reserva estática e recarrega dnsmasq",
+        "action": "pin_ip",
+        "params": {
+          "ip": "10.0.0.122",
+          "mac": "AA:BB:CC:DD:EE:22",
+          "name": "gas-cozinha"
+        },
+        "fixtures": [
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.lan=dhcp\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci add dhcp host",
+            "stdout": "cfg091234\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "cp /etc/config/dhcp /tmp/nm-dhcp-bak",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci set dhcp.'cfg091234'.mac='aa:bb:cc:dd:ee:22'",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci set dhcp.'cfg091234'.ip='10.0.0.122'",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci set dhcp.'cfg091234'.name='gas-cozinha'",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci commit dhcp && /etc/init.d/dnsmasq reload",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "rm -f /tmp/nm-dhcp-bak",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.cfg091234=host\ndhcp.cfg091234.mac='aa:bb:cc:dd:ee:22'\ndhcp.cfg091234.ip='10.0.0.122'\ndhcp.cfg091234.name='gas-cozinha'\n",
+            "stderr": "",
+            "exit": 0
+          }
+        ],
+        "expectContains": "IP 10.0.0.122 fixado para aa:bb:cc:dd:ee:22 (gas-cozinha)"
+      },
+      {
+        "name": "pin_ip é idempotente quando a reserva já está igual",
+        "action": "pin_ip",
+        "params": {
+          "ip": "10.0.0.122",
+          "mac": "aa:bb:cc:dd:ee:22",
+          "name": "gas-cozinha"
+        },
+        "fixtures": [
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.cfg091234=host\ndhcp.cfg091234.mac='aa:bb:cc:dd:ee:22'\ndhcp.cfg091234.ip='10.0.0.122'\ndhcp.cfg091234.name='gas-cozinha'\n",
+            "stderr": "",
+            "exit": 0
+          }
+        ],
+        "expectContains": "Nada foi alterado"
+      },
+      {
+        "name": "pin_ip recusa conflito quando outro MAC já usa o IP",
+        "action": "pin_ip",
+        "params": {
+          "ip": "10.0.0.122",
+          "mac": "aa:bb:cc:dd:ee:99",
+          "name": "outro-aparelho"
+        },
+        "fixtures": [
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.cfg091234=host\ndhcp.cfg091234.mac='aa:bb:cc:dd:ee:22'\ndhcp.cfg091234.ip='10.0.0.122'\ndhcp.cfg091234.name='gas-cozinha'\n",
+            "stderr": "",
+            "exit": 0
+          }
+        ],
+        "expectError": "Conflito de IP"
+      },
+      {
+        "name": "pin_ip atualiza reserva existente do mesmo MAC",
+        "action": "pin_ip",
+        "params": {
+          "ip": "10.0.0.125",
+          "mac": "aa:bb:cc:dd:ee:22",
+          "name": "gas-cozinha-v2"
+        },
+        "fixtures": [
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.cfg091234=host\ndhcp.cfg091234.mac='aa:bb:cc:dd:ee:22'\ndhcp.cfg091234.ip='10.0.0.122'\ndhcp.cfg091234.name='gas-cozinha'\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "cp /etc/config/dhcp /tmp/nm-dhcp-bak",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci set dhcp.'cfg091234'.ip='10.0.0.125'",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci set dhcp.'cfg091234'.mac='aa:bb:cc:dd:ee:22'",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci set dhcp.'cfg091234'.name='gas-cozinha-v2'",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci -q delete dhcp.'cfg091234'.leasetime || true",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci commit dhcp && /etc/init.d/dnsmasq reload",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "rm -f /tmp/nm-dhcp-bak",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.cfg091234=host\ndhcp.cfg091234.mac='aa:bb:cc:dd:ee:22'\ndhcp.cfg091234.ip='10.0.0.125'\ndhcp.cfg091234.name='gas-cozinha-v2'\n",
+            "stderr": "",
+            "exit": 0
+          }
+        ],
+        "expectContains": "IP 10.0.0.125 atualizado para aa:bb:cc:dd:ee:22 (gas-cozinha-v2)"
+      },
+      {
+        "name": "pin_ip recusa IP ou MAC malformado antes do roteador",
+        "action": "pin_ip",
+        "params": {
+          "ip": "10.0.0.999; reboot",
+          "mac": "aa:bb:cc:dd:ee:22"
+        },
+        "fixtures": [],
+        "expectError": "precisa ser um endereço IP"
+      },
+      {
+        "name": "unpin_ip remove reserva pelo MAC e recarrega dnsmasq",
+        "action": "unpin_ip",
+        "params": {
+          "mac": "aa:bb:cc:dd:ee:22"
+        },
+        "fixtures": [
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.cfg091234=host\ndhcp.cfg091234.mac='aa:bb:cc:dd:ee:22'\ndhcp.cfg091234.ip='10.0.0.122'\ndhcp.cfg091234.name='gas-cozinha'\n",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "cp /etc/config/dhcp /tmp/nm-dhcp-bak",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci delete dhcp.'cfg091234'",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "uci commit dhcp && /etc/init.d/dnsmasq reload",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          },
+          {
+            "ssh": "rm -f /tmp/nm-dhcp-bak",
+            "stdout": "",
+            "stderr": "",
+            "exit": 0
+          }
+        ],
+        "expectContains": "Fixação removida para 10.0.0.122 (gas-cozinha, aa:bb:cc:dd:ee:22)"
+      },
+      {
+        "name": "unpin_ip é idempotente quando a reserva não existe",
+        "action": "unpin_ip",
+        "params": {
+          "ip": "10.0.0.250"
+        },
+        "fixtures": [
+          {
+            "ssh": "uci show dhcp 2>/dev/null || true",
+            "stdout": "dhcp.lan=dhcp\n",
+            "stderr": "",
+            "exit": 0
+          }
+        ],
+        "expectContains": "Nenhuma reserva fixa encontrada"
+      }
+    ],
+    "functional": [
+      {
+        "action": "detect",
+        "expectKeys": [
+          "firmware",
+          "dhcp_active"
+        ]
+      },
+      {
+        "action": "status",
+        "expectKeys": [
+          "state",
+          "active_count",
+          "fixed_count"
+        ]
+      },
+      {
+        "action": "list_leases",
+        "expectMinRows": 0
+      }
+    ]
+  }
+}

@@ -1764,7 +1764,7 @@
           "type": "function",
           "function": {
             "name": "run_plugin_action",
-            "description": "Executa uma ação de um plugin no equipamento real e espera o resultado. Plugin que não está ativo pede aprovação a cada acesso durante a execução. Pede aprovação do usuário.",
+            "description": "Executa uma ação de um plugin no equipamento real e espera o resultado. No chat, plugin que não está ativo pede aprovação a cada acesso. Pelo servidor MCP, executa apenas plugins ativos (com plugins:read para leitura e plugins:write para escrita).",
             "parameters": {
               "properties": {
                 "action": {

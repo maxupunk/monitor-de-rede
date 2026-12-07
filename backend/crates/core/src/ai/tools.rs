@@ -94,6 +94,10 @@ pub enum McpExposure {
     DeploysRead,
     /// A ação de deploy: o escopo depende da subação (executar ou aprovar).
     DeploysAction,
+    /// Ação de plugin ativo (`run_plugin_action`): exige `plugins:read` para
+    /// ações de leitura e `plugins:write` para escrita, sempre só em plugins
+    /// ativos e sem revelar segredos.
+    PluginAction,
     /// Nunca exposta — por exemplo, uma consulta que grava.
     Hidden,
 }

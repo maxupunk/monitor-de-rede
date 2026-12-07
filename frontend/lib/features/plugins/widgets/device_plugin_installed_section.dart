@@ -5,6 +5,7 @@ import 'package:netmonitor_app/core/utils/plugin_presentation.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugins_provider.dart';
 import 'package:netmonitor_app/features/plugins/utils/plugin_settings_logic.dart';
+import 'package:netmonitor_app/features/plugins/widgets/device_plugin_item_list_card.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_editor_dialog.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_output_view.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_review_dialog.dart';
@@ -39,7 +40,7 @@ class DevicePluginInstalledSection extends ConsumerWidget {
   final PluginRunView? activeRun;
   final Map<String, dynamic> draft;
   final ValueChanged<Map<String, dynamic>> onDraftChanged;
-  final void Function(PluginSummary plugin, PluginAction action) onRunAction;
+  final PluginActionWithParamsRunner onRunAction;
   final ValueChanged<int> onActiveRunChanged;
   final VoidCallback onUninstalled;
   final DevicePluginOpRunner runPluginOp;
@@ -204,9 +205,33 @@ class DevicePluginInstalledSection extends ConsumerWidget {
                 )
               : openAppBtn);
 
+    final listSpec = plugin.list;
+    final hasInteractiveList =
+        listSpec != null &&
+        (listSpec.sourceAction?.isNotEmpty ?? false) &&
+        plugin.status == 'active';
+    final showActiveRunOutput =
+        activeRun != null &&
+        activeRun!.pluginId == plugin.id &&
+        !(hasInteractiveList &&
+            activeRun!.action == listSpec.sourceAction &&
+            activeRun!.status == 'succeeded');
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        if (hasInteractiveList) ...<Widget>[
+          DevicePluginItemListCard(
+            deviceId: deviceId,
+            plugin: plugin,
+            listSpec: listSpec,
+            isAdmin: isAdmin,
+            onOpenAction: onRunAction,
+            onActiveRunChanged: onActiveRunChanged,
+            runPluginOp: runPluginOp,
+          ),
+          const SizedBox(height: 14),
+        ],
         SectionCard(
           title: plugin.name,
           subtitle: plugin.description ?? 'v${plugin.version}',
@@ -264,8 +289,7 @@ class DevicePluginInstalledSection extends ConsumerWidget {
                     })
                     .toList(growable: false),
               ),
-              if (activeRun != null &&
-                  activeRun!.pluginId == plugin.id) ...<Widget>[
+              if (showActiveRunOutput) ...<Widget>[
                 const Divider(height: 24),
                 Wrap(
                   spacing: 8,

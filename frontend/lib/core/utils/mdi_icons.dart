@@ -53,6 +53,13 @@ IconData iconFromMdiName(
     'mdi-file-document-outline' => Icons.article_outlined,
     'mdi-puzzle' || 'mdi-puzzle-outline' => Icons.extension_outlined,
     'mdi-robot' || 'mdi-robot-outline' => Icons.smart_toy_outlined,
+    'mdi-ip-network' || 'mdi-ip-network-outline' => Icons.lan_outlined,
+    'mdi-pin' || 'mdi-pin-outline' => Icons.push_pin_outlined,
+    'mdi-pin-off' || 'mdi-pin-off-outline' => Icons.push_pin_outlined,
+    'mdi-pencil' || 'mdi-pencil-outline' => Icons.edit_outlined,
+    'mdi-delete' || 'mdi-delete-outline' => Icons.delete_outline,
+    'mdi-package-variant' ||
+    'mdi-package-variant-closed' => Icons.inventory_2_outlined,
     _ => fallback,
   };
 }

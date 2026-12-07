@@ -68,6 +68,8 @@ pub const VALIDATION_ACTION: &str = "validate";
 pub enum Origin {
     User,
     Ai,
+    /// Chamada autorizada pelo servidor MCP (apenas plugins ativos, ADR 024).
+    Mcp,
     Validation,
     /// Parte de uma ação de frota (vários equipamentos).
     Fleet,
@@ -85,6 +87,7 @@ impl Origin {
         match self {
             Self::User => "user",
             Self::Ai => "ai",
+            Self::Mcp => "mcp",
             Self::Validation => "validation",
             Self::Fleet => "fleet",
             Self::LinkTest => "link_test",
@@ -97,6 +100,7 @@ impl Origin {
     const fn actor(self) -> &'static str {
         match self {
             Self::Ai => "A IA",
+            Self::Mcp => "O cliente MCP",
             Self::User => "O operador",
             Self::Validation => "A validação",
             Self::Fleet => "A frota",
@@ -123,6 +127,7 @@ pub fn approval_for(plugin: &plugins::Model, origin: Origin, ai_auto_accept: boo
     match origin {
         Origin::Ai if ai_auto_accept => Approval::Auto,
         Origin::User
+        | Origin::Mcp
         | Origin::Validation
         | Origin::Fleet
         | Origin::LinkTest

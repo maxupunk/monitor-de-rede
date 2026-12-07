@@ -23,6 +23,10 @@ pub struct McpToolContext {
     pub respect_target_approval: bool,
     /// Verdadeiro apenas quando o token possui o escopo `deploys:approve`.
     pub can_approve_deploys: bool,
+    /// Verdadeiro quando o token possui `plugins:read` ou `plugins:write`.
+    pub can_read_plugins: bool,
+    /// Verdadeiro apenas quando o token possui o escopo `plugins:write`.
+    pub can_write_plugins: bool,
 }
 
 impl McpToolContext {
@@ -60,6 +64,36 @@ impl McpToolContext {
         } else {
             Err(AppError::forbidden(
                 "Este token MCP não tem permissão para aprovar ou recusar deploys",
+            ))
+        }
+    }
+
+    /// Garante que o token possui escopo para executar ações de leitura de plugins ativos.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` quando `can_read_plugins` é falso.
+    pub fn require_plugin_read_scope(&self) -> AppResult<()> {
+        if self.can_read_plugins {
+            Ok(())
+        } else {
+            Err(AppError::forbidden(
+                "Este token MCP não possui o escopo 'plugins:read' para consultar plugins ativos.",
+            ))
+        }
+    }
+
+    /// Garante que o token possui escopo para executar ações de escrita de plugins ativos.
+    ///
+    /// # Errors
+    ///
+    /// `Forbidden` quando `can_write_plugins` é falso.
+    pub fn require_plugin_write_scope(&self) -> AppResult<()> {
+        if self.can_write_plugins {
+            Ok(())
+        } else {
+            Err(AppError::forbidden(
+                "Este token MCP não possui o escopo 'plugins:write' para alterar equipamentos via plugins.",
             ))
         }
     }
@@ -306,12 +340,22 @@ mod tests {
             allowed_application_ids: None,
             respect_target_approval: true,
             can_approve_deploys: false,
+            can_read_plugins: false,
+            can_write_plugins: false,
         };
         assert!(sem_restricao.allows_application(10));
         assert!(sem_restricao.require_application(10).is_ok());
         assert!(!sem_restricao.auto_approve_manual_deploys());
         assert!(matches!(
             sem_restricao.require_deploy_approval_scope(),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            sem_restricao.require_plugin_read_scope(),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            sem_restricao.require_plugin_write_scope(),
             Err(AppError::Forbidden(_))
         ));
 
@@ -321,6 +365,8 @@ mod tests {
             allowed_application_ids: Some(vec![3, 7]),
             respect_target_approval: true,
             can_approve_deploys: true,
+            can_read_plugins: true,
+            can_write_plugins: true,
         };
         assert!(restrito.allows_application(3));
         assert!(!restrito.allows_application(4));
@@ -329,6 +375,8 @@ mod tests {
             Err(AppError::Forbidden(_))
         ));
         assert!(restrito.require_deploy_approval_scope().is_ok());
+        assert!(restrito.require_plugin_read_scope().is_ok());
+        assert!(restrito.require_plugin_write_scope().is_ok());
 
         let args = ToolArgs::from_value(json!({})).with_mcp(restrito.clone());
         assert_eq!(args.mcp(), Some(&restrito));

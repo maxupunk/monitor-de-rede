@@ -20,6 +20,7 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("linux-ssh-status.nmplugin.json"),
     ),
     ("openwrt-wifi", include_str!("openwrt-wifi.nmplugin.json")),
+    ("openwrt-dhcp", include_str!("openwrt-dhcp.nmplugin.json")),
     (
         "http-page-info",
         include_str!("http-page-info.nmplugin.json"),

@@ -7,8 +7,8 @@ use netmonitor_core::{
     audit::{AuditAction, ResourceType, VIA_MCP},
     events::EventBus,
     models::{
-        audit_logs, deploy_applications, deploy_runs, deploy_targets, mcp_tokens, probes,
-        system_settings, users,
+        audit_logs, deploy_applications, deploy_runs, deploy_targets, devices, mcp_tokens, plugins,
+        probes, system_settings, users,
     },
 };
 use netmonitor_nucleo::services::users::Role;
@@ -129,7 +129,7 @@ async fn gestao_rest_crud_escalacao_sse_e_auditoria() {
         let bus = EventBus::from_context(&ctx).expect("event bus");
         let mut rx = bus.subscribe();
 
-        // Overview para admin inclui apps de deploy, 7 escopos e canManageSettings=true
+        // Overview para admin inclui apps de deploy, 9 escopos e canManageSettings=true
         let overview = request
             .get("/api/mcp/overview")
             .add_header("Authorization", admin_auth.clone())
@@ -140,7 +140,7 @@ async fn gestao_rest_crud_escalacao_sse_e_auditoria() {
         assert_eq!(ov["settings"]["allowPublicOrigin"], false);
         assert_eq!(ov["settings"]["endpointPath"], "/mcp");
         assert_eq!(ov["canManageSettings"], true);
-        assert_eq!(ov["scopes"].as_array().unwrap().len(), 7);
+        assert_eq!(ov["scopes"].as_array().unwrap().len(), 9);
         assert_eq!(ov["deployApplications"].as_array().unwrap().len(), 1);
         assert_eq!(ov["deployApplications"][0]["id"], app1.id);
         assert!(ov["toolsCount"].as_u64().unwrap() > 10);
@@ -183,8 +183,14 @@ async fn gestao_rest_crud_escalacao_sse_e_auditoria() {
         let sse_event = rx.try_recv().expect("evento SSE mcp:changed");
         assert_eq!(sse_event.event_type, "mcp:changed");
 
-        // Recusa escalação de privilégio: viewer não cria operations:write nem deploys:write
-        for bad_scope in ["operations:write", "deploys:write", "docker:write"] {
+        // Recusa escalação de privilégio: viewer não cria escopos administrativos ou de escrita
+        for bad_scope in [
+            "operations:write",
+            "deploys:write",
+            "docker:write",
+            "plugins:read",
+            "plugins:write",
+        ] {
             let res = request
                 .post("/api/mcp/tokens")
                 .add_header("Authorization", viewer_auth.clone())
@@ -192,13 +198,15 @@ async fn gestao_rest_crud_escalacao_sse_e_auditoria() {
                 .await;
             assert_eq!(res.status_code(), 403, "scope={bad_scope}: {}", res.text());
         }
-        // Operator não cria deploys:write nem deploys:approve
-        let op_esc = request
-            .post("/api/mcp/tokens")
-            .add_header("Authorization", op_auth.clone())
-            .json(&json!({ "name": "op-esc", "scopes": ["deploys:write"], "ttlDays": 30 }))
-            .await;
-        assert_eq!(op_esc.status_code(), 403);
+        // Operator não cria deploys:write, plugins:read nem plugins:write
+        for bad_scope in ["deploys:write", "plugins:read", "plugins:write"] {
+            let op_esc = request
+                .post("/api/mcp/tokens")
+                .add_header("Authorization", op_auth.clone())
+                .json(&json!({ "name": "op-esc", "scopes": [bad_scope], "ttlDays": 30 }))
+                .await;
+            assert_eq!(op_esc.status_code(), 403, "scope={bad_scope}");
+        }
 
         // Viewer cria token somente leitura
         let viewer_tok = request
@@ -926,6 +934,192 @@ async fn autorizacao_ao_vivo_escopos_deploy_e_isolamento_de_aplicacoes() {
         assert_eq!(stored_run.status, "rejected");
 
         let _ = app2;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn escopos_de_plugins_controlam_leitura_escrita_e_bloqueiam_inativo() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |request, ctx| async move {
+        let (_admin, admin_auth) = make_user_with_jwt(
+            &ctx,
+            "Admin Plugins MCP",
+            "admin-plugins-mcp@test.local",
+            Role::Admin,
+            None,
+        )
+        .await;
+
+        let router = devices::ActiveModel {
+            name: Set("Borda Teste".into()),
+            ip_address: Set(Some("10.0.0.1".into())),
+            r#type: Set("router".into()),
+            status: Set("online".into()),
+            observed_os: Set(Some("openwrt".into())),
+            firmware_version: Set(Some("24.10.0".into())),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("dispositivo");
+
+        // Garante que o embutido openwrt-dhcp existe e fica ativo para o teste
+        netmonitor_network::plugins::service::ensure_builtins(&ctx.db)
+            .await
+            .expect("semear embutidos");
+        let dhcp_model = plugins::Entity::find()
+            .filter(plugins::Column::Slug.eq("openwrt-dhcp"))
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .expect("openwrt-dhcp semeado");
+        let dhcp_model =
+            netmonitor_network::plugins::service::set_enabled(&ctx.db, dhcp_model.id, true)
+                .await
+                .expect("ativar openwrt-dhcp");
+        assert_eq!(dhcp_model.status, "active");
+
+        // 1) Token só com plugins:read enxerga run_plugin_action, mas não device_ssh_exec
+        let read_tok = request
+            .post("/api/mcp/tokens")
+            .add_header("Authorization", admin_auth.clone())
+            .json(&json!({
+                "name": "mcp-plugins-read",
+                "scopes": ["read", "plugins:read"],
+                "ttlDays": 30
+            }))
+            .await;
+        assert_eq!(read_tok.status_code(), 201, "{}", read_tok.text());
+        let read_bearer = format!(
+            "Bearer {}",
+            body(&read_tok.text())["secret"].as_str().unwrap()
+        );
+
+        let list_res = request
+            .post("/mcp")
+            .add_header("Authorization", read_bearer.clone())
+            .add_header("x-forwarded-for", INTERNAL)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .await;
+        let names: Vec<String> = body(&list_res.text())["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(names.iter().any(|n| n == "run_plugin_action"));
+        assert!(!names.iter().any(|n| n == "device_ssh_exec"));
+
+        // Escrita (pin_ip) com token apenas plugins:read é negada por escopo
+        let write_denied = request
+            .post("/mcp")
+            .add_header("Authorization", read_bearer.clone())
+            .add_header("x-forwarded-for", INTERNAL)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_plugin_action",
+                    "arguments": {
+                        "device": router.id.to_string(),
+                        "plugin": "openwrt-dhcp",
+                        "action": "pin_ip",
+                        "params": { "ip": "10.0.0.120", "mac": "aa:bb:cc:dd:ee:01" },
+                        "reason": "fixar ip de teste"
+                    }
+                }
+            }))
+            .await;
+        let denied_body = body(&write_denied.text());
+        assert_eq!(denied_body["result"]["isError"], true, "{denied_body}");
+        assert!(
+            denied_body["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("plugins:write"),
+            "{denied_body}"
+        );
+
+        // 2) Token com plugins:write passa na barreira de escopo (falha apenas por falta de credencial SSH)
+        let write_tok = request
+            .post("/api/mcp/tokens")
+            .add_header("Authorization", admin_auth)
+            .json(&json!({
+                "name": "mcp-plugins-write",
+                "scopes": ["plugins:write"],
+                "ttlDays": 30
+            }))
+            .await;
+        assert_eq!(write_tok.status_code(), 201, "{}", write_tok.text());
+        let write_bearer = format!(
+            "Bearer {}",
+            body(&write_tok.text())["secret"].as_str().unwrap()
+        );
+
+        let write_attempt = request
+            .post("/mcp")
+            .add_header("Authorization", write_bearer.clone())
+            .add_header("x-forwarded-for", INTERNAL)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_plugin_action",
+                    "arguments": {
+                        "device": router.id.to_string(),
+                        "plugin": "openwrt-dhcp",
+                        "action": "pin_ip",
+                        "params": { "ip": "10.0.0.120", "mac": "aa:bb:cc:dd:ee:01" },
+                        "reason": "fixar ip de teste"
+                    }
+                }
+            }))
+            .await;
+        let write_body = body(&write_attempt.text());
+        let write_msg = write_body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !write_msg.contains("plugins:write"),
+            "não deve falhar por falta de escopo: {write_body}"
+        );
+
+        // 3) Plugin desativado é recusado pelo MCP mesmo com plugins:write
+        netmonitor_network::plugins::service::set_enabled(&ctx.db, dhcp_model.id, false)
+            .await
+            .expect("desativar openwrt-dhcp");
+
+        let inactive_denied = request
+            .post("/mcp")
+            .add_header("Authorization", write_bearer)
+            .add_header("x-forwarded-for", INTERNAL)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_plugin_action",
+                    "arguments": {
+                        "device": router.id.to_string(),
+                        "plugin": "openwrt-dhcp",
+                        "action": "list_leases",
+                        "reason": "listar leases"
+                    }
+                }
+            }))
+            .await;
+        let inactive_body = body(&inactive_denied.text());
+        assert_eq!(inactive_body["result"]["isError"], true, "{inactive_body}");
+        assert!(
+            inactive_body["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("apenas plugins ativos"),
+            "{inactive_body}"
+        );
     })
     .await;
 }

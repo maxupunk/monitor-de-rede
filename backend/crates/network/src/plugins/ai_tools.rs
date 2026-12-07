@@ -818,7 +818,7 @@ impl AiToolHandler for RunPluginAction {
     }
 
     fn description(&self) -> &'static str {
-        "Executa uma ação de um plugin no equipamento real e espera o resultado. Plugin que não está ativo pede aprovação a cada acesso durante a execução. Pede aprovação do usuário."
+        "Executa uma ação de um plugin no equipamento real e espera o resultado. No chat, plugin que não está ativo pede aprovação a cada acesso. Pelo servidor MCP, executa apenas plugins ativos (com plugins:read para leitura e plugins:write para escrita)."
     }
 
     fn parameters(&self) -> Value {
@@ -837,6 +837,14 @@ impl AiToolHandler for RunPluginAction {
 
     fn kind(&self) -> ToolKind {
         ToolKind::DeviceAccess
+    }
+
+    fn mcp_exposure(&self) -> McpExposure {
+        McpExposure::PluginAction
+    }
+
+    fn admin_only(&self) -> bool {
+        true
     }
 
     async fn preview(&self, ctx: &AppContext, args: &ToolArgs) -> AppResult<String> {
@@ -910,14 +918,38 @@ async fn run_plugin(
     action: String,
     user_id: i64,
 ) -> AppResult<ToolOutput> {
-    let auto = auto_accept_active(ctx, args, device.id, user_id).await;
-    let approval = runs::approval_for(&plugin, Origin::Ai, auto);
+    let (origin, approval) = if let Some(mcp) = args.mcp() {
+        if plugin.status != service::status::ACTIVE {
+            return Err(AppError::forbidden(
+                "Pelo servidor MCP, apenas plugins ativos podem ser executados.",
+            ));
+        }
+        let package = service::package_of(&plugin)?;
+        let Some(action_spec) = package.manifest.action(&action) else {
+            return Ok(ToolOutput::not_found(format!(
+                "O plugin não tem a ação `{action}`."
+            )));
+        };
+        if action_spec.reveals {
+            return Err(AppError::forbidden(
+                "Ações que revelam segredos não são permitidas pelo servidor MCP.",
+            ));
+        }
+        match action_spec.effect {
+            Effect::Read => mcp.require_plugin_read_scope()?,
+            Effect::Write => mcp.require_plugin_write_scope()?,
+        }
+        (Origin::Mcp, runs::approval_for(&plugin, Origin::Mcp, false))
+    } else {
+        let auto = auto_accept_active(ctx, args, device.id, user_id).await;
+        (Origin::Ai, runs::approval_for(&plugin, Origin::Ai, auto))
+    };
     let spec = RunSpec {
         plugin,
         device,
         action,
         params: args.raw("params").cloned().unwrap_or(Value::Null),
-        origin: Origin::Ai,
+        origin,
         user_id: Some(user_id),
         reason: args.text("reason"),
         approval,
