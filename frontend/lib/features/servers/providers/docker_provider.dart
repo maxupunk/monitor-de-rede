@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
+import 'package:netmonitor_app/features/servers/models/project_prune_models.dart';
 import 'package:netmonitor_app/features/servers/utils/collection_helpers.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
 
@@ -387,6 +388,27 @@ class DockerHostApi {
     );
   }
 
+  /// A prévia da limpeza do resíduo de [project] (ADR 032).
+  Future<ProjectPrunePlan> projectPrunePlan(String project) async {
+    final raw = await _api.post<Map<String, dynamic>>(
+      '$_base/compose/${Uri.encodeComponent(project)}/prune/plan',
+    );
+    return ProjectPrunePlan.fromJson(asJsonMap(raw));
+  }
+
+  /// Remove o resíduo da prévia aprovada ([token]), com o nome digitado.
+  Future<ProjectPruneOutcome> projectPrune(
+    String project, {
+    required String token,
+    required String confirm,
+  }) async {
+    final raw = await _api.post<Map<String, dynamic>>(
+      '$_base/compose/${Uri.encodeComponent(project)}/prune',
+      data: <String, dynamic>{'token': token, 'confirm': confirm},
+    );
+    return ProjectPruneOutcome.fromJson(asJsonMap(raw));
+  }
+
   Future<HostHistoryResponse> hostHistory(String range) async {
     final raw = await _api.get<Map<String, dynamic>>(
       '$_base/history',
@@ -672,6 +694,18 @@ class DockerNotifier extends Notifier<DockerState> {
   }) => runAction(
     () => apiFor().composeAction(project, action, service: service),
   );
+
+  /// A prévia da limpeza do resíduo de um projeto no host selecionado.
+  /// Lança o erro da API: o diálogo o mostra no lugar da prévia.
+  Future<ProjectPrunePlan> fetchProjectPrunePlan(String project) =>
+      apiFor().projectPrunePlan(project);
+
+  /// Remove o resíduo da prévia aprovada. Lança o erro da API.
+  Future<ProjectPruneOutcome> pruneProject(
+    String project, {
+    required String token,
+    required String confirm,
+  }) => apiFor().projectPrune(project, token: token, confirm: confirm);
 
   Future<HostHistoryResponse> fetchHostHistory(
     String range, {

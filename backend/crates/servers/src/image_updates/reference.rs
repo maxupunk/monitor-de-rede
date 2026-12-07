@@ -58,11 +58,19 @@ pub fn is_valid_digest(raw: &str) -> bool {
     })
 }
 
-/// Verdadeiro quando a referência é um ID cru de imagem (`sha256:...`).
+/// Verdadeiro quando a referência é um ID cru de imagem: `sha256:...` ou o
+/// ID abreviado (12 a 64 hex) que a Engine mostra no lugar do nome quando a
+/// tag do container deixou de existir (ex.: `3488b4df2f03`).
 #[must_use]
 pub fn is_image_id(raw: &str) -> bool {
     let trimmed = raw.trim();
-    trimmed.starts_with("sha256:") && !trimmed.contains('/')
+    if trimmed.starts_with("sha256:") {
+        return !trimmed.contains('/');
+    }
+    (12..=64).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn is_registry_segment(segment: &str) -> bool {
@@ -176,6 +184,16 @@ impl ImageRef {
             tag,
             digest,
         })
+    }
+
+    /// Imagem do espaço oficial do Docker Hub (`library/*`): é onde cai todo
+    /// nome sem registry nem dono (`nextjus-api:prod`). Ninguém além do Docker
+    /// publica ali e toda imagem oficial é pública — então uma recusa (401 ou
+    /// 404) para uma delas quer dizer que ela nunca foi publicada, não que
+    /// falta credencial.
+    #[must_use]
+    pub fn is_hub_library(&self) -> bool {
+        self.registry == DOCKER_HUB_REGISTRY && self.repository.starts_with("library/")
     }
 
     /// Verdadeiro quando a referência fixa um `@sha256:...`.
@@ -331,10 +349,14 @@ mod tests {
     fn referencias_invalidas_e_ids_crus_retornam_none() {
         let digest = format!("sha256:{}", "b".repeat(64));
         assert!(is_image_id(&digest));
+        assert!(is_image_id("3488b4df2f03"));
+        assert!(!is_image_id("nginx"));
+        assert!(!is_image_id("cafe"));
         for bad in [
             "",
             "   ",
             digest.as_str(),
+            "3488b4df2f03",
             "nginx:",
             "nginx@sha256:abc",
             "ghcr.io/acme/api:bad tag",
@@ -358,5 +380,19 @@ mod tests {
             Some(digest.as_str())
         );
         assert_eq!(nginx.matching_repo_digest(&format!("redis@{digest}")), None);
+    }
+
+    #[test]
+    fn espaco_oficial_do_hub() {
+        assert!(ImageRef::parse("nextjus-api:prod")
+            .expect("ok")
+            .is_hub_library());
+        assert!(ImageRef::parse("docker.io/library/nginx")
+            .expect("ok")
+            .is_hub_library());
+        assert!(!ImageRef::parse("acme/api:1").expect("ok").is_hub_library());
+        assert!(!ImageRef::parse("ghcr.io/acme/api:1")
+            .expect("ok")
+            .is_hub_library());
     }
 }

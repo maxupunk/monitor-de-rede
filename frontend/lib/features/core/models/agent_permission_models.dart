@@ -106,7 +106,35 @@ const List<AgentPermissionMeta> agentPermissionsCatalog = <AgentPermissionMeta>[
     description: 'Executa workflows do GitHub neste servidor.',
     sensitive: true,
   ),
+  AgentPermissionMeta(
+    key: 'cleanup',
+    label: 'Limpar resíduo de projetos',
+    description:
+        'Apaga da pasta de um projeto compose o que ele não usa para subir '
+        '(código-fonte, .git), sem cópia.',
+    sensitive: true,
+  ),
 ];
+
+/// Política padrão do agente quando `AGENT_ALLOW` está vazio.
+const List<String> defaultAgentPermissions = <String>[
+  'read',
+  'lifecycle',
+  'monitor',
+  'discovery',
+];
+
+/// Monta a linha `AGENT_ALLOW=...` acrescentando [permission] às atuais
+/// (ou ao padrão, quando o host não informa nenhuma).
+String buildAgentAllowLine(List<String> currentPolicy, String permission) {
+  final merged = <String>[
+    for (final item in currentPolicy)
+      if (item.trim().isNotEmpty) item.trim(),
+  ];
+  if (merged.isEmpty) merged.addAll(defaultAgentPermissions);
+  if (!merged.contains(permission)) merged.add(permission);
+  return 'AGENT_ALLOW=${merged.join(',')}';
+}
 
 const String defaultDatabaseTargets =
     '172.16.0.0/12:5432,172.16.0.0/12:3306,192.168.0.0/16:5432,192.168.0.0/16:3306';

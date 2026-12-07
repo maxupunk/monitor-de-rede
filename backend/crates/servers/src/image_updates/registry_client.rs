@@ -54,7 +54,7 @@ pub struct RemoteDigest {
 /// Erros tipados da consulta ao registry.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RegistryError {
-    #[error("Autenticação recusada pelo registry: {0}")]
+    #[error("O registry recusou a consulta: {0}")]
     Unauthorized(String),
     #[error("Imagem ou tag não encontrada no registry")]
     NotFound,
@@ -220,6 +220,18 @@ impl RegistryClient {
     ///
     /// [`RegistryError`] tipado (nunca inclui segredos).
     pub async fn remote_digest(
+        &self,
+        image: &ImageRef,
+        auth: Option<&RegistryAuth>,
+        insecure: bool,
+        now: DateTime<Utc>,
+    ) -> Result<RemoteDigest, RegistryError> {
+        self.query_digest(image, auth, insecure, now)
+            .await
+            .map_err(|error| explain_refusal(error, auth.is_some()))
+    }
+
+    async fn query_digest(
         &self,
         image: &ImageRef,
         auth: Option<&RegistryAuth>,
@@ -499,6 +511,21 @@ fn apply_auth(
             req.basic_auth(&cred.username, Some(cred.secret.expose()))
         }
         None => req,
+    }
+}
+
+/// Uma recusa sem credencial não é "credencial recusada": o registry só diz
+/// que não entrega a imagem a quem não se identifica — imagem privada ou que
+/// não existe ali.
+fn explain_refusal(error: RegistryError, sent_credential: bool) -> RegistryError {
+    match error {
+        RegistryError::Unauthorized(_) if !sent_credential => RegistryError::Unauthorized(
+            "a imagem só é entregue com login (privada ou inexistente)".into(),
+        ),
+        RegistryError::Unauthorized(_) => {
+            RegistryError::Unauthorized("a credencial cadastrada não foi aceita".into())
+        }
+        other => other,
     }
 }
 

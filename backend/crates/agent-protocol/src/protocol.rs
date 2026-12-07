@@ -32,6 +32,7 @@ use crate::{
     docker::{
         ci_runners::RunnerStartRequest,
         images::{ImageBuildRequest, ImageImportRequest},
+        projects::{ProjectPrunePlanRequest, ProjectPruneRequest},
         stacks::{RegistryAuth, StackDeployRequest},
         transfers::{ImageSaveRequest, VolumeImportRequest, VolumeSyncRequest},
         updates::ContainerUpdateRequest,
@@ -75,8 +76,18 @@ use crate::{
 ///   permissão `runner`;
 /// * **11** — atualização de imagens (ADR 030): `PullImage`/`UpdateContainer`
 ///   levam `RegistryAuth` (`X-Registry-Auth`) e `UpdateContainer` ganhou
-///   `revertTo` e devolve `ContainerUpdateOutcome`.
-pub const PROTOCOL_VERSION: u16 = 11;
+///   `revertTo` e devolve `ContainerUpdateOutcome`;
+/// * **12** — limpar o resíduo de um projeto compose (ADR 032):
+///   `DockerCall::ProjectPrunePlan` e `DockerCall::ProjectPrune` sob a
+///   permissão `cleanup`.
+pub const PROTOCOL_VERSION: u16 = 12;
+
+/// Código do quadro `Close` do WebSocket com que a central recusa um agente
+/// de outro protocolo (ADR 031). Fica na camada do WebSocket, fora do
+/// envelope, para valer entre quaisquer duas versões: é o que o agente lê
+/// para saber que precisa se atualizar. A razão do quadro leva a versão da
+/// central (`"protocolo 12"`).
+pub const CLOSE_OUTDATED: u16 = 4426;
 
 /// Teto de um quadro. Logs e inventários grandes são quebrados em chunks.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -616,6 +627,16 @@ pub enum DockerCall {
     RunnerStop {
         name: String,
     },
+    /// A prévia da limpeza de um projeto compose (ADR 032): o que fica, o
+    /// que sai e o que impede. Só lê, num auxiliar sem rede.
+    ProjectPrunePlan {
+        request: ProjectPrunePlanRequest,
+    },
+    /// Remove da pasta do projeto o que a prévia aprovada listou — o agente
+    /// refaz a prévia e só executa se o token for o mesmo.
+    ProjectPrune {
+        request: ProjectPruneRequest,
+    },
 }
 
 impl Command {
@@ -700,6 +721,8 @@ impl DockerCall {
             Self::RunnerStart { .. } => "docker.runner_start",
             Self::RunnerWait { .. } => "docker.runner_wait",
             Self::RunnerStop { .. } => "docker.runner_stop",
+            Self::ProjectPrunePlan { .. } => "docker.project_prune_plan",
+            Self::ProjectPrune { .. } => "docker.project_prune",
         }
     }
 
@@ -742,6 +765,8 @@ impl DockerCall {
             | Self::RunnerStart { .. }
             | Self::RunnerWait { .. }
             | Self::RunnerStop { .. } => Permission::Runner,
+            // Até a prévia: lê a pasta de um projeto no disco do host.
+            Self::ProjectPrunePlan { .. } | Self::ProjectPrune { .. } => Permission::Cleanup,
         }
     }
 }
@@ -1247,7 +1272,7 @@ mod tests {
             .encode()
             .expect("codifica");
             let value: Value = serde_json::from_str(&text).expect("json");
-            assert_eq!(value["v"], 11);
+            assert_eq!(value["v"], PROTOCOL_VERSION);
             assert_eq!(value["body"]["command"]["call"]["call"], wire);
             let again = Envelope::decode(&text).expect("decodifica");
             assert_eq!(again.encode().expect("recodifica"), text);

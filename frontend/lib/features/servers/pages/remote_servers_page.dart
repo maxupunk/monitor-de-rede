@@ -702,6 +702,28 @@ class _AgentCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          if (agentRefusalMessage(agent) case final refusalMessage?) ...[
+            NestedPanel(
+              tone: SemanticTone.warning,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(refusalMessage),
+                  if (isAdmin &&
+                      !agent.local &&
+                      (agent.refusal?.agentOlder ?? false)) ...<Widget>[
+                    const SizedBox(height: 10),
+                    FilledButton.tonalIcon(
+                      onPressed: onReissue,
+                      icon: const Icon(Icons.key_outlined, size: 18),
+                      label: const Text('Código de instalação'),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
           if (agent.local || pendingImageUpdates > 0) ...<Widget>[
             Wrap(
               spacing: 8,

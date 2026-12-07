@@ -23,6 +23,26 @@ AgentPermissionMeta permissionMeta(String key) {
   );
 }
 
+/// Por que a central recusa o agente e o que acontece em seguida (ADR 031);
+/// `null` quando não há recusa a explicar.
+String? agentRefusalMessage(AgentView agent) {
+  final refusal = agent.refusal;
+  if (refusal == null || agent.connected || agent.status == 'revoked') {
+    return null;
+  }
+  final versions =
+      'O agente fala o protocolo ${refusal.agentProtocol} e a central o '
+      '${refusal.centralProtocol}, então a central recusa a conexão — a VPN '
+      'pode continuar de pé.';
+  if (!refusal.agentOlder) {
+    return '$versions Atualize a central para a versão do agente.';
+  }
+  return '$versions O agente baixa a versão nova desta central e se '
+      'reinicia sozinho na próxima tentativa de conexão. Se continuar '
+      'recusado, a instalação é anterior à autoatualização: gere o código '
+      'de instalação e rode o comando no servidor uma vez.';
+}
+
 SemanticTone permissionTone(String key) =>
     permissionMeta(key).sensitive ? SemanticTone.warning : SemanticTone.primary;
 
@@ -32,6 +52,16 @@ StatusVisual agentStatusVisual(AgentView agent) {
       label: 'Conectado',
       tone: SemanticTone.success,
       icon: Icons.check_circle_outline,
+    );
+  }
+  final refusal = agent.refusal;
+  if (refusal != null && agent.status != 'revoked') {
+    return StatusVisual(
+      label: refusal.agentOlder
+          ? 'Agente desatualizado'
+          : 'Central desatualizada',
+      tone: SemanticTone.warning,
+      icon: Icons.system_update_alt,
     );
   }
   return switch (agent.status) {

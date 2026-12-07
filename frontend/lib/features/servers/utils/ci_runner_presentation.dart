@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/features/core/models/agent_permission_models.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
 import 'package:netmonitor_app/features/servers/utils/status_visual.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -158,19 +159,8 @@ String suggestRunnerPoolName(String repository, String agentName) {
 }
 
 /// Monta a linha `AGENT_ALLOW=...` acrescentando `runner` às permissões atuais.
-String buildAgentAllowRunnerLine(List<String> currentPolicy) {
-  final merged = <String>[
-    for (final item in currentPolicy)
-      if (item.trim().isNotEmpty) item.trim(),
-  ];
-  if (merged.isEmpty) {
-    merged.addAll(const <String>['read', 'lifecycle', 'monitor', 'discovery']);
-  }
-  if (!merged.contains('runner')) {
-    merged.add('runner');
-  }
-  return 'AGENT_ALLOW=${merged.join(',')}';
-}
+String buildAgentAllowRunnerLine(List<String> currentPolicy) =>
+    buildAgentAllowLine(currentPolicy, 'runner');
 
 /// Prévia do array `runs-on` incluindo `self-hosted` e `netmonitor`.
 List<String> effectiveRunnerLabels(List<String> customLabels) {

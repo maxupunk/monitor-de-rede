@@ -13,6 +13,7 @@ import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_transfer_wizard.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_batch_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/project_prune_dialog.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -266,6 +267,22 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                               size: 16,
                             ),
                             label: const Text('Automatizar deploy'),
+                          ),
+                        if (canAutomate &&
+                            !project.protected &&
+                            (project.workingDir?.isNotEmpty ?? false))
+                          OutlinedButton.icon(
+                            onPressed: () => showProjectPruneDialog(
+                              context,
+                              ref,
+                              project: project.name,
+                              hostPolicy: selectedHost?.policy ?? const [],
+                            ),
+                            icon: const Icon(
+                              Icons.cleaning_services_outlined,
+                              size: 16,
+                            ),
+                            label: const Text('Limpar resíduo do projeto'),
                           ),
                         if (canAct) ...<Widget>[
                           OutlinedButton.icon(

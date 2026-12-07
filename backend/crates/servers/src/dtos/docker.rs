@@ -68,3 +68,14 @@ pub struct DockerHistoryQuery {
 pub struct DockerFollowLogsInput {
     pub tail: Option<String>,
 }
+
+/// Confirmação da limpeza do resíduo de um projeto (ADR 032).
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct DockerProjectPruneInput {
+    /// O token da prévia aprovada.
+    pub token: String,
+    /// O nome do projeto digitado.
+    pub confirm: String,
+}

@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:netmonitor_app/features/core/models/agent_permission_models.dart';
 import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/utils/status_visual.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -50,7 +51,7 @@ StatusVisual imageUpdateStatusMeta(String status) {
       icon: Icons.check_circle_outline,
     ),
     'unauthorized' => const StatusVisual(
-      label: 'Sem credencial',
+      label: 'Exige credencial',
       tone: SemanticTone.error,
       icon: Icons.lock_outline,
     ),
@@ -70,7 +71,7 @@ StatusVisual imageUpdateStatusMeta(String status) {
       icon: Icons.hourglass_bottom,
     ),
     'local_only' => const StatusVisual(
-      label: 'Imagem local',
+      label: 'Compilada no servidor',
       tone: SemanticTone.secondary,
       icon: Icons.computer_outlined,
     ),
@@ -246,7 +247,7 @@ String imageUpdateStatusTooltip(ImageUpdateContainerView container) {
     'up_to_date' =>
       'O digest local corresponde ao digest mais recente no registry.',
     'local_only' =>
-      'Imagem compilada localmente (sem RepoDigests de registry remoto).',
+      'Imagem compilada neste servidor: não há registry onde conferir versão nova. Ela muda quando o projeto é compilado de novo.',
     'pinned' => 'Container fixado por digest imutável (@sha256).',
     'excluded' =>
       'Excluído pela label com.netmonitor.update=disabled ou política "Desativado".',
@@ -255,7 +256,7 @@ String imageUpdateStatusTooltip(ImageUpdateContainerView container) {
     'managed_by_deploy' =>
       'Este projeto já é gerenciado por Deploy contínuo. Atualize-o na aba Deploys.',
     'unauthorized' =>
-      'O registry recusou consulta anônima. Adicione uma credencial para este registry.',
+      'O registry só entrega esta imagem com login (imagem privada). Cadastre uma credencial de leitura — no GHCR, um token com read:packages.',
     'unreachable' =>
       'A central não conseguiu alcançar este registry (verifique rede ou insecureRegistries).',
     'rate_limited' =>
@@ -266,19 +267,8 @@ String imageUpdateStatusTooltip(ImageUpdateContainerView container) {
 }
 
 /// Monta a linha `AGENT_ALLOW=...` incluindo `update` para cópia rápida.
-String buildAgentAllowUpdateLine(List<String> currentPolicy) {
-  final merged = <String>[
-    for (final item in currentPolicy)
-      if (item.trim().isNotEmpty) item.trim(),
-  ];
-  if (merged.isEmpty) {
-    merged.addAll(const <String>['read', 'lifecycle', 'monitor', 'discovery']);
-  }
-  if (!merged.contains('update')) {
-    merged.add('update');
-  }
-  return 'AGENT_ALLOW=${merged.join(',')}';
-}
+String buildAgentAllowUpdateLine(List<String> currentPolicy) =>
+    buildAgentAllowLine(currentPolicy, 'update');
 
 /// Agrupa containers por projeto Compose (ordem alfabética) + "Containers avulsos".
 List<ImageUpdateContainerGroup> groupImageUpdateContainers(

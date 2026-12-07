@@ -1,6 +1,5 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:netmonitor_app/core/utils/clipboard_utils.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/features/servers/models/agent_models.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
@@ -9,6 +8,7 @@ import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/agent_allow_line.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_readiness_panel.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_workflow_snippet.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_repository_picker.dart';
@@ -965,36 +965,7 @@ class _IneligibleAgentCard extends StatelessWidget {
           Text(reason, style: context.textTheme.bodySmall),
           if (missingPermission) ...<Widget>[
             const SizedBox(height: 8),
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: SelectableText(
-                      envLine,
-                      style: context.textTheme.bodySmall?.copyWith(
-                        fontFamily: 'monospace',
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                TextButton.icon(
-                  onPressed: () => copyToClipboardWithFeedback(
-                    context,
-                    envLine,
-                    message: 'Linha AGENT_ALLOW copiada.',
-                  ),
-                  icon: const Icon(Icons.copy, size: 14),
-                  label: const Text('Copiar'),
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                ),
-              ],
-            ),
+            AgentAllowLine(line: envLine),
           ],
         ],
       ),

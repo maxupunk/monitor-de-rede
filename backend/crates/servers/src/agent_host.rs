@@ -26,6 +26,7 @@ use crate::docker::{
     compose,
     engine::ContainerAction,
     maintenance::{DockerMaintenance, Progress},
+    project_prune::ProjectPruneHost,
     protection::{is_current_container, is_protected_inspect},
     realtime::{inventory_snapshot, live_snapshot},
     source::{DockerEngine, LocalEngine, LogChunk},
@@ -275,6 +276,8 @@ impl DockerCommands {
                 }
                 docker(engine.stop_runner(&name).await)
             }
+            DockerCall::ProjectPrunePlan { request } => docker(engine.plan_prune(&request).await),
+            DockerCall::ProjectPrune { request } => docker(engine.prune(&request).await),
         }
     }
 }

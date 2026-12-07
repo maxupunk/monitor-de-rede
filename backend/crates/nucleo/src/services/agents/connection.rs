@@ -10,7 +10,9 @@ use std::{
     time::Duration,
 };
 
+use chrono::Utc;
 use loco_rs::app::AppContext;
+use sea_orm::EntityTrait;
 use tokio::sync::mpsc;
 
 use netmonitor_core::agents::HostKey;
@@ -92,6 +94,19 @@ async fn read_hello(
     Ok(hello)
 }
 
+/// Grava e publica a recusa por versão (ADR 031): a tela troca "offline"
+/// por "desatualizado" e diz qual lado atualizar.
+async fn record_refusal(ctx: &AppContext, probe: probes::Model, version: u16) {
+    let service = AgentService::new(&ctx.db);
+    if let Err(error) = service.mark_refused(probe.id, version, Utc::now()).await {
+        tracing::warn!(%error, probe_id = probe.id, "falha ao registrar a recusa do agente");
+        return;
+    }
+    if let Ok(Some(probe)) = probes::Entity::find_by_id(probe.id).one(&ctx.db).await {
+        publish_status(ctx, &probe).await;
+    }
+}
+
 /// Atende a conexão até ela cair.
 ///
 /// # Errors
@@ -103,7 +118,15 @@ pub async fn serve(
     mut incoming: mpsc::Receiver<WireFrame>,
     outgoing: mpsc::Sender<WireFrame>,
 ) -> Result<(), HandshakeError> {
-    let hello = read_hello(&mut incoming).await?;
+    let hello = match read_hello(&mut incoming).await {
+        Ok(hello) => hello,
+        Err(error) => {
+            if let HandshakeError::Protocol(version) = error {
+                record_refusal(&ctx, probe, version).await;
+            }
+            return Err(error);
+        }
+    };
     let Ok(hub) = AgentHub::from_context(&ctx) else {
         return Ok(());
     };

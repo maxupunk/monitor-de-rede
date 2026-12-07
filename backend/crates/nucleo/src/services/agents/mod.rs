@@ -21,6 +21,7 @@ pub mod inbound;
 pub mod install;
 pub mod install_address;
 pub mod local;
+pub mod release;
 pub mod service;
 
 /// O contrato de fio é o crate `agent-protocol`; o transporte do lado da

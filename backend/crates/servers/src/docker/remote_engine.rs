@@ -30,6 +30,10 @@ use super::{
         Progress, RegistryAuth, VolumeArchive,
     },
     metrics,
+    project_prune::{
+        ProjectPruneHost, ProjectPruneOutcome, ProjectPrunePlan, ProjectPrunePlanRequest,
+        ProjectPruneRequest,
+    },
     source::{DockerEngine, EngineStatusRaw, LogChunk},
     stacks::{
         StackChunk, StackDeployOutcome, StackDeployRequest, StackEvents, StackHost, StackReadiness,
@@ -58,6 +62,8 @@ const BUILD_GRACE: Duration = Duration::from_secs(5 * 60);
 /// Teto de um acompanhamento de runner. Um job self-hosted pode passar de
 /// um dia; quem acompanha volta a chamar `RunnerWait`, que é idempotente.
 const RUNNER_WAIT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// A prévia da limpeza mede a pasta (`du`): o agente corta em 10 min.
+const PRUNE_PLAN_TIMEOUT: Duration = Duration::from_secs(12 * 60);
 
 pub struct AgentEngine {
     session: Arc<AgentSession>,
@@ -602,5 +608,32 @@ impl RunnerHost for AgentEngine {
         )
         .await
         .map(|_| ())
+    }
+}
+
+/// A limpeza do resíduo de um projeto pelo canal (ADR 032). O pedido é
+/// validado aqui também: a central não manda ao fio o que o agente recusaria.
+#[async_trait]
+impl ProjectPruneHost for AgentEngine {
+    async fn plan_prune(
+        &self,
+        request: &ProjectPrunePlanRequest,
+    ) -> Result<ProjectPrunePlan, DockerError> {
+        request.validate()?;
+        let call = DockerCall::ProjectPrunePlan {
+            request: request.clone(),
+        };
+        decode(self.call(call, PRUNE_PLAN_TIMEOUT).await?)
+    }
+
+    async fn prune(
+        &self,
+        request: &ProjectPruneRequest,
+    ) -> Result<ProjectPruneOutcome, DockerError> {
+        request.validate()?;
+        let call = DockerCall::ProjectPrune {
+            request: request.clone(),
+        };
+        decode(self.call(call, OPERATION_TIMEOUT).await?)
     }
 }

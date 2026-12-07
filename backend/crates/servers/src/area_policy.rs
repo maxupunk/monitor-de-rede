@@ -188,6 +188,8 @@ mod tests {
             created_at: chrono::Utc::now().into(),
             updated_at: chrono::Utc::now().into(),
             device_id: None,
+            refused_protocol: None,
+            refused_at: None,
         }
     }
 

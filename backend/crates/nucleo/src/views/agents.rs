@@ -34,7 +34,36 @@ pub struct AgentView {
     /// instalação e não é revogado nem removido pela tela.
     pub local: bool,
     pub host: AgentHostInfo,
+    /// A última tentativa de conexão foi recusada por versão (ADR 031).
+    pub refusal: Option<AgentRefusalView>,
     pub created_at: String,
+}
+
+/// O agente fala outro protocolo e a central o recusa a cada tentativa.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct AgentRefusalView {
+    pub agent_protocol: u16,
+    pub central_protocol: u16,
+    /// O agente é o lado mais antigo — ele se atualiza sozinho; do
+    /// contrário, quem precisa de atualização é a central.
+    pub agent_older: bool,
+    pub at: Option<String>,
+}
+
+impl AgentRefusalView {
+    /// `None` quando não há recusa registrada.
+    #[must_use]
+    pub fn of(refused_protocol: Option<i32>, at: Option<String>, central: u16) -> Option<Self> {
+        let agent_protocol = u16::try_from(refused_protocol?).ok()?;
+        Some(Self {
+            agent_protocol,
+            central_protocol: central,
+            agent_older: agent_protocol < central,
+            at,
+        })
+    }
 }
 
 /// Comandos de instalação para um endereço desta central.
@@ -69,6 +98,27 @@ pub struct AgentEnrollmentView {
 pub struct AgentWithEnrollment {
     pub agent: AgentView,
     pub enrollment: AgentEnrollmentView,
+}
+
+/// O que esta central publica do agente (ADR 031): a versão de protocolo
+/// que ela fala e, por arquitetura, o binário que a acompanha.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct AgentRelease {
+    pub protocol: u16,
+    pub binaries: Vec<AgentBinary>,
+}
+
+/// Um binário de `AGENT_DIST_DIR`, com o que o agente confere ao baixá-lo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct AgentBinary {
+    pub arch: String,
+    pub sha256: String,
+    #[ts(type = "number")]
+    pub size: u64,
 }
 
 /// Resposta ao agente que trocou o código.

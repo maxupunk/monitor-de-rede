@@ -32,7 +32,7 @@ use crate::{
         },
         telemetry,
     },
-    views::agents::{AgentCapabilityView, AgentHostInfo, AgentView},
+    views::agents::{AgentCapabilityView, AgentHostInfo, AgentRefusalView, AgentView},
 };
 
 use netmonitor_core::{
@@ -175,8 +175,18 @@ pub fn to_view(
         enforce_tunnel_ip: enforce_tunnel_ip(probe),
         local: local::is_local(probe),
         host,
+        refusal: refusal_of(probe),
         created_at: probe.created_at.to_rfc3339(),
     }
+}
+
+/// A recusa por versão registrada no agente, se houver (ADR 031).
+fn refusal_of(probe: &probes::Model) -> Option<AgentRefusalView> {
+    AgentRefusalView::of(
+        probe.refused_protocol,
+        probe.refused_at.map(|value| value.to_rfc3339()),
+        super::protocol::PROTOCOL_VERSION,
+    )
 }
 
 fn host_info(hello: &Hello) -> AgentHostInfo {
@@ -466,7 +476,36 @@ impl<'a> AgentService<'a> {
         active.last_seen_at = Set(Some(Utc::now().into()));
         active.version = Set(Some(hello.agent_version.clone()));
         active.configuration = Set(Some(configuration));
+        active.refused_protocol = Set(None);
+        active.refused_at = Set(None);
         Ok(active.update(self.db).await?)
+    }
+
+    /// Registra que a central recusou o agente por falar outro protocolo
+    /// (ADR 031): a tela mostra "desatualizado" em vez de só "offline".
+    ///
+    /// # Errors
+    ///
+    /// Propaga erro do banco.
+    pub async fn mark_refused(
+        &self,
+        probe_id: i64,
+        protocol: u16,
+        now: chrono::DateTime<Utc>,
+    ) -> AppResult<()> {
+        probes::Entity::update_many()
+            .col_expr(
+                probes::Column::RefusedProtocol,
+                sea_orm::sea_query::Expr::value(i32::from(protocol)),
+            )
+            .col_expr(
+                probes::Column::RefusedAt,
+                sea_orm::sea_query::Expr::value(chrono::DateTime::<chrono::FixedOffset>::from(now)),
+            )
+            .filter(probes::Column::Id.eq(probe_id))
+            .exec(self.db)
+            .await?;
+        Ok(())
     }
 
     /// Mantém o `last_seen_at` fresco enquanto o canal está aberto: é o que o
@@ -576,6 +615,9 @@ pub async fn publish_status(ctx: &AppContext, probe: &probes::Model) {
     if let Ok(host) = serde_json::to_value(identity::host_info(probe)) {
         payload["host"] = host;
     }
+    // Sempre presente (nulo quando não há): a tela limpa o aviso na
+    // reconexão sem consultar a API.
+    payload["refusal"] = serde_json::to_value(refusal_of(probe)).unwrap_or(Value::Null);
     if let Ok(bus) = EventBus::from_context(ctx) {
         if let Err(error) = bus.publish(&ctx.db, "probe:status", payload).await {
             tracing::warn!(%error, probe_id = probe.id, "falha ao publicar probe:status");

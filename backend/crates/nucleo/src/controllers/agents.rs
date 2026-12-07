@@ -17,7 +17,7 @@ use std::{
 use axum::{
     body::Body,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, FromRequestParts,
     },
     http::{header, request::Parts, HeaderMap, StatusCode},
@@ -42,8 +42,8 @@ use crate::{
             connection,
             hub::AgentHub,
             install, install_address,
-            protocol::{WireFrame, MAX_FRAME_BYTES},
-            send_bounded,
+            protocol::{WireFrame, CLOSE_OUTDATED, MAX_FRAME_BYTES, PROTOCOL_VERSION},
+            release, send_bounded,
             service::{
                 disconnect_session, publish_status, to_view, AgentService, ENROLLMENT_TTL_SECONDS,
             },
@@ -378,6 +378,8 @@ async fn bridge(ctx: AppContext, probe: probes::Model, socket: WebSocket) {
     let started_at = tokio::time::Instant::now();
     let last_rx = Arc::new(AtomicU64::new(0));
     let probe_id = probe.id;
+    // Quadro de fechamento com motivo, quando há um que o agente sabe ler.
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<CloseFrame>();
 
     let reader = {
         let stop = stop.clone();
@@ -447,11 +449,25 @@ async fn bridge(ctx: AppContext, probe: probes::Model, socket: WebSocket) {
                 }
             }
             stop.cancel();
-            let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.close()).await;
+            let closing = async {
+                if let Ok(frame) = close_rx.await {
+                    let _ = sink.send(Message::Close(Some(frame))).await;
+                }
+                let _ = sink.close().await;
+            };
+            let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, closing).await;
         })
     };
     if let Err(error) = connection::serve(ctx, probe, incoming_rx, outgoing_tx).await {
         tracing::warn!(%error, probe_id, "conexão de agente recusada no handshake");
+        if matches!(error, connection::HandshakeError::Protocol(_)) {
+            let _ = close_tx.send(CloseFrame {
+                code: CLOSE_OUTDATED,
+                reason: format!("protocolo {PROTOCOL_VERSION}").into(),
+            });
+        }
+    } else {
+        drop(close_tx);
     }
     stop.cancel();
     reader.abort();
@@ -472,6 +488,16 @@ async fn install_script() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
         install::script(),
     )
+}
+
+/// `GET /api/agents/release` — protocolo desta central e o hash de cada
+/// binário publicado; é o que o agente recusado por versão consulta antes de
+/// se atualizar (ADR 031). Público como o download: não carrega segredo.
+async fn release_info() -> AppResult<Response> {
+    let described = tokio::task::spawn_blocking(release::describe)
+        .await
+        .map_err(|error| AppError::Internal(anyhow::Error::new(error)))?;
+    Ok(format::json(described)?)
 }
 
 /// `GET /api/agents/download/{arch}` — binário do agente.
@@ -526,5 +552,6 @@ pub fn agent_routes() -> Routes {
         .add("/enroll", post(enroll))
         .add("/connect", get(connect))
         .add("/install.sh", get(install_script))
+        .add("/release", get(release_info))
         .add("/download/{arch}", get(download))
 }

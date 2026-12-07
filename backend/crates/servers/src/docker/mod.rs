@@ -19,6 +19,7 @@ pub mod log_stream;
 pub mod maintenance;
 pub mod metrics;
 pub mod operations;
+pub mod project_prune;
 pub mod protection;
 pub mod realtime;
 pub mod remote_engine;

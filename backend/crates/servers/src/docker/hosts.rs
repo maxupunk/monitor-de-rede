@@ -17,7 +17,8 @@ use netmonitor_core::{
 
 use super::{
     builds::ImageHost, ci_runners::RunnerHost, maintenance::DockerMaintenance,
-    remote_engine::AgentEngine, source::DockerEngine, stacks::StackHost, transfers::TransferHost,
+    project_prune::ProjectPruneHost, remote_engine::AgentEngine, source::DockerEngine,
+    stacks::StackHost, transfers::TransferHost,
 };
 use crate::views::docker::DockerHostView;
 
@@ -37,6 +38,8 @@ pub struct DockerHost {
     pub transfers: Arc<dyn TransferHost>,
     /// Os runners do GitHub Actions (ADR 029).
     pub runners: Arc<dyn RunnerHost>,
+    /// A limpeza do resíduo de um projeto (ADR 032).
+    pub projects: Arc<dyn ProjectPruneHost>,
 }
 
 /// Resolve a chave para as fontes. Agente desconectado é indisponibilidade,
@@ -59,7 +62,8 @@ pub fn resolve(ctx: &AppContext, key: HostKey) -> AppResult<DockerHost> {
         stacks: engine.clone(),
         images: engine.clone(),
         transfers: engine.clone(),
-        runners: engine,
+        runners: engine.clone(),
+        projects: engine,
     })
 }
 

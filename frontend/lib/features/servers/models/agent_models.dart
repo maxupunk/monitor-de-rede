@@ -68,6 +68,39 @@ class AgentHostInfo {
   }
 }
 
+/// A central recusa o agente por versão de protocolo (ADR 031).
+@immutable
+class AgentRefusalView {
+  const AgentRefusalView({
+    required this.agentProtocol,
+    required this.centralProtocol,
+    required this.agentOlder,
+    this.at,
+  });
+
+  final int agentProtocol;
+  final int centralProtocol;
+
+  /// O agente é o lado mais antigo (ele se atualiza sozinho); senão, quem
+  /// precisa de atualização é a central.
+  final bool agentOlder;
+  final String? at;
+
+  static AgentRefusalView? tryFromDynamic(Object? raw) {
+    if (raw is! Map) return null;
+    final json = asJsonMap(raw);
+    final agent = parseIntOrNull(json['agentProtocol']);
+    final central = parseIntOrNull(json['centralProtocol']);
+    if (agent == null || central == null) return null;
+    return AgentRefusalView(
+      agentProtocol: agent,
+      centralProtocol: central,
+      agentOlder: parseBool(json['agentOlder']),
+      at: json['at'] as String?,
+    );
+  }
+}
+
 /// Servidor remoto / agente conectado à central (ADR 011 / ADR 014).
 @immutable
 class AgentView {
@@ -87,6 +120,7 @@ class AgentView {
     this.enforceTunnelIp = false,
     this.local = false,
     this.host = const AgentHostInfo(),
+    this.refusal,
     this.createdAt,
   });
 
@@ -105,6 +139,7 @@ class AgentView {
   final bool enforceTunnelIp;
   final bool local;
   final AgentHostInfo host;
+  final AgentRefusalView? refusal;
   final String? createdAt;
 
   AgentView copyWith({
@@ -121,6 +156,8 @@ class AgentView {
     bool? enforceTunnelIp,
     bool? local,
     AgentHostInfo? host,
+    AgentRefusalView? refusal,
+    bool clearRefusal = false,
   }) {
     return AgentView(
       id: id,
@@ -138,6 +175,7 @@ class AgentView {
       enforceTunnelIp: enforceTunnelIp ?? this.enforceTunnelIp,
       local: local ?? this.local,
       host: host ?? this.host,
+      refusal: clearRefusal ? null : (refusal ?? this.refusal),
       createdAt: createdAt,
     );
   }
@@ -162,6 +200,7 @@ class AgentView {
       host: json['host'] is Map
           ? AgentHostInfo.fromJson(asJsonMap(json['host']))
           : const AgentHostInfo(),
+      refusal: AgentRefusalView.tryFromDynamic(json['refusal']),
       createdAt: json['createdAt'] as String?,
     );
   }

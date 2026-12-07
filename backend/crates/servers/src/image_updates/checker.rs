@@ -32,7 +32,7 @@ use crate::{
 
 use super::{
     auto,
-    classify::{self, Classification},
+    classify::{self, Classification, PreviousCheck, COMPOSE_SERVICE_LABEL},
     events,
     governor::{self, RegistryGovernor},
     notify,
@@ -48,7 +48,6 @@ use super::{
 /// Frequência com que o verificador no líder confere se algum host venceu o
 /// intervalo configurado (`interval_hours`).
 const POLL_SCHEDULE_TICK: Duration = Duration::from_secs(5 * 60);
-const COMPOSE_SERVICE_LABEL: &str = "com.docker.compose.service";
 
 /// Resolve o digest de uma tag do registry próprio direto pelo banco (sem HTTP).
 pub async fn resolve_internal_digest(
@@ -116,6 +115,7 @@ struct PreparedContainer {
     parsed: Option<ImageRef>,
     effective: EffectivePolicy,
     managed_by_deploy: bool,
+    built_here: bool,
     query_key: Option<QueryKey>,
 }
 
@@ -175,9 +175,18 @@ async fn check_host_inner(
             .as_deref()
             .is_some_and(|project| deploy_projects.contains(project));
         let parsed = ImageRef::parse(&summary.image);
+        let built_here = parsed.as_ref().is_some_and(|img| {
+            let previous = existing_checks.get(&name).map(|row| PreviousCheck {
+                status: &row.status,
+                image: &row.image,
+                local_image_id: &row.local_image_id,
+            });
+            classify::built_here(&summary, img, previous)
+        });
 
         let needs_remote = !summary.protected
             && !managed_by_deploy
+            && !built_here
             && effective.mode != UpdateMode::Off
             && parsed.as_ref().is_some_and(|img| !img.is_pinned())
             && image_digests.get(&summary.image_id).is_some_and(|digests| {
@@ -210,6 +219,7 @@ async fn check_host_inner(
             parsed,
             effective,
             managed_by_deploy,
+            built_here,
             query_key,
         });
     }
@@ -268,6 +278,7 @@ async fn check_host_inner(
             remote,
             &item.effective,
             item.managed_by_deploy,
+            item.built_here,
             previous.and_then(|row| row.remote_digest.as_deref()),
         );
         let saved = upsert_check(&txn, probe_id, &item, &classified, previous, now).await?;

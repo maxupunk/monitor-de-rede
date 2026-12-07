@@ -128,6 +128,8 @@ mod tests {
             created_at: now,
             updated_at: now,
             device_id: None,
+            refused_protocol: None,
+            refused_at: None,
         }
     }
 

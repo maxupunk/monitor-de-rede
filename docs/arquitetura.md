@@ -863,6 +863,17 @@ por `RunnerWait` (idempotente) e publica snapshots no SSE `deploys:runner-pool`
 sem polling; repositórios públicos exigem política de PR de fork em
 `all_external_contributors`, termo auditado e cache desabilitado.
 
+**Limpeza do resíduo de projeto** ([ADR 032](adr/032-limpar-residuo-de-projeto.md),
+`crates/servers/src/docker/project_prune/`). As regras são puras (`plan`): a
+pasta, os arquivos compose e os de ambiente vêm das labels que o Compose grava
+nos containers; fica o compose, o ambiente, a origem dos bind mounts e o que o
+compose cita (fora do `build:`), e sai o resto. O agente lê e remove por um
+auxiliar sem rede (`helper`, imagem `netmonitor-rsync`, só a pasta montada,
+scripts fixos) sob a permissão `cleanup` (`DockerCall::ProjectPrunePlan`/
+`ProjectPrune`, protocolo 12) e só executa a prévia aprovada (token); a
+central (`service`) entrega a imagem, soma o que só o banco sabe (deploy
+contínuo, imagem `local_only`) e confere o nome digitado.
+
 **Atualização de imagens** ([ADR 030](adr/030-atualizacao-de-imagens.md),
 `crates/servers/src/image_updates/`). A central detecta imagens pendentes num
 verificador compartilhado no líder (`verificador_de_imagens`), listando

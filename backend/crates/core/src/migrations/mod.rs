@@ -46,6 +46,7 @@ mod m20260922_000003_metrics_1m;
 mod m20261006_000001_storage_destinations;
 mod m20261008_000001_system_backup_plan;
 mod m20261023_000001_scheduled_tasks;
+mod m20261207_000002_probe_protocol_refusal;
 
 /// As migrations do núcleo, na ordem de criação.
 #[must_use]
@@ -77,6 +78,7 @@ pub fn migrations() -> Vec<Box<dyn MigrationTrait>> {
         Box::new(m20261006_000001_storage_destinations::Migration),
         Box::new(m20261008_000001_system_backup_plan::Migration),
         Box::new(m20261023_000001_scheduled_tasks::Migration),
+        Box::new(m20261207_000002_probe_protocol_refusal::Migration),
     ]
 }
 

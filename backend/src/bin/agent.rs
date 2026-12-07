@@ -11,8 +11,9 @@ use netmonitor_core::{
     network_tools::ping_client::PingClientCell,
 };
 use netmonitor_nucleo::services::agent_runtime::{
-    client::{self, AgentHost},
+    client::{self, AgentExit, AgentHost},
     config::AgentConfig,
+    update,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -31,6 +32,9 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // Autoatualização (ADR 031): um binário mais novo já preparado assume
+    // daqui, antes de qualquer conexão.
+    update::exec_staged_if_newer(&config.state_dir);
     tracing::info!(
         versao = env!("CARGO_PKG_VERSION"),
         central = %config.server_url,
@@ -56,7 +60,14 @@ async fn main() {
         signal_token.cancel();
     });
 
-    client::run_until_shutdown(config, host, shutdown).await;
+    let state_dir = config.state_dir.clone();
+    if client::run_until_shutdown(config, host, shutdown).await == AgentExit::Upgrade {
+        update::exec_staged_if_newer(&state_dir);
+        // A troca falhou: sair com erro deixa o supervisor (systemd ou a
+        // política de reinício do container) subir de novo, e a partida
+        // tenta outra vez.
+        std::process::exit(75);
+    }
 }
 
 async fn wait_for_shutdown_signal() {

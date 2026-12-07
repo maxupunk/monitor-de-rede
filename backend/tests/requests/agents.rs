@@ -20,7 +20,7 @@ use netmonitor_nucleo::{
             AgentEvent, Body, Capability, Command, DockerCall, Envelope, Hello, RemoteError,
             WireFrame, PROTOCOL_VERSION,
         },
-        service::AgentService,
+        service::{to_view, AgentService},
     },
     services::events::EventBus,
     services::probes::{dispatcher, DEFAULT_VPN_PROBE_TOKEN},
@@ -841,6 +841,56 @@ async fn handshake_recusa_agente_de_outra_versao_do_protocolo() {
             .unwrap()
             .get(probe_id)
             .is_none());
+
+        // A recusa fica registrada para a tela dizer "desatualizado" (ADR 031)…
+        let refused = probes::Entity::find_by_id(probe_id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            refused.refused_protocol,
+            Some(i32::from(PROTOCOL_VERSION - 1))
+        );
+        assert!(refused.refused_at.is_some());
+        let view = to_view(&refused, None, false);
+        let refusal = view.refusal.expect("recusa na view");
+        assert!(refusal.agent_older);
+        assert_eq!(refusal.central_protocol, PROTOCOL_VERSION);
+
+        // …e some quando o agente volta na versão certa.
+        let connected = AgentService::new(&ctx.db)
+            .mark_connected(refused, &hello())
+            .await
+            .unwrap();
+        assert_eq!(connected.refused_protocol, None);
+        assert!(to_view(&connected, None, true).refusal.is_none());
     })
     .await;
+}
+
+/// O agente recusado por versão lê, sem login, o protocolo da central e o
+/// hash de cada binário publicado antes de se atualizar (ADR 031).
+#[tokio::test]
+#[serial]
+async fn release_descreve_protocolo_e_binarios_publicados() {
+    let dist = tempfile::tempdir().unwrap();
+    std::fs::write(dist.path().join("netmonitor-agent-x86_64"), b"abc").unwrap();
+    std::env::set_var("AGENT_DIST_DIR", dist.path());
+    request_with_config::<App, _, _>(RequestConfig::default(), |request, _ctx| async move {
+        let response = request.get("/api/agents/release").await;
+        assert_eq!(response.status_code(), 200, "{}", response.text());
+        let body = json_of(&response.text());
+        assert_eq!(body["protocol"], PROTOCOL_VERSION);
+        let binaries = body["binaries"].as_array().unwrap();
+        assert_eq!(binaries.len(), 1, "só o que existe na pasta: {body}");
+        assert_eq!(binaries[0]["arch"], "x86_64");
+        assert_eq!(binaries[0]["size"], 3);
+        assert_eq!(
+            binaries[0]["sha256"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    })
+    .await;
+    std::env::remove_var("AGENT_DIST_DIR");
 }

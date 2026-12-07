@@ -7,6 +7,7 @@
 
 pub mod ci_runners;
 pub mod images;
+pub mod projects;
 pub mod stacks;
 pub mod transfers;
 pub mod updates;

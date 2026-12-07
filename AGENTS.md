@@ -131,6 +131,13 @@
      local (`AGENT_ALLOW`) é soberana — a central não a amplia — e comandos
      Docker novos entram no enum fechado de `crates/agent-protocol/src/protocol.rs`, cada
      um com a sua permissão. Proxy genérico para a Engine é proibido.
+   - **Autoatualização do agente** (ADR 031): o agente só se atualiza ao ser
+     recusado por versão (quadro `Close` 4426, fora do envelope — não suba o
+     protocolo para isso), só a partir da **própria central** (`/api/agents/release`
+     + `/download/{arch}`, SHA-256 conferido), **nunca rebaixa** e roda o binário
+     novo do diretório de estado, com o mesmo sandbox — sem serviço root nem
+     escrita em `/usr/local/bin`. A recusa fica em `probes.refused_protocol` e a
+     tela diz qual lado atualizar.
    - **O processo da API não monta o `docker.sock`** (ADR 014). O Docker da
      central é o do **agente local** — o serviço `netmonitor-agent` do compose,
      ao lado da API, registrado pelo token que ela grava em
@@ -221,6 +228,14 @@
      no desta migração. A imagem `netmonitor-rsync` vem da central pelo
      `ImageImport` — não a baixe da internet no host. A IA decide sobre a
      origem (sempre confirmada), mas não começa migração nem remove origem.
+   - **Limpeza do resíduo de projeto** (ADR 032): o agente só apaga arquivos
+     fora de `AGENT_STACKS_DIR` pela operação fechada `DockerCall::ProjectPrune`,
+     sob a permissão `cleanup` (fora do padrão), na pasta que a **Engine**
+     informa (label `working_dir`) — nunca um caminho vindo da central — e só
+     a prévia aprovada (token refeito no agente, nome digitado). Lê e remove
+     num auxiliar sem rede com só a pasta montada e scripts fixos; não vira
+     shell nem limpeza genérica de disco. Serviço com `build:` vivo ou imagem
+     compilada no servidor impede.
    - **Plugins de dispositivo** (ADR 012): o script Rhai roda **só** no sandbox
      da central e **nunca** abre socket — toda E/S passa por
      `plugins::transport::DeviceTransport`, que só alcança o IP cadastrado. O

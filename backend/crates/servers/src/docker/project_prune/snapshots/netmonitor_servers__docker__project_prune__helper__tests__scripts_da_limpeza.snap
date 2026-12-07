@@ -1,0 +1,25 @@
+---
+source: crates/servers/src/docker/project_prune/helper.rs
+expression: "format!(\"{LIST_SCRIPT}\\n---\\n{READ_SCRIPT}\\n---\\n{REMOVE_SCRIPT}\")"
+---
+cd /project || exit 3
+for dir in "$@"; do
+  [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    if [ -L "$entry" ]; then kind=l; elif [ -d "$entry" ]; then kind=d; else kind=f; fi
+    size=$(du -sk "$entry" 2>/dev/null | cut -f1)
+    printf '%s\t%s\t%s\0' "$kind" "${size:-0}" "${entry#./}"
+  done
+done
+---
+cd /project || exit 3
+for file in "$@"; do
+  if [ -f "$file" ] && [ ! -L "$file" ]; then printf 'ok\n'; head -c 1048576 "$file"; else printf 'missing'; fi
+  printf '\0'
+done
+---
+cd /project || exit 3
+for path in "$@"; do
+  rm -rf -- "$path" || exit 4
+done

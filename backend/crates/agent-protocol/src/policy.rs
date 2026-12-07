@@ -59,10 +59,14 @@ pub enum Permission {
     /// job cada. Fora do padrão: executa código de workflows do GitHub neste
     /// host.
     Runner,
+    /// Limpar o resíduo de um projeto compose (ADR 032): remover da pasta do
+    /// projeto o que ele não usa para subir (código-fonte, `.git`...). Fora
+    /// do padrão: apaga arquivos do disco do host, sem cópia.
+    Cleanup,
 }
 
 impl Permission {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Read,
         Self::Lifecycle,
         Self::Update,
@@ -77,6 +81,7 @@ impl Permission {
         Self::Build,
         Self::Migrate,
         Self::Runner,
+        Self::Cleanup,
     ];
 
     #[must_use]
@@ -96,6 +101,7 @@ impl Permission {
             Self::Build => "build",
             Self::Migrate => "migrate",
             Self::Runner => "runner",
+            Self::Cleanup => "cleanup",
         }
     }
 }
@@ -268,6 +274,14 @@ mod tests {
         assert!(policy.allows(Permission::Runner));
         assert_eq!(Permission::Runner.to_string(), "runner");
         assert_eq!("runner".parse::<Permission>(), Ok(Permission::Runner));
+    }
+
+    #[test]
+    fn limpeza_de_projeto_fica_fora_do_padrao() {
+        assert!(!Policy::default().allows(Permission::Cleanup));
+        let policy = Policy::parse("read,cleanup").expect("política");
+        assert!(policy.allows(Permission::Cleanup));
+        assert_eq!("cleanup".parse::<Permission>(), Ok(Permission::Cleanup));
     }
 
     #[test]

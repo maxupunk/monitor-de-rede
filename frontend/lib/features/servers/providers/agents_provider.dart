@@ -300,6 +300,8 @@ class AgentsNotifier extends Notifier<AgentsState> {
           ? data['lastSeenAt'] as String
           : current.lastSeenAt,
       host: nextHost,
+      refusal: AgentRefusalView.tryFromDynamic(data['refusal']),
+      clearRefusal: data.containsKey('refusal') && data['refusal'] == null,
     );
     final nextList = List<AgentView>.from(state.agents);
     nextList[idx] = updated;

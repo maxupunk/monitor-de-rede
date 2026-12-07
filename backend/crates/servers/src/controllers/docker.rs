@@ -34,10 +34,12 @@ use crate::{
         log_stream::LogStreams,
         maintenance::ComposeRequest,
         operations::{self, Operation},
+        project_prune::service as project_prune,
     },
     dtos::docker::{
         DockerComposeInput, DockerFollowLogsInput, DockerForceQuery, DockerHistoryQuery,
-        DockerLogsQuery, DockerNetworkConnectionInput, DockerNetworkCreateInput, DockerPullInput,
+        DockerLogsQuery, DockerNetworkConnectionInput, DockerNetworkCreateInput,
+        DockerProjectPruneInput, DockerPullInput,
     },
     views::docker::DockerLogStreamStarted,
 };
@@ -792,6 +794,43 @@ async fn audit(
         .await;
 }
 
+/// `POST .../compose/{project}/prune/plan`: a prévia da limpeza do resíduo
+/// (ADR 032). É `POST` porque entrega ao host a imagem auxiliar, se faltar.
+async fn project_prune_plan(
+    State(ctx): State<AppContext>,
+    Target(host): Target,
+    Path(path): Path<ProjectPath>,
+) -> AppResult<Response> {
+    Ok(format::json(
+        project_prune::plan(&ctx, &host, &path.project).await?,
+    )?)
+}
+
+/// `POST .../compose/{project}/prune`: remove o resíduo da prévia aprovada.
+async fn project_prune(
+    State(ctx): State<AppContext>,
+    Target(host): Target,
+    headers: HeaderMap,
+    Path(path): Path<ProjectPath>,
+    Json(input): Json<DockerProjectPruneInput>,
+) -> AppResult<Response> {
+    let outcome =
+        project_prune::prune(&ctx, &host, &path.project, &input.token, &input.confirm).await?;
+    audit(
+        &ctx,
+        &headers,
+        AuditAction::Delete,
+        ResourceType::DockerContainer,
+        &label(&host, &path.project),
+        &format!(
+            "Resíduo do projeto removido: {} itens, {} bytes",
+            outcome.removed, outcome.freed_bytes
+        ),
+    )
+    .await;
+    Ok(format::json(outcome)?)
+}
+
 /// Rotas que existem por host, sob `/hosts/{host}`.
 fn per_host() -> Vec<(&'static str, MethodRouter<AppContext>)> {
     vec![
@@ -801,6 +840,8 @@ fn per_host() -> Vec<(&'static str, MethodRouter<AppContext>)> {
         ("/history/containers/{name}", get(container_history)),
         ("/compose", get(compose_projects)),
         ("/compose/{project}", post(compose_action)),
+        ("/compose/{project}/prune/plan", post(project_prune_plan)),
+        ("/compose/{project}/prune", post(project_prune)),
         ("/containers", get(containers)),
         ("/containers/{id}/logs/follow", post(follow_logs)),
         (
