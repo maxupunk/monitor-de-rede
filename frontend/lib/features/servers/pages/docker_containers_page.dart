@@ -3,7 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
+import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_container_detail_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -95,6 +97,9 @@ class _DockerContainersPageState extends ConsumerState<DockerContainersPage> {
   @override
   Widget build(BuildContext context) {
     final docker = ref.watch(dockerProvider);
+    final updatesHost = ref.watch(
+      imageUpdatesProvider.select((s) => s.hostFor(docker.selectedHostKey)),
+    );
     final isAdmin = ref.watch(authProvider).isAdmin;
     final canLifecycle = isAdmin && docker.allows('lifecycle');
     final canUpdate = isAdmin && docker.allows('update');
@@ -266,9 +271,14 @@ class _DockerContainersPageState extends ConsumerState<DockerContainersPage> {
                           canLifecycle: canLifecycle,
                           canUpdate: canUpdate,
                         );
+                        final updateCheck = updatesHost?.findContainer(
+                          containerId: container.id,
+                          name: containerDisplayName(container),
+                        );
                         return _ContainerRowTile(
                           container: container,
                           metric: metric,
+                          updateCheck: updateCheck,
                           actions: actions,
                           busy: docker.actionLoading,
                           onInspect: () => showDockerContainerDetailSheet(
@@ -296,6 +306,7 @@ class _ContainerRowTile extends StatelessWidget {
   const _ContainerRowTile({
     required this.container,
     required this.metric,
+    this.updateCheck,
     required this.actions,
     required this.busy,
     required this.onInspect,
@@ -304,6 +315,7 @@ class _ContainerRowTile extends StatelessWidget {
 
   final DockerContainerSummary container;
   final DockerContainerMetrics? metric;
+  final ImageUpdateContainerView? updateCheck;
   final List<DockerContainerActionMeta> actions;
   final bool busy;
   final VoidCallback onInspect;
@@ -312,9 +324,18 @@ class _ContainerRowTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final stateMeta = containerStateMeta(container.state);
-    final primaryAction = actions.isNotEmpty ? actions.first : null;
-    final secondaryActions = actions.length > 1
-        ? actions.sublist(1)
+    final hasUpdate = updateCheck?.hasUpdate == true;
+    final orderedActions = hasUpdate
+        ? <DockerContainerActionMeta>[
+            ...actions.where((a) => a.key == DockerContainerActionKey.update),
+            ...actions.where((a) => a.key != DockerContainerActionKey.update),
+          ]
+        : actions;
+    final primaryAction = orderedActions.isNotEmpty
+        ? orderedActions.first
+        : null;
+    final secondaryActions = orderedActions.length > 1
+        ? orderedActions.sublist(1)
         : const <DockerContainerActionMeta>[];
 
     return InkWell(
@@ -353,6 +374,13 @@ class _ContainerRowTile extends StatelessWidget {
                             icon: stateMeta.icon,
                             compact: true,
                           ),
+                          if (hasUpdate)
+                            const SemanticChip(
+                              label: 'Atualização',
+                              tone: SemanticTone.warning,
+                              icon: Icons.system_update_alt,
+                              compact: true,
+                            ),
                           if (container.isProtected)
                             const Tooltip(
                               message:

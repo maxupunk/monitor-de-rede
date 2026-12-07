@@ -208,6 +208,24 @@ impl Client {
             .await
             .map_err(|_| GitHubError::Unreadable)
     }
+
+    /// `PUT`/`DELETE` cuja resposta não traz corpo (`204 No Content`).
+    ///
+    /// # Errors
+    ///
+    /// [`GitHubError`].
+    pub async fn send_empty<B: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<(), GitHubError> {
+        let mut request = self.request(method, path);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        Self::send(request).await.map(drop)
+    }
 }
 
 /// A resposta de erro em palavras: o `message` do GitHub quando ele manda.

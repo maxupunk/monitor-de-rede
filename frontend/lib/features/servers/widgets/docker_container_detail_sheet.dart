@@ -11,6 +11,8 @@ import 'package:netmonitor_app/core/utils/file_download.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_history_widgets.dart';
@@ -458,6 +460,17 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
       return ErrorStateView(message: _detailError!, onRetry: _loadDetail);
     }
     final d = _detail!;
+    final hostKey = ref.watch(dockerProvider.select((s) => s.selectedHostKey));
+    final updatesHost = ref.watch(
+      imageUpdatesProvider.select((s) => s.hostFor(hostKey)),
+    );
+    final updateCheck = updatesHost?.findContainer(
+      containerId: d.id,
+      name: containerDisplayName(widget.initialContainer),
+    );
+    final updateMeta = updateCheck != null
+        ? imageUpdateStatusMeta(updateCheck.status)
+        : null;
     return ListView(
       children: <Widget>[
         KeyValueRow(
@@ -467,6 +480,31 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
           copyable: true,
         ),
         KeyValueRow(label: 'Imagem', value: d.image, monospace: true),
+        if (updateCheck != null) ...<Widget>[
+          KeyValueRow(label: 'Status da imagem', value: updateMeta!.label),
+          if (updateCheck.localDigest != null &&
+              updateCheck.localDigest!.isNotEmpty)
+            KeyValueRow(
+              label: 'Digest local',
+              value: shortImageDigest(updateCheck.localDigest),
+              monospace: true,
+              copyable: true,
+            ),
+          if (updateCheck.remoteDigest != null &&
+              updateCheck.remoteDigest!.isNotEmpty)
+            KeyValueRow(
+              label: 'Digest remoto',
+              value: shortImageDigest(updateCheck.remoteDigest),
+              monospace: true,
+              copyable: true,
+            ),
+          if (updatesHost?.checkedAt != null &&
+              updatesHost!.checkedAt!.isNotEmpty)
+            KeyValueRow(
+              label: 'Verificação da imagem',
+              value: 'Verificado ${formatRelativeTime(updatesHost.checkedAt)}',
+            ),
+        ],
         KeyValueRow(label: 'Hostname', value: d.hostname ?? '—'),
         KeyValueRow(
           label: 'Usuário',

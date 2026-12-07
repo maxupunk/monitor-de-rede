@@ -34,7 +34,7 @@ pub struct Screen {
     pub prefetch: Option<(&'static str, &'static str)>,
 }
 
-pub const SCREENS: [Screen; 24] = [
+pub const SCREENS: [Screen; 25] = [
     Screen {
         id: "dashboard",
         label: "Dashboard",
@@ -208,6 +208,14 @@ pub const SCREENS: [Screen; 24] = [
         label: "Deploy contínuo",
         area: Area::Servers,
         about: "aplicações, deploys e compilações — get_deploys, get_builds; o log: get_deploy_log, get_build_log",
+        groups: &[ToolGroup::Docker],
+        prefetch: None,
+    },
+    Screen {
+        id: "ci-runners",
+        label: "Runners do GitHub",
+        area: Area::Servers,
+        about: "pools de runners self-hosted do GitHub Actions nos servidores gerenciados",
         groups: &[ToolGroup::Docker],
         prefetch: None,
     },

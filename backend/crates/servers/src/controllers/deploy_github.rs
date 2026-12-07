@@ -75,7 +75,12 @@ async fn manifest(Json(input): Json<DeployGithubManifestInput>) -> AppResult<Res
         app::validate_login(org)?;
     }
     let state = app::begin();
-    let manifest = app::manifest(&origin, &app::suggested_name(), input.allow_write);
+    let manifest = app::manifest(
+        &origin,
+        &app::suggested_name(),
+        input.allow_write,
+        input.allow_runners,
+    );
     Ok(format::json(DeployGithubManifestView {
         action_url: app::form_url(organization, &state),
         manifest: manifest.to_string(),

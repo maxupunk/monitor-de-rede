@@ -350,7 +350,19 @@ services:
       # não compilar neste host.
       # `migrate` (ADR 026) move projetos entre servidores: entrega imagens
       # locais e grava volumes recebidos de outro host.
+      # `runner` (ADR 029) fica FORA do padrão: roda os jobs do GitHub Actions
+      # (código de terceiros) em containers efêmeros ao lado da central. Para
+      # liberar, acrescente `,runner` em `LOCAL_AGENT_ALLOW` no `.env`.
       AGENT_ALLOW: ${LOCAL_AGENT_ALLOW:-read,lifecycle,update,compose,volume_export,monitor,deploy,build,migrate}
+      # Runners do GitHub (ADR 029), só com `runner` liberado acima. Vazio
+      # usa o padrão: a imagem oficial `ghcr.io/actions/actions-runner`, dois
+      # runners ao mesmo tempo, um núcleo do host livre e memória sem teto.
+      # AGENT_RUNNER_IMAGES: imagens liberadas, separadas por vírgula.
+      AGENT_RUNNER_IMAGES: ${AGENT_RUNNER_IMAGES:-}
+      AGENT_RUNNER_MAX: ${AGENT_RUNNER_MAX:-2}
+      # Teto de cada runner: núcleos (`2`, `1.5`) e memória (`4g`).
+      AGENT_RUNNER_CPUS: ${AGENT_RUNNER_CPUS:-}
+      AGENT_RUNNER_MEMORY: ${AGENT_RUNNER_MEMORY:-}
       # Desliga o acesso à Engine sem reconstruir a imagem.
       DOCKER_ENABLED: ${DOCKER_ENABLED:-true}
       TZ: ${TZ:-America/Fortaleza}

@@ -3,6 +3,8 @@
 pub use super::ai_conversations::Entity as AiConversations;
 pub use super::alert_events::Entity as AlertEvents;
 pub use super::alert_rules::Entity as AlertRules;
+pub use super::ci_runner_pools::Entity as CiRunnerPools;
+pub use super::ci_runners::Entity as CiRunners;
 pub use super::container_metrics_1m::Entity as ContainerMetrics1m;
 pub use super::database_backups::Entity as DatabaseBackups;
 pub use super::database_connections::Entity as DatabaseConnections;
@@ -26,6 +28,9 @@ pub use super::dns_servers::Entity as DnsServers;
 pub use super::docker_transfers::Entity as DockerTransfers;
 pub use super::event_outbox::Entity as EventOutbox;
 pub use super::host_metrics_1m::Entity as HostMetrics1m;
+pub use super::image_update_checks::Entity as ImageUpdateChecks;
+pub use super::image_update_policies::Entity as ImageUpdatePolicies;
+pub use super::image_update_runs::Entity as ImageUpdateRuns;
 pub use super::link_test_legs::Entity as LinkTestLegs;
 pub use super::link_test_schedules::Entity as LinkTestSchedules;
 pub use super::link_tests::Entity as LinkTests;

@@ -20,8 +20,15 @@ use super::{
         BuildChunk, BuildEvents, BuilderReadiness, ImageBuildOutcome, ImageBuildRequest, ImageHost,
         ImageImportRequest,
     },
+    ci_runners::{
+        RunnerChunk, RunnerContainer, RunnerEvents, RunnerExit, RunnerHost, RunnerReadiness,
+        RunnerStartRequest, RunnerStarted,
+    },
     engine::{ContainerAction, LogFilters},
-    maintenance::{ComposeRequest, DockerMaintenance, Progress, VolumeArchive},
+    maintenance::{
+        ComposeRequest, ContainerUpdateOutcome, ContainerUpdateRequest, DockerMaintenance,
+        Progress, RegistryAuth, VolumeArchive,
+    },
     metrics,
     source::{DockerEngine, EngineStatusRaw, LogChunk},
     stacks::{
@@ -48,6 +55,9 @@ const FOLLOW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DISK_USAGE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Margem sobre o tempo limite da compilação (o agente corta antes).
 const BUILD_GRACE: Duration = Duration::from_secs(5 * 60);
+/// Teto de um acompanhamento de runner. Um job self-hosted pode passar de
+/// um dia; quem acompanha volta a chamar `RunnerWait`, que é idempotente.
+const RUNNER_WAIT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct AgentEngine {
     session: Arc<AgentSession>,
@@ -75,11 +85,11 @@ impl AgentEngine {
     }
 
     /// Operação longa: cada chunk de texto do agente vira uma linha de progresso.
-    async fn operation(
+    async fn operation<T: DeserializeOwned>(
         &self,
         call: DockerCall,
         progress: Progress,
-    ) -> Result<DockerActionResponse, DockerError> {
+    ) -> Result<T, DockerError> {
         let cancel = CancellationToken::new();
         let value = self
             .session
@@ -96,6 +106,23 @@ impl AgentEngine {
             .await
             .map_err(DockerError::from)?;
         decode(value)
+    }
+
+    /// Operação com andamento de runner (`RunnerChunk` em cada chunk).
+    async fn runner_stream(
+        &self,
+        call: DockerCall,
+        timeout: Duration,
+        events: &RunnerEvents,
+        cancel: &CancellationToken,
+    ) -> Result<Value, agent_protocol::RemoteError> {
+        self.session
+            .stream(Command::Docker { call }, timeout, cancel, |chunk| {
+                if let Ok(chunk) = serde_json::from_value::<RunnerChunk>(chunk) {
+                    let _ = events.send(chunk);
+                }
+            })
+            .await
     }
 }
 
@@ -282,11 +309,22 @@ impl DockerMaintenance for AgentEngine {
     async fn pull_image(
         &self,
         image: &str,
+        registry: Option<&RegistryAuth>,
         progress: Progress,
     ) -> Result<DockerActionResponse, DockerError> {
+        if let Some(auth) = registry {
+            agent_protocol::docker::updates::validate_registry_auth(auth)?;
+            if !agent_protocol::docker::updates::registry_matches(image, &auth.registry) {
+                return Err(DockerError::Validation(format!(
+                    "A credencial de '{}' não corresponde ao registry da imagem '{image}'",
+                    auth.registry
+                )));
+            }
+        }
         self.operation(
             DockerCall::PullImage {
                 image: image.into(),
+                registry: registry.cloned(),
             },
             progress,
         )
@@ -295,11 +333,17 @@ impl DockerMaintenance for AgentEngine {
 
     async fn update_container(
         &self,
-        id: &str,
+        request: &ContainerUpdateRequest,
         progress: Progress,
-    ) -> Result<DockerActionResponse, DockerError> {
-        self.operation(DockerCall::UpdateContainer { id: id.into() }, progress)
-            .await
+    ) -> Result<ContainerUpdateOutcome, DockerError> {
+        request.validate()?;
+        self.operation(
+            DockerCall::UpdateContainer {
+                request: request.clone(),
+            },
+            progress,
+        )
+        .await
     }
 
     async fn compose(
@@ -493,5 +537,70 @@ impl TransferHost for AgentEngine {
         &self,
     ) -> Result<agent_protocol::docker::transfers::DiskUsage, DockerError> {
         decode(self.call(DockerCall::DiskUsage, DISK_USAGE_TIMEOUT).await?)
+    }
+}
+
+/// Os runners do GitHub pelo canal (ADR 029). O pedido é validado aqui
+/// também: a central não manda ao fio o que o agente recusaria.
+#[async_trait]
+impl RunnerHost for AgentEngine {
+    async fn runner_readiness(&self, image: &str) -> Result<RunnerReadiness, DockerError> {
+        agent_protocol::docker::ci_runners::validate_runner_image(image)?;
+        self.query(DockerCall::RunnerReadiness {
+            image: image.into(),
+        })
+        .await
+    }
+
+    async fn list_runners(&self) -> Result<Vec<RunnerContainer>, DockerError> {
+        self.query(DockerCall::RunnerList).await
+    }
+
+    async fn start_runner(
+        &self,
+        request: &RunnerStartRequest,
+        events: RunnerEvents,
+    ) -> Result<RunnerStarted, DockerError> {
+        request.validate()?;
+        let call = DockerCall::RunnerStart {
+            request: request.clone(),
+        };
+        let cancel = CancellationToken::new();
+        let value = self
+            .runner_stream(call, OPERATION_TIMEOUT, &events, &cancel)
+            .await
+            .map_err(DockerError::from)?;
+        decode(value)
+    }
+
+    /// Cancelada aqui, o agente recebe o `Cancel` e só para de acompanhar.
+    async fn wait_runner(
+        &self,
+        name: &str,
+        events: RunnerEvents,
+        cancel: CancellationToken,
+    ) -> Result<RunnerExit, DockerError> {
+        agent_protocol::docker::ci_runners::validate_runner_name(name)?;
+        let call = DockerCall::RunnerWait { name: name.into() };
+        match self
+            .runner_stream(call, RUNNER_WAIT_TIMEOUT, &events, &cancel)
+            .await
+        {
+            Ok(value) => decode(value),
+            Err(_) if cancel.is_cancelled() => Err(DockerError::Validation(
+                "Acompanhamento do runner cancelado".into(),
+            )),
+            Err(error) => Err(DockerError::from(error)),
+        }
+    }
+
+    async fn stop_runner(&self, name: &str) -> Result<(), DockerError> {
+        agent_protocol::docker::ci_runners::validate_runner_name(name)?;
+        self.call(
+            DockerCall::RunnerStop { name: name.into() },
+            LIFECYCLE_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
     }
 }

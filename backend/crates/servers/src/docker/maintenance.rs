@@ -19,7 +19,11 @@ use super::{compose, log_clear, source::LocalEngine, update, volume_export, Dock
 /// ouvindo) não interrompe a operação.
 pub type Progress = UnboundedSender<String>;
 
-pub use agent_protocol::docker::{ComposeAction, ComposeRequest};
+pub use agent_protocol::docker::{
+    stacks::RegistryAuth,
+    updates::{ContainerUpdateOutcome, ContainerUpdateRequest},
+    ComposeAction, ComposeRequest,
+};
 
 /// O tar de um volume a caminho do download. Ler até o fim e soltar o leitor
 /// libera o que a origem alocou (o container auxiliar, a ponte do agente).
@@ -34,15 +38,17 @@ pub trait DockerMaintenance: Send + Sync {
     async fn pull_image(
         &self,
         image: &str,
+        registry: Option<&RegistryAuth>,
         progress: Progress,
     ) -> Result<DockerActionResponse, DockerError>;
-    /// Baixa a imagem atual da tag e recria o container com a mesma
-    /// configuração, desfazendo tudo se qualquer passo falhar.
+    /// Baixa a imagem atual da tag (ou reverte para uma imagem local) e recria
+    /// o container com a mesma configuração, desfazendo tudo se qualquer passo
+    /// falhar.
     async fn update_container(
         &self,
-        id: &str,
+        request: &ContainerUpdateRequest,
         progress: Progress,
-    ) -> Result<DockerActionResponse, DockerError>;
+    ) -> Result<ContainerUpdateOutcome, DockerError>;
     async fn compose(
         &self,
         request: &ComposeRequest,
@@ -63,17 +69,18 @@ impl DockerMaintenance for LocalEngine {
     async fn pull_image(
         &self,
         image: &str,
+        registry: Option<&RegistryAuth>,
         progress: Progress,
     ) -> Result<DockerActionResponse, DockerError> {
-        update::pull_image(image, &progress).await
+        update::pull_image(image, registry, &progress).await
     }
 
     async fn update_container(
         &self,
-        id: &str,
+        request: &ContainerUpdateRequest,
         progress: Progress,
-    ) -> Result<DockerActionResponse, DockerError> {
-        update::update_container(id, &progress).await
+    ) -> Result<ContainerUpdateOutcome, DockerError> {
+        update::update_container(request, &progress).await
     }
 
     async fn compose(

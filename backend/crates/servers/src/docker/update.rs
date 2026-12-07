@@ -16,12 +16,19 @@
 
 use std::{collections::HashMap, time::Duration};
 
+use agent_protocol::docker::{
+    stacks::RegistryAuth,
+    updates::{
+        registry_matches, validate_registry_auth, ContainerUpdateOutcome, ContainerUpdateRequest,
+    },
+};
 use bollard::{
+    auth::DockerCredentials,
     container::{
         Config, CreateContainerOptions, RemoveContainerOptions, RenameContainerOptions,
         StopContainerOptions,
     },
-    image::CreateImageOptions,
+    image::{CreateImageOptions, TagImageOptions},
     models::EndpointSettings,
     network::ConnectNetworkOptions,
 };
@@ -238,19 +245,80 @@ fn endpoints(
     (first, iter.collect())
 }
 
-/// Baixa a imagem relatando o progresso da Engine.
+/// Converte [`RegistryAuth`] no cabeçalho `X-Registry-Auth` da Engine, só se
+/// a credencial pertencer ao mesmo registry da imagem (ADR 030).
+fn docker_credentials(
+    image: &str,
+    auth: Option<&RegistryAuth>,
+) -> Result<Option<DockerCredentials>, DockerError> {
+    let Some(auth) = auth else {
+        return Ok(None);
+    };
+    validate_registry_auth(auth)?;
+    if !registry_matches(image, &auth.registry) {
+        return Err(DockerError::Validation(format!(
+            "A credencial de '{}' não corresponde ao registry da imagem '{image}'",
+            auth.registry
+        )));
+    }
+    Ok(Some(DockerCredentials {
+        username: Some(auth.username.clone()),
+        password: Some(auth.secret.expose().to_string()),
+        serveraddress: Some(auth.registry.clone()),
+        ..Default::default()
+    }))
+}
+
+/// Separa `repo` e `tag` de uma imagem de container para o `tag_image` do
+/// revert. Recusa referências fixadas por digest (`@sha256:`).
+fn split_repo_tag(image: &str) -> Result<(String, String), DockerError> {
+    let image = image.trim();
+    if image.is_empty() || image.contains('@') {
+        return Err(DockerError::Validation(
+            "O container usa imagem fixada por digest; não há tag para reverter".into(),
+        ));
+    }
+    let slash = image.rfind('/').map_or(0, |at| at + 1);
+    let (repo, tag) = match image[slash..].rfind(':') {
+        Some(at) => (&image[..slash + at], &image[slash + at + 1..]),
+        None => (image, "latest"),
+    };
+    if repo.is_empty() || tag.is_empty() {
+        return Err(DockerError::Validation(format!(
+            "Tag de imagem inválida para reversão: '{image}'"
+        )));
+    }
+    Ok((repo.to_string(), tag.to_string()))
+}
+
+/// Converte `404` do inspect local da versão anterior em mensagem clara.
+fn map_revert_inspect<T>(result: Result<T, DockerError>) -> Result<T, DockerError> {
+    match result {
+        Err(DockerError::NotFound) => Err(DockerError::Validation(
+            "A versão anterior já foi removida do host".into(),
+        )),
+        other => other,
+    }
+}
+
+/// Baixa a imagem relatando o progresso da Engine. Quando `auth` é informada,
+/// vai só no cabeçalho `X-Registry-Auth` (nunca em disco) e só se o registry
+/// corresponder à imagem.
 ///
 /// # Errors
 ///
-/// `Unavailable` por timeout; `Validation` quando a Engine recusa a tag.
+/// `Unavailable` por timeout; `Validation` quando a tag ou a credencial são
+/// inválidas ou a Engine recusa o pull.
 pub async fn pull_image(
     image: &str,
+    auth: Option<&RegistryAuth>,
     progress: &Progress,
 ) -> Result<DockerActionResponse, DockerError> {
     let image = image.trim();
     if image.is_empty() || image.chars().any(char::is_control) || image.len() > 255 {
         return Err(DockerError::Validation("Imagem inválida".into()));
     }
+    let credentials = docker_credentials(image, auth)?;
     let client = client()?;
     let _ = progress.send(format!("Baixando {image}…"));
     let pull = async {
@@ -260,7 +328,7 @@ pub async fn pull_image(
                 ..Default::default()
             }),
             None,
-            None,
+            credentials,
         );
         loop {
             let next = tokio::time::timeout(PULL_IDLE_TIMEOUT, stream.next())
@@ -316,15 +384,19 @@ fn progress_line(id: Option<&str>, status: Option<&str>, progress: Option<&str>)
     Some(line)
 }
 
-/// Atualiza o container para a versão atual da sua tag.
+/// Atualiza o container para a versão atual da sua tag ou reverte para uma
+/// imagem local (`request.revert_to`).
 ///
 /// # Errors
 ///
 /// Propaga falhas da Engine depois de restaurar o container original.
+#[allow(clippy::too_many_lines)]
 pub async fn update_container(
-    id: &str,
+    request: &ContainerUpdateRequest,
     progress: &Progress,
-) -> Result<DockerActionResponse, DockerError> {
+) -> Result<ContainerUpdateOutcome, DockerError> {
+    request.validate()?;
+    let id = request.id.trim();
     let client = client()?;
     let inspect = serde_json::to_value(call(client.inspect_container(id, None)).await?)
         .map_err(|_| DockerError::Engine)?;
@@ -345,18 +417,57 @@ pub async fn update_container(
     }
     let plan = recreate_plan(&inspect)?;
 
-    pull_image(&plan.image, progress).await?;
-    let pulled = call(client.inspect_image(&plan.image)).await?;
-    if pulled.id.as_deref() == Some(plan.image_id.as_str()) {
-        let _ = progress.send("A imagem já está na versão mais recente.".into());
-        return Ok(DockerActionResponse {
-            success: true,
-            message: format!(
-                "{} já usa a versão mais recente de {}.",
-                plan.name, plan.image
-            ),
-        });
-    }
+    let (target_image, retag_rollback) = if let Some(revert_to) = request.revert_to.as_deref() {
+        let (repo, tag) = split_repo_tag(&plan.image)?;
+        let local = map_revert_inspect(call(client.inspect_image(revert_to)).await)?;
+        if local.id.as_deref() == Some(plan.image_id.as_str()) {
+            let _ = progress.send("O container já usa a versão solicitada da imagem.".into());
+            return Ok(ContainerUpdateOutcome {
+                message: format!(
+                    "{} já usa a versão solicitada de {}.",
+                    plan.name, plan.image
+                ),
+                name: plan.name,
+                image: plan.image,
+                changed: false,
+                previous_image_id: plan.image_id.clone(),
+                image_id: plan.image_id,
+                repo_digests: local.repo_digests.unwrap_or_default(),
+            });
+        }
+        let _ = progress.send(format!(
+            "Reetiquetando versão anterior para {}…",
+            plan.image
+        ));
+        call(client.tag_image(
+            revert_to,
+            Some(TagImageOptions {
+                repo: repo.as_str(),
+                tag: tag.as_str(),
+            }),
+        ))
+        .await?;
+        (local, Some((repo, tag)))
+    } else {
+        pull_image(&plan.image, request.registry.as_ref(), progress).await?;
+        let pulled = call(client.inspect_image(&plan.image)).await?;
+        if pulled.id.as_deref() == Some(plan.image_id.as_str()) {
+            let _ = progress.send("A imagem já está na versão mais recente.".into());
+            return Ok(ContainerUpdateOutcome {
+                message: format!(
+                    "{} já usa a versão mais recente de {}.",
+                    plan.name, plan.image
+                ),
+                name: plan.name,
+                image: plan.image,
+                changed: false,
+                previous_image_id: plan.image_id.clone(),
+                image_id: plan.image_id,
+                repo_digests: pulled.repo_digests.unwrap_or_default(),
+            });
+        }
+        (pulled, None)
+    };
 
     let backup = format!("{}-old-{}", plan.name, chrono::Utc::now().timestamp());
     let _ = progress.send(format!("Renomeando {} para {backup}…", plan.name));
@@ -375,7 +486,15 @@ pub async fn update_container(
         )
         .await
         {
-            rollback(&client, &full_id, &plan, None, progress).await;
+            rollback(
+                &client,
+                &full_id,
+                &plan,
+                None,
+                retag_rollback.as_ref(),
+                progress,
+            )
+            .await;
             return Err(error);
         }
     }
@@ -398,18 +517,38 @@ pub async fn update_container(
             {
                 tracing::warn!(%error, container = %full_id, "falha ao remover container antigo após atualização");
             }
-            Ok(DockerActionResponse {
-                success: true,
-                message: format!(
-                    "{} recriado com a imagem atual de {} ({}).",
-                    plan.name,
-                    plan.image,
-                    new_id.chars().take(12).collect::<String>()
-                ),
+            let short_id: String = new_id.chars().take(12).collect();
+            let message = if request.revert_to.is_some() {
+                format!(
+                    "{} revertido para a versão anterior de {} ({short_id}).",
+                    plan.name, plan.image
+                )
+            } else {
+                format!(
+                    "{} recriado com a imagem atual de {} ({short_id}).",
+                    plan.name, plan.image
+                )
+            };
+            Ok(ContainerUpdateOutcome {
+                name: plan.name,
+                image: plan.image,
+                changed: true,
+                previous_image_id: plan.image_id,
+                image_id: target_image.id.unwrap_or_default(),
+                repo_digests: target_image.repo_digests.unwrap_or_default(),
+                message,
             })
         }
         Err((error, created)) => {
-            rollback(&client, &full_id, &plan, created.as_deref(), progress).await;
+            rollback(
+                &client,
+                &full_id,
+                &plan,
+                created.as_deref(),
+                retag_rollback.as_ref(),
+                progress,
+            )
+            .await;
             Err(error)
         }
     }
@@ -505,9 +644,23 @@ async fn rollback(
     original_id: &str,
     plan: &RecreatePlan,
     created: Option<&str>,
+    retag_rollback: Option<&(String, String)>,
     progress: &Progress,
 ) {
     let _ = progress.send("Falha na atualização; restaurando o container original…".into());
+    if let Some((repo, tag)) = retag_rollback {
+        if let Err(error) = call(client.tag_image(
+            &plan.image_id,
+            Some(TagImageOptions {
+                repo: repo.as_str(),
+                tag: tag.as_str(),
+            }),
+        ))
+        .await
+        {
+            tracing::warn!(%error, image = %plan.image, "rollback: falha ao restaurar tag da imagem original");
+        }
+    }
     if let Some(created) = created {
         if let Err(error) = call_within(
             LIFECYCLE_TIMEOUT,
@@ -683,5 +836,65 @@ mod tests {
             Some("abc: Downloading [==>  ] 1MB/2MB")
         );
         assert_eq!(progress_line(None, Some(" "), None), None);
+    }
+
+    #[tokio::test]
+    async fn credencial_errada_e_recusada_antes_do_pull() {
+        use agent_protocol::docker::stacks::Secret;
+
+        let wrong = RegistryAuth {
+            registry: "ghcr.io".into(),
+            username: "bot".into(),
+            secret: Secret::new("segredo"),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let error = pull_image("nginx:alpine", Some(&wrong), &tx)
+            .await
+            .expect_err("devia recusar");
+        assert!(matches!(error, DockerError::Validation(_)), "{error:?}");
+    }
+
+    #[test]
+    fn credencial_que_casa_vira_cabecalho_da_engine() {
+        use agent_protocol::docker::stacks::Secret;
+
+        let auth = RegistryAuth {
+            registry: "index.docker.io".into(),
+            username: "bot".into(),
+            secret: Secret::new("s3nh4"),
+        };
+        let creds = docker_credentials("nginx:alpine", Some(&auth))
+            .expect("casa")
+            .expect("credencial");
+        assert_eq!(creds.username.as_deref(), Some("bot"));
+        assert_eq!(creds.password.as_deref(), Some("s3nh4"));
+        assert_eq!(creds.serveraddress.as_deref(), Some("index.docker.io"));
+        assert!(docker_credentials("nginx:alpine", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn revert_sem_imagem_local_e_recusado_e_tags_sao_separadas() {
+        let error = map_revert_inspect::<()>(Err(DockerError::NotFound)).expect_err("404");
+        assert!(
+            matches!(error, DockerError::Validation(ref msg) if msg.contains("removida do host")),
+            "{error:?}"
+        );
+        assert_eq!(
+            split_repo_tag("nginx").unwrap(),
+            ("nginx".into(), "latest".into())
+        );
+        assert_eq!(
+            split_repo_tag("nginx:alpine").unwrap(),
+            ("nginx".into(), "alpine".into())
+        );
+        assert_eq!(
+            split_repo_tag("registry.local:5000/acme/api:1.2").unwrap(),
+            ("registry.local:5000/acme/api".into(), "1.2".into())
+        );
+        assert_eq!(
+            split_repo_tag("registry.local:5000/acme/api").unwrap(),
+            ("registry.local:5000/acme/api".into(), "latest".into())
+        );
+        assert!(split_repo_tag("ghcr.io/acme/api@sha256:abc").is_err());
     }
 }

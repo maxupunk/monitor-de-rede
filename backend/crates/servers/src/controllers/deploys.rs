@@ -32,6 +32,7 @@ use crate::{
         ApplicationInput, ApproveInput, CentralUrlQuery, CredentialInput, DeployInput, DeployWhen,
         EnvPreviewInput, EnvSaveInput, HookInput, RejectInput, SetupInput, TargetInput,
     },
+    dtos::image_updates::ImageHookInput,
     views::deploys::{
         DeployBackupView, DeployCredentialView, DeployEnvContentView, DeployEnvSaved,
         DeployEnvVersionView, DeployRunLogView, DeployWorkflowView,
@@ -790,10 +791,40 @@ async fn github_hook(
     Ok((StatusCode::ACCEPTED, Json(response)).into_response())
 }
 
+async fn github_images_hook(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<Response> {
+    let token = bearer(&headers)?;
+    let claims = oidc::verify(token, oidc::github_keys(), &oidc::audience()).await?;
+    let input: ImageHookInput = serde_json::from_slice(&body)
+        .map_err(|_| AppError::bad_request("Corpo inválido: envie JSON com 'images'"))?;
+    input.validate()?;
+    let response = match crate::image_updates::auto::ci_requested(&ctx, &claims, &input).await {
+        Ok(response) => response,
+        Err(error) => {
+            if error.status().is_server_error() {
+                oidc::release(&claims);
+            }
+            return Err(error);
+        }
+    };
+    tracing::info!(
+        repository = %claims.repository,
+        git_ref = %claims.git_ref,
+        sha = %claims.sha,
+        items = response.items.len(),
+        "webhook de atualização de imagens do GitHub recebido"
+    );
+    Ok((StatusCode::ACCEPTED, Json(response)).into_response())
+}
+
 /// A rota pública do webhook: o ponto de montagem a registra fora do guarda
 /// JWT.
 pub fn hook_routes() -> Routes {
     Routes::new()
         .prefix("/deploy-hooks")
         .add("/github", post(github_hook))
+        .add("/github/images", post(github_images_hook))
 }

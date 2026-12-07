@@ -175,6 +175,27 @@ fn spawn_background_routines(ctx: &AppContext) {
         "despachante_de_deploys",
         netmonitor_servers::deploys::orchestrator::run,
     );
+    // Runners self-hosted do GitHub (ADR 029): reconcilia os pools no líder.
+    spawn_while_leader(
+        ctx,
+        role,
+        "runners_github",
+        netmonitor_servers::ci_runners::supervisor::run,
+    );
+    // Atualização de imagens Docker (ADR 030): verificador compartilhado e
+    // despachante de runs automáticos no líder.
+    spawn_while_leader(
+        ctx,
+        role,
+        "verificador_de_imagens",
+        netmonitor_servers::image_updates::checker::run,
+    );
+    spawn_while_leader(
+        ctx,
+        role,
+        "despachante_de_imagens",
+        netmonitor_servers::image_updates::dispatcher::run,
+    );
     // Migrações entre servidores (ADR 026): encerra as que o reinício
     // interrompeu (devolvendo a origem) e avisa o prazo vencido da origem
     // guardada.

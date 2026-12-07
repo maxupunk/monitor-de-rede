@@ -16,6 +16,10 @@
 //! * [`databases`] — dump e restauração nativos, pela ponte do agente;
 //! * [`deploys`] — o deploy contínuo (ADR 021): aplicações, alvos, a fila
 //!   com aprovação e janela, o webhook OIDC do GitHub e o rollback;
+//! * [`ci_runners`] — os runners self-hosted do GitHub Actions (ADR 029):
+//!   pools, configuração JIT pelo GitHub App e o supervisor no líder;
+//! * [`image_updates`] — verificação e atualização de imagens nos servidores
+//!   Docker (ADR 030): políticas, verificador, despachante, SSE e hook OIDC;
 //! * [`controllers`], [`dtos`], [`views`] — as rotas `/api/docker` e
 //!   `/api/databases`.
 
@@ -23,12 +27,14 @@ pub mod agent_host;
 pub mod ai_tools;
 pub mod area_policy;
 pub mod central;
+pub mod ci_runners;
 pub mod container_monitor;
 pub mod controllers;
 pub mod databases;
 pub mod deploys;
 pub mod docker;
 pub mod dtos;
+pub mod image_updates;
 pub mod migrations;
 pub mod views;
 pub mod widgets;

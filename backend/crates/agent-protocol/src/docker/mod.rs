@@ -5,9 +5,11 @@
 //! precisam do mesmo tipo dos dois lados do fio — e o contrato não pode
 //! depender de área nenhuma (ADR 017).
 
+pub mod ci_runners;
 pub mod images;
 pub mod stacks;
 pub mod transfers;
+pub mod updates;
 pub mod views;
 
 use serde::{Deserialize, Serialize};

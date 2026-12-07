@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/utils/network_address_utils.dart';
 import 'package:netmonitor_app/core/config/server_config.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
@@ -39,6 +40,7 @@ class _DeployConnectionsBodyState
     extends ConsumerState<_DeployConnectionsBody> {
   final TextEditingController _orgCtrl = TextEditingController();
   bool _allowWrite = true;
+  bool _allowRunners = false;
   bool _creatingManifest = false;
 
   /// Com uma conexão feita, o formulário de outra fica recolhido.
@@ -81,6 +83,7 @@ class _DeployConnectionsBodyState
             origin: origin,
             organization: _orgCtrl.text.trim(),
             allowWrite: _allowWrite,
+            allowRunners: _allowRunners,
           );
       if (!mounted) return;
       // Na Web o formulário troca esta página pela do GitHub, que volta a
@@ -261,6 +264,10 @@ class _DeployConnectionsBodyState
               busy: _busyConnections.contains(conn.id),
               onRefresh: () => _refreshConnection(conn),
               onRemove: () => _removeConnection(conn),
+              onOpenRunners: () {
+                Navigator.of(context).pop();
+                GoRouter.maybeOf(context)?.go('/deploys/runners');
+              },
             ),
           ),
         if (_notice != null) ...<Widget>[
@@ -272,6 +279,8 @@ class _DeployConnectionsBodyState
             orgCtrl: _orgCtrl,
             allowWrite: _allowWrite,
             onAllowWriteChanged: (v) => setState(() => _allowWrite = v),
+            allowRunners: _allowRunners,
+            onAllowRunnersChanged: (v) => setState(() => _allowRunners = v),
             submitting: _creatingManifest,
             anotherAccount: connections.isNotEmpty,
             onSubmit: _startGithubManifest,
@@ -374,12 +383,14 @@ class _GithubConnectionTile extends StatelessWidget {
     required this.busy,
     required this.onRefresh,
     required this.onRemove,
+    required this.onOpenRunners,
   });
 
   final DeployGithubConnectionView connection;
   final bool busy;
   final VoidCallback onRefresh;
   final VoidCallback onRemove;
+  final VoidCallback onOpenRunners;
 
   @override
   Widget build(BuildContext context) {
@@ -440,6 +451,13 @@ class _GithubConnectionTile extends StatelessWidget {
                 icon: Icons.apps,
                 label: 'App ${conn.appSlug}',
               ),
+              if (conn.canManageRunners)
+                const SemanticChip(
+                  compact: true,
+                  tone: SemanticTone.success,
+                  icon: Icons.directions_run_outlined,
+                  label: 'Runners',
+                ),
             ],
           ),
           const SizedBox(height: 8),
@@ -468,6 +486,12 @@ class _GithubConnectionTile extends StatelessWidget {
                   onPressed: busy ? null : () => _openExternal(conn.installUrl),
                   icon: const Icon(Icons.folder_copy_outlined, size: 16),
                   label: const Text('Escolher repositórios'),
+                ),
+              if (conn.installed)
+                OutlinedButton.icon(
+                  onPressed: busy ? null : onOpenRunners,
+                  icon: const Icon(Icons.directions_run_outlined, size: 16),
+                  label: const Text('Runners do GitHub'),
                 ),
               OutlinedButton.icon(
                 onPressed: busy ? null : onRefresh,
@@ -500,6 +524,8 @@ class _ConnectGithubForm extends StatelessWidget {
     required this.orgCtrl,
     required this.allowWrite,
     required this.onAllowWriteChanged,
+    required this.allowRunners,
+    required this.onAllowRunnersChanged,
     required this.submitting,
     required this.anotherAccount,
     required this.onSubmit,
@@ -508,6 +534,8 @@ class _ConnectGithubForm extends StatelessWidget {
   final TextEditingController orgCtrl;
   final bool allowWrite;
   final ValueChanged<bool> onAllowWriteChanged;
+  final bool allowRunners;
+  final ValueChanged<bool> onAllowRunnersChanged;
   final bool submitting;
   final bool anotherAccount;
   final VoidCallback onSubmit;
@@ -563,6 +591,18 @@ class _ConnectGithubForm extends StatelessWidget {
                 'Sempre em branch própria do NetMonitor, nunca na branch padrão.',
               ),
               onChanged: onAllowWriteChanged,
+            ),
+          ),
+          Material(
+            type: MaterialType.transparency,
+            child: SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: allowRunners,
+              title: const Text('Permitir gerenciar runners do GitHub'),
+              subtitle: const Text(
+                'Adiciona a permissão Administration: write para provisionar runners efêmeros.',
+              ),
+              onChanged: onAllowRunnersChanged,
             ),
           ),
           Align(

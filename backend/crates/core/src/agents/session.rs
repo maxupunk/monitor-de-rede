@@ -46,6 +46,7 @@ const fn permission_bit(permission: Permission) -> u16 {
         Permission::Deploy => 1 << 10,
         Permission::Build => 1 << 11,
         Permission::Migrate => 1 << 12,
+        Permission::Runner => 1 << 13,
     }
 }
 
@@ -660,7 +661,11 @@ mod tests {
         let error = session
             .request(
                 Command::Docker {
-                    call: DockerCall::UpdateContainer { id: "web".into() },
+                    call: DockerCall::UpdateContainer {
+                        request: agent_protocol::docker::updates::ContainerUpdateRequest::new(
+                            "web",
+                        ),
+                    },
                 },
                 Duration::from_secs(1),
             )

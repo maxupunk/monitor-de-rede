@@ -16,8 +16,8 @@ use std::collections::HashSet;
 use loco_rs::Result;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-/// As 71 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
-pub const CREATION_ORDER: [&str; 71] = [
+/// As 76 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
+pub const CREATION_ORDER: [&str; 76] = [
     "users",
     "sites",
     "probes",
@@ -91,6 +91,15 @@ pub const CREATION_ORDER: [&str; 71] = [
     "deploy_runs",
     // Migrações de projeto entre servidores (ADR 026). Sem FK.
     "docker_transfers",
+    // Runners do GitHub (ADR 029). Depois de `probes` e da conexão com o
+    // GitHub; os runners depois do pool.
+    "ci_runner_pools",
+    "ci_runners",
+    // Atualização de imagens nos servidores Docker (ADR 030). Depois de
+    // `probes` e `deploy_credentials`.
+    "image_update_policies",
+    "image_update_checks",
+    "image_update_runs",
     // Registry próprio (ADR 022). Repositórios antes do resto; tokens depois
     // de `users`; achados depois dos manifests.
     "registry_repositories",
@@ -132,7 +141,7 @@ pub const LOG_TABLES: [&str; 2] = ["device_logs", "log_templates"];
 /// Nome legível de cada tabela, para as telas que falam de banco (o espaço
 /// ocupado, o conteúdo de um backup). Um teste garante que nenhuma tabela do
 /// esquema fique sem nome.
-const LABELS: [(&str, &str); 74] = [
+const LABELS: [(&str, &str); 79] = [
     ("users", "Usuários"),
     ("sites", "Sites"),
     ("probes", "Agentes e sondas"),
@@ -193,6 +202,14 @@ const LABELS: [(&str, &str); 74] = [
     ("deploy_builds", "Compilações"),
     ("deploy_runs", "Execuções de deploy"),
     ("docker_transfers", "Migrações entre servidores"),
+    ("ci_runner_pools", "Pools de runners do GitHub"),
+    ("ci_runners", "Runners do GitHub"),
+    (
+        "image_update_policies",
+        "Políticas de atualização de imagem",
+    ),
+    ("image_update_checks", "Verificações de imagem"),
+    ("image_update_runs", "Atualizações de imagem"),
     ("registry_repositories", "Registry: repositórios"),
     ("registry_blobs", "Registry: camadas"),
     (
@@ -326,9 +343,9 @@ mod tests {
 
     #[test]
     fn cobre_todas_as_tabelas_sem_repetir() {
-        assert_eq!(CREATION_ORDER.len(), 71);
+        assert_eq!(CREATION_ORDER.len(), 76);
         let unicas: HashSet<&&str> = CREATION_ORDER.iter().collect();
-        assert_eq!(unicas.len(), 71, "há nome de tabela repetido");
+        assert_eq!(unicas.len(), 76, "há nome de tabela repetido");
     }
 
     #[test]

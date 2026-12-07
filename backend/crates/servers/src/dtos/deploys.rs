@@ -312,6 +312,9 @@ pub struct DeployGithubManifestInput {
     /// Pedir as permissões de escrita (abrir o PR do workflow).
     #[serde(default)]
     pub allow_write: bool,
+    /// Pedir `administration: write` para os runners do GitHub (ADR 029).
+    #[serde(default)]
+    pub allow_runners: bool,
 }
 
 /// O retorno do GitHub depois de criar o app.

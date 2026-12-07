@@ -196,3 +196,132 @@ do `.env`.
 Variáveis de ambiente: `AGENT_STACKS_DIR` (agente; `/stacks` na imagem,
 `/srv/netmonitor/stacks` nativo) e `DEPLOY_OIDC_AUDIENCE` (central, padrão
 `netmonitor-deploy`).
+
+---
+
+## 9. Runners do GitHub (self-hosted)
+
+> Decisão de arquitetura no [ADR 029](adr/029-runners-github-pelo-agente.md).
+
+O NetMonitor pode provisionar **runners self-hosted do GitHub Actions** nos servidores conectados pelo agente, executando os jobs na sua própria infraestrutura para economizar minutos do GitHub. Cada runner roda como um container **efêmero** (um job e destruído com `AutoRemove`), isolado na rede `netmonitor-runners` (sem ICC, sem `docker.sock`, sem bind do host e sem privilégio), autenticado por **configuração JIT** de uso único emitida pela central.
+
+### 9.1 Conceder `Administration: Read & write` ao GitHub App
+
+A emissão da configuração JIT (`generate-jitconfig`) e a conferência de proteção contra forks exigem a permissão **Administration: Read & write** no GitHub App da central:
+
+- **Conexão nova**: ao criar o GitHub App pelo assistente da central, marque a opção para permitir o gerenciamento de runners (`allow_runners`).
+- **Conexão já existente**:
+  1. Abra a página de permissões do app em `https://github.com/settings/apps/<slug>/permissions` (ou na organização, `https://github.com/organizations/<org>/settings/apps/<slug>/permissions`).
+  2. Em **Repository permissions**, altere **Administration** para **Read and write** e salve.
+  3. Aceite a solicitação de novas permissões na instalação do app (o link também aparece na tela **Runners do GitHub**).
+  4. De volta ao NetMonitor, clique em **Já concedi, conferir** (ou aguarde o retorno automático via `setup_on_update`) para atualizar `can_manage_runners`.
+
+### 9.2 Liberar o agente no servidor
+
+A permissão `runner` fica **fora do padrão** (inclusive no agente local da central) porque executa código de workflows no host. No servidor escolhido, habilite a permissão na política local e ajuste os tetos de recursos:
+
+```bash
+AGENT_ALLOW=read,lifecycle,monitor,runner
+# Opcionais (tetos locais aplicados mesmo que a central peça mais):
+AGENT_RUNNER_IMAGES=ghcr.io/actions/actions-runner
+AGENT_RUNNER_MAX=2
+AGENT_RUNNER_CPUS=4
+AGENT_RUNNER_MEMORY=8g
+```
+
+Reinicie o agente após alterar o ambiente. O agente só aceita imagens cujo repositório conste em `AGENT_RUNNER_IMAGES` e sempre aplica o menor valor entre o pedido do pool e o teto local.
+
+### 9.3 Criar o pool no assistente (4 passos)
+
+Acesse **Servidores → Runners do GitHub** (`/deploys/runners`) e clique em **Novo pool**:
+
+1. **Servidor**: escolha um agente online com Docker e permissão `runner` (agentes inelegíveis mostram o motivo e o trecho de `AGENT_ALLOW` pronto para copiar).
+2. **Repositório**: selecione a conexão GitHub App com `can_manage_runners` e escolha o repositório.
+3. **Rótulos e capacidade**: defina nome do pool, rótulos extras além de `self-hosted` e `netmonitor` (ex.: `linux-x64`), quantidade desejada de runners prontos (padrão `1`, respeitando `AGENT_RUNNER_MAX`) e limites de CPU/memória. Em repositório público, o cache de ferramentas (`tool_cache`) fica bloqueado.
+4. **Conferência**: a tela executa a checagem ao vivo (`POST /api/deploys/runners/github/readiness`) com ações corretivas item a item. Em **repositório público**, exige obrigatoriamente:
+   - aprovação de PRs de fork configurada como `all_external_contributors` (ajustável em um clique pelo botão na própria conferência);
+   - marcação do termo de ciência (registrado na auditoria).
+
+O botão **Criar** só é liberado sem nenhum item em estado `error`. Depois de criado, o card acompanha o ciclo (`Iniciando…` → `Aguardando jobs` → `Em job`) em tempo real pelo SSE `deploys:runner-pool`, sem polling.
+
+### 9.4 Ativar nos workflows e voltar ao GitHub-hosted
+
+Os workflows suportados (`.github/workflows/ci.yaml` nos jobs `rustfmt`, `clippy`, `test-sqlite` e `frontend`, e `.github/workflows/android-apk.yml` no job `build`) usam opt-in pela variável de repositório **`NETMONITOR_RUNNER_LABELS`**:
+
+1. No GitHub, abra **Settings → Secrets and variables → Actions → Variables → New repository variable**.
+2. Crie a variável:
+   - **Name**: `NETMONITOR_RUNNER_LABELS`
+   - **Value**: `["self-hosted","netmonitor"]` (ou copie o snippet exibido no card do pool).
+
+Os workflows mantêm PRs de forks sempre em `ubuntu-latest`, e o `android-apk.yml` instala o Android SDK automaticamente com `android-actions/setup-android` apenas quando `runner.environment == 'self-hosted'`. Jobs que dependem de Docker (`test-postgres`, `docker-build`, `agent-image`) continuam no GitHub-hosted na v1.
+
+**Para voltar imediatamente ao GitHub-hosted**: apague ou esvazie a variável `NETMONITOR_RUNNER_LABELS` no repositório. Os novos runs passam a rodar em `ubuntu-latest` na hora (jobs já enfileirados para `self-hosted` aguardam até 24 h ou podem ser cancelados e reexecutados).
+
+### 9.5 Isolamento de rede recomendado no host (`DOCKER-USER`)
+
+A rede `netmonitor-runners` bloqueia comunicação entre containers (`enable_icc=false`), mas o container ainda precisa alcançar a internet (`github.com`) pela bridge e, por padrão no Docker, poderia alcançar IPs da LAN privada do host. Como o agente não altera o firewall do sistema, recomenda-se aplicar no host regras na cadeia `DOCKER-USER` bloqueando acesso dos containers da sub-rede `netmonitor-runners` às faixas privadas (ajuste `SUBNET` para a sub-rede atribuída à bridge `netmonitor-runners` via `docker network inspect netmonitor-runners`):
+
+```bash
+SUBNET="$(docker network inspect netmonitor-runners -f '{{(index .IPAM.Config 0).Subnet}}')"
+sudo iptables -I DOCKER-USER -s "$SUBNET" -d 10.0.0.0/8 -j DROP
+sudo iptables -I DOCKER-USER -s "$SUBNET" -d 172.16.0.0/12 -j DROP
+sudo iptables -I DOCKER-USER -s "$SUBNET" -d 192.168.0.0/16 -j DROP
+sudo iptables -I DOCKER-USER -s "$SUBNET" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+```
+
+> A regra `ESTABLISHED,RELATED` inserida por último fica no topo da cadeia, permitindo o retorno de conexões de saída para a internet enquanto bloqueia novas conexões originadas pelos runners para a rede interna.
+
+---
+
+## 10. Atualizar containers pelo CI (ADR 030)
+
+> Decisão de arquitetura no [ADR 030](adr/030-atualizacao-de-imagens.md).
+
+Para containers que **não** pertencem a um alvo de deploy contínuo (compose fora de `AGENT_STACKS_DIR`, `docker run` ou imagens com tag móvel como `:latest`), o NetMonitor verifica periodicamente se o digest remoto da tag mudou e permite atualizar **manualmente** (container, projeto ou servidor inteiro) ou **automaticamente a partir do CI** (ou do push no registry próprio).
+
+### 10.1 Como funciona a autorização (`auto_ci`)
+
+1. Na aba **Docker → Atualizações** (`/docker/updates`), abra o menu do container, do projeto ou do servidor e clique em **Política…**.
+2. Selecione o modo **`auto_ci`** (Atualizar pelo CI), informe o repositório GitHub autorizado (`dono/repo`), opcionalmente a branch/ref (`githubRef`), janela de manutenção, aprovação e credencial de registry (se a imagem for privada).
+3. Quando o workflow terminar o `push` da imagem, ele chama `POST /api/deploy-hooks/github/images` apresentando um token **OIDC** emitido pelo próprio GitHub (`id-token: write`, `audience=netmonitor-deploy`), sem nenhum segredo estático salvo no repositório.
+4. O token OIDC **não escolhe servidor nem container**: a central casa a imagem recebida apenas com containers cuja política efetiva seja `auto_ci` para aquele repositório e `ref`, confere o digest no registry por `HEAD` sem cache e executa o recreate com healthcheck (90 s) e rollback automático no agente (`update`). Eventos `pull_request` nunca disparam atualização.
+
+### 10.2 Snippet do workflow no GitHub Actions
+
+A própria tela de política gera o trecho preenchido (`GET /api/docker/updates/workflow?image=`). Exemplo com `NETMONITOR_URL` (variável do repositório com precedência sobre a URL padrão da central):
+
+```yaml
+  netmonitor-update:
+    needs: build            # o job que fez o push (docker/build-push-action expõe outputs.digest)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Atualizar containers no NetMonitor
+        env:
+          NETMONITOR_URL: ${{ vars.NETMONITOR_URL || 'https://central.exemplo.com' }}
+          IMAGE: ghcr.io/${{ github.repository }}:latest
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=netmonitor-deploy" | jq -r .value)
+          BODY=$(jq -n --arg image "$IMAGE" --arg digest "${DIGEST:-}" \
+            '{images: [{image: $image} + (if $digest == "" then {} else {digest: $digest} end)]}')
+          curl -fsS --retry 3 -X POST "$NETMONITOR_URL/api/deploy-hooks/github/images" \
+            -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$BODY"
+```
+
+No job `build`, exponha o digest publicado em `outputs: { digest: ${{ steps.push.outputs.digest }} }`.
+
+### 10.3 Proteção soberana no container e exclusões
+
+- **`com.netmonitor.update=disabled`**: impede qualquer verificação ou atualização automática/manual do container (a central nunca sobrescreve a label do host).
+- **`com.netmonitor.update=notify`**: mantém a verificação e os avisos, mas bloqueia atualizações automáticas (`auto` e `auto_ci`).
+- Containers marcados com `com.netmonitor.protected=true`, o próprio container da central e projetos já gerenciados por **Deploys** (`managed_by_deploy`) nunca são atualizados por este fluxo.
+
+### 10.4 Disparo automático pelo registry próprio (`/v2`)
+
+Quando uma imagem hospedada no **registry próprio da central** ([ADR 022](adr/022-registry-proprio.md)) recebe um novo push que move a tag (`catalog::set_tag`), a central dispara automaticamente as políticas `auto` e as políticas `auto_ci` sem repositório GitHub fixado — sem precisar de workflow nem de segredo adicional. Configure o host do registry próprio em **Configurações → Servidores → Atualização de imagens** (`internalRegistryHosts`).

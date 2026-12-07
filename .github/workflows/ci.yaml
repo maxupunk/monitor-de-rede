@@ -23,7 +23,7 @@ concurrency:
 jobs:
   rustfmt:
     name: Check Style
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.NETMONITOR_RUNNER_LABELS && fromJSON(vars.NETMONITOR_RUNNER_LABELS) || 'ubuntu-latest' }}
     timeout-minutes: 10
     defaults:
       run:
@@ -40,7 +40,7 @@ jobs:
 
   clippy:
     name: Run Clippy
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.NETMONITOR_RUNNER_LABELS && fromJSON(vars.NETMONITOR_RUNNER_LABELS) || 'ubuntu-latest' }}
     timeout-minutes: 40
     defaults:
       run:
@@ -61,7 +61,7 @@ jobs:
 
   test-sqlite:
     name: Run Tests (SQLite)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.NETMONITOR_RUNNER_LABELS && fromJSON(vars.NETMONITOR_RUNNER_LABELS) || 'ubuntu-latest' }}
     timeout-minutes: 60
     defaults:
       run:
@@ -118,7 +118,7 @@ jobs:
 
   frontend:
     name: Frontend Checks (Flutter)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.NETMONITOR_RUNNER_LABELS && fromJSON(vars.NETMONITOR_RUNNER_LABELS) || 'ubuntu-latest' }}
     timeout-minutes: 40
     defaults:
       run:

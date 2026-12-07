@@ -11,7 +11,7 @@ use sea_orm::{
 };
 
 use netmonitor_core::{
-    models::{deploy_applications, deploy_github_connections},
+    models::{ci_runner_pools, deploy_applications, deploy_github_connections},
     shared::{
         crypto,
         errors::{AppError, AppResult},
@@ -74,6 +74,7 @@ pub async fn save<C: ConnectionTrait>(
     active.client_id = Set(conversion.client_id.clone());
     active.private_key_encrypted = Set(crypto::encrypt(&conversion.pem)?);
     active.can_write = Set(conversion.can_write());
+    active.can_manage_runners = Set(app::can_manage_runners(&conversion.permissions));
     if let Some(secret) = conversion.webhook_secret.as_deref() {
         active.webhook_secret_encrypted = Set(Some(crypto::encrypt(secret)?));
     }
@@ -143,6 +144,7 @@ async fn apply<C: ConnectionTrait>(
     active.installation_id = Set(installation.map(|item| item.id));
     if let Some(installation) = installation {
         active.can_write = Set(app::can_write(&installation.permissions));
+        active.can_manage_runners = Set(app::can_manage_runners(&installation.permissions));
     }
     Ok(active.update(db).await?)
 }
@@ -204,7 +206,7 @@ pub async fn refresh<C: ConnectionTrait>(
 
 /// # Errors
 ///
-/// `404`; `409` enquanto alguma aplicação usa a conexão.
+/// `404`; `409` enquanto alguma aplicação ou pool de runners usa a conexão.
 pub async fn delete<C: ConnectionTrait>(
     db: &C,
     id: i64,
@@ -218,6 +220,17 @@ pub async fn delete<C: ConnectionTrait>(
         return Err(AppError::conflict(format!(
             "A conexão com {} está em uso por {used} aplicação(ões): troque a conexão delas \
              antes de remover",
+            row.account_login
+        )));
+    }
+    let pools = ci_runner_pools::Entity::find()
+        .filter(ci_runner_pools::Column::GithubConnectionId.eq(id))
+        .count(db)
+        .await?;
+    if pools > 0 {
+        return Err(AppError::conflict(format!(
+            "A conexão com {} está em uso por {pools} pool(s) de runners do GitHub: remova os \
+             pools antes de remover a conexão",
             row.account_login
         )));
     }

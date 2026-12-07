@@ -100,6 +100,12 @@ const List<AgentPermissionMeta> agentPermissionsCatalog = <AgentPermissionMeta>[
         'Enviar imagens e receber volumes ao mover um projeto entre servidores.',
     sensitive: true,
   ),
+  AgentPermissionMeta(
+    key: 'runner',
+    label: 'Runners do GitHub',
+    description: 'Executa workflows do GitHub neste servidor.',
+    sensitive: true,
+  ),
 ];
 
 const String defaultDatabaseTargets =

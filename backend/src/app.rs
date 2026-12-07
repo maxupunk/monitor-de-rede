@@ -228,6 +228,10 @@ impl Hooks for App {
                     .layer(business_auth.clone()),
             )
             .add_route(
+                netmonitor_servers::controllers::image_updates::routes()
+                    .layer(business_auth.clone()),
+            )
+            .add_route(
                 netmonitor_servers::controllers::deploys::routes().layer(business_auth.clone()),
             )
             .add_route(
@@ -240,6 +244,9 @@ impl Hooks for App {
             .add_route(
                 netmonitor_servers::controllers::deploy_github::routes()
                     .layer(business_auth.clone()),
+            )
+            .add_route(
+                netmonitor_servers::controllers::ci_runners::routes().layer(business_auth.clone()),
             )
             .add_route(controllers::server_addresses::routes().layer(business_auth.clone()))
             .add_route(controllers::settings::routes().layer(business_auth.clone()))

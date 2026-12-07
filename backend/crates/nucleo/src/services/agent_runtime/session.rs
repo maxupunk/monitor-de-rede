@@ -173,6 +173,8 @@ const fn is_long_running(command: &Command) -> bool {
                 | DockerCall::PullImage { .. }
                 | DockerCall::Compose { .. }
                 | DockerCall::UpdateContainer { .. }
+                | DockerCall::RunnerStart { .. }
+                | DockerCall::RunnerWait { .. }
         } | Command::Throughput { .. }
             | Command::Discovery { .. }
     )

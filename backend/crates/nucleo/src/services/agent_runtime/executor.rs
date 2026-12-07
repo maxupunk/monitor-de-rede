@@ -141,7 +141,11 @@ mod tests {
         let error = executor
             .execute(
                 Command::Docker {
-                    call: DockerCall::UpdateContainer { id: "web".into() },
+                    call: DockerCall::UpdateContainer {
+                        request: agent_protocol::docker::updates::ContainerUpdateRequest::new(
+                            "web",
+                        ),
+                    },
                 },
                 chunks,
                 CancellationToken::new(),

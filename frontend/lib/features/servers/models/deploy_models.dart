@@ -510,8 +510,10 @@ class DeployGithubConnectionView {
     required this.appSlug,
     required this.installed,
     required this.canWrite,
+    this.canManageRunners = false,
     required this.installUrl,
     required this.settingsUrl,
+    this.permissionsUrl = '',
     required this.createdAt,
   });
 
@@ -521,8 +523,10 @@ class DeployGithubConnectionView {
   final String appSlug;
   final bool installed;
   final bool canWrite;
+  final bool canManageRunners;
   final String installUrl;
   final String settingsUrl;
+  final String permissionsUrl;
   final String createdAt;
 
   factory DeployGithubConnectionView.fromJson(Map<String, dynamic> json) {
@@ -533,8 +537,10 @@ class DeployGithubConnectionView {
       appSlug: (json['appSlug'] as String?) ?? '',
       installed: parseBool(json['installed']),
       canWrite: parseBool(json['canWrite']),
+      canManageRunners: parseBool(json['canManageRunners']),
       installUrl: (json['installUrl'] as String?) ?? '',
       settingsUrl: (json['settingsUrl'] as String?) ?? '',
+      permissionsUrl: (json['permissionsUrl'] as String?) ?? '',
       createdAt: (json['createdAt'] as String?) ?? '',
     );
   }

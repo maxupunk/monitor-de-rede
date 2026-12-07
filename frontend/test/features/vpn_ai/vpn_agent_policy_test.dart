@@ -25,6 +25,7 @@ const Set<String> _backendPermissions = <String>{
   'deploy',
   'build',
   'migrate',
+  'runner',
 };
 
 class _RecordingAdapter implements HttpClientAdapter {

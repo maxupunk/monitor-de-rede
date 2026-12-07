@@ -8,6 +8,7 @@ import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/agent_models.dart';
 import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/widgets/agent_enrollment_dialog.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -357,6 +358,11 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
                     (agent) => _AgentCard(
                       agent: agent,
                       isAdmin: isAdmin,
+                      pendingImageUpdates: ref.watch(
+                        imageUpdatesProvider.select(
+                          (s) => s.pendingCountFor(agent.hostKey),
+                        ),
+                      ),
                       movePaths: movePaths,
                       onEdit: () => _openEditAgent(agent),
                       onReissue: () => _reissueEnrollment(agent),
@@ -553,6 +559,7 @@ class _AgentCard extends StatelessWidget {
   const _AgentCard({
     required this.agent,
     required this.isAdmin,
+    this.pendingImageUpdates = 0,
     required this.movePaths,
     required this.onEdit,
     required this.onReissue,
@@ -563,6 +570,7 @@ class _AgentCard extends StatelessWidget {
 
   final AgentView agent;
   final bool isAdmin;
+  final int pendingImageUpdates;
   final List<ServerConnectPathContribution> movePaths;
   final VoidCallback onEdit;
   final VoidCallback onReissue;
@@ -694,19 +702,38 @@ class _AgentCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          if (agent.local) ...<Widget>[
-            const Align(
-              alignment: Alignment.centerLeft,
-              child: Tooltip(
-                message:
-                    'Agente local gerenciado pelo docker-compose.yml (netmonitor-agent — ADR 014).',
-                child: SemanticChip(
-                  label: 'Esta central',
-                  tone: SemanticTone.info,
-                  icon: Icons.shield_outlined,
-                  compact: true,
-                ),
-              ),
+          if (agent.local || pendingImageUpdates > 0) ...<Widget>[
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: <Widget>[
+                if (agent.local)
+                  const Tooltip(
+                    message:
+                        'Agente local gerenciado pelo docker-compose.yml (netmonitor-agent — ADR 014).',
+                    child: SemanticChip(
+                      label: 'Esta central',
+                      tone: SemanticTone.info,
+                      icon: Icons.shield_outlined,
+                      compact: true,
+                    ),
+                  ),
+                if (pendingImageUpdates > 0)
+                  InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => context.go(
+                      '/docker/updates?host=${Uri.encodeQueryComponent(agent.hostKey)}',
+                    ),
+                    child: SemanticChip(
+                      label: pendingImageUpdates == 1
+                          ? '1 atualização pendente'
+                          : '$pendingImageUpdates atualizações pendentes',
+                      tone: SemanticTone.warning,
+                      icon: Icons.system_update_alt,
+                      compact: true,
+                    ),
+                  ),
+              ],
             ),
             const SizedBox(height: 8),
           ],

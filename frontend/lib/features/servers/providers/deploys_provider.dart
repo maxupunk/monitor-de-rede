@@ -377,6 +377,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
     required String origin,
     String? organization,
     required bool allowWrite,
+    bool allowRunners = false,
   }) async {
     final raw = await _api.post<Map<String, dynamic>>(
       '/deploys/github/manifest',
@@ -385,6 +386,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
         if (organization != null && organization.isNotEmpty)
           'organization': organization,
         'allowWrite': allowWrite,
+        'allowRunners': allowRunners,
       },
     );
     return DeployGithubManifestView.fromJson(raw);

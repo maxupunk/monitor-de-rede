@@ -230,6 +230,23 @@ static FULL: &[TableIo] = &[
     table_io!(Store::Main, _entities::deploy_builds, "deploy_builds"),
     table_io!(Store::Main, _entities::deploy_runs, "deploy_runs"),
     table_io!(Store::Main, _entities::docker_transfers, "docker_transfers"),
+    table_io!(Store::Main, _entities::ci_runner_pools, "ci_runner_pools"),
+    table_io!(Store::Main, _entities::ci_runners, "ci_runners"),
+    table_io!(
+        Store::Main,
+        _entities::image_update_policies,
+        "image_update_policies"
+    ),
+    table_io!(
+        Store::Main,
+        _entities::image_update_checks,
+        "image_update_checks"
+    ),
+    table_io!(
+        Store::Main,
+        _entities::image_update_runs,
+        "image_update_runs"
+    ),
     table_io!(
         Store::Main,
         _entities::registry_repositories,

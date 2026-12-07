@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::docker::{
     builds::{BuildChunk, ImageHost, ImageImportRequest},
+    ci_runners::{RunnerChunk, RunnerHost},
     compose,
     engine::ContainerAction,
     maintenance::{DockerMaintenance, Progress},
@@ -214,16 +215,17 @@ impl DockerCommands {
             DockerCall::InspectImage { id } => docker(engine.inspect_image_raw(&id).await),
             DockerCall::RemoveImage { id, force } => docker(engine.remove_image(&id, force).await),
             DockerCall::PruneImages => docker(engine.prune_images_raw().await),
-            DockerCall::PullImage { image } => {
+            DockerCall::PullImage { image, registry } => {
                 Self::long(chunks, |progress| async move {
-                    engine.pull_image(&image, progress).await
+                    engine.pull_image(&image, registry.as_ref(), progress).await
                 })
                 .await
             }
-            DockerCall::UpdateContainer { id } => {
-                self.guard(&id).await?;
+            DockerCall::UpdateContainer { request } => {
+                request.validate().map_err(RemoteError::from)?;
+                self.guard(&request.id).await?;
                 Self::long(chunks, |progress| async move {
-                    engine.update_container(&id, progress).await
+                    engine.update_container(&request, progress).await
                 })
                 .await
             }
@@ -249,6 +251,29 @@ impl DockerCommands {
             DockerCall::DiskUsage => docker(crate::docker::volume_sync::disk_usage().await),
             DockerCall::StackReadiness { project } => {
                 docker(engine.stack_readiness(&project).await)
+            }
+            DockerCall::RunnerReadiness { image } => docker(engine.runner_readiness(&image).await),
+            DockerCall::RunnerList => docker(engine.list_runners().await),
+            DockerCall::RunnerStart { request } => {
+                Self::streamed::<RunnerChunk, _, _>(chunks, |events| async move {
+                    engine.start_runner(&request, events).await
+                })
+                .await
+            }
+            DockerCall::RunnerWait { name } => {
+                Self::streamed::<RunnerChunk, _, _>(chunks, |events| async move {
+                    engine.wait_runner(&name, events, cancel).await
+                })
+                .await
+            }
+            DockerCall::RunnerStop { name } => {
+                // O `stop_runner` recusa o que não tem o label de pool; o
+                // guard recusa, antes, o próprio agente e o protegido.
+                match self.guard(&name).await {
+                    Err(error) if error.code == ErrorCode::NotFound => {}
+                    other => other?,
+                }
+                docker(engine.stop_runner(&name).await)
             }
         }
     }

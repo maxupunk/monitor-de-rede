@@ -17,8 +17,15 @@
 //! mínimo de permissão para cada uso ([`Scope`]). Nenhum token de pessoa,
 //! nada que expire sem aviso, nada preso a quem configurou.
 //!
-//! O webhook do app fica desligado: o aviso de versão nova chega pelo token
-//! OIDC do Actions ([`crate::deploys::oidc`]).
+//! O webhook do app fica ligado em [`APP_HOOK_PATH`] (ADR 023): o aviso de
+//! push dispara a compilação no servidor e chega assinado com HMAC
+//! (`X-Hub-Signature-256`, conferido antes de ler o corpo). O aviso de versão
+//! compilada pelo workflow continua chegando pelo token OIDC do Actions
+//! ([`crate::deploys::oidc`]).
+//!
+//! Com `allow_runners`, o app pede também `administration: write`: é o que o
+//! GitHub exige para gerar a configuração JIT de um runner self-hosted e
+//! removê-lo (ADR 029, [`Scope::Runners`]).
 
 use std::{
     collections::HashMap,
@@ -86,9 +93,10 @@ pub fn validate_login(login: &str) -> AppResult<()> {
 }
 
 /// As permissões pedidas. Só leitura por padrão; a escrita (abrir o PR do
-/// workflow) é escolha de quem conecta.
+/// workflow) e os runners do GitHub (`administration: write`, ADR 029) são
+/// escolha de quem conecta.
 #[must_use]
-pub fn permissions(allow_write: bool) -> Map<String, Value> {
+pub fn permissions(allow_write: bool, allow_runners: bool) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("metadata".into(), "read".into());
     // Ver se o build do workflow passou.
@@ -101,13 +109,17 @@ pub fn permissions(allow_write: bool) -> Map<String, Value> {
     } else {
         out.insert("contents".into(), "read".into());
     }
+    if allow_runners {
+        // Gerar a configuração JIT e remover o runner self-hosted.
+        out.insert("administration".into(), "write".into());
+    }
     out
 }
 
 /// O manifest enviado ao GitHub. `name` precisa ser único no GitHub inteiro
 /// (o GitHub deixa trocar na tela dele).
 #[must_use]
-pub fn manifest(origin: &str, name: &str, allow_write: bool) -> Value {
+pub fn manifest(origin: &str, name: &str, allow_write: bool, allow_runners: bool) -> Value {
     let callback = format!("{origin}{CALLBACK_PATH}");
     json!({
         "name": name,
@@ -119,7 +131,7 @@ pub fn manifest(origin: &str, name: &str, allow_write: bool) -> Value {
         "setup_url": callback,
         "setup_on_update": true,
         "public": false,
-        "default_permissions": permissions(allow_write),
+        "default_permissions": permissions(allow_write, allow_runners),
         "default_events": ["push"],
     })
 }
@@ -231,6 +243,13 @@ pub fn can_write(permissions: &HashMap<String, String>) -> bool {
     ["contents", "pull_requests", "workflows"]
         .iter()
         .all(|key| permissions.get(*key).map(String::as_str) == Some("write"))
+}
+
+/// A instalação pode registrar e remover runners self-hosted do repositório
+/// (`administration: write`, ADR 029).
+#[must_use]
+pub fn can_manage_runners(permissions: &HashMap<String, String>) -> bool {
+    permissions.get("administration").map(String::as_str) == Some("write")
 }
 
 /// Troca o `code` pela chave do app.
@@ -350,6 +369,9 @@ pub enum Scope {
     Read,
     /// Tudo o que a instalação tem (abrir o PR do workflow).
     Full,
+    /// Registrar e remover runners self-hosted (ADR 029): só
+    /// `administration`, e sempre de um repositório só.
+    Runners,
 }
 
 impl Scope {
@@ -360,6 +382,7 @@ impl Scope {
                 Some(json!({ "contents": "read", "metadata": "read", "actions": "read" }))
             }
             Self::Full => None,
+            Self::Runners => Some(json!({ "administration": "write", "metadata": "read" })),
         }
     }
 }
@@ -465,7 +488,12 @@ mod tests {
 
     #[test]
     fn manifest_so_leitura_por_padrao() {
-        let value = manifest("https://central.exemplo.com", "NetMonitor abc123", false);
+        let value = manifest(
+            "https://central.exemplo.com",
+            "NetMonitor abc123",
+            false,
+            false,
+        );
         assert_eq!(
             value["redirect_url"],
             "https://central.exemplo.com/deploys/github"
@@ -482,12 +510,39 @@ mod tests {
 
     #[test]
     fn manifest_com_escrita_pede_o_minimo_para_o_pr() {
-        let value = manifest("https://c", "n", true);
+        let value = manifest("https://c", "n", true, false);
         let permissions = &value["default_permissions"];
         assert_eq!(permissions["contents"], "write");
         assert_eq!(permissions["pull_requests"], "write");
         assert_eq!(permissions["workflows"], "write");
         assert!(permissions.get("administration").is_none());
+    }
+
+    #[test]
+    fn manifest_com_runners_pede_administration() {
+        let value = manifest("https://c", "n", false, true);
+        let permissions = &value["default_permissions"];
+        assert_eq!(permissions["administration"], "write");
+        assert_eq!(permissions["contents"], "read");
+        assert!(permissions.get("workflows").is_none());
+    }
+
+    #[test]
+    fn runners_exigem_administration_write() {
+        let mut granted: HashMap<String, String> =
+            [("administration".to_string(), "read".to_string())].into();
+        assert!(!can_manage_runners(&granted));
+        granted.insert("administration".into(), "write".into());
+        assert!(can_manage_runners(&granted));
+        assert!(!can_manage_runners(&HashMap::new()));
+    }
+
+    #[test]
+    fn token_de_runners_so_administra() {
+        assert_eq!(
+            Scope::Runners.permissions().expect("limitado"),
+            json!({ "administration": "write", "metadata": "read" })
+        );
     }
 
     #[test]

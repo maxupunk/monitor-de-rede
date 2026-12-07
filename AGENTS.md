@@ -181,6 +181,28 @@
      de origem vem só de `shared::client_addr` (`TRUSTED_PROXIES`): não leia
      `X-Forwarded-For` direto. A varredura lê SBOM e bancos de pacotes, nunca
      executa conteúdo da imagem; tag de commit é imutável.
+   - **Runners do GitHub** (ADR 029): o runner é um container **efêmero**
+     (um job, configuração JIT) criado pelo agente só pelas operações fechadas
+     `DockerCall::Runner*`, sob a permissão `runner` (fora do padrão), na rede
+     `netmonitor-runners`, sem `docker.sock`, sem disco do host e sem
+     privilégio. A configuração JIT é gerada **só na central** pelo GitHub App
+     (`administration: write`, token de um repositório) e vai como `Secret` no
+     ambiente do container, nunca em linha de comando, banco, log ou SSE.
+     Imagem só da lista local `AGENT_RUNNER_IMAGES`. Repo público exige a
+     aprovação de PR de fork em `all_external_contributors` e o termo aceito;
+     cache entre jobs é recusado em repo público. Quem decide quantos e quando
+     é a central; o agente só sobe, acompanha e remove.
+   - **Atualização de imagens** (ADR 030): quem confere se há versão nova é a
+     **central** (HEAD de manifest, com cache e limite por registry, num
+     verificador compartilhado no líder; registry próprio pelo banco). O agente
+     só lista (`read`) e atualiza pela operação fechada
+     `DockerCall::UpdateContainer` (`update`), com healthcheck e rollback. A
+     credencial vai só no pull, em `X-Registry-Auth`, e só se for do registry
+     da imagem. O aviso do CI é o OIDC do ADR 021 em
+     `/api/deploy-hooks/github/images`, e o token não escolhe alvo: só casa com
+     política `auto_ci` que nomeia o repositório. `com.netmonitor.update=disabled`
+     no container é soberano; protegidos e projetos de deploy nunca são
+     atualizados por aqui.
    - **Migração entre servidores** (ADR 026): os bytes vão **origem →
      central → destino**, cada perna pela ponte do seu agente — nunca um
      agente falando com outro. A origem só entrega (`VolumeExport`,

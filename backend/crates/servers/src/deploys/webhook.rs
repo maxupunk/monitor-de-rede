@@ -70,7 +70,7 @@ fn wanted(target: &deploy_targets::Model, reference: &GitRef) -> bool {
 /// ficam de fora, inclusive evento que o GitHub ainda vá criar.
 const DEPLOY_EVENTS: &[&str] = &["push", "workflow_dispatch"];
 
-fn is_deploy_event(event_name: Option<&str>) -> bool {
+pub(crate) fn is_deploy_event(event_name: Option<&str>) -> bool {
     event_name.is_some_and(|event| DEPLOY_EVENTS.contains(&event))
 }
 

@@ -282,6 +282,23 @@ async fn container_action(
     Ok(format::json(response)?)
 }
 
+/// Credencial de registry armazenada para `image`, só se o host bater (ADR 030).
+async fn resolve_registry_auth(
+    db: &sea_orm::DatabaseConnection,
+    image: &str,
+) -> Option<docker::maintenance::RegistryAuth> {
+    let parsed = crate::image_updates::reference::ImageRef::parse(image)?;
+    match crate::deploys::access::registry_auth_for(db, &parsed.registry, None).await {
+        Ok(auth) => auth.filter(|auth| {
+            agent_protocol::docker::updates::registry_matches(image, &auth.registry)
+        }),
+        Err(error) => {
+            tracing::warn!(%error, registry = %parsed.registry, "falha ao resolver credencial de registry para pull/update");
+            None
+        }
+    }
+}
+
 /// `POST .../containers/{id}/update` — pull da tag e recriação com rollback.
 async fn update_container(
     State(ctx): State<AppContext>,
@@ -291,6 +308,8 @@ async fn update_container(
 ) -> AppResult<Response> {
     let id = docker::validate_identifier(&path.id, "Container")?;
     let audited = label(&host, &id);
+    let db = ctx.db.clone();
+    let docker_engine = host.engine.clone();
     let maintenance = host.maintenance.clone();
     let target = id.clone();
     let accepted = operations::try_start(
@@ -300,7 +319,30 @@ async fn update_container(
             kind: "update",
             target: id,
         },
-        move |progress| async move { maintenance.update_container(&target, progress).await },
+        move |progress| async move {
+            let registry = match docker_engine.inspect_container_raw(&target).await {
+                Ok(inspected) => match inspected
+                    .pointer("/Config/Image")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some(image) => resolve_registry_auth(&db, image).await,
+                    None => None,
+                },
+                Err(_) => None,
+            };
+            let request = docker::maintenance::ContainerUpdateRequest {
+                id: target,
+                registry,
+                revert_to: None,
+            };
+            maintenance
+                .update_container(&request, progress)
+                .await
+                .map(|outcome| crate::views::docker::DockerActionResponse {
+                    success: true,
+                    message: outcome.message,
+                })
+        },
     )?;
     // Só depois do aceite: um `409` (já há operação) não é pedido feito.
     audit(
@@ -324,6 +366,7 @@ async fn pull_image(
 ) -> AppResult<Response> {
     let image = docker::validate_identifier(&input.image, "Imagem")?;
     let audited = label(&host, &image);
+    let db = ctx.db.clone();
     let maintenance = host.maintenance.clone();
     let target = image.clone();
     let accepted = operations::try_start(
@@ -333,7 +376,12 @@ async fn pull_image(
             kind: "pull",
             target: image,
         },
-        move |progress| async move { maintenance.pull_image(&target, progress).await },
+        move |progress| async move {
+            let auth = resolve_registry_auth(&db, &target).await;
+            maintenance
+                .pull_image(&target, auth.as_ref(), progress)
+                .await
+        },
     )?;
     audit(
         &ctx,

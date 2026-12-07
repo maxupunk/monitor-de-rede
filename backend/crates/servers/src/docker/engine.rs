@@ -723,6 +723,7 @@ fn is_sensitive_name(name: &str) -> bool {
         "CONNECTION_STRING",
         "SIGNING_KEY",
         "ENCRYPTION_KEY",
+        "JITCONFIG",
     ]
     .iter()
     .any(|marker| upper.contains(marker))
@@ -794,6 +795,16 @@ mod tests {
         assert_eq!(values[2], "API_KEY=********");
         assert_eq!(values[3], "DATABASE_URL=********");
         assert_eq!(values[4], "REDIS_URL=********");
+    }
+
+    #[test]
+    fn oculta_a_configuracao_jit_do_runner() {
+        let values = redact_environment(vec![
+            "ACTIONS_RUNNER_INPUT_JITCONFIG=eyJqaXQiOiJzZWdyZWRvIn0=".to_string(),
+            "RUNNER_TOOL_CACHE=/opt/hostedtoolcache".to_string(),
+        ]);
+        assert_eq!(values[0], "ACTIONS_RUNNER_INPUT_JITCONFIG=********");
+        assert_eq!(values[1], "RUNNER_TOOL_CACHE=/opt/hostedtoolcache");
     }
 
     #[test]

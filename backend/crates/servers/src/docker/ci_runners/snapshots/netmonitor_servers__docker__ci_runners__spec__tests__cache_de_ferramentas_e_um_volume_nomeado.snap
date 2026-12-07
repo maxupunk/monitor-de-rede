@@ -1,0 +1,29 @@
+---
+source: crates/servers/src/docker/ci_runners/spec.rs
+expression: spec.config
+---
+Env:
+  - ACTIONS_RUNNER_INPUT_JITCONFIG=JIT_DE_TESTE_eyJzZWdyZWRvIjp0cnVlfQ
+  - RUNNER_TOOL_CACHE=/opt/hostedtoolcache
+Cmd:
+  - /bin/bash
+  - "-c"
+  - "sudo chown runner:runner /opt/hostedtoolcache && exec /home/runner/run.sh"
+Image: "ghcr.io/actions/actions-runner:2.338.2"
+Labels:
+  com.netmonitor.runner.name: netmonitor-central-7-3f9a1c
+  com.netmonitor.runner.pool: "7"
+HostConfig:
+  Memory: 4294967296
+  NanoCpus: 2000000000
+  PidsLimit: 4096
+  Binds: []
+  NetworkMode: netmonitor-runners
+  RestartPolicy:
+    Name: "no"
+  AutoRemove: true
+  Mounts:
+    - Target: /opt/hostedtoolcache
+      Source: netmonitor-runner-cache-7
+      Type: volume
+  Privileged: false

@@ -49,7 +49,7 @@ permissions:
 jobs:
   build:
     name: Build Android APK
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.NETMONITOR_RUNNER_LABELS && fromJSON(vars.NETMONITOR_RUNNER_LABELS) || 'ubuntu-latest' }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -203,6 +203,10 @@ jobs:
           java-version: "17"
           cache: gradle
 
+      - name: Setup Android SDK (self-hosted)
+        if: runner.environment == 'self-hosted'
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+
       - name: Setup Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
@@ -247,7 +251,16 @@ jobs:
               exit 1
             fi
 
-            if ! NM_STORE_PASS="${store_pass}" keytool -list \
+            keytool_bin="${JAVA_HOME:+${JAVA_HOME}/bin/keytool}"
+            if [[ -z "${keytool_bin}" || ! -x "${keytool_bin}" ]]; then
+              keytool_bin=$(command -v keytool || true)
+            fi
+            if [[ -z "${keytool_bin}" ]]; then
+              echo "::error::keytool não encontrado (JAVA_HOME=${JAVA_HOME:-<vazio>})."
+              exit 1
+            fi
+
+            if ! NM_STORE_PASS="${store_pass}" "${keytool_bin}" -list \
               -keystore "${keystore_path}" \
               -storepass:env NM_STORE_PASS \
               -alias "${key_alias}" >/dev/null 2>&1; then
@@ -301,8 +314,17 @@ jobs:
             exit 1
           fi
 
-          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          apksigner_bin=$(find "${sdk_root}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | awk '{ last = $0 } END { print last }')
+          apksigner_bin=""
+          for candidate_root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
+            if [[ -n "${candidate_root}" && -d "${candidate_root}/build-tools" ]]; then
+              apksigner_bin=$(find "${candidate_root}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | awk '{ last = $0 } END { print last }')
+              [[ -n "${apksigner_bin}" ]] && break
+            fi
+          done
+          if [[ -z "${apksigner_bin}" ]]; then
+            apksigner_bin=$(command -v apksigner || true)
+          fi
+
           if [[ -n "${apksigner_bin}" ]]; then
             certs=$("${apksigner_bin}" verify --print-certs "${apk_out}")
             echo "${certs}"
@@ -311,7 +333,7 @@ jobs:
               exit 1
             fi
           elif [[ "${SIGNED}" == "true" ]]; then
-            echo "::error::apksigner não encontrado em ${sdk_root}/build-tools para validar a assinatura do APK."
+            echo "::error::apksigner não encontrado em ANDROID_HOME/ANDROID_SDK_ROOT/PATH para validar a assinatura do APK."
             exit 1
           fi
 

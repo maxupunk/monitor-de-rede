@@ -8,6 +8,7 @@ import 'package:netmonitor_app/areas/area_contribution.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/navigation/nav_models.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
+import 'package:netmonitor_app/features/servers/pages/ci_runners_page.dart';
 import 'package:netmonitor_app/features/servers/pages/deploys_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_compose_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_containers_page.dart';
@@ -17,19 +18,23 @@ import 'package:netmonitor_app/features/servers/pages/docker_layout_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_networks_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_overview_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_transfers_page.dart';
+import 'package:netmonitor_app/features/servers/pages/docker_updates_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_volumes_page.dart';
 import 'package:netmonitor_app/features/servers/pages/registry_page.dart';
 import 'package:netmonitor_app/features/servers/pages/remote_servers_page.dart';
 import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_transfers_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/registry_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_info_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/databases_backup_tab.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_summary_card.dart';
+import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_settings_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/storages_backup_tab.dart';
 
 final AiScreenContribution _remoteServersAiScreen = AiScreenContribution(
@@ -88,6 +93,22 @@ final AiScreenContribution _deploysAiScreen = AiScreenContribution(
       'succeeded24h': counts?.succeeded24h ?? 0,
       'failed24h': counts?.failed24h ?? 0,
       'awaitingApproval': deploys.awaitingApproval.length,
+    };
+  },
+);
+
+final AiScreenContribution _ciRunnersAiScreen = AiScreenContribution(
+  id: 'ci-runners',
+  title: 'Runners do GitHub',
+  description:
+      'Pools de self-hosted runners efêmeros do GitHub Actions provisionados pelos agentes.',
+  contextBuilder: (ref, _) {
+    final pools = ref.read(ciRunnersProvider).pools;
+    return <String, dynamic>{
+      'pools': pools.length,
+      'healthy': pools.where((p) => p.status == 'healthy').length,
+      'busyRunners': pools.fold<int>(0, (acc, p) => acc + p.counts.busy),
+      'idleRunners': pools.fold<int>(0, (acc, p) => acc + p.counts.idle),
     };
   },
 );
@@ -177,6 +198,15 @@ final AreaContribution serversArea = AreaContribution(
       ),
     ),
     GoRoute(
+      path: '/docker/updates',
+      name: 'docker-updates',
+      builder: (context, state) => DockerLayoutScaffold(
+        activeTab: DockerTab.updates,
+        hostQueryParam: state.uri.queryParameters['host'],
+        child: const DockerUpdatesPage(),
+      ),
+    ),
+    GoRoute(
       path: '/docker/transfers',
       name: 'docker-transfers',
       builder: (context, state) => DockerLayoutScaffold(
@@ -201,6 +231,11 @@ final AreaContribution serversArea = AreaContribution(
       name: 'deploys',
       builder: (context, state) =>
           DeploysPage(queryParams: state.uri.queryParameters),
+    ),
+    GoRoute(
+      path: '/deploys/runners',
+      name: 'ci-runners',
+      builder: (context, state) => const CiRunnersPage(),
     ),
     GoRoute(
       path: '/deploys/github',
@@ -234,6 +269,10 @@ final AreaContribution serversArea = AreaContribution(
       area: ProductArea.servers,
       aiScreen: _deploysAiScreen,
     ),
+    '/deploys/runners': AreaRouteMeta(
+      area: ProductArea.servers,
+      aiScreen: _ciRunnersAiScreen,
+    ),
     '/registry': AreaRouteMeta(
       area: ProductArea.servers,
       aiScreen: _registryAiScreen,
@@ -258,6 +297,16 @@ final AreaContribution serversArea = AreaContribution(
         title: 'Deploys',
         icon: Icons.rocket_launch_outlined,
         to: '/deploys',
+      ),
+    ),
+    NavEntry(
+      area: ProductArea.servers,
+      section: NavSectionId.servers,
+      order: 15,
+      item: NavItemSpec(
+        title: 'Runners do GitHub',
+        icon: Icons.directions_run_outlined,
+        to: '/deploys/runners',
       ),
     ),
     NavEntry(
@@ -301,6 +350,7 @@ final AreaContribution serversArea = AreaContribution(
     'remote-servers': _remoteServersAiScreen,
     'docker': _dockerAiScreen,
     'deploys': _deploysAiScreen,
+    'ci-runners': _ciRunnersAiScreen,
     'registry': _registryAiScreen,
   },
   backupTabs: <BackupTabContribution>[
@@ -319,7 +369,22 @@ final AreaContribution serversArea = AreaContribution(
       builder: (_) => const StoragesBackupTab(),
     ),
   ],
+  settingsTabs: const <SettingsTabContribution>[
+    SettingsTabContribution(
+      value: 'servidores',
+      title: 'Servidores',
+      icon: Icons.dns_outlined,
+      order: 35,
+      area: ProductArea.servers,
+    ),
+  ],
   settingsCards: <SettingsCardContribution>[
+    SettingsCardContribution(
+      tab: 'servidores',
+      order: 10,
+      area: ProductArea.servers,
+      builder: (_) => const ImageUpdateSettingsCard(),
+    ),
     SettingsCardContribution(
       tab: 'sistema',
       order: 20,
@@ -378,6 +443,9 @@ final AreaContribution serversArea = AreaContribution(
                 .applyTransferPayload(data);
           case 'docker:transfer-log':
             ref.read(dockerTransfersProvider.notifier).applyLinesPayload(data);
+          // Atualização de imagens Docker (ADR 030): snapshot por host.
+          case 'docker:updates':
+            ref.read(imageUpdatesProvider.notifier).applyHostPayload(data);
         }
       },
     ),
@@ -400,6 +468,11 @@ final AreaContribution serversArea = AreaContribution(
       ephemeral: true,
       handle: (data, _, _) =>
           ref.read(deploysProvider.notifier).applyBuildLinesPayload(data),
+    ),
+    'deploys:runner-pool': SseRoute(
+      ephemeral: true,
+      handle: (data, _, _) =>
+          ref.read(ciRunnersProvider.notifier).applyPoolPayload(data),
     ),
     'deploys:updated': SseRoute(
       ephemeral: true,

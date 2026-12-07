@@ -9,6 +9,7 @@
 //! canal do agente ([`hosts`]).
 
 pub mod builds;
+pub mod ci_runners;
 pub mod cli;
 pub mod compose;
 pub mod engine;

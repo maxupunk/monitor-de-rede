@@ -592,10 +592,14 @@ pub struct DeployGithubConnectionView {
     pub installed: bool,
     /// Pode abrir o PR do workflow.
     pub can_write: bool,
+    /// Pode registrar runners self-hosted (`administration: write`, ADR 029).
+    pub can_manage_runners: bool,
     /// Onde instalar (ou escolher outros repositórios).
     pub install_url: String,
     /// As configurações do app no GitHub (permissões, excluir).
     pub settings_url: String,
+    /// Onde marcar permissão nova num app já criado.
+    pub permissions_url: String,
     pub created_at: String,
 }
 
@@ -617,7 +621,9 @@ impl From<&deploy_github_connections::Model> for DeployGithubConnectionView {
             app_slug: row.app_slug.clone(),
             installed: row.installation_id.is_some(),
             can_write: row.can_write,
+            can_manage_runners: row.can_manage_runners,
             install_url: format!("https://github.com/apps/{}/installations/new", row.app_slug),
+            permissions_url: format!("{settings_url}/permissions"),
             settings_url,
             created_at: timestamp(&row.created_at),
         }

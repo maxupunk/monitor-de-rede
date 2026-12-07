@@ -164,8 +164,15 @@ pub(super) async fn put(
     }
     txn.commit().await.map_err(OciError::internal)?;
     if reference_digest.is_none() {
-        // Imagem nova com tag: analisa em segundo plano.
+        // Imagem nova com tag: analisa em segundo plano e avisa políticas de atualização (ADR 030).
         scan::schedule(ctx, repo.id, stored.digest.clone());
+        netmonitor_servers::image_updates::auto::internal_tag_moved(
+            ctx,
+            name,
+            reference,
+            digest.as_str(),
+        )
+        .await;
     }
     events::publish_changed(ctx);
     let mut response = StatusCode::CREATED.into_response();

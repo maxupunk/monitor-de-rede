@@ -30,9 +30,11 @@ use uuid::Uuid;
 use crate::{
     device_io::DeviceIoCall,
     docker::{
+        ci_runners::RunnerStartRequest,
         images::{ImageBuildRequest, ImageImportRequest},
-        stacks::StackDeployRequest,
+        stacks::{RegistryAuth, StackDeployRequest},
         transfers::{ImageSaveRequest, VolumeImportRequest, VolumeSyncRequest},
+        updates::ContainerUpdateRequest,
         views::{DockerInventorySnapshot, DockerLiveSnapshot},
         ComposeRequest, ContainerAction, DockerError, LogFilters,
     },
@@ -68,8 +70,13 @@ use crate::{
 ///   `SetRestartPolicy`;
 /// * **9** — `rsync` em duas passadas entre servidores (ADR 026):
 ///   `Command::VolumeSync` (sob `migrate`) e `DockerCall::DiskUsage` (o
-///   tamanho dos volumes, sob `read`).
-pub const PROTOCOL_VERSION: u16 = 9;
+///   tamanho dos volumes, sob `read`);
+/// * **10** — runners do GitHub (ADR 029): `DockerCall::Runner*` sob a
+///   permissão `runner`;
+/// * **11** — atualização de imagens (ADR 030): `PullImage`/`UpdateContainer`
+///   levam `RegistryAuth` (`X-Registry-Auth`) e `UpdateContainer` ganhou
+///   `revertTo` e devolve `ContainerUpdateOutcome`.
+pub const PROTOCOL_VERSION: u16 = 11;
 
 /// Teto de um quadro. Logs e inventários grandes são quebrados em chunks.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -560,9 +567,11 @@ pub enum DockerCall {
     PruneImages,
     PullImage {
         image: String,
+        #[serde(default)]
+        registry: Option<RegistryAuth>,
     },
     UpdateContainer {
-        id: String,
+        request: ContainerUpdateRequest,
     },
     Compose {
         request: ComposeRequest,
@@ -586,6 +595,27 @@ pub enum DockerCall {
     /// O tamanho dos volumes (`/system/df`), para a conferência de uma
     /// migração estimar a cópia (ADR 026).
     DiskUsage,
+    /// Como está este host para receber runners do GitHub (ADR 029).
+    RunnerReadiness {
+        image: String,
+    },
+    /// Os containers de runner deste host.
+    RunnerList,
+    /// Pull (se preciso), create e start de um runner efêmero. O pull vai em
+    /// `Chunk` (`RunnerChunk::Pulling`); o `Response` leva o `RunnerStarted`.
+    RunnerStart {
+        request: RunnerStartRequest,
+    },
+    /// Acompanha o log do runner até ele sair (`RunnerChunk` em `Chunk`,
+    /// `RunnerExit` no `Response`). `Cancel` só para de acompanhar: o
+    /// container segue, e outro `RunnerWait` retoma.
+    RunnerWait {
+        name: String,
+    },
+    /// Para e remove um runner (só container com o label de pool).
+    RunnerStop {
+        name: String,
+    },
 }
 
 impl Command {
@@ -665,6 +695,11 @@ impl DockerCall {
             Self::ImageBuild { .. } => "docker.image_build",
             Self::BuilderReadiness => "docker.builder_readiness",
             Self::DiskUsage => "docker.disk_usage",
+            Self::RunnerReadiness { .. } => "docker.runner_readiness",
+            Self::RunnerList => "docker.runner_list",
+            Self::RunnerStart { .. } => "docker.runner_start",
+            Self::RunnerWait { .. } => "docker.runner_wait",
+            Self::RunnerStop { .. } => "docker.runner_stop",
         }
     }
 
@@ -700,6 +735,13 @@ impl DockerCall {
             // o caminho e o espaço do disco do host.
             Self::StackDeploy { .. } | Self::StackReadiness { .. } => Permission::Deploy,
             Self::ImageBuild { .. } => Permission::Build,
+            // Até a prontidão e a lista: só interessam a quem pode rodar
+            // runner, e dizem a memória e o disco do host.
+            Self::RunnerReadiness { .. }
+            | Self::RunnerList
+            | Self::RunnerStart { .. }
+            | Self::RunnerWait { .. }
+            | Self::RunnerStop { .. } => Permission::Runner,
         }
     }
 }
@@ -1072,7 +1114,18 @@ mod tests {
             Permission::Lifecycle
         );
         assert_eq!(
-            docker(DockerCall::UpdateContainer { id: "a".into() }).permission(),
+            docker(DockerCall::UpdateContainer {
+                request: ContainerUpdateRequest::new("a"),
+            })
+            .permission(),
+            Permission::Update
+        );
+        assert_eq!(
+            docker(DockerCall::PullImage {
+                image: "nginx:alpine".into(),
+                registry: None,
+            })
+            .permission(),
             Permission::Update
         );
         assert_eq!(
@@ -1093,6 +1146,121 @@ mod tests {
         assert_eq!(
             Command::SetLive { interval_ms: 0 }.permission(),
             Permission::Read
+        );
+    }
+
+    fn runner_calls() -> Vec<DockerCall> {
+        use crate::docker::{
+            ci_runners::{default_runner_image, RunnerLimits},
+            stacks::Secret,
+        };
+        vec![
+            DockerCall::RunnerReadiness {
+                image: default_runner_image(),
+            },
+            DockerCall::RunnerList,
+            DockerCall::RunnerStart {
+                request: RunnerStartRequest {
+                    pool_id: 1,
+                    name: "netmonitor-pool-1-abc".into(),
+                    image: default_runner_image(),
+                    jit_config: Secret::new("jit-segredo"),
+                    limits: RunnerLimits::default(),
+                    tool_cache: false,
+                },
+            },
+            DockerCall::RunnerWait {
+                name: "netmonitor-pool-1-abc".into(),
+            },
+            DockerCall::RunnerStop {
+                name: "netmonitor-pool-1-abc".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn runners_exigem_a_permissao_runner_e_fazem_ida_e_volta() {
+        let expected = [
+            ("runner_readiness", "docker.runner_readiness"),
+            ("runner_list", "docker.runner_list"),
+            ("runner_start", "docker.runner_start"),
+            ("runner_wait", "docker.runner_wait"),
+            ("runner_stop", "docker.runner_stop"),
+        ];
+        for (call, (wire, label)) in runner_calls().into_iter().zip(expected) {
+            let command = Command::Docker { call };
+            assert_eq!(command.permission(), Permission::Runner);
+            assert_eq!(command.label(), label);
+            let text = Envelope::new(Body::Request {
+                deadline_ms: 1_000,
+                command,
+            })
+            .encode()
+            .expect("codifica");
+            let value: Value = serde_json::from_str(&text).expect("json");
+            assert_eq!(value["body"]["command"]["call"]["call"], wire);
+            let again = Envelope::decode(&text).expect("decodifica");
+            assert_eq!(again.encode().expect("recodifica"), text);
+            assert!(!format!("{again:?}").contains("jit-segredo"));
+        }
+        assert!(!crate::policy::Policy::default().allows(Permission::Runner));
+    }
+
+    #[test]
+    fn atualizacao_de_imagem_leva_credencial_oculta_no_debug_e_recusa_v10() {
+        use crate::docker::stacks::Secret;
+
+        let auth = RegistryAuth {
+            registry: "ghcr.io".into(),
+            username: "bot".into(),
+            secret: Secret::new("ghp_segredo_update"),
+        };
+        let revert = format!("sha256:{}", "b".repeat(64));
+        for (call, wire, label) in [
+            (
+                DockerCall::PullImage {
+                    image: "ghcr.io/acme/api:latest".into(),
+                    registry: Some(auth.clone()),
+                },
+                "pull_image",
+                "docker.pull_image",
+            ),
+            (
+                DockerCall::UpdateContainer {
+                    request: ContainerUpdateRequest {
+                        id: "web".into(),
+                        registry: Some(auth),
+                        revert_to: Some(revert.clone()),
+                    },
+                },
+                "update_container",
+                "docker.update_container",
+            ),
+        ] {
+            let command = Command::Docker { call };
+            assert_eq!(command.permission(), Permission::Update);
+            assert_eq!(command.label(), label);
+            let text = Envelope::new(Body::Request {
+                deadline_ms: 5_000,
+                command,
+            })
+            .encode()
+            .expect("codifica");
+            let value: Value = serde_json::from_str(&text).expect("json");
+            assert_eq!(value["v"], 11);
+            assert_eq!(value["body"]["command"]["call"]["call"], wire);
+            let again = Envelope::decode(&text).expect("decodifica");
+            assert_eq!(again.encode().expect("recodifica"), text);
+            assert!(!format!("{again:?}").contains("ghp_segredo_update"));
+        }
+
+        let v10 = format!(
+            r#"{{"v":10,"id":"{}","body":{{"kind":"cancel"}}}}"#,
+            Uuid::nil()
+        );
+        assert_eq!(
+            Envelope::decode(&v10).unwrap_err(),
+            ProtocolError::UnsupportedVersion(10)
         );
     }
 

@@ -4,10 +4,15 @@ import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/area_access.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
+import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
+import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_transfer_wizard.dart';
+import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_batch_dialog.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -64,9 +69,57 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
     }
   }
 
+  Future<void> _updateProjectImages(
+    ComposeProject project,
+    String hostKey,
+    List<ImageUpdateContainerView> projectChecks,
+    bool hostCanUpdate,
+  ) async {
+    final preview = buildImageUpdateBatchPreview(
+      projectChecks,
+      hostCanUpdate: hostCanUpdate,
+    );
+    final confirmed = await showImageUpdateBatchDialog(
+      context,
+      title: 'Atualizar projeto ${project.name}',
+      preview: preview,
+    );
+    if (!confirmed || !mounted) return;
+    try {
+      final result = await ref
+          .read(imageUpdatesProvider.notifier)
+          .applyUpdates(hostKey, ApplyImageUpdatesInput.project(project.name));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Atualização de ${project.name} iniciada (${result.runs.length} container(s)).',
+            ),
+          ),
+        );
+      }
+    } catch (err) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              describeError(
+                err,
+                fallback: 'Não foi possível iniciar a atualização do projeto.',
+              ),
+            ),
+          ),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final docker = ref.watch(dockerProvider);
+    final updatesHost = ref.watch(
+      imageUpdatesProvider.select((s) => s.hostFor(docker.selectedHostKey)),
+    );
     final auth = ref.watch(authProvider);
     final selectedHost = docker.selectedHost;
     final live = docker.current;
@@ -131,6 +184,16 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
             xl: 2,
             children: projects
                 .map((project) {
+                  final projectChecks =
+                      updatesHost?.containers
+                          .where((c) => c.project == project.name)
+                          .toList(growable: false) ??
+                      const <ImageUpdateContainerView>[];
+                  final projectPendingUpdates = projectChecks
+                      .where((c) => c.hasUpdate)
+                      .length;
+                  final hostCanUpdate =
+                      updatesHost?.canUpdate ?? docker.allows('update');
                   return SectionCard(
                     title: project.name,
                     subtitle: project.services.isNotEmpty
@@ -140,18 +203,47 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                     iconTone: project.running == project.containers
                         ? SemanticTone.success
                         : SemanticTone.warning,
-                    trailing: SemanticChip(
-                      label: '${project.running}/${project.containers}',
-                      tone: project.running == project.containers
-                          ? SemanticTone.success
-                          : SemanticTone.warning,
-                      compact: true,
+                    trailing: Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: <Widget>[
+                        if (projectPendingUpdates > 0)
+                          SemanticChip(
+                            label: projectPendingUpdates == 1
+                                ? '1 atualização'
+                                : '$projectPendingUpdates atualizações',
+                            tone: SemanticTone.warning,
+                            icon: Icons.system_update_alt,
+                            compact: true,
+                          ),
+                        SemanticChip(
+                          label: '${project.running}/${project.containers}',
+                          tone: project.running == project.containers
+                              ? SemanticTone.success
+                              : SemanticTone.warning,
+                          compact: true,
+                        ),
+                      ],
                     ),
                     footer: SymmetricalActionBar(
                       spacing: 8,
                       runSpacing: 8,
                       primaryFullWidthWhenOdd: true,
                       children: <Widget>[
+                        if (canAutomate &&
+                            hostCanUpdate &&
+                            !project.protected &&
+                            projectPendingUpdates > 0)
+                          FilledButton.icon(
+                            onPressed: () => _updateProjectImages(
+                              project,
+                              docker.selectedHostKey,
+                              projectChecks,
+                              hostCanUpdate,
+                            ),
+                            icon: const Icon(Icons.system_update_alt, size: 16),
+                            label: const Text('Atualizar projeto'),
+                          ),
                         if (canAutomate && !project.protected)
                           FilledButton.icon(
                             onPressed: () => showDockerTransferWizard(

@@ -5,10 +5,11 @@ import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
-/// Abas do módulo Docker (7 sub-páginas sob `/docker`).
+/// Abas do módulo Docker (sub-páginas sob `/docker`).
 enum DockerTab {
   overview('/docker', 'Visão geral', Icons.dashboard_outlined),
   containers('/docker/containers', 'Containers', Icons.view_in_ar_outlined),
@@ -16,6 +17,7 @@ enum DockerTab {
   volumes('/docker/volumes', 'Volumes', Icons.storage_outlined),
   networks('/docker/networks', 'Redes', Icons.hub_outlined),
   images('/docker/images', 'Imagens', Icons.layers_outlined),
+  updates('/docker/updates', 'Atualizações', Icons.system_update_alt),
   transfers('/docker/transfers', 'Migrações', Icons.move_up),
   history('/docker/history', 'Histórico', Icons.show_chart);
 
@@ -82,9 +84,12 @@ class _DockerLayoutScaffoldState extends ConsumerState<DockerLayoutScaffold> {
 
   Future<void> _syncHosts() async {
     if (!mounted) return;
-    await ref
-        .read(dockerProvider.notifier)
-        .fetchHosts(preferredHostKey: widget.hostQueryParam);
+    await Future.wait<void>(<Future<void>>[
+      ref
+          .read(dockerProvider.notifier)
+          .fetchHosts(preferredHostKey: widget.hostQueryParam),
+      ref.read(imageUpdatesProvider.notifier).fetchInitialIfNeeded(),
+    ]);
   }
 
   @override
@@ -108,6 +113,11 @@ class _DockerLayoutScaffoldState extends ConsumerState<DockerLayoutScaffold> {
   @override
   Widget build(BuildContext context) {
     final docker = ref.watch(dockerProvider);
+    final pendingUpdates = ref.watch(
+      imageUpdatesProvider.select(
+        (s) => s.pendingCountFor(docker.selectedHostKey),
+      ),
+    );
     final selectedHost = docker.selectedHost;
     final current = docker.current;
     final ops = docker.selectedHostOperations;
@@ -318,15 +328,16 @@ class _DockerLayoutScaffoldState extends ConsumerState<DockerLayoutScaffold> {
                 children: DockerTab.values
                     .map((tab) {
                       final selected = tab == widget.activeTab;
-                      final badgeCount = !current.available
-                          ? null
-                          : switch (tab) {
-                              DockerTab.containers => current.containers.length,
-                              DockerTab.volumes => current.volumes.length,
-                              DockerTab.networks => current.networks.length,
-                              DockerTab.images => current.images.length,
-                              _ => null,
-                            };
+                      final badgeCount = switch (tab) {
+                        DockerTab.updates =>
+                          pendingUpdates > 0 ? pendingUpdates : null,
+                        _ when !current.available => null,
+                        DockerTab.containers => current.containers.length,
+                        DockerTab.volumes => current.volumes.length,
+                        DockerTab.networks => current.networks.length,
+                        DockerTab.images => current.images.length,
+                        _ => null,
+                      };
                       return Padding(
                         padding: const EdgeInsets.only(right: 6),
                         child: ChoiceChip(

@@ -1,0 +1,210 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/network/api_client.dart';
+import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/json_parsers.dart';
+import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
+
+/// Estado em memória dos pools de self-hosted runners do GitHub (ADR 029).
+///
+/// Atualizações ao vivo chegam exclusivamente via SSE (`deploys:runner-pool`).
+/// Zero polling.
+@immutable
+class CiRunnersState {
+  const CiRunnersState({
+    this.pools = const <RunnerPoolView>[],
+    this.loading = false,
+    this.loaded = false,
+    this.error,
+  });
+
+  final List<RunnerPoolView> pools;
+  final bool loading;
+  final bool loaded;
+  final String? error;
+
+  RunnerPoolView? byId(int id) {
+    for (final pool in pools) {
+      if (pool.id == id) return pool;
+    }
+    return null;
+  }
+
+  CiRunnersState copyWith({
+    List<RunnerPoolView>? pools,
+    bool? loading,
+    bool? loaded,
+    String? error,
+    bool clearError = false,
+  }) {
+    return CiRunnersState(
+      pools: pools ?? this.pools,
+      loading: loading ?? this.loading,
+      loaded: loaded ?? this.loaded,
+      error: clearError ? null : (error ?? this.error),
+    );
+  }
+}
+
+/// Gerencia pools de runners do GitHub (ADR 029).
+///
+/// HTTP ocorre apenas na carga inicial e em ações explícitas do usuário;
+/// snapshots e remoções chegam pelo barramento SSE (`deploys:runner-pool`).
+class CiRunnersNotifier extends Notifier<CiRunnersState> {
+  @override
+  CiRunnersState build() => const CiRunnersState();
+
+  ApiClient get _api => ref.read(apiClientProvider);
+
+  List<RunnerPoolView> _upsertSorted(
+    List<RunnerPoolView> current,
+    RunnerPoolView pool,
+  ) {
+    final next = <RunnerPoolView>[
+      for (final item in current)
+        if (item.id != pool.id) item,
+      pool,
+    ]..sort((a, b) => a.id.compareTo(b.id));
+    return List<RunnerPoolView>.unmodifiable(next);
+  }
+
+  /// Carga pontual da lista de pools ao abrir a página ou clicar em Atualizar.
+  Future<void> fetchPools() async {
+    state = state.copyWith(loading: true, clearError: true);
+    try {
+      final raw = await _api.get<Map<String, dynamic>>('/deploys/runners');
+      final parsed = asJsonList(raw['pools'], RunnerPoolView.fromJson)
+        ..sort((a, b) => a.id.compareTo(b.id));
+      state = state.copyWith(
+        pools: List<RunnerPoolView>.unmodifiable(parsed),
+        loading: false,
+        loaded: true,
+      );
+    } catch (err) {
+      state = state.copyWith(
+        loading: false,
+        error: describeError(
+          err,
+          fallback: 'Não foi possível carregar os pools de runners.',
+        ),
+      );
+    }
+  }
+
+  /// Aplica diretamente o payload SSE de `deploys:runner-pool` sem chamar a API.
+  ///
+  /// Aceita tanto um snapshot completo (`RunnerPoolView`) quanto o marcador de
+  /// remoção (`{id, deleted: true}`).
+  void applyPoolPayload(Map<String, dynamic> data) {
+    final id = parseIntOrNull(data['id']);
+    if (parseBool(data['deleted']) && id != null) {
+      final remaining = state.pools
+          .where((p) => p.id != id)
+          .toList(growable: false);
+      state = state.copyWith(
+        pools: List<RunnerPoolView>.unmodifiable(remaining),
+        loaded: true,
+      );
+      return;
+    }
+
+    final parsed = RunnerPoolView.tryFromJson(data);
+    if (parsed == null) return;
+    state = state.copyWith(
+      pools: _upsertSorted(state.pools, parsed),
+      loaded: true,
+    );
+  }
+
+  /// Conferência ao vivo de prontidão antes de criar um pool.
+  Future<RunnerReadinessView> checkReadiness(RunnerPoolInput input) async {
+    final raw = await _api.post<Map<String, dynamic>>(
+      '/deploys/runners/github/readiness',
+      data: input.toJson(),
+    );
+    return RunnerReadinessView.fromJson(raw);
+  }
+
+  /// Cria um novo pool e insere o retorno imediatamente no estado em memória.
+  Future<RunnerPoolView> createPool(RunnerPoolInput input) async {
+    final raw = await _api.post<Map<String, dynamic>>(
+      '/deploys/runners/github/pools',
+      data: input.toJson(),
+    );
+    final created = RunnerPoolView.fromJson(raw);
+    state = state.copyWith(
+      pools: _upsertSorted(state.pools, created),
+      loaded: true,
+      clearError: true,
+    );
+    return created;
+  }
+
+  /// Atualiza configurações/quantidade/pausa de um pool existente.
+  Future<RunnerPoolView> updatePool(int id, RunnerPoolPatch patch) async {
+    final raw = await _api.patch<Map<String, dynamic>>(
+      '/deploys/runners/github/pools/$id',
+      data: patch.toJson(),
+    );
+    final updated = RunnerPoolView.fromJson(raw);
+    state = state.copyWith(
+      pools: _upsertSorted(state.pools, updated),
+      loaded: true,
+      clearError: true,
+    );
+    return updated;
+  }
+
+  /// Solicita a remoção do pool (retorna 202; some definitivamente pelo SSE).
+  Future<void> deletePool(int id) async {
+    await _api.delete<dynamic>('/deploys/runners/github/pools/$id');
+    final existing = state.byId(id);
+    if (existing != null) {
+      state = state.copyWith(
+        pools: _upsertSorted(
+          state.pools,
+          existing.copyWith(status: 'removing', enabled: false),
+        ),
+      );
+    }
+  }
+
+  /// Solicita parada imediata de um runner efêmero específico.
+  Future<void> stopRunner(int poolId, int runnerId) async {
+    await _api.post<dynamic>(
+      '/deploys/runners/github/pools/$poolId/runners/$runnerId/stop',
+      data: const <String, dynamic>{},
+    );
+  }
+
+  /// Ativa a política `all_external_contributors` para PRs de fork no repositório.
+  Future<void> enableForkApproval({
+    required int connectionId,
+    required String repository,
+  }) async {
+    await _api.post<dynamic>(
+      '/deploys/runners/github/fork-approval',
+      data: <String, dynamic>{
+        'connectionId': connectionId,
+        'repository': repository,
+      },
+    );
+  }
+
+  /// Consulta paginada do histórico de runners executados em um pool.
+  Future<RunnerHistoryPage> fetchHistory(
+    int poolId, {
+    int page = 1,
+    int perPage = 20,
+  }) async {
+    final raw = await _api.get<Map<String, dynamic>>(
+      '/deploys/runners/$poolId/history',
+      queryParameters: <String, dynamic>{'page': page, 'perPage': perPage},
+    );
+    return RunnerHistoryPage.fromJson(raw);
+  }
+}
+
+final ciRunnersProvider = NotifierProvider<CiRunnersNotifier, CiRunnersState>(
+  CiRunnersNotifier.new,
+);

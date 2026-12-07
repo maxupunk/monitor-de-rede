@@ -55,10 +55,14 @@ pub enum Permission {
     /// um volume a partir de um tar. Fora do padrão: lê imagens inteiras e
     /// escreve dados de aplicação num volume.
     Migrate,
+    /// Runners do GitHub Actions (ADR 029): containers efêmeros que pegam um
+    /// job cada. Fora do padrão: executa código de workflows do GitHub neste
+    /// host.
+    Runner,
 }
 
 impl Permission {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Read,
         Self::Lifecycle,
         Self::Update,
@@ -72,6 +76,7 @@ impl Permission {
         Self::Deploy,
         Self::Build,
         Self::Migrate,
+        Self::Runner,
     ];
 
     #[must_use]
@@ -90,6 +95,7 @@ impl Permission {
             Self::Deploy => "deploy",
             Self::Build => "build",
             Self::Migrate => "migrate",
+            Self::Runner => "runner",
         }
     }
 }
@@ -253,6 +259,15 @@ mod tests {
         let policy = Policy::parse("read,migrate").expect("política");
         assert!(policy.allows(Permission::Migrate));
         assert_eq!(Permission::Migrate.to_string(), "migrate");
+    }
+
+    #[test]
+    fn runner_fica_fora_do_padrao() {
+        assert!(!Policy::default().allows(Permission::Runner));
+        let policy = Policy::parse("read,runner").expect("política");
+        assert!(policy.allows(Permission::Runner));
+        assert_eq!(Permission::Runner.to_string(), "runner");
+        assert_eq!("runner".parse::<Permission>(), Ok(Permission::Runner));
     }
 
     #[test]

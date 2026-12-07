@@ -1,0 +1,855 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
+import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_workflow_snippet.dart';
+import 'package:netmonitor_app/shared/widgets/widgets.dart';
+import 'package:netmonitor_app/theme/app_theme.dart';
+
+/// Card de um pool de self-hosted runners do GitHub (ADR 029).
+class RunnerPoolCard extends ConsumerStatefulWidget {
+  const RunnerPoolCard({super.key, required this.pool, required this.canAdmin});
+
+  final RunnerPoolView pool;
+  final bool canAdmin;
+
+  @override
+  ConsumerState<RunnerPoolCard> createState() => _RunnerPoolCardState();
+}
+
+class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
+  bool _busy = false;
+  final Set<int> _stoppingRunners = <int>{};
+  bool _snippetExpanded = false;
+
+  void _showError(Object err, String fallback) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(describeError(err, fallback: fallback))),
+    );
+  }
+
+  Future<void> _changeDesired(int delta) async {
+    final next = (widget.pool.desiredRunners + delta).clamp(0, 10);
+    if (next == widget.pool.desiredRunners || _busy) return;
+    setState(() => _busy = true);
+    try {
+      await ref
+          .read(ciRunnersProvider.notifier)
+          .updatePool(widget.pool.id, RunnerPoolPatch(desiredRunners: next));
+    } catch (err) {
+      _showError(err, 'Erro ao ajustar a quantidade de runners.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _toggleEnabled() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await ref
+          .read(ciRunnersProvider.notifier)
+          .updatePool(
+            widget.pool.id,
+            RunnerPoolPatch(enabled: !widget.pool.enabled),
+          );
+    } catch (err) {
+      _showError(err, 'Erro ao pausar ou retomar o pool.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _confirmRemove() async {
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Remover o pool ${widget.pool.name}?',
+      message:
+          'Os runners em execução neste pool serão interrompidos e removidos do '
+          'GitHub. Workflows configurados com fallback voltarão para ubuntu-latest.',
+      confirmLabel: 'Remover pool',
+      tone: SemanticTone.error,
+    );
+    if (!confirmed || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await ref.read(ciRunnersProvider.notifier).deletePool(widget.pool.id);
+    } catch (err) {
+      _showError(err, 'Erro ao remover o pool de runners.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _stopRunner(RunnerView runner) async {
+    if (_stoppingRunners.contains(runner.id)) return;
+    setState(() => _stoppingRunners.add(runner.id));
+    try {
+      await ref
+          .read(ciRunnersProvider.notifier)
+          .stopRunner(widget.pool.id, runner.id);
+    } catch (err) {
+      _showError(err, 'Erro ao parar o runner.');
+    } finally {
+      if (mounted) setState(() => _stoppingRunners.remove(runner.id));
+    }
+  }
+
+  Future<void> _openEditDialog() async {
+    await showAdaptiveFormSheet<void>(
+      context: context,
+      title: 'Editar pool · ${widget.pool.name}',
+      subtitle: widget.pool.targetLabel,
+      maxWidth: 560,
+      builder: (_) => _EditRunnerPoolBody(pool: widget.pool),
+    );
+  }
+
+  Future<void> _openHistoryDialog() async {
+    await showAdaptiveFormSheet<void>(
+      context: context,
+      title: 'Histórico · ${widget.pool.name}',
+      subtitle: 'Últimas execuções efêmeras deste pool',
+      maxWidth: 680,
+      builder: (_) => _RunnerHistoryBody(poolId: widget.pool.id),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pool = widget.pool;
+    final scheme = context.colorScheme;
+    final poolStatus = runnerPoolStatusMeta(pool.status);
+    final warningColors = context.semanticColors.resolve(
+      SemanticTone.warning,
+      scheme,
+    );
+    final isRemoving = pool.status == 'removing';
+
+    return SectionCard(
+      title: pool.name,
+      subtitle: formatRunnerCountsSummary(pool.counts),
+      icon: Icons.directions_run_outlined,
+      trailing: widget.canAdmin
+          ? PopupMenuButton<String>(
+              tooltip: 'Ações do pool',
+              enabled: !_busy && !isRemoving,
+              onSelected: (value) {
+                switch (value) {
+                  case 'edit':
+                    _openEditDialog();
+                  case 'history':
+                    _openHistoryDialog();
+                  case 'remove':
+                    _confirmRemove();
+                }
+              },
+              itemBuilder: (_) => <PopupMenuEntry<String>>[
+                const PopupMenuItem<String>(
+                  value: 'edit',
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: Icon(Icons.edit_outlined),
+                    title: Text('Editar'),
+                  ),
+                ),
+                const PopupMenuItem<String>(
+                  value: 'history',
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: Icon(Icons.history),
+                    title: Text('Histórico de jobs'),
+                  ),
+                ),
+                const PopupMenuDivider(),
+                PopupMenuItem<String>(
+                  value: 'remove',
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: Icon(Icons.delete_outline, color: scheme.error),
+                    title: Text(
+                      'Remover',
+                      style: TextStyle(
+                        color: scheme.error,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            )
+          : IconButton(
+              tooltip: 'Histórico de jobs',
+              icon: const Icon(Icons.history),
+              onPressed: _openHistoryDialog,
+            ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              SemanticChip(
+                label: poolStatus.label,
+                tone: poolStatus.tone,
+                icon: poolStatus.icon,
+                compact: true,
+              ),
+              SemanticChip(
+                label: pool.targetLabel,
+                tone: SemanticTone.primary,
+                icon: Icons.code_outlined,
+                compact: true,
+              ),
+              SemanticChip(
+                label: pool.agentName.isNotEmpty
+                    ? pool.agentName
+                    : 'Servidor #${pool.agentId}',
+                tone: pool.agentOnline
+                    ? SemanticTone.success
+                    : SemanticTone.error,
+                icon: pool.agentOnline
+                    ? Icons.dns_outlined
+                    : Icons.cloud_off_outlined,
+                compact: true,
+              ),
+              if (pool.cpus != null ||
+                  (pool.memory != null && pool.memory!.isNotEmpty))
+                SemanticChip(
+                  label: <String>[
+                    if (pool.cpus != null)
+                      '${formatDecimal(pool.cpus, maxDigits: 1)} vCPU',
+                    if (pool.memory != null && pool.memory!.isNotEmpty)
+                      pool.memory!,
+                  ].join(' · '),
+                  tone: SemanticTone.info,
+                  icon: Icons.memory_outlined,
+                  compact: true,
+                ),
+            ],
+          ),
+          if (pool.publicRepository) ...<Widget>[
+            const SizedBox(height: 10),
+            NestedPanel(
+              tone: SemanticTone.warning,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Icon(Icons.public, size: 18, color: warningColors.foreground),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      pool.publicAcknowledgedBy != null &&
+                              pool.publicAcknowledgedBy!.isNotEmpty
+                          ? 'Repositório público: workflows rodam em containers efêmeros e '
+                                'isolados, com aprovação de PR de fork obrigatória '
+                                '(termo aceito por ${pool.publicAcknowledgedBy}).'
+                          : 'Repositório público: mantenha a aprovação de PR de fork '
+                                'ativada no GitHub para todos os contribuidores externos.',
+                      style: context.textTheme.bodySmall?.copyWith(
+                        color: warningColors.onContainer,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (pool.lastError != null &&
+              pool.lastError!.trim().isNotEmpty) ...<Widget>[
+            const SizedBox(height: 10),
+            NestedPanel(tone: SemanticTone.error, child: Text(pool.lastError!)),
+          ],
+          if (widget.canAdmin) ...<Widget>[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: scheme.outlineVariant),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        'Quantidade:',
+                        style: context.textTheme.labelMedium?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Diminuir quantidade',
+                        visualDensity: VisualDensity.compact,
+                        onPressed:
+                            _busy || isRemoving || pool.desiredRunners <= 0
+                            ? null
+                            : () => _changeDesired(-1),
+                        icon: const Icon(Icons.remove, size: 18),
+                      ),
+                      Text(
+                        '${pool.desiredRunners}',
+                        style: context.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Aumentar quantidade',
+                        visualDensity: VisualDensity.compact,
+                        onPressed:
+                            _busy || isRemoving || pool.desiredRunners >= 10
+                            ? null
+                            : () => _changeDesired(1),
+                        icon: const Icon(Icons.add, size: 18),
+                      ),
+                    ],
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _busy || isRemoving ? null : _toggleEnabled,
+                  icon: Icon(
+                    pool.enabled
+                        ? Icons.pause_circle_outline
+                        : Icons.play_circle_outline,
+                    size: 18,
+                  ),
+                  label: Text(pool.enabled ? 'Pausar' : 'Retomar'),
+                ),
+                TextButton.icon(
+                  onPressed: () =>
+                      setState(() => _snippetExpanded = !_snippetExpanded),
+                  icon: Icon(
+                    _snippetExpanded ? Icons.expand_less : Icons.code,
+                    size: 18,
+                  ),
+                  label: const Text('Usar no workflow'),
+                ),
+              ],
+            ),
+          ] else ...<Widget>[
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () =>
+                    setState(() => _snippetExpanded = !_snippetExpanded),
+                icon: Icon(
+                  _snippetExpanded ? Icons.expand_less : Icons.code,
+                  size: 18,
+                ),
+                label: const Text('Usar no workflow'),
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Text(
+            'Runners (${pool.runners.length})',
+            style: context.textTheme.labelLarge?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 6),
+          if (pool.runners.isEmpty)
+            NestedPanel(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Text(
+                pool.enabled
+                    ? 'Nenhum runner registrado neste momento.'
+                    : 'Pool pausado — nenhum novo runner será iniciado.',
+                style: context.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            )
+          else
+            for (final runner in pool.runners) ...<Widget>[
+              _RunnerInstanceRow(
+                runner: runner,
+                canAdmin: widget.canAdmin,
+                stopping: _stoppingRunners.contains(runner.id),
+                onStop: () => _stopRunner(runner),
+              ),
+              const SizedBox(height: 6),
+            ],
+          if (_snippetExpanded) ...<Widget>[
+            const SizedBox(height: 8),
+            RunnerWorkflowSnippet(
+              workflowSnippet: pool.workflowSnippet,
+              fallbackSnippet: pool.fallbackSnippet,
+              labels: pool.labels,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _RunnerInstanceRow extends StatelessWidget {
+  const _RunnerInstanceRow({
+    required this.runner,
+    required this.canAdmin,
+    required this.stopping,
+    required this.onStop,
+  });
+
+  final RunnerView runner;
+  final bool canAdmin;
+  final bool stopping;
+  final VoidCallback onStop;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.colorScheme;
+    final meta = runnerInstanceStatusMeta(runner.status);
+    final timestamp =
+        runner.jobStartedAt ?? runner.startedAt ?? runner.finishedAt;
+
+    return NestedPanel(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  SemanticChip(
+                    label: meta.label,
+                    tone: meta.tone,
+                    icon: meta.icon,
+                    compact: true,
+                  ),
+                  Text(
+                    runner.name,
+                    style: context.textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  if (timestamp != null && timestamp.isNotEmpty)
+                    Text(
+                      formatRelativeTime(timestamp),
+                      style: context.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  if (canAdmin && runner.isLive) ...<Widget>[
+                    const SizedBox(width: 6),
+                    IconButton(
+                      tooltip: 'Parar runner',
+                      visualDensity: VisualDensity.compact,
+                      color: scheme.error,
+                      onPressed: stopping ? null : onStop,
+                      icon: stopping
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.stop_circle_outlined, size: 18),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+          if (runner.jobName != null &&
+              runner.jobName!.trim().isNotEmpty) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(
+              runner.jobResult != null && runner.jobResult!.isNotEmpty
+                  ? 'Job: ${runner.jobName} (${runner.jobResult})'
+                  : 'Job: ${runner.jobName}',
+              style: context.textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+          if (runner.error != null &&
+              runner.error!.trim().isNotEmpty) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(
+              runner.error!,
+              style: context.textTheme.bodySmall?.copyWith(color: scheme.error),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _EditRunnerPoolBody extends ConsumerStatefulWidget {
+  const _EditRunnerPoolBody({required this.pool});
+
+  final RunnerPoolView pool;
+
+  @override
+  ConsumerState<_EditRunnerPoolBody> createState() =>
+      _EditRunnerPoolBodyState();
+}
+
+class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _cpusCtrl;
+  late final TextEditingController _memoryCtrl;
+  final TextEditingController _labelCtrl = TextEditingController();
+  late List<String> _labels;
+  late int _desired;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(text: widget.pool.name);
+    _cpusCtrl = TextEditingController(
+      text: widget.pool.cpus != null
+          ? formatDecimal(widget.pool.cpus, maxDigits: 1).replaceAll(',', '.')
+          : '',
+    );
+    _memoryCtrl = TextEditingController(text: widget.pool.memory ?? '');
+    _labels = List<String>.from(widget.pool.customLabels);
+    _desired = widget.pool.desiredRunners;
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _cpusCtrl.dispose();
+    _memoryCtrl.dispose();
+    _labelCtrl.dispose();
+    super.dispose();
+  }
+
+  void _addLabel() {
+    final label = _labelCtrl.text.trim();
+    if (!isValidRunnerLabel(label)) {
+      setState(
+        () => _error =
+            'Use apenas letras, números, ".", "_" ou "-" (até 50 caracteres).',
+      );
+      return;
+    }
+    if (_labels.length >= 10) {
+      setState(() => _error = 'Limite máximo de 10 rótulos customizados.');
+      return;
+    }
+    if (_labels.contains(label)) {
+      _labelCtrl.clear();
+      return;
+    }
+    setState(() {
+      _labels.add(label);
+      _labelCtrl.clear();
+      _error = null;
+    });
+  }
+
+  Future<void> _save() async {
+    final name = _nameCtrl.text.trim();
+    if (name.isEmpty) {
+      setState(() => _error = 'Informe um nome para o pool.');
+      return;
+    }
+    final cpusRaw = _cpusCtrl.text.trim().replaceAll(',', '.');
+    double? cpus;
+    if (cpusRaw.isNotEmpty) {
+      cpus = double.tryParse(cpusRaw);
+      if (cpus == null || cpus <= 0) {
+        setState(() => _error = 'Informe um número válido de vCPUs.');
+        return;
+      }
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await ref
+          .read(ciRunnersProvider.notifier)
+          .updatePool(
+            widget.pool.id,
+            RunnerPoolPatch(
+              name: name,
+              labels: _labels,
+              desiredRunners: _desired,
+              cpus: cpus,
+              memory: _memoryCtrl.text.trim(),
+            ),
+          );
+      if (mounted) Navigator.of(context).pop();
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _error = describeError(err, fallback: 'Erro ao salvar alterações.');
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        TextField(
+          controller: _nameCtrl,
+          decoration: const InputDecoration(labelText: 'Nome do pool'),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: TextField(
+                controller: _labelCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Adicionar rótulo',
+                  hintText: 'linux-x64',
+                ),
+                onSubmitted: (_) => _addLabel(),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(
+              onPressed: _addLabel,
+              child: const Text('Adicionar'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: <Widget>[
+            const SemanticChip(
+              label: 'self-hosted',
+              tone: SemanticTone.secondary,
+              compact: true,
+            ),
+            const SemanticChip(
+              label: 'netmonitor',
+              tone: SemanticTone.secondary,
+              compact: true,
+            ),
+            for (final label in _labels)
+              InputChip(
+                label: Text(label),
+                onDeleted: () => setState(() => _labels.remove(label)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: <Widget>[
+            const Text('Quantidade desejada:'),
+            const SizedBox(width: 8),
+            IconButton(
+              onPressed: _desired > 0 ? () => setState(() => _desired--) : null,
+              icon: const Icon(Icons.remove_circle_outline),
+            ),
+            Text(
+              '$_desired',
+              style: context.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            IconButton(
+              onPressed: _desired < 10
+                  ? () => setState(() => _desired++)
+                  : null,
+              icon: const Icon(Icons.add_circle_outline),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        ResponsiveFieldRow(
+          breakpoint: 440,
+          spacing: 10,
+          runSpacing: 10,
+          children: <Widget>[
+            TextField(
+              controller: _cpusCtrl,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: const InputDecoration(
+                labelText: 'Limite de CPU (vCPUs)',
+                hintText: '2',
+              ),
+            ),
+            TextField(
+              controller: _memoryCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Limite de memória',
+                hintText: '4g',
+              ),
+            ),
+          ],
+        ),
+        if (_error != null) ...<Widget>[
+          const SizedBox(height: 10),
+          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+        ],
+        const SizedBox(height: 16),
+        Align(
+          alignment: Alignment.centerRight,
+          child: FilledButton.icon(
+            onPressed: _saving ? null : _save,
+            icon: const Icon(Icons.save_outlined, size: 18),
+            label: Text(_saving ? 'Salvando…' : 'Salvar alterações'),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _RunnerHistoryBody extends ConsumerStatefulWidget {
+  const _RunnerHistoryBody({required this.poolId});
+
+  final int poolId;
+
+  @override
+  ConsumerState<_RunnerHistoryBody> createState() => _RunnerHistoryBodyState();
+}
+
+class _RunnerHistoryBodyState extends ConsumerState<_RunnerHistoryBody> {
+  RunnerHistoryPage? _page;
+  int _currentPage = 1;
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    Future<void>.microtask(_load);
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final result = await ref
+          .read(ciRunnersProvider.notifier)
+          .fetchHistory(widget.poolId, page: _currentPage, perPage: 20);
+      if (!mounted) return;
+      setState(() {
+        _page = result;
+        _loading = false;
+      });
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = describeError(
+          err,
+          fallback: 'Não foi possível carregar o histórico.',
+        );
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading && _page == null) {
+      return const LoadingStateView(message: 'Carregando histórico...');
+    }
+    if (_error != null) {
+      return ErrorStateView(message: _error!, onRetry: _load);
+    }
+    final items = _page?.items ?? const <RunnerView>[];
+    if (items.isEmpty) {
+      return const EmptyStateView(
+        title: 'Nenhuma execução registrada ainda',
+        description:
+            'Cada runner efêmero aparece aqui após iniciar ou concluir.',
+      );
+    }
+    final total = _page?.total ?? items.length;
+    final hasNext = _currentPage * 20 < total;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        for (final runner in items) ...<Widget>[
+          _RunnerInstanceRow(
+            runner: runner,
+            canAdmin: false,
+            stopping: false,
+            onStop: () {},
+          ),
+          const SizedBox(height: 6),
+        ],
+        const SizedBox(height: 8),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: <Widget>[
+            Text(
+              'Total: $total registros',
+              style: context.textTheme.bodySmall?.copyWith(
+                color: context.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            Row(
+              children: <Widget>[
+                OutlinedButton(
+                  onPressed: _currentPage > 1 && !_loading
+                      ? () {
+                          _currentPage--;
+                          _load();
+                        }
+                      : null,
+                  child: const Text('Anterior'),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton(
+                  onPressed: hasNext && !_loading
+                      ? () {
+                          _currentPage++;
+                          _load();
+                        }
+                      : null,
+                  child: const Text('Próxima'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}

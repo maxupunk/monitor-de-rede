@@ -16,10 +16,13 @@ Atende dois públicos na mesma instalação:
   HTTP, TCP, DNS, SNMP), coleta métricas, monta topologia, mede enlaces e Wi-Fi
   e, opcionalmente, sobe um servidor WireGuard para alcançar redes remotas.
 - **Servidores** — gerencia hosts e containers Docker por agentes
-  ([ADR 011](adr/011-agente-remoto.md), [ADR 014](adr/014-docker-local-pelo-agente.md))
-  e faz backup de bancos ([ADR 013](adr/013-ponte-de-banco-pelo-agente.md)) e o
-  deploy contínuo das stacks compose a partir do GitHub
-  ([ADR 021](adr/021-deploy-continuo-pelo-agente.md)), e move ou copia um
+  ([ADR 011](adr/011-agente-remoto.md), [ADR 014](adr/014-docker-local-pelo-agente.md)),
+  faz backup de bancos ([ADR 013](adr/013-ponte-de-banco-pelo-agente.md)),
+  conduz o deploy contínuo das stacks compose a partir do GitHub
+  ([ADR 021](adr/021-deploy-continuo-pelo-agente.md)), provisiona runners
+  self-hosted do GitHub Actions ([ADR 029](adr/029-runners-github-pelo-agente.md)),
+  verifica e aplica atualizações de imagens Docker manual ou automaticamente
+  pelo CI ([ADR 030](adr/030-atualizacao-de-imagens.md)) e move ou copia um
   container ou um projeto inteiro de um servidor para outro
   ([ADR 026](adr/026-mover-projeto-entre-servidores.md)).
 
@@ -806,7 +809,7 @@ conexão venha do IP do túnel.
 
 **Política local.** `AGENT_ALLOW` no servidor remoto (`read`, `lifecycle`,
 `update`, `compose`, `monitor`, `discovery`, `device_io`, `database`,
-`volume_export`, `throughput`, `deploy`, `build`, `migrate`) é aplicada pelo
+`volume_export`, `throughput`, `deploy`, `build`, `migrate`, `runner`) é aplicada pelo
 agente a cada pedido; a central
 só a usa para não oferecer o que seria recusado. `throughput` (ADR 015 §6)
 deixa o agente dirigir um teste de vazão — só como cliente, sem abrir porta —
@@ -843,6 +846,40 @@ min) e, no modo Mover, usar o **`rsync` em duas passadas** (protocolo 9:
 auxiliares `netmonitor-rsync` sem rede nos dois hosts, ligados pelas pontes;
 a imagem vem da central). A IA consulta e decide sobre a origem
 (`get_docker_transfers`, `docker_transfer_action`, sempre confirmada).
+
+**Runners do GitHub** ([ADR 029](adr/029-runners-github-pelo-agente.md),
+`crates/servers/src/ci_runners/` e `docker/ci_runners/`). A central gera uma
+configuração JIT de uso único pelo GitHub App (`Scope::Runners`,
+`administration: write`, limitada ao repositório) e comanda o agente pelas
+operações fechadas `DockerCall::Runner*` (protocolo 10, permissão `runner`
+fora do padrão). Cada runner sobe como container efêmero (`AutoRemove`) na rede
+isolada `netmonitor-runners` (sem ICC, sem `docker.sock`, sem bind do host e
+sem privilégio), com imagem restrita a `AGENT_RUNNER_IMAGES` e teto local de
+CPU, memória e quantidade (`AGENT_RUNNER_MAX/CPUS/MEMORY`). A configuração JIT
+vai apenas como `Secret` em `ACTIONS_RUNNER_INPUT_JITCONFIG` (redigido por
+`is_sensitive_name`). O `RunnerSupervisor` (no `shared_store`, rodando só no
+líder) reconcilia pools em `ci_runner_pools`/`ci_runners`, acompanha a saída
+por `RunnerWait` (idempotente) e publica snapshots no SSE `deploys:runner-pool`
+sem polling; repositórios públicos exigem política de PR de fork em
+`all_external_contributors`, termo auditado e cache desabilitado.
+
+**Atualização de imagens** ([ADR 030](adr/030-atualizacao-de-imagens.md),
+`crates/servers/src/image_updates/`). A central detecta imagens pendentes num
+verificador compartilhado no líder (`verificador_de_imagens`), listando
+containers e imagens pelo agente apenas com `read` e comparando `RepoDigests`
+com `HEAD /v2/<repo>/manifests/<tag>` (cache e limite por registry no
+`governor` em `shared_store`; registry próprio resolvido direto no banco via
+`catalog::resolve`). O agente não ganha permissão nova: executa o recreate com
+healthcheck e rollback pela operação fechada `DockerCall::UpdateContainer`
+(protocolo 11, permissão `update`), recebendo credenciais de registry apenas no
+pull em `X-Registry-Auth` (escolhidas só em `deploys::access`) e suportando
+reversão (`revertTo`) quando a imagem anterior ainda está no host. Políticas
+(`off`/`notify`/`auto_ci`/`auto` em `image_update_policies`, `image_update_checks`
+e `image_update_runs`) respeitam a label soberana `com.netmonitor.update=disabled`
+e excluem containers protegidos e projetos de deploy; atualizações automáticas
+disparam via hook OIDC (`POST /api/deploy-hooks/github/images`) ou push no
+registry próprio, com estado publicado no SSE `docker:updates` e linhas ao vivo
+em `docker:operation`.
 
 **Tempo real e histórico.** Com assinante SSE, a central pede snapshots ao
 vivo (`SetLive`) e os republica como `docker:snapshot`/`docker:inventory` com

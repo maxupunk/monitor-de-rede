@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/stacked_usage.dart';
 import 'package:netmonitor_app/features/servers/widgets/stacked_container_usage_chart.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -16,6 +17,9 @@ class DockerOverviewPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final docker = ref.watch(dockerProvider);
+    final updatesHost = ref.watch(
+      imageUpdatesProvider.select((s) => s.hostFor(docker.selectedHostKey)),
+    );
     final current = docker.current;
     final status = current.status;
     final suffix = docker.hostQuerySuffix;
@@ -103,6 +107,55 @@ class DockerOverviewPage extends ConsumerWidget {
           ],
         ),
         const SizedBox(height: 12),
+
+        if (updatesHost != null &&
+            (updatesHost.counts.updateAvailable > 0 ||
+                updatesHost.counts.attention > 0)) ...<Widget>[
+          SectionCard(
+            title: 'Atualizações pendentes',
+            subtitle: updatesHost.checkedAt != null
+                ? 'Última verificação ${formatRelativeTime(updatesHost.checkedAt)}'
+                : 'Verificação de imagens Docker',
+            icon: Icons.system_update_alt,
+            iconTone: updatesHost.counts.updateAvailable > 0
+                ? SemanticTone.warning
+                : SemanticTone.error,
+            trailing: FilledButton.tonalIcon(
+              onPressed: () => context.go('/docker/updates$suffix'),
+              icon: const Icon(Icons.open_in_new, size: 16),
+              label: const Text('Ver atualizações'),
+            ),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: <Widget>[
+                if (updatesHost.counts.updateAvailable > 0)
+                  SemanticChip(
+                    label: updatesHost.counts.updateAvailable == 1
+                        ? '1 imagem com atualização'
+                        : '${updatesHost.counts.updateAvailable} imagens com atualização',
+                    tone: SemanticTone.warning,
+                    icon: Icons.system_update_alt,
+                    compact: true,
+                  ),
+                if (updatesHost.counts.attention > 0)
+                  SemanticChip(
+                    label: '${updatesHost.counts.attention} com aviso/erro',
+                    tone: SemanticTone.error,
+                    icon: Icons.warning_amber_outlined,
+                    compact: true,
+                  ),
+                SemanticChip(
+                  label: '${updatesHost.counts.upToDate} atualizadas',
+                  tone: SemanticTone.success,
+                  icon: Icons.check_circle_outline,
+                  compact: true,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
 
         if ((current.metrics?.failedContainerCount ?? 0) > 0) ...<Widget>[
           NestedPanel(

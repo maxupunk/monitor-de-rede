@@ -27,7 +27,11 @@ use netmonitor_network::{
     discovery::service::ScanSessionService, topology::fdb::coordinator::FdbCoordinator,
 };
 
-use netmonitor_servers::docker::log_stream::LogStreams;
+use netmonitor_servers::{
+    ci_runners::supervisor::RunnerSupervisor,
+    docker::log_stream::LogStreams,
+    image_updates::{dispatcher::ImageUpdateDispatcher, governor::RegistryGovernor},
+};
 
 /// Popula o `shared_store` do contexto.
 ///
@@ -51,6 +55,9 @@ pub fn install(ctx: &AppContext) {
     // inicializado" em quem apenas consulta (ADR 011).
     AgentHub::install(ctx);
     LogStreams::install(ctx);
+    RunnerSupervisor::install(ctx);
+    RegistryGovernor::install(ctx);
+    ImageUpdateDispatcher::install(ctx);
     // Quem está com o NetMonitor aberto (stream SSE): decide se um pedido de
     // aprovação da IA vira notificação no celular.
     Presence::install(ctx);
