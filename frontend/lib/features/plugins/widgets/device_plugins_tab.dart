@@ -9,6 +9,7 @@ import 'package:netmonitor_app/features/plugins/utils/plugin_settings_logic.dart
 import 'package:netmonitor_app/features/plugins/widgets/device_plugin_installed_section.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_action_runner_sheet.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_output_view.dart';
+import 'package:netmonitor_app/features/plugins/widgets/plugin_review_dialog.dart';
 import 'package:netmonitor_app/features/plugins/widgets/wifi_qr_dialog.dart';
 import 'package:netmonitor_app/shared/device_access/device_access.dart'
     hide CredentialView;
@@ -197,6 +198,21 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
     }
   }
 
+  Future<void> _reviewPluginFromCatalog(int pluginId) async {
+    await _runPluginOp(() async {
+      final detail = await ref
+          .read(pluginsProvider.notifier)
+          .fetchDetail(pluginId);
+      if (mounted) {
+        await showPluginReviewDialog(
+          context: context,
+          detail: detail,
+          refreshDeviceId: widget.deviceId,
+        );
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(pluginsProvider);
@@ -293,14 +309,16 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
                     selectedColor: pluginColors.container,
                     side: BorderSide(color: pluginColors.border),
                     avatar: Icon(
-                      Icons.extension_outlined,
+                      item.plugin.isGeneral
+                          ? Icons.apps
+                          : Icons.developer_board_outlined,
                       size: 16,
                       color: pluginColors.foreground,
                     ),
                     label: Text(
                       item.plugin.status == 'active'
                           ? item.plugin.name
-                          : '${item.plugin.name} (${pluginStatusPresentation(item.plugin.status).label})',
+                          : '${item.plugin.name} (${pluginEffectiveStatusPresentation(item.plugin.status, isNeverActivatedBuiltin: item.plugin.isNeverActivatedBuiltin).label})',
                       style: TextStyle(
                         color: _section == 'plugin-${item.plugin.id}'
                             ? pluginColors.onContainer
@@ -402,6 +420,7 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
               onSelectPlugin: (pluginId) =>
                   setState(() => _section = 'plugin-$pluginId'),
               onInstallPlugin: _installPluginFromCatalog,
+              onReviewPlugin: _reviewPluginFromCatalog,
             )
           else if (_section == 'credentials')
             _buildCredentialsSection(context, view, isAdmin)

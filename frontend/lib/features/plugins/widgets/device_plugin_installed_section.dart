@@ -7,6 +7,7 @@ import 'package:netmonitor_app/features/plugins/providers/plugins_provider.dart'
 import 'package:netmonitor_app/features/plugins/utils/plugin_settings_logic.dart';
 import 'package:netmonitor_app/features/plugins/widgets/device_plugin_item_list_card.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_editor_dialog.dart';
+import 'package:netmonitor_app/features/plugins/widgets/plugin_kind_widgets.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_output_view.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_review_dialog.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_settings_form.dart';
@@ -63,65 +64,72 @@ class DevicePluginInstalledSection extends ConsumerWidget {
         title: plugin.name,
         subtitle: isQuarantine
             ? 'Este plugin está em quarentena e precisa passar pela revisão de segurança.'
-            : 'Este plugin está desativado na biblioteca.',
+            : 'Este plugin está desativado na Central de Plugins. Ative-o para voltar a usá-lo.',
         icon: Icons.gpp_maybe_outlined,
         iconTone: SemanticTone.warning,
-        child: SymmetricalActionBar(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            if (isAdmin && isQuarantine)
-              FilledButton.icon(
-                onPressed: () => runPluginOp(() async {
-                  final detail = await ref
-                      .read(pluginsProvider.notifier)
-                      .fetchDetail(plugin.id);
-                  if (context.mounted) {
-                    await showPluginReviewDialog(
-                      context: context,
-                      detail: detail,
-                      refreshDeviceId: deviceId,
-                    );
-                  }
-                }),
-                icon: const Icon(Icons.security_outlined, size: 18),
-                label: const Text(
-                  'Revisar segurança',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            if (isAdmin && !isQuarantine)
-              FilledButton.icon(
-                onPressed: () => runPluginOp(
-                  () => ref
-                      .read(pluginsProvider.notifier)
-                      .lifecycle(
-                        plugin.id,
-                        'enable',
-                        refreshDeviceId: deviceId,
-                      ),
-                  successMessage: 'Plugin "${plugin.name}" reativado.',
-                ),
-                icon: const Icon(Icons.power_settings_new, size: 18),
-                label: const Text(
-                  'Reativar plugin',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            if (isAdmin)
-              OutlinedButton(
-                onPressed: () => runPluginOp(() async {
-                  await ref
-                      .read(pluginsProvider.notifier)
-                      .uninstallPlugin(deviceId, plugin.id);
-                  onUninstalled();
-                }, successMessage: 'Plugin desinstalado do equipamento.'),
-                child: const Text(
-                  'Desinstalar',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
+            PluginKindChips(summary: plugin),
+            const SizedBox(height: 12),
+            SymmetricalActionBar(
+              children: <Widget>[
+                if (isAdmin && isQuarantine)
+                  FilledButton.icon(
+                    onPressed: () => runPluginOp(() async {
+                      final detail = await ref
+                          .read(pluginsProvider.notifier)
+                          .fetchDetail(plugin.id);
+                      if (context.mounted) {
+                        await showPluginReviewDialog(
+                          context: context,
+                          detail: detail,
+                          refreshDeviceId: deviceId,
+                        );
+                      }
+                    }),
+                    icon: const Icon(Icons.security_outlined, size: 18),
+                    label: const Text(
+                      'Revisar segurança',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                if (isAdmin && !isQuarantine)
+                  FilledButton.icon(
+                    onPressed: () => runPluginOp(
+                      () => ref
+                          .read(pluginsProvider.notifier)
+                          .lifecycle(
+                            plugin.id,
+                            'enable',
+                            refreshDeviceId: deviceId,
+                          ),
+                      successMessage: 'Plugin "${plugin.name}" ativado.',
+                    ),
+                    icon: const Icon(Icons.power_settings_new, size: 18),
+                    label: const Text(
+                      'Ativar plugin',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                if (isAdmin)
+                  OutlinedButton(
+                    onPressed: () => runPluginOp(() async {
+                      await ref
+                          .read(pluginsProvider.notifier)
+                          .uninstallPlugin(deviceId, plugin.id);
+                      onUninstalled();
+                    }, successMessage: 'Plugin desinstalado do equipamento.'),
+                    child: const Text(
+                      'Desinstalar deste dispositivo',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+              ],
+            ),
           ],
         ),
       );
@@ -175,18 +183,20 @@ class DevicePluginInstalledSection extends ConsumerWidget {
                 }, successMessage: 'Plugin desinstalado do equipamento.');
               }
             },
-            itemBuilder: (_) => const <PopupMenuEntry<String>>[
-              PopupMenuItem<String>(
+            itemBuilder: (_) => <PopupMenuEntry<String>>[
+              const PopupMenuItem<String>(
                 value: 'validate',
                 child: Text('Validar neste equipamento'),
               ),
               PopupMenuItem<String>(
                 value: 'edit',
-                child: Text('Ver código / Editar'),
+                child: Text(
+                  plugin.source == 'builtin' ? 'Ver código' : 'Editar plugin',
+                ),
               ),
-              PopupMenuItem<String>(
+              const PopupMenuItem<String>(
                 value: 'uninstall',
-                child: Text('Desinstalar'),
+                child: Text('Desinstalar deste dispositivo'),
               ),
             ],
           )
@@ -235,12 +245,25 @@ class DevicePluginInstalledSection extends ConsumerWidget {
         SectionCard(
           title: plugin.name,
           subtitle: plugin.description ?? 'v${plugin.version}',
-          icon: Icons.extension_outlined,
+          icon: plugin.isGeneral ? Icons.apps : Icons.developer_board_outlined,
           iconTone: SemanticTone.plugin,
           trailing: headerTrailing,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
+              PluginKindChips(summary: plugin),
+              if (plugin.opensApp) ...<Widget>[
+                const SizedBox(height: 8),
+                NestedPanel(
+                  tone: SemanticTone.plugin,
+                  padding: const EdgeInsets.all(10),
+                  child: Text(
+                    'Este dispositivo faz parte do aplicativo geral "${plugin.fleet?.title ?? plugin.name}". Você pode agir só aqui ou gerenciar vários dispositivos juntos no aplicativo.',
+                    style: context.textTheme.bodySmall,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
               if (isCompact && openAppBtn != null) ...<Widget>[
                 SymmetricalActionBar(children: <Widget>[openAppBtn]),
                 const SizedBox(height: 10),
@@ -391,7 +414,9 @@ class DevicePluginInstalledSection extends ConsumerWidget {
   }
 }
 
-/// Seção de catálogo de plugins compatíveis / incompatíveis para o equipamento.
+/// Seção de catálogo de plugins compatíveis / incompatíveis para o equipamento,
+/// separada de forma legível entre **Gerais (Multi-dispositivo)** e
+/// **Por dispositivo (Individual)**.
 class DevicePluginCatalogSection extends ConsumerWidget {
   const DevicePluginCatalogSection({
     super.key,
@@ -401,6 +426,7 @@ class DevicePluginCatalogSection extends ConsumerWidget {
     required this.installingPluginId,
     required this.onSelectPlugin,
     required this.onInstallPlugin,
+    this.onReviewPlugin,
   });
 
   final int deviceId;
@@ -409,6 +435,7 @@ class DevicePluginCatalogSection extends ConsumerWidget {
   final int? installingPluginId;
   final ValueChanged<int> onSelectPlugin;
   final ValueChanged<int> onInstallPlugin;
+  final ValueChanged<int>? onReviewPlugin;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -419,12 +446,19 @@ class DevicePluginCatalogSection extends ConsumerWidget {
         .where((p) => p.compatibility == 'incompatible')
         .toList(growable: false);
 
+    final generalCompatible = compatible
+        .where((p) => p.plugin.isGeneral)
+        .toList(growable: false);
+    final deviceCompatible = compatible
+        .where((p) => p.plugin.isDeviceOnly)
+        .toList(growable: false);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         if (isAdmin)
           Padding(
-            padding: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.only(bottom: 14),
             child: SymmetricalActionBar(
               children: <Widget>[
                 FilledButton.icon(
@@ -457,7 +491,7 @@ class DevicePluginCatalogSection extends ConsumerWidget {
                   onPressed: () => context.go('/plugins'),
                   icon: const Icon(Icons.extension_outlined, size: 18),
                   label: const Text(
-                    'Biblioteca completa',
+                    'Central de plugins',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -471,63 +505,27 @@ class DevicePluginCatalogSection extends ConsumerWidget {
             icon: Icons.extension_outlined,
             tone: SemanticTone.plugin,
           )
-        else
-          ResponsiveGrid(
-            xs: 1,
-            sm: 2,
-            md: 2,
-            lg: 3,
-            xl: 3,
-            children: compatible
-                .map((item) {
-                  final compat = compatPresentation(item.compatibility);
-                  final isInstalling = installingPluginId == item.plugin.id;
-                  return SectionCard(
-                    title: item.plugin.name,
-                    subtitle:
-                        item.plugin.description ?? 'v${item.plugin.version}',
-                    icon: Icons.extension_outlined,
-                    iconTone: SemanticTone.plugin,
-                    trailing: SemanticChip(
-                      label: compat.label,
-                      tone: compat.tone,
-                      compact: true,
-                    ),
-                    child: SymmetricalActionBar(
-                      children: <Widget>[
-                        if (item.installed)
-                          FilledButton.tonal(
-                            onPressed: () => onSelectPlugin(item.plugin.id),
-                            child: const Text('Abrir'),
-                          )
-                        else if (isAdmin)
-                          FilledButton.icon(
-                            style: FilledButton.styleFrom(
-                              backgroundColor: context.semanticColors.plugin,
-                              foregroundColor: context.semanticColors.onPlugin,
-                            ),
-                            onPressed: installingPluginId != null
-                                ? null
-                                : () => onInstallPlugin(item.plugin.id),
-                            icon: isInstalling
-                                ? const SizedBox(
-                                    width: 15,
-                                    height: 15,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.download_outlined, size: 18),
-                            label: Text(
-                              isInstalling ? 'Instalando...' : 'Instalar',
-                            ),
-                          ),
-                      ],
-                    ),
-                  );
-                })
-                .toList(growable: false),
-          ),
+        else ...<Widget>[
+          if (generalCompatible.isNotEmpty) ...<Widget>[
+            PluginKindSectionHeader(
+              kind: PluginKind.general,
+              count: generalCompatible.length,
+              subtitleOverride:
+                  'Instalar aqui vincula este dispositivo ao aplicativo centralizado.',
+            ),
+            _buildCatalogGrid(context, generalCompatible),
+            if (deviceCompatible.isNotEmpty) const SizedBox(height: 18),
+          ],
+          if (deviceCompatible.isNotEmpty) ...<Widget>[
+            PluginKindSectionHeader(
+              kind: PluginKind.device,
+              count: deviceCompatible.length,
+              subtitleOverride:
+                  'Roda diretamente nesta aba Plugins, apenas para este equipamento.',
+            ),
+            _buildCatalogGrid(context, deviceCompatible),
+          ],
+        ],
         if (incompatible.isNotEmpty) ...<Widget>[
           const SizedBox(height: 14),
           NestedPanel(
@@ -552,6 +550,133 @@ class DevicePluginCatalogSection extends ConsumerWidget {
           ),
         ],
       ],
+    );
+  }
+
+  Widget _buildCatalogGrid(BuildContext context, List<DevicePluginItem> items) {
+    final router = GoRouter.maybeOf(context);
+    return ResponsiveGrid(
+      xs: 1,
+      sm: 2,
+      md: 2,
+      lg: 3,
+      xl: 3,
+      children: items
+          .map((item) {
+            final plugin = item.plugin;
+            final compat = compatPresentation(item.compatibility);
+            final statusPres = pluginEffectiveStatusPresentation(
+              plugin.status,
+              isNeverActivatedBuiltin: plugin.isNeverActivatedBuiltin,
+            );
+            final kind = pluginKindOf(isGeneral: plugin.isGeneral);
+            final kindPres = pluginKindPresentation(kind);
+            final isInstalling = installingPluginId == plugin.id;
+            final installLabel = plugin.status == 'disabled'
+                ? 'Ativar e instalar'
+                : 'Instalar';
+
+            return SectionCard(
+              title: plugin.name,
+              subtitle: plugin.description ?? 'v${plugin.version}',
+              icon: kindPres.icon,
+              iconTone: kindPres.tone,
+              trailing: SemanticChip(
+                label: compat.label,
+                tone: compat.tone,
+                compact: true,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: <Widget>[
+                      PluginKindChips(summary: plugin),
+                      if (plugin.status != 'active')
+                        SemanticChip(
+                          label: statusPres.label,
+                          tone: statusPres.tone,
+                          icon: statusPres.icon,
+                          compact: true,
+                        ),
+                    ],
+                  ),
+                  if (plugin.isGeneral && !item.installed) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Também vincula este dispositivo ao aplicativo geral.',
+                      style: context.textTheme.bodySmall?.copyWith(
+                        color: context.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  SymmetricalActionBar(
+                    children: <Widget>[
+                      if (item.installed) ...<Widget>[
+                        FilledButton.tonal(
+                          onPressed: () => onSelectPlugin(plugin.id),
+                          child: const Text(
+                            'Abrir',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (plugin.opensApp && router != null)
+                          OutlinedButton.icon(
+                            onPressed: () => router.go('/apps/${plugin.id}'),
+                            icon: const Icon(Icons.apps, size: 16),
+                            label: const Text(
+                              'Aplicativo',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ] else if (isAdmin && plugin.status == 'quarantine')
+                        FilledButton.icon(
+                          onPressed: onReviewPlugin == null
+                              ? null
+                              : () => onReviewPlugin!(plugin.id),
+                          icon: const Icon(Icons.security_outlined, size: 17),
+                          label: const Text(
+                            'Revisar segurança',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        )
+                      else if (isAdmin)
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: context.semanticColors.plugin,
+                            foregroundColor: context.semanticColors.onPlugin,
+                          ),
+                          onPressed: installingPluginId != null
+                              ? null
+                              : () => onInstallPlugin(plugin.id),
+                          icon: isInstalling
+                              ? const SizedBox(
+                                  width: 15,
+                                  height: 15,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.download_outlined, size: 18),
+                          label: Text(
+                            isInstalling ? 'Instalando...' : installLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          })
+          .toList(growable: false),
     );
   }
 }

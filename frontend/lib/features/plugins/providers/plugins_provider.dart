@@ -127,6 +127,14 @@ class PluginsNotifier extends Notifier<PluginsState> {
 
   Future<PluginDetail> fetchDetail(int id) => _repo.fetchDetail(id);
 
+  Future<PluginDevicesView> fetchPluginDevices(int id) =>
+      _repo.fetchPluginDevices(id);
+
+  Future<PluginDevicesView> identifyPluginDevices(
+    int id, {
+    List<int> deviceIds = const <int>[],
+  }) => _repo.identifyPluginDevices(id, deviceIds);
+
   Future<DownloadResult> exportPlugin(int id) => _repo.exportPlugin(id);
 
   Future<PluginPreviewResult> previewPackage(PluginPackage pkg) =>
@@ -276,6 +284,7 @@ class PluginsNotifier extends Notifier<PluginsState> {
         deviceId: view,
       },
     );
+    await ref.read(pluginAppsProvider.notifier).fetchApps();
   }
 
   Future<Map<String, dynamic>> saveDeviceSettings(

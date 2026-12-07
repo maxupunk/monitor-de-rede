@@ -287,7 +287,7 @@ final AreaContribution networkArea = AreaContribution(
       section: NavSectionId.admin,
       order: 30,
       item: NavItemSpec(
-        title: 'Plugins de dispositivo',
+        title: 'Plugins',
         icon: Icons.extension_outlined,
         to: '/plugins',
         admin: true,

@@ -268,7 +268,7 @@ pub async fn view<C: ConnectionTrait>(db: &C, plugin_id: i64) -> AppResult<Fleet
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.compat));
     }
     Ok(FleetView {
-        plugin: service::summary(&plugin)?,
+        plugin: service::summary_for_model(db, &plugin).await?,
         settings: settings::view(db, &plugin, settings::Scope::Fleet).await?,
         members: list,
         candidates,

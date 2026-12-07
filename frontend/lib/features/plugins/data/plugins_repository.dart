@@ -233,6 +233,25 @@ class PluginsRepository {
     return FleetView.fromJson(json);
   }
 
+  Future<PluginDevicesView> fetchPluginDevices(int pluginId) async {
+    final json = await _api.get<Map<String, dynamic>>(
+      '/plugins/$pluginId/devices',
+    );
+    return PluginDevicesView.fromJson(json);
+  }
+
+  Future<PluginDevicesView> identifyPluginDevices(
+    int pluginId,
+    List<int> deviceIds,
+  ) async {
+    final json = await _api.post<Map<String, dynamic>>(
+      '/plugins/$pluginId/devices/identify',
+      data: <String, dynamic>{'deviceIds': deviceIds},
+      timeout: const Duration(seconds: 120),
+    );
+    return PluginDevicesView.fromJson(json);
+  }
+
   Future<Map<String, dynamic>> saveFleetSettings(
     int pluginId,
     Map<String, dynamic> value,

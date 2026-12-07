@@ -6,6 +6,92 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 /// NÃO trocar por `primary` nem reaproveitar em outros domínios.
 const SemanticTone pluginSemanticTone = SemanticTone.plugin;
 
+/// Os dois tipos de plugin apresentados ao usuário em todo o sistema:
+/// - [general]: gerencia vários dispositivos em um único aplicativo centralizado.
+/// - [device]: roda diretamente dentro da aba Plugins de cada dispositivo.
+enum PluginKind { general, device }
+
+/// Apresentação visual e textos explicativos canônicos de um [PluginKind].
+@immutable
+class PluginKindPresentation {
+  const PluginKindPresentation({
+    required this.label,
+    required this.shortLabel,
+    required this.sectionTitle,
+    required this.sectionSubtitle,
+    required this.cardHint,
+    required this.tone,
+    required this.icon,
+  });
+
+  final String label;
+  final String shortLabel;
+  final String sectionTitle;
+  final String sectionSubtitle;
+  final String cardHint;
+  final SemanticTone tone;
+  final IconData icon;
+}
+
+const PluginKindPresentation _generalKindPresentation = PluginKindPresentation(
+  label: 'Geral · Multi-dispositivo',
+  shortLabel: 'Geral',
+  sectionTitle: 'Plugins gerais (Multi-dispositivo)',
+  sectionSubtitle:
+      'Um único aplicativo centralizado que gerencia vários dispositivos juntos.',
+  cardHint: 'Gerencia vários dispositivos em um único aplicativo.',
+  tone: SemanticTone.plugin,
+  icon: Icons.apps,
+);
+
+const PluginKindPresentation _deviceKindPresentation = PluginKindPresentation(
+  label: 'Por dispositivo',
+  shortLabel: 'Por dispositivo',
+  sectionTitle: 'Plugins por dispositivo (Individual)',
+  sectionSubtitle:
+      'Rodam diretamente na aba Plugins de cada dispositivo compatível.',
+  cardHint: 'Roda diretamente na página de cada dispositivo.',
+  tone: SemanticTone.info,
+  icon: Icons.developer_board_outlined,
+);
+
+PluginKindPresentation pluginKindPresentation(PluginKind kind) {
+  switch (kind) {
+    case PluginKind.general:
+      return _generalKindPresentation;
+    case PluginKind.device:
+      return _deviceKindPresentation;
+  }
+}
+
+PluginKind pluginKindOf({required bool isGeneral}) =>
+    isGeneral ? PluginKind.general : PluginKind.device;
+
+String pluginExclusiveBadgeLabel({String? deviceName, int? deviceId}) {
+  final trimmed = deviceName?.trim() ?? '';
+  if (trimmed.isNotEmpty) return 'Exclusivo · $trimmed';
+  if (deviceId != null) return 'Exclusivo · #$deviceId';
+  return 'Exclusivo';
+}
+
+const SemanticPresentation _availableStatusPresentation = SemanticPresentation(
+  label: 'Disponível',
+  tone: SemanticTone.info,
+  icon: Icons.download_for_offline_outlined,
+);
+
+/// Apresentação efetiva do estado do plugin: embutidos recém-semeados nunca
+/// ativados aparecem como "Disponível" em vez de "Desativado".
+SemanticPresentation pluginEffectiveStatusPresentation(
+  String status, {
+  bool isNeverActivatedBuiltin = false,
+}) {
+  if (status == 'disabled' && isNeverActivatedBuiltin) {
+    return _availableStatusPresentation;
+  }
+  return pluginStatusPresentation(status);
+}
+
 /// Apresentação visual padronizada (rótulo, tom semântico e ícone).
 @immutable
 class SemanticPresentation {

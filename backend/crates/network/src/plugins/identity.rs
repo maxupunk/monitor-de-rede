@@ -17,7 +17,10 @@ use super::{
     runs::{self, Origin, RunSpec},
     service::{self, status},
 };
-use crate::{central::Central, dtos::plugins::FleetView};
+use crate::{
+    central::Central,
+    dtos::plugins::{FleetView, PluginDevicesView},
+};
 use netmonitor_core::{
     events::EventBus,
     models::{devices, plugins},
@@ -85,6 +88,39 @@ pub fn refresh_in_background(ctx: &AppContext, device: devices::Model) {
     });
 }
 
+async fn probe_targets(
+    ctx: &AppContext,
+    plugin: &plugins::Model,
+    ids: Vec<i64>,
+    user_id: Option<i64>,
+) -> AppResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let targets = devices::Entity::find()
+        .filter(devices::Column::Id.is_in(ids))
+        .filter(devices::Column::IpAddress.is_not_null())
+        .all(&ctx.db)
+        .await?;
+    if targets.is_empty() {
+        return Err(AppError::business_rule(
+            "Nenhum desses equipamentos tem endereço IP para verificar.",
+        ));
+    }
+    futures::stream::iter(targets.into_iter().map(|device| async move {
+        match refresh(ctx, &device).await {
+            Ok(observed) => read_firmware(ctx, plugin, observed, user_id).await,
+            Err(error) => {
+                tracing::warn!(%error, device_id = device.id, "não foi possível identificar o sistema");
+            }
+        }
+    }))
+    .buffer_unordered(CONCURRENCY)
+    .collect::<Vec<()>>()
+    .await;
+    Ok(())
+}
+
 /// "Verificar sistema" na página do aplicativo: os equipamentos pedidos ou, sem
 /// lista, os da frota e os candidatos cuja compatibilidade ainda é dúvida.
 /// Devolve a página atualizada.
@@ -123,29 +159,43 @@ pub async fn refresh_fleet(
     if ids.is_empty() {
         return Ok(before);
     }
-    let targets = devices::Entity::find()
-        .filter(devices::Column::Id.is_in(ids))
-        .filter(devices::Column::IpAddress.is_not_null())
-        .all(&ctx.db)
-        .await?;
-    if targets.is_empty() {
-        return Err(AppError::business_rule(
-            "Nenhum desses equipamentos tem endereço IP para verificar.",
-        ));
-    }
-    let plugin = &plugin;
-    futures::stream::iter(targets.into_iter().map(|device| async move {
-        match refresh(ctx, &device).await {
-            Ok(observed) => read_firmware(ctx, plugin, observed, user_id).await,
-            Err(error) => {
-                tracing::warn!(%error, device_id = device.id, "não foi possível identificar o sistema");
-            }
-        }
-    }))
-    .buffer_unordered(CONCURRENCY)
-    .collect::<Vec<()>>()
-    .await;
+    probe_targets(ctx, &plugin, ids, user_id).await?;
     fleet::view(&ctx.db, plugin_id).await
+}
+
+/// "Detectar sistema" na visão unificada de dispositivos de qualquer plugin
+/// (geral ou individual). Devolve a lista atualizada de dispositivos.
+///
+/// # Errors
+///
+/// Plugin inexistente ou erro do banco.
+pub async fn refresh_plugin_devices(
+    ctx: &AppContext,
+    plugin_id: i64,
+    device_ids: &[i64],
+    user_id: Option<i64>,
+) -> AppResult<PluginDevicesView> {
+    let plugin = service::find(&ctx.db, plugin_id).await?;
+    let before = service::plugin_devices(&ctx.db, plugin_id).await?;
+    let ids: Vec<i64> = if device_ids.is_empty() {
+        let doubtful = |level: compat::Compat| {
+            level != compat::Compat::Likely && level != compat::Compat::Validated
+        };
+        before
+            .installed
+            .iter()
+            .chain(before.available.iter())
+            .filter(|target| doubtful(target.compat))
+            .map(|target| target.device_id)
+            .collect()
+    } else {
+        device_ids.to_vec()
+    };
+    if ids.is_empty() {
+        return Ok(before);
+    }
+    probe_targets(ctx, &plugin, ids, user_id).await?;
+    service::plugin_devices(&ctx.db, plugin_id).await
 }
 
 /// Sistema confirmado e firmware desconhecido: o "Detectar" do plugin (só

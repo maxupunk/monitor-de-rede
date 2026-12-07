@@ -81,10 +81,21 @@ pub struct PluginSummary {
     pub scope: String,
     #[ts(type = "number | null")]
     pub device_id: Option<i64>,
+    /// Nome do equipamento quando o plugin é exclusivo de um dispositivo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub device_name: Option<String>,
     /// `builtin`, `user`, `ai` ou `imported`.
     pub source: String,
     /// `quarantine`, `draft`, `tested`, `active` ou `disabled`.
     pub status: String,
+    /// `true` quando o plugin desligado ainda não foi desativado manualmente
+    /// (ex.: embutido recém-semeado, disponível para instalação).
+    #[serde(default)]
+    pub auto_enable: bool,
+    /// Quantos dispositivos têm este plugin instalado atualmente.
+    #[serde(default)]
+    pub installed_count: u32,
     pub transports: Vec<TransportKind>,
     pub actions: Vec<PluginAction>,
     pub matcher: MatchRule,
@@ -417,6 +428,37 @@ pub struct FleetView {
     pub members: Vec<FleetMember>,
     pub candidates: Vec<FleetCandidate>,
     pub batches: Vec<PluginBatchView>,
+}
+
+/// Um equipamento visto sob a ótica da instalação de qualquer plugin
+/// (geral/multi-dispositivo ou individual/por dispositivo).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct PluginDeviceTarget {
+    #[ts(type = "number")]
+    pub device_id: i64,
+    pub name: String,
+    pub ip: Option<String>,
+    pub platform: String,
+    pub firmware: Option<String>,
+    pub compat: Compat,
+    pub reasons: Vec<String>,
+    pub installed: bool,
+    pub installed_at: Option<String>,
+    pub credentials_ready: bool,
+    pub missing_access: Option<TransportKind>,
+}
+
+/// Visão unificada de dispositivos instalados e disponíveis de qualquer plugin
+/// (`GET /api/plugins/{id}/devices`).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct PluginDevicesView {
+    pub plugin: PluginSummary,
+    pub installed: Vec<PluginDeviceTarget>,
+    pub available: Vec<PluginDeviceTarget>,
 }
 
 /// Um aplicativo (plugin de frota) para o menu.

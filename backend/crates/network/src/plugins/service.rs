@@ -23,12 +23,15 @@ use serde_json::Value;
 use super::{
     builtin,
     compat::{self, DeviceFacts},
-    manifest,
+    credentials, manifest,
     package::{self, CompatEntry, PluginPackage, MAX_SCRIPT_BYTES},
     review::{self, ai_review, ReviewReport},
     testing::{self, TestReport},
 };
-use crate::dtos::plugins::{DevicePluginItem, PluginDetail, PluginPreview, PluginSummary};
+use crate::dtos::plugins::{
+    DevicePluginItem, PluginDetail, PluginDeviceTarget, PluginDevicesView, PluginPreview,
+    PluginSummary,
+};
 use netmonitor_core::{
     models::{device_plugin_installs, devices, plugins},
     shared::errors::{AppError, AppResult},
@@ -85,6 +88,20 @@ fn review_of(model: &plugins::Model) -> Option<ReviewReport> {
 ///
 /// JSON gravado fora do formato.
 pub fn summary(model: &plugins::Model) -> AppResult<PluginSummary> {
+    summary_with_context(model, 0, None)
+}
+
+/// Constrói o resumo de um plugin com a contagem de instalações e o nome do
+/// dispositivo exclusivo já carregados em lote.
+///
+/// # Errors
+///
+/// JSON gravado fora do formato.
+pub fn summary_with_context(
+    model: &plugins::Model,
+    installed_count: u32,
+    device_name: Option<String>,
+) -> AppResult<PluginSummary> {
     let manifest: manifest::PluginManifest =
         serde_json::from_value(model.manifest.clone()).map_err(internal)?;
     let compatibility: Vec<CompatEntry> =
@@ -98,8 +115,11 @@ pub fn summary(model: &plugins::Model) -> AppResult<PluginSummary> {
         description: model.description.clone(),
         scope: model.scope.clone(),
         device_id: model.device_id,
+        device_name,
         source: model.source.clone(),
         status: model.status.clone(),
+        auto_enable: model.auto_enable,
+        installed_count,
         transports: manifest.transports,
         actions: manifest.actions,
         matcher: manifest.matcher,
@@ -122,13 +142,77 @@ pub fn summary(model: &plugins::Model) -> AppResult<PluginSummary> {
     })
 }
 
+async fn install_counts_for<C: ConnectionTrait>(
+    db: &C,
+    plugin_ids: &[i64],
+) -> AppResult<HashMap<i64, u32>> {
+    if plugin_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut counts: HashMap<i64, u32> = HashMap::new();
+    for install in device_plugin_installs::Entity::find()
+        .filter(device_plugin_installs::Column::PluginId.is_in(plugin_ids.to_vec()))
+        .all(db)
+        .await?
+    {
+        *counts.entry(install.plugin_id).or_default() += 1;
+    }
+    Ok(counts)
+}
+
+async fn exclusive_device_names<C: ConnectionTrait>(
+    db: &C,
+    models: &[plugins::Model],
+) -> AppResult<HashMap<i64, String>> {
+    let device_ids: Vec<i64> = models
+        .iter()
+        .filter_map(|model| model.device_id)
+        .collect::<HashSet<i64>>()
+        .into_iter()
+        .collect();
+    if device_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(devices::Entity::find()
+        .filter(devices::Column::Id.is_in(device_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|device| (device.id, device.name))
+        .collect())
+}
+
+/// Resumo hidratado de um único plugin (instalações + nome do dispositivo exclusivo).
+///
+/// # Errors
+///
+/// Erro do banco ou JSON fora do formato.
+pub async fn summary_for_model<C: ConnectionTrait>(
+    db: &C,
+    model: &plugins::Model,
+) -> AppResult<PluginSummary> {
+    let counts = install_counts_for(db, &[model.id]).await?;
+    let device_name = match model.device_id {
+        Some(device_id) => devices::Entity::find_by_id(device_id)
+            .one(db)
+            .await?
+            .map(|device| device.name),
+        None => None,
+    };
+    summary_with_context(
+        model,
+        counts.get(&model.id).copied().unwrap_or(0),
+        device_name,
+    )
+}
+
 /// # Errors
 ///
 /// Plugin inexistente ou JSON fora do formato.
 pub async fn detail<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<PluginDetail> {
     let model = find(db, id).await?;
     Ok(PluginDetail {
-        summary: summary(&model)?,
+        summary: summary_for_model(db, &model).await?,
         package: package_of(&model)?,
         review: review_of(&model),
     })
@@ -663,13 +747,118 @@ pub async fn duplicate<C: ConnectionTrait>(
 /// Erro do banco.
 pub async fn list<C: ConnectionTrait>(db: &C) -> AppResult<Vec<PluginSummary>> {
     ensure_builtins(db).await?;
-    plugins::Entity::find()
+    let rows = plugins::Entity::find()
         .order_by_asc(plugins::Column::Name)
         .all(db)
-        .await?
-        .iter()
-        .map(summary)
+        .await?;
+    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let counts = install_counts_for(db, &ids).await?;
+    let device_names = exclusive_device_names(db, &rows).await?;
+    rows.iter()
+        .map(|model| {
+            let count = counts.get(&model.id).copied().unwrap_or(0);
+            let device_name = model
+                .device_id
+                .and_then(|id| device_names.get(&id).cloned());
+            summary_with_context(model, count, device_name)
+        })
         .collect()
+}
+
+/// Dispositivos instalados e disponíveis para qualquer plugin (geral/multi-dispositivo
+/// ou individual/por dispositivo), permitindo instalar e gerenciar a partir da
+/// Central de Plugins.
+///
+/// # Errors
+///
+/// Plugin inexistente ou erro do banco.
+pub async fn plugin_devices<C: ConnectionTrait>(
+    db: &C,
+    plugin_id: i64,
+) -> AppResult<PluginDevicesView> {
+    let model = find(db, plugin_id).await?;
+    let package = package_of(&model)?;
+    let installs: HashMap<i64, String> = device_plugin_installs::Entity::find()
+        .filter(device_plugin_installs::Column::PluginId.eq(model.id))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|install| (install.device_id, install.created_at.to_rfc3339()))
+        .collect();
+
+    let candidates_query = match model.device_id {
+        Some(owner_id) => devices::Entity::find().filter(devices::Column::Id.eq(owner_id)),
+        None => devices::Entity::find().filter(devices::Column::IpAddress.is_not_null()),
+    };
+    let all_devices = candidates_query
+        .order_by_asc(devices::Column::Name)
+        .all(db)
+        .await?;
+
+    let mut installed = Vec::new();
+    let mut available = Vec::new();
+    let mut exclusive_name = None;
+
+    for device in all_devices {
+        if model.device_id.is_none()
+            && netmonitor_core::devices::system_device::is_protected(&device)
+        {
+            continue;
+        }
+        if model.device_id == Some(device.id) {
+            exclusive_name = Some(device.name.clone());
+        }
+        let facts = DeviceFacts::from_device(&device);
+        let verdict = if model.device_id == Some(device.id) {
+            compat::Verdict {
+                level: compat::Compat::Validated,
+                reasons: vec!["exclusivo deste equipamento".to_owned()],
+            }
+        } else {
+            compat::evaluate(&package.manifest, &package.compatibility, &facts)
+        };
+        let installed_at = installs.get(&device.id).cloned();
+        let is_installed = installed_at.is_some();
+        let missing_access = if is_installed {
+            credentials::access_gap(db, device.id, &package.manifest.transports)
+                .await?
+                .map(credentials::AccessGap::kind)
+        } else {
+            None
+        };
+        let target = PluginDeviceTarget {
+            device_id: device.id,
+            name: device.name,
+            ip: device.ip_address,
+            platform: facts.platform,
+            firmware: facts.firmware,
+            compat: verdict.level,
+            reasons: verdict.reasons,
+            installed: is_installed,
+            installed_at,
+            credentials_ready: missing_access.is_none(),
+            missing_access,
+        };
+        if is_installed {
+            installed.push(target);
+        } else {
+            available.push(target);
+        }
+    }
+
+    installed.sort_by_key(|a| a.name.to_lowercase());
+    available.sort_by(|a, b| {
+        b.compat
+            .cmp(&a.compat)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    let installed_count = u32::try_from(installed.len()).unwrap_or(u32::MAX);
+    Ok(PluginDevicesView {
+        plugin: summary_with_context(&model, installed_count, exclusive_name)?,
+        installed,
+        available,
+    })
 }
 
 /// Os plugins que se aplicam a um equipamento: os de modelo (fora os
@@ -700,6 +889,8 @@ pub async fn for_device<C: ConnectionTrait>(
         .into_iter()
         .map(|install| (install.plugin_id, install.created_at.to_rfc3339()))
         .collect();
+    let plugin_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let counts = install_counts_for(db, &plugin_ids).await?;
     let mut items = Vec::with_capacity(rows.len());
     for model in &rows {
         let package = package_of(model)?;
@@ -715,8 +906,10 @@ pub async fn for_device<C: ConnectionTrait>(
         if model.status == status::DISABLED && verdict.level == compat::Compat::Incompatible {
             continue;
         }
+        let installed_count = counts.get(&model.id).copied().unwrap_or(0);
+        let exclusive_name = (model.device_id == Some(device.id)).then(|| device.name.clone());
         items.push(DevicePluginItem {
-            plugin: summary(model)?,
+            plugin: summary_with_context(model, installed_count, exclusive_name)?,
             compat: verdict.level,
             reasons: verdict.reasons,
             installed: installs.contains_key(&model.id),
@@ -1323,5 +1516,60 @@ mod tests {
             find(&db, imported.id).await.unwrap().status,
             status::QUARANTINE
         );
+    }
+
+    #[tokio::test]
+    async fn plugin_devices_lista_instalados_e_disponiveis_para_plugin_individual_e_exclusivo() {
+        let db = db().await;
+        ensure_builtins(&db).await.unwrap();
+        let owrt = openwrt(&db, "24.10.0").await;
+        let mikrotik = devices::ActiveModel {
+            name: Set("Core RB".into()),
+            r#type: Set("router".into()),
+            status: Set("online".into()),
+            ip_address: Set(Some("192.168.1.2".into())),
+            operating_system: Set(Some("routeros".into())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let all = list(&db).await.unwrap();
+        let pacotes = all
+            .iter()
+            .find(|plugin| plugin.slug == "openwrt-packages")
+            .unwrap();
+        assert!(pacotes.auto_enable, "embutido nasce disponível");
+        assert_eq!(pacotes.installed_count, 0);
+
+        let before = plugin_devices(&db, pacotes.id).await.unwrap();
+        assert!(before.installed.is_empty());
+        assert_eq!(before.available.len(), 2);
+        assert_eq!(before.available[0].device_id, owrt.id);
+        assert_eq!(before.available[0].compat, compat::Compat::Likely);
+        assert_eq!(before.available[1].device_id, mikrotik.id);
+        assert_eq!(before.available[1].compat, compat::Compat::Incompatible);
+
+        install(&db, &owrt, pacotes.id, None).await.unwrap();
+
+        let after = plugin_devices(&db, pacotes.id).await.unwrap();
+        assert_eq!(after.plugin.status, status::ACTIVE);
+        assert_eq!(after.plugin.installed_count, 1);
+        assert_eq!(after.installed.len(), 1);
+        assert_eq!(after.installed[0].device_id, owrt.id);
+        assert!(!after.installed[0].credentials_ready);
+        assert_eq!(after.available.len(), 1);
+        assert_eq!(after.available[0].device_id, mikrotik.id);
+
+        // Plugin exclusivo só lista o próprio dispositivo e informa o nome dele no resumo.
+        let exclusivo = create(&db, &package("1.0.0", SCRIPT), Some(owrt.id), source::USER)
+            .await
+            .unwrap();
+        let excl_view = plugin_devices(&db, exclusivo.id).await.unwrap();
+        assert_eq!(excl_view.plugin.device_name.as_deref(), Some("Roteador"));
+        assert_eq!(excl_view.plugin.installed_count, 1);
+        assert_eq!(excl_view.installed.len(), 1);
+        assert!(excl_view.available.is_empty());
     }
 }

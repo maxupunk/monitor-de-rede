@@ -261,3 +261,98 @@ class FleetView {
     );
   }
 }
+
+/// Dispositivo visto sob a ótica da instalação de qualquer plugin
+/// (geral/multi-dispositivo ou individual/por dispositivo).
+@immutable
+class PluginDeviceTarget {
+  const PluginDeviceTarget({
+    required this.deviceId,
+    required this.deviceName,
+    required this.ipAddress,
+    this.platform = 'unknown',
+    this.firmware,
+    this.compatibility = 'possible',
+    this.reasons = const <String>[],
+    this.installed = false,
+    this.installedAt,
+    this.credentialsReady = true,
+    this.missingTransport,
+  });
+
+  final int deviceId;
+  final String deviceName;
+  final String ipAddress;
+  final String platform;
+  final String? firmware;
+  final String compatibility;
+  final List<String> reasons;
+  final bool installed;
+  final String? installedAt;
+  final bool credentialsReady;
+  final String? missingTransport;
+
+  bool get isIncompatible => compatibility == 'incompatible';
+
+  /// Converte para `FleetCandidate` para reutilizar helpers de mensagem
+  /// (`formatCandidateStatusMessage` — DRY).
+  FleetCandidate asCandidate() => FleetCandidate(
+    deviceId: deviceId,
+    deviceName: deviceName,
+    ipAddress: ipAddress,
+    compatibility: compatibility,
+    reasons: reasons,
+  );
+
+  factory PluginDeviceTarget.fromJson(Map<String, dynamic> json) {
+    return PluginDeviceTarget(
+      deviceId: parseIntOrNull(json['deviceId']) ?? 0,
+      deviceName: (json['deviceName'] ?? json['name'] ?? '').toString(),
+      ipAddress: ((json['ipAddress'] ?? json['ip']) as String?) ?? '',
+      platform: (json['platform'] as String?) ?? 'unknown',
+      firmware: json['firmware'] as String?,
+      compatibility:
+          ((json['compatibility'] ?? json['compat']) as String?) ?? 'possible',
+      reasons: asStringList(json['reasons']),
+      installed: parseBool(json['installed']),
+      installedAt: json['installedAt'] as String?,
+      credentialsReady: parseBool(json['credentialsReady'], fallback: true),
+      missingTransport:
+          (json['missingTransport'] ?? json['missingAccess']) as String?,
+    );
+  }
+}
+
+/// Resposta unificada de `GET /api/plugins/:id/devices`.
+@immutable
+class PluginDevicesView {
+  const PluginDevicesView({
+    required this.plugin,
+    this.installed = const <PluginDeviceTarget>[],
+    this.available = const <PluginDeviceTarget>[],
+  });
+
+  final PluginSummary plugin;
+  final List<PluginDeviceTarget> installed;
+  final List<PluginDeviceTarget> available;
+
+  List<PluginDeviceTarget> get compatibleAvailable =>
+      available.where((d) => !d.isIncompatible).toList(growable: false);
+
+  List<PluginDeviceTarget> get incompatibleAvailable =>
+      available.where((d) => d.isIncompatible).toList(growable: false);
+
+  factory PluginDevicesView.fromJson(Map<String, dynamic> json) {
+    return PluginDevicesView(
+      plugin: PluginSummary.fromJson(asJsonMap(json['plugin'])),
+      installed: asJsonList<PluginDeviceTarget>(
+        json['installed'],
+        PluginDeviceTarget.fromJson,
+      ),
+      available: asJsonList<PluginDeviceTarget>(
+        json['available'],
+        PluginDeviceTarget.fromJson,
+      ),
+    );
+  }
+}

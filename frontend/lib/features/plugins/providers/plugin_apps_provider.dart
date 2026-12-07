@@ -285,9 +285,10 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
   }
 
   Future<void> removeMember(int pluginId, int deviceId) async {
-    await _repo.uninstallFromDevice(deviceId, pluginId);
+    await ref
+        .read(pluginsProvider.notifier)
+        .uninstallPlugin(deviceId, pluginId);
     await loadFleet(pluginId);
-    await fetchApps();
   }
 
   Future<int> runAction({

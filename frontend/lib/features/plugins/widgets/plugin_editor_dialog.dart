@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/core/utils/plugin_presentation.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugins_provider.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_output_view.dart';
@@ -374,6 +376,9 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
             value: _exclusive,
             onChanged: (v) => setState(() => _exclusive = v == true),
             title: const Text('Exclusivo deste dispositivo'),
+            subtitle: const Text(
+              'Quando marcado, este plugin fica restrito apenas a este equipamento. Desmarque para permitir instalar em outros dispositivos compatíveis.',
+            ),
           ),
         const SizedBox(height: 12),
         Wrap(
@@ -491,9 +496,32 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
         icon: Icons.verified_outlined,
       );
     }
+    final kindPres = pluginKindPresentation(
+      pluginKindOf(isGeneral: summary.isGeneral),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        KeyValueRow(label: 'Tipo do plugin', value: kindPres.label),
+        KeyValueRow(
+          label: 'Abrangência',
+          value: summary.isExclusiveToDevice
+              ? pluginExclusiveBadgeLabel(
+                  deviceName: summary.deviceName,
+                  deviceId: summary.deviceId,
+                )
+              : 'Qualquer dispositivo compatível',
+        ),
+        KeyValueRow(
+          label: 'Instalado em',
+          value: summary.installedCount == 0
+              ? 'Nenhum dispositivo'
+              : countNoun(
+                  summary.installedCount,
+                  'dispositivo',
+                  'dispositivos',
+                ),
+        ),
         KeyValueRow(
           label: 'Equipamentos validados',
           value: '${summary.validatedCount}',
@@ -501,12 +529,6 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
         KeyValueRow(
           label: 'Transportes',
           value: summary.transports.join(', ').toUpperCase(),
-        ),
-        KeyValueRow(
-          label: 'Escopo',
-          value: summary.scope == 'device'
-              ? 'Exclusivo (dispositivo #${summary.deviceId})'
-              : 'Modelo compatível',
         ),
       ],
     );

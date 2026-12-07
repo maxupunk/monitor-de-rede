@@ -457,6 +457,31 @@ async fn fleet_view(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppRe
     Ok(format::json(fleet::view(&ctx.db, id).await?)?)
 }
 
+async fn plugin_devices_view(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    Ok(format::json(service::plugin_devices(&ctx.db, id).await?)?)
+}
+
+async fn plugin_devices_identify(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(plugin_id): Path<i64>,
+    body: String,
+) -> AppResult<Response> {
+    let user = authenticated_user(&ctx, &headers).await?;
+    let input: FleetIdentifyInput = optional_body(&body);
+    let view = crate::plugins::identity::refresh_plugin_devices(
+        &ctx,
+        plugin_id,
+        &input.device_ids,
+        Some(user.id),
+    )
+    .await?;
+    Ok(format::json(view)?)
+}
+
 async fn fleet_settings(
     State(ctx): State<AppContext>,
     headers: HeaderMap,
@@ -790,6 +815,11 @@ pub fn routes() -> Routes {
         .add("/plugins/apps", get(apps))
         .add("/plugins/topology-actions", get(topology_actions))
         .add("/plugins/{id}/fleet", get(fleet_view))
+        .add("/plugins/{id}/devices", get(plugin_devices_view))
+        .add(
+            "/plugins/{id}/devices/identify",
+            post(plugin_devices_identify),
+        )
         .add("/plugins/{id}/settings", put(fleet_settings))
         .add("/plugins/{id}/fleet/actions/{action}", post(fleet_run))
         .add("/plugins/{id}/fleet/identify", post(fleet_identify))

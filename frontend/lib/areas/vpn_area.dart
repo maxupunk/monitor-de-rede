@@ -94,7 +94,7 @@ final AreaContribution vpnArea = AreaContribution(
         id: 'plugins',
         title: 'Plugins',
         description:
-            'Biblioteca de plugins de dispositivo e revisão de quarentena.',
+            'Central de plugins gerais (multi-dispositivo) e por dispositivo, com instalação e revisão de quarentena.',
       ),
     ),
     '/apps': AreaRouteMeta(
@@ -127,7 +127,8 @@ final AreaContribution vpnArea = AreaContribution(
     'plugins': AiScreenContribution(
       id: 'plugins',
       title: 'Plugins',
-      description: 'Biblioteca de plugins de dispositivo.',
+      description:
+          'Central de plugins gerais (multi-dispositivo) e por dispositivo.',
     ),
     'plugin-app': AiScreenContribution(
       id: 'plugin-app',

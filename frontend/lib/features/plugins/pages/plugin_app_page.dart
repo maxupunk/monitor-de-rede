@@ -189,8 +189,41 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
                   const SizedBox(height: 10),
                   NestedPanel(
                     tone: SemanticTone.warning,
-                    child: Text(
-                      'Este plugin está "${pluginStatusPresentation(plugin.status).label}". Ative-o na biblioteca para uso completo.',
+                    child: Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        Text(
+                          'Este plugin está "${pluginEffectiveStatusPresentation(plugin.status, isNeverActivatedBuiltin: plugin.isNeverActivatedBuiltin).label}". Ative-o para uso completo.',
+                        ),
+                        if (isAdmin &&
+                            (plugin.status == 'disabled' ||
+                                plugin.status == 'tested'))
+                          FilledButton.tonalIcon(
+                            onPressed: () => _runFleetOp(
+                              () async {
+                                final step = plugin.status == 'tested'
+                                    ? 'promote'
+                                    : 'enable';
+                                await ref
+                                    .read(pluginsProvider.notifier)
+                                    .lifecycle(plugin.id, step);
+                                await ref
+                                    .read(pluginAppsProvider.notifier)
+                                    .loadFleet(widget.pluginId);
+                              },
+                              successMessage:
+                                  'Plugin "${plugin.name}" ativado.',
+                            ),
+                            icon: const Icon(
+                              Icons.power_settings_new,
+                              size: 16,
+                            ),
+                            label: const Text('Ativar agora'),
+                          ),
+                      ],
                     ),
                   ),
                 ],
@@ -321,6 +354,14 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
                   SemanticChip(
+                    label: pluginKindPresentation(
+                      PluginKind.general,
+                    ).shortLabel,
+                    tone: SemanticTone.plugin,
+                    icon: Icons.apps,
+                    compact: true,
+                  ),
+                  SemanticChip(
                     label: countNoun(
                       fleet.members.length,
                       'equipamento',
@@ -430,6 +471,12 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
                     style: context.textTheme.headlineSmall?.copyWith(
                       fontWeight: FontWeight.w800,
                     ),
+                  ),
+                  SemanticChip(
+                    label: pluginKindPresentation(PluginKind.general).label,
+                    tone: SemanticTone.plugin,
+                    icon: Icons.apps,
+                    compact: true,
                   ),
                   SemanticChip(
                     label: countNoun(

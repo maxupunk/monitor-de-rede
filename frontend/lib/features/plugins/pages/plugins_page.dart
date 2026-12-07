@@ -10,20 +10,34 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/core/utils/plugin_presentation.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugins_provider.dart';
+import 'package:netmonitor_app/features/plugins/widgets/plugin_devices_sheet.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_editor_dialog.dart';
+import 'package:netmonitor_app/features/plugins/widgets/plugin_kind_widgets.dart';
+import 'package:netmonitor_app/features/plugins/widgets/plugin_library_card.dart';
 import 'package:netmonitor_app/features/plugins/widgets/plugin_review_dialog.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
-const Map<String, int> _statusRank = <String, int>{
-  'quarantine': 0,
-  'tested': 1,
-  'draft': 2,
-  'active': 3,
-  'disabled': 4,
-};
+int _sortRank(PluginSummary p) {
+  if (p.status == 'quarantine') return 0;
+  if (p.status == 'tested') return 1;
+  if (p.status == 'draft') return 2;
+  if (p.status == 'active' && p.installedCount > 0) return 3;
+  if (p.status == 'active') return 4;
+  if (p.isNeverActivatedBuiltin) return 5;
+  return 6; // manualmente desativado
+}
 
 /// Página `/plugins` (`area: ProductArea.network`, `requiresAdmin: true`).
+///
+/// Organiza os plugins em dois grupos claros:
+/// 1. **Gerais (Multi-dispositivo)**: aplicativos que gerenciam vários
+///    dispositivos em um único painel centralizado.
+/// 2. **Por dispositivo (Individual)**: plugins que rodam diretamente dentro
+///    da aba Plugins de cada dispositivo compatível.
+///
+/// Qualquer plugin pode ser instalado em dispositivos diretamente por aqui ou
+/// pela aba Plugins de cada dispositivo (`/devices/:id`).
 class PluginsPage extends ConsumerStatefulWidget {
   const PluginsPage({super.key});
 
@@ -33,7 +47,12 @@ class PluginsPage extends ConsumerStatefulWidget {
 
 class _PluginsPageState extends ConsumerState<PluginsPage> {
   final _searchCtrl = TextEditingController();
-  String _filter = 'all'; // 'all' | 'pending' | 'active' | 'disabled'
+
+  /// `'all'` | `'general'` | `'device'`
+  String _kindFilter = 'all';
+
+  /// `'all'` | `'active'` | `'available'` | `'pending'` | `'disabled'`
+  String _statusFilter = 'all';
   String _query = '';
 
   @override
@@ -119,6 +138,58 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
     }
   }
 
+  Future<void> _openDevicesSheet(PluginSummary summary) async {
+    final changed = await showPluginDevicesSheet(
+      context: context,
+      plugin: summary,
+    );
+    if (changed && mounted) {
+      await ref.read(pluginsProvider.notifier).fetchLibrary();
+    }
+  }
+
+  Future<void> _activatePlugin(PluginSummary summary) async {
+    final step = summary.status == 'tested' ? 'promote' : 'enable';
+    try {
+      await ref.read(pluginsProvider.notifier).lifecycle(summary.id, step);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Plugin "${summary.name}" ativado.')),
+      );
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Erro ao ativar: ${describeError(err)}')),
+      );
+    }
+  }
+
+  Future<void> _disablePlugin(PluginSummary summary) async {
+    if (summary.installedCount > 0) {
+      final ok = await showConfirmActionDialog(
+        context: context,
+        title: 'Desativar "${summary.name}"?',
+        message:
+            'Este plugin está instalado em ${countNoun(summary.installedCount, 'dispositivo', 'dispositivos')}. Desativá-lo pausa o uso em todos eles até que seja ativado novamente.',
+        confirmLabel: 'Desativar',
+        tone: SemanticTone.warning,
+      );
+      if (!ok || !mounted) return;
+    }
+    try {
+      await ref.read(pluginsProvider.notifier).lifecycle(summary.id, 'disable');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Plugin "${summary.name}" desativado.')),
+      );
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Erro ao desativar: ${describeError(err)}')),
+      );
+    }
+  }
+
   Future<void> _deletePlugin(PluginSummary summary) async {
     final ok = await showConfirmActionDialog(
       context: context,
@@ -128,8 +199,37 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
       confirmLabel: 'Excluir',
       tone: SemanticTone.error,
     );
-    if (!ok) return;
+    if (!ok || !mounted) return;
     await ref.read(pluginsProvider.notifier).deletePlugin(summary.id);
+  }
+
+  bool _matchesFilters(PluginSummary p) {
+    if (_kindFilter == 'general' && !p.isGeneral) return false;
+    if (_kindFilter == 'device' && p.isGeneral) return false;
+
+    if (_statusFilter == 'active' && p.status != 'active') return false;
+    if (_statusFilter == 'available' && !p.isNeverActivatedBuiltin) {
+      return false;
+    }
+    if (_statusFilter == 'pending' &&
+        p.status != 'quarantine' &&
+        p.status != 'tested' &&
+        p.status != 'draft') {
+      return false;
+    }
+    if (_statusFilter == 'disabled' &&
+        (p.status != 'disabled' || p.isNeverActivatedBuiltin)) {
+      return false;
+    }
+
+    if (_query.isNotEmpty) {
+      final q = _query.toLowerCase();
+      return p.name.toLowerCase().contains(q) ||
+          p.slug.toLowerCase().contains(q) ||
+          (p.description?.toLowerCase().contains(q) ?? false) ||
+          (p.deviceName?.toLowerCase().contains(q) ?? false);
+    }
+    return true;
   }
 
   @override
@@ -139,35 +239,32 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
         .where((p) => p.status == 'quarantine' || p.status == 'tested')
         .length;
 
-    final filtered =
-        state.library.where((p) {
-          if (_filter == 'pending' &&
-              p.status != 'quarantine' &&
-              p.status != 'tested' &&
-              p.status != 'draft') {
-            return false;
-          }
-          if (_filter == 'active' && p.status != 'active') return false;
-          if (_filter == 'disabled' && p.status != 'disabled') return false;
-          if (_query.isNotEmpty) {
-            final q = _query.toLowerCase();
-            return p.name.toLowerCase().contains(q) ||
-                p.slug.toLowerCase().contains(q) ||
-                (p.description?.toLowerCase().contains(q) ?? false);
-          }
-          return true;
-        }).toList()..sort((a, b) {
-          final ra = _statusRank[a.status] ?? 9;
-          final rb = _statusRank[b.status] ?? 9;
-          if (ra != rb) return ra.compareTo(rb);
-          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-        });
+    final filtered = state.library.where(_matchesFilters).toList()
+      ..sort((a, b) {
+        final ra = _sortRank(a);
+        final rb = _sortRank(b);
+        if (ra != rb) return ra.compareTo(rb);
+        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+
+    final generalPlugins = filtered
+        .where((p) => p.isGeneral)
+        .toList(growable: false);
+    final devicePlugins = filtered
+        .where((p) => p.isDeviceOnly)
+        .toList(growable: false);
 
     final isCompact = MediaQuery.sizeOf(context).width < 680;
-    const filterEntries = <(String, String)>[
+    const kindEntries = <(String, String)>[
+      ('all', 'Todos os tipos'),
+      ('general', 'Gerais'),
+      ('device', 'Por dispositivo'),
+    ];
+    const statusEntries = <(String, String)>[
       ('all', 'Todos'),
-      ('pending', 'Em preparo'),
       ('active', 'Ativos'),
+      ('available', 'Disponíveis'),
+      ('pending', 'Em preparo'),
       ('disabled', 'Desativados'),
     ];
 
@@ -220,29 +317,45 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
             searchHint: 'Buscar por nome, slug ou descrição...',
             onSearchChanged: (v) => setState(() => _query = v.trim()),
             quickChips: <Widget>[
-              for (final entry in filterEntries)
+              for (final entry in kindEntries)
                 ChoiceChip(
                   label: Text(entry.$2),
                   visualDensity: VisualDensity.compact,
-                  selected: _filter == entry.$1,
-                  onSelected: (_) => setState(() => _filter = entry.$1),
+                  selected: _kindFilter == entry.$1,
+                  onSelected: (_) => setState(() => _kindFilter = entry.$1),
+                ),
+              for (final entry in statusEntries.skip(1))
+                ChoiceChip(
+                  label: Text(entry.$2),
+                  visualDensity: VisualDensity.compact,
+                  selected: _statusFilter == entry.$1,
+                  onSelected: (selected) => setState(
+                    () => _statusFilter = selected ? entry.$1 : 'all',
+                  ),
                 ),
             ],
           ),
         ] else
           SearchFilterHeader(
-            title: 'Plugins de dispositivo',
+            title: 'Plugins',
             subtitle:
-                'Biblioteca de scripts Rhai em sandbox com revisão de quarentena e aplicativos de frota',
+                'Plugins gerais gerenciam vários dispositivos em um único aplicativo; plugins por dispositivo rodam na página de cada equipamento.',
             searchController: _searchCtrl,
             searchHint: 'Buscar por nome, slug ou descrição...',
             onSearchChanged: (v) => setState(() => _query = v.trim()),
             filters: <Widget>[
-              for (final entry in filterEntries)
+              for (final entry in kindEntries)
                 ChoiceChip(
                   label: Text(entry.$2),
-                  selected: _filter == entry.$1,
-                  onSelected: (_) => setState(() => _filter = entry.$1),
+                  selected: _kindFilter == entry.$1,
+                  onSelected: (_) => setState(() => _kindFilter = entry.$1),
+                ),
+              const SizedBox(width: 6),
+              for (final entry in statusEntries)
+                ChoiceChip(
+                  label: Text(entry.$2),
+                  selected: _statusFilter == entry.$1,
+                  onSelected: (_) => setState(() => _statusFilter = entry.$1),
                 ),
             ],
             actions: <Widget>[
@@ -277,7 +390,10 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
                 TextButton(
-                  onPressed: () => setState(() => _filter = 'pending'),
+                  onPressed: () => setState(() {
+                    _kindFilter = 'all';
+                    _statusFilter = 'pending';
+                  }),
                   child: const Text('Ver pendentes'),
                 ),
               ],
@@ -291,240 +407,65 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
             child: Text(state.libraryError ?? state.error!),
           ),
         ],
-        const SizedBox(height: 14),
+        const SizedBox(height: 16),
         if (state.libraryLoading && state.library.isEmpty)
-          const LoadingStateView(message: 'Carregando biblioteca...')
+          const LoadingStateView(message: 'Carregando plugins...')
         else if (filtered.isEmpty)
           const EmptyStateView(
             title: 'Nenhum plugin encontrado',
             description:
-                'Crie um novo plugin ou importe um arquivo .nmplugin.json para revisar na quarentena.',
+                'Ajuste os filtros, crie um novo plugin ou importe um pacote .nmplugin.json.',
             icon: Icons.extension_outlined,
             tone: SemanticTone.plugin,
           )
-        else
-          ResponsiveGrid(
-            xs: 1,
-            sm: 2,
-            md: 2,
-            lg: 3,
-            xl: 3,
-            children: filtered
-                .map((summary) => _buildPluginCard(context, summary))
-                .toList(growable: false),
-          ),
+        else ...<Widget>[
+          if (generalPlugins.isNotEmpty) ...<Widget>[
+            PluginKindSectionHeader(
+              kind: PluginKind.general,
+              count: generalPlugins.length,
+            ),
+            _buildGrid(context, generalPlugins),
+            if (devicePlugins.isNotEmpty) const SizedBox(height: 20),
+          ],
+          if (devicePlugins.isNotEmpty) ...<Widget>[
+            PluginKindSectionHeader(
+              kind: PluginKind.device,
+              count: devicePlugins.length,
+            ),
+            _buildGrid(context, devicePlugins),
+          ],
+        ],
       ],
     );
   }
 
-  Widget _buildPluginCard(BuildContext context, PluginSummary summary) {
-    final statusPres = pluginStatusPresentation(summary.status);
-    final sourcePres = pluginSourcePresentation(summary.source);
-    final showRisk =
-        summary.risk == 'medium' ||
-        summary.risk == 'high' ||
-        summary.risk == 'critical';
-
-    return SectionCard(
-      title: summary.name,
-      subtitle: '${summary.slug} · v${summary.version}',
-      icon: Icons.extension_outlined,
-      iconTone: SemanticTone.plugin,
-      trailing: SemanticChip(
-        label: statusPres.label,
-        tone: statusPres.tone,
-        icon: statusPres.icon,
-        compact: true,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          if (summary.description != null &&
-              summary.description!.isNotEmpty) ...<Widget>[
-            Text(
-              summary.description!,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: context.textTheme.bodySmall?.copyWith(
-                color: context.colorScheme.onSurfaceVariant,
-              ),
+  Widget _buildGrid(BuildContext context, List<PluginSummary> plugins) {
+    return ResponsiveGrid(
+      xs: 1,
+      sm: 2,
+      md: 2,
+      lg: 3,
+      xl: 3,
+      children: plugins
+          .map(
+            (summary) => PluginLibraryCard(
+              summary: summary,
+              onManageDevices: () => _openDevicesSheet(summary),
+              onOpenApp: () => context.go('/apps/${summary.id}'),
+              onOpenExclusiveDevice: () {
+                if (summary.deviceId != null) {
+                  context.go('/devices/${summary.deviceId}?tab=plugins');
+                }
+              },
+              onReview: () => _openReview(summary),
+              onActivate: () => _activatePlugin(summary),
+              onDisable: () => _disablePlugin(summary),
+              onOpenCode: () => _openEditor(summary),
+              onExport: () => _exportPlugin(summary),
+              onDelete: () => _deletePlugin(summary),
             ),
-            const SizedBox(height: 10),
-          ],
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: <Widget>[
-              SemanticChip(
-                label: sourcePres.label,
-                tone: sourcePres.tone,
-                compact: true,
-              ),
-              for (final t in summary.transports)
-                SemanticChip(
-                  label: t.toUpperCase(),
-                  tone: SemanticTone.plugin,
-                  compact: true,
-                ),
-              if (showRisk)
-                SemanticChip(
-                  label: 'Risco ${severityPresentation(summary.risk!).label}',
-                  tone: severityPresentation(summary.risk!).tone,
-                  compact: true,
-                ),
-              if (summary.validatedCount > 0)
-                SemanticChip(
-                  label: '${summary.validatedCount} validado(s)',
-                  tone: SemanticTone.success,
-                  compact: true,
-                ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: <Widget>[
-              Expanded(
-                child: SymmetricalActionBar(
-                  children: _buildCardActions(context, summary),
-                ),
-              ),
-              const SizedBox(width: 4),
-              PopupMenuButton<String>(
-                tooltip: 'Mais opções',
-                iconSize: 18,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 34, minHeight: 36),
-                onSelected: (cmd) async {
-                  if (cmd == 'export') {
-                    await _exportPlugin(summary);
-                  } else if (cmd == 'disable') {
-                    await ref
-                        .read(pluginsProvider.notifier)
-                        .lifecycle(summary.id, 'disable');
-                  } else if (cmd == 'delete') {
-                    await _deletePlugin(summary);
-                  }
-                },
-                itemBuilder: (_) => <PopupMenuEntry<String>>[
-                  const PopupMenuItem<String>(
-                    value: 'export',
-                    child: Text('Exportar pacote'),
-                  ),
-                  if (summary.status == 'active')
-                    const PopupMenuItem<String>(
-                      value: 'disable',
-                      child: Text('Desativar'),
-                    ),
-                  if (summary.source != 'builtin')
-                    const PopupMenuItem<String>(
-                      value: 'delete',
-                      child: Text('Excluir'),
-                    ),
-                ],
-              ),
-            ],
-          ),
-        ],
-      ),
+          )
+          .toList(growable: false),
     );
-  }
-
-  List<Widget> _buildCardActions(BuildContext context, PluginSummary summary) {
-    const compactPad = EdgeInsets.symmetric(horizontal: 10, vertical: 10);
-    final primary = _buildPrimaryAction(context, summary, compactPad);
-    final editBtn = OutlinedButton.icon(
-      style: OutlinedButton.styleFrom(padding: compactPad),
-      onPressed: () => _openEditor(summary),
-      icon: Icon(
-        summary.source == 'builtin' ? Icons.code : Icons.edit_outlined,
-        size: 16,
-      ),
-      label: Text(
-        summary.source == 'builtin' ? 'Ver código' : 'Editar',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-    );
-    return <Widget>[?primary, editBtn];
-  }
-
-  Widget? _buildPrimaryAction(
-    BuildContext context,
-    PluginSummary summary,
-    EdgeInsetsGeometry padding,
-  ) {
-    switch (summary.status) {
-      case 'quarantine':
-        return FilledButton.icon(
-          style: FilledButton.styleFrom(padding: padding),
-          onPressed: () => _openReview(summary),
-          icon: const Icon(Icons.security_outlined, size: 16),
-          label: const Text(
-            'Revisar',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        );
-      case 'tested':
-        return FilledButton.icon(
-          style: FilledButton.styleFrom(
-            backgroundColor: context.semanticColors.plugin,
-            foregroundColor: context.semanticColors.onPlugin,
-            padding: padding,
-          ),
-          onPressed: () => ref
-              .read(pluginsProvider.notifier)
-              .lifecycle(summary.id, 'promote'),
-          icon: const Icon(Icons.check_circle_outline, size: 16),
-          label: const Text(
-            'Ativar',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        );
-      case 'draft':
-        return FilledButton.tonalIcon(
-          style: FilledButton.styleFrom(padding: padding),
-          onPressed: () => _openEditor(summary),
-          icon: const Icon(Icons.science_outlined, size: 16),
-          label: const Text(
-            'Testar',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        );
-      case 'disabled':
-        return FilledButton.tonalIcon(
-          style: FilledButton.styleFrom(padding: padding),
-          onPressed: () => ref
-              .read(pluginsProvider.notifier)
-              .lifecycle(summary.id, 'enable'),
-          icon: const Icon(Icons.power_settings_new, size: 16),
-          label: const Text(
-            'Reativar',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        );
-      default:
-        if (summary.opensApp) {
-          return FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: context.semanticColors.plugin,
-              foregroundColor: context.semanticColors.onPlugin,
-              padding: padding,
-            ),
-            onPressed: () => context.go('/apps/${summary.id}'),
-            icon: const Icon(Icons.apps, size: 16),
-            label: const Text(
-              'Aplicativo',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          );
-        }
-        return null;
-    }
   }
 }

@@ -359,8 +359,11 @@ class PluginSummary {
     this.description,
     this.scope = 'model',
     this.deviceId,
+    this.deviceName,
     this.source = 'user',
     this.status = 'draft',
+    this.autoEnable = false,
+    this.installedCount = 0,
     this.transports = const <String>[],
     this.actions = const <PluginAction>[],
     this.matcher = const <String, dynamic>{},
@@ -383,9 +386,12 @@ class PluginSummary {
   final String? description;
   final String scope; // 'model' | 'device'
   final int? deviceId;
+  final String? deviceName;
   final String source; // 'builtin' | 'user' | 'ai' | 'imported'
   final String
   status; // 'quarantine' | 'draft' | 'tested' | 'active' | 'disabled'
+  final bool autoEnable;
+  final int installedCount;
   final List<String> transports;
   final List<PluginAction> actions;
   final Map<String, dynamic> matcher;
@@ -399,6 +405,24 @@ class PluginSummary {
   final bool? lastTestOk;
   final int validatedCount;
   final String updatedAt;
+
+  /// Plugin geral (multi-dispositivo / aplicativo) que gerencia vários
+  /// equipamentos em um único painel centralizado.
+  bool get isGeneral => fleet != null || surfaces.contains('fleet');
+
+  /// Plugin individual (por dispositivo) que roda diretamente na aba Plugins
+  /// de cada equipamento compatível.
+  bool get isDeviceOnly => !isGeneral;
+
+  /// Plugin criado como exclusivo de um único dispositivo específico.
+  bool get isExclusiveToDevice => scope == 'device' && deviceId != null;
+
+  /// Embutido recém-semeado, nunca ativado nem desativado manualmente pelo operador.
+  bool get isNeverActivatedBuiltin =>
+      source == 'builtin' && status == 'disabled' && autoEnable;
+
+  /// Pode ser instalado em dispositivos (apenas quarentena bloqueia).
+  bool get canInstallOnDevices => status != 'quarantine';
 
   bool get opensApp => fleet != null && status == 'active';
 
@@ -418,8 +442,11 @@ class PluginSummary {
       description: json['description'] as String?,
       scope: (json['scope'] as String?) ?? 'model',
       deviceId: parseIntOrNull(json['deviceId']),
+      deviceName: json['deviceName'] as String?,
       source: (json['source'] as String?) ?? 'user',
       status: (json['status'] as String?) ?? 'draft',
+      autoEnable: parseBool(json['autoEnable']),
+      installedCount: parseIntOrNull(json['installedCount']) ?? 0,
       transports: asStringList(json['transports']),
       actions: asJsonList<PluginAction>(json['actions'], PluginAction.fromJson),
       matcher: asJsonMap(json['matcher']),

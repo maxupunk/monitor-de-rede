@@ -736,3 +736,72 @@ async fn topologia_mostra_acoes_do_no_e_servico_executa_com_andamento() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial]
+async fn plugin_devices_endpoint_atende_plugin_individual_e_atualiza_contagem_na_biblioteca() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let roteador = devices::ActiveModel {
+            name: Set("AP Sala".into()),
+            r#type: Set("router".into()),
+            status: Set("online".into()),
+            ip_address: Set(Some("127.0.0.1".into())),
+            operating_system: Set(Some("openwrt".into())),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+
+        let lista = json_of(&request.get("/api/plugins").await.text());
+        let pacotes = lista
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|plugin| plugin["slug"] == "openwrt-packages")
+            .expect("openwrt-packages");
+        let plugin_id = pacotes["id"].as_i64().unwrap();
+        assert_eq!(pacotes["installedCount"], 0);
+        assert_eq!(pacotes["autoEnable"], true);
+
+        let before = request
+            .get(&format!("/api/plugins/{plugin_id}/devices"))
+            .await;
+        before.assert_status_ok();
+        let before_json = json_of(&before.text());
+        assert_eq!(before_json["installed"].as_array().unwrap().len(), 0);
+        assert_eq!(before_json["available"].as_array().unwrap().len(), 1);
+        assert_eq!(before_json["available"][0]["deviceId"], roteador.id);
+
+        request
+            .post(&format!(
+                "/api/devices/{}/plugins/{plugin_id}/install",
+                roteador.id
+            ))
+            .await
+            .assert_status_ok();
+
+        let after = json_of(
+            &request
+                .get(&format!("/api/plugins/{plugin_id}/devices"))
+                .await
+                .text(),
+        );
+        assert_eq!(after["plugin"]["status"], "active");
+        assert_eq!(after["plugin"]["installedCount"], 1);
+        assert_eq!(after["installed"].as_array().unwrap().len(), 1);
+        assert_eq!(after["available"].as_array().unwrap().len(), 0);
+
+        let lista_depois = json_of(&request.get("/api/plugins").await.text());
+        let pacotes_depois = lista_depois
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|plugin| plugin["id"] == plugin_id)
+            .unwrap();
+        assert_eq!(pacotes_depois["installedCount"], 1);
+        assert_eq!(pacotes_depois["status"], "active");
+    })
+    .await;
+}
