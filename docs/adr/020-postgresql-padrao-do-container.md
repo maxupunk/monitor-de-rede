@@ -50,7 +50,7 @@ out`, que chega à tela como 500. É o teto que motivou esta decisão.
    `postgres://netmonitor:…@postgres:5432/netmonitor`, montada no próprio
    compose. Ela não é lida do `.env`, porque a do `.env` descreve a máquina.
 3. **Os logs de syslog vão para um banco separado no mesmo servidor**
-   (`netmonitor_logs`, criado pelo `configs: postgres-logs-db` do compose — antes `docker/postgres/initdb/10-netmonitor-logs.sql`, que obrigava a instalação a ter o repositório
+   (`netmonitor_logs`, criado pelo `entrypoint` do serviço `postgres` no compose, que grava o script no `/docker-entrypoint-initdb.d` — antes `docker/postgres/initdb/10-netmonitor-logs.sql`, que obrigava a instalação a ter o repositório
    no primeiro boot), pela `SYSLOG_DB_URL`. Assim a ingestão e a retenção dos
    logs não incham o banco principal nem o backup dele, como já acontecia com o
    `logs.sqlite`.

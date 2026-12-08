@@ -48,7 +48,7 @@ de backend em npm: o backend é `cargo`, rodado de dentro de `backend/`.
 ## Instalar
 
 São só imagens prontas — nada a clonar nem a compilar. Num servidor com Docker
-e o Compose 2.24.4+:
+e o Compose v2:
 
 ```bash
 mkdir netmonitor && cd netmonitor

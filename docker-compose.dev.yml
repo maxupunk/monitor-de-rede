@@ -17,6 +17,18 @@ name: netmonitor-dev
 services:
   postgres:
     image: postgres:18-alpine
+    # Cria também o banco dos logs (`netmonitor_logs`) no primeiro boot, sem
+    # arquivo do repositório: o initdb da imagem só roda com o volume vazio.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        echo 'CREATE DATABASE netmonitor_logs;'
+        > /docker-entrypoint-initdb.d/10-netmonitor-logs.sql
+        && exec docker-entrypoint.sh "$$@"
+      - postgres-init
+    # Trocar o entrypoint apaga o CMD da imagem: o servidor vai explícito.
+    command: ["postgres"]
     restart: unless-stopped
     environment:
       POSTGRES_USER: netmonitor
@@ -29,20 +41,11 @@ services:
       # Mesma pasta-mãe do compose principal (a imagem 18 guarda os dados em
       # /var/lib/postgresql/18/docker).
       - netmonitor-dev-postgres:/var/lib/postgresql
-    # O mesmo `netmonitor_logs` do compose principal.
-    configs:
-      - source: postgres-logs-db
-        target: /docker-entrypoint-initdb.d/10-netmonitor-logs.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U netmonitor -d netmonitor_dev"]
       interval: 5s
       timeout: 3s
       retries: 10
-
-configs:
-  postgres-logs-db:
-    content: |
-      CREATE DATABASE netmonitor_logs;
 
 volumes:
   netmonitor-dev-postgres:

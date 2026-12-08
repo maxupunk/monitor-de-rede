@@ -12,8 +12,9 @@ novas.
 
 ## Requisitos
 
-- Docker Engine 24 ou mais novo, com o plugin **Docker Compose 2.24.4+**
-  (`docker compose version`). O Docker Desktop atual já atende.
+- Docker Engine 24 ou mais novo, com o plugin **Docker Compose v2**
+  (`docker compose version`) — inclusive o do Container Manager do Synology.
+  A [rede do host](#rede-do-host) pede o Compose **2.24.4+**.
 - 2 GB de RAM livres para a central e o banco. A IA local (Ollama/Ollaya) é
   opcional e só ocupa memória quando um modelo é baixado e usado.
 

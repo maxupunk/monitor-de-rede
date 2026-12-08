@@ -120,6 +120,16 @@ services:
   postgres:
     <<: *service
     image: postgres:18-alpine
+    # Cria também o banco dos logs (`netmonitor_logs`) no primeiro boot, sem
+    # arquivo do repositório: o initdb da imagem só roda com o volume vazio.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        echo 'CREATE DATABASE netmonitor_logs;'
+        > /docker-entrypoint-initdb.d/10-netmonitor-logs.sql
+        && exec docker-entrypoint.sh "$$@"
+      - postgres-init
     depends_on:
       netmonitor-init:
         condition: service_completed_successfully
@@ -137,9 +147,6 @@ services:
       - checkpoint_timeout=15min
       - -c
       - idle_in_transaction_session_timeout=5min
-    configs:
-      - source: postgres-logs-db
-        target: /docker-entrypoint-initdb.d/10-netmonitor-logs.sql
     volumes:
       - netmonitor-postgres:/var/lib/postgresql
       - netmonitor-secrets:/secrets:ro
@@ -201,12 +208,6 @@ services:
       OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-16384}
     volumes:
       - ollama-models:/root/.ollama
-
-configs:
-  # Só roda com o volume do banco vazio (primeiro boot).
-  postgres-logs-db:
-    content: |
-      CREATE DATABASE netmonitor_logs;
 
 volumes:
   netmonitor-data:
