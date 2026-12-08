@@ -2,10 +2,12 @@ name: Android APK
 
 # Compila o aplicativo Android (Flutter) e publica o APK + checksum SHA-256.
 #
-# - Push em `main` (alterando `frontend/**` ou este workflow): incrementa
+# - Push em `main` (alterando o frontend, o backend, o Docker ou este
+#   workflow): incrementa
 #   automaticamente o patch da última tag estável `vX.Y.Z` (ou avança para a
 #   versão de `frontend/pubspec.yaml` se for maior), compila o APK assinado e
-#   publica uma nova GitHub Release para o auto-updater do app.
+#   publica uma nova GitHub Release para o auto-updater do app — e pede as
+#   imagens Docker da mesma versão (`docker-images.yml`).
 # - Push de tag `v*.*.*`: compila com a versão exata da tag e cria/atualiza a
 #   GitHub Release com `netmonitor-<tag>.apk` e `.sha256`.
 # - `workflow_dispatch`: por padrão (`publish_release=true`) publica uma
@@ -23,9 +25,18 @@ on:
       - "v*.*.*"
     branches:
       - main
+    # Uma versão só para o produto: mudança na central também gera release, e
+    # a release dispara as imagens Docker (`docker-images.yml`).
     paths:
       - "frontend/**"
+      - "backend/**"
+      - "docker/**"
+      - "Dockerfile"
+      - "docker-compose.yml"
+      - "docker-compose.host.yml"
+      - ".env.example"
       - ".github/workflows/android-apk.yml"
+      - ".github/workflows/docker-images.yml"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -379,6 +390,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      actions: write
     steps:
       - name: Download APK artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -458,3 +470,14 @@ jobs:
             echo "::error::Falha ao consultar release ${RELEASE_TAG}: ${view_err}"
             exit "${view_rc}"
           fi
+
+      # A tag criada acima pelo `GITHUB_TOKEN` não dispara o `push` de outro
+      # workflow: as imagens Docker são pedidas aqui. Numa tag empurrada à mão
+      # o `docker-images.yml` já roda sozinho.
+      - name: Publish Docker images
+        if: github.ref_type != 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+        run: gh workflow run docker-images.yml --ref "${RELEASE_TAG}" -f tag="${RELEASE_TAG}"

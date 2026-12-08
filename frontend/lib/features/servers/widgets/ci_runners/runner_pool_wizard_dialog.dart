@@ -834,6 +834,9 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
               decoration: const InputDecoration(
                 labelText: 'Limite de memória',
                 hintText: '4g',
+                helperText:
+                    'Número inteiro + k, m ou g. Ex.: 512m, 4g (1,5 GB = 1536m).',
+                helperMaxLines: 2,
               ),
             ),
           ],
@@ -931,8 +934,19 @@ class _IneligibleAgentCard extends StatelessWidget {
     final missingPermission = !agent.host.policy.contains('runner');
     final reason = !agent.connected
         ? 'Agente offline no momento.'
-        : 'A permissão "runner" não está liberada em AGENT_ALLOW neste servidor.';
-    final envLine = buildAgentAllowRunnerLine(agent.host.policy);
+        : agent.local
+        ? 'A permissão "runner" não está liberada para o agente local da '
+              'central. Acrescente-a ao LOCAL_AGENT_ALLOW no .env da central '
+              '(a linha abaixo) e recrie o agente: '
+              'docker compose up -d netmonitor-agent. A política é local '
+              'ao servidor — a central não a amplia sozinha.'
+        : 'A permissão "runner" não está liberada em AGENT_ALLOW neste '
+              'servidor. Acrescente a linha abaixo à configuração do agente e '
+              'reinicie-o.';
+    final envLine = buildAgentAllowRunnerLine(
+      agent.host.policy,
+      local: agent.local,
+    );
 
     return NestedPanel(
       tone: SemanticTone.warning,

@@ -126,14 +126,22 @@ const List<String> defaultAgentPermissions = <String>[
 
 /// Monta a linha `AGENT_ALLOW=...` acrescentando [permission] às atuais
 /// (ou ao padrão, quando o host não informa nenhuma).
-String buildAgentAllowLine(List<String> currentPolicy, String permission) {
+///
+/// [local] = agente local da central, cuja política vem de
+/// `LOCAL_AGENT_ALLOW` no `.env` dela (não de `AGENT_ALLOW`).
+String buildAgentAllowLine(
+  List<String> currentPolicy,
+  String permission, {
+  bool local = false,
+}) {
   final merged = <String>[
     for (final item in currentPolicy)
       if (item.trim().isNotEmpty) item.trim(),
   ];
   if (merged.isEmpty) merged.addAll(defaultAgentPermissions);
   if (!merged.contains(permission)) merged.add(permission);
-  return 'AGENT_ALLOW=${merged.join(',')}';
+  final variable = local ? 'LOCAL_AGENT_ALLOW' : 'AGENT_ALLOW';
+  return '$variable=${merged.join(',')}';
 }
 
 const String defaultDatabaseTargets =

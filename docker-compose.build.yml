@@ -1,0 +1,32 @@
+# Opcional, para quem desenvolve ou mantém um fork: compila as imagens deste
+# repositório em vez de baixar as publicadas.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+# As imagens locais levam a tag `:local`, para nunca se confundirem com as do
+# registry. Cada compilação Rust consome memória: com "cannot allocate memory",
+# baixe CARGO_BUILD_JOBS no `.env` (padrão 4).
+x-build-args: &build-args
+  CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-4}
+
+services:
+  netmonitor-init:
+    image: netmonitor:local
+    build:
+      context: .
+      target: runtime
+      args: *build-args
+
+  netmonitor:
+    image: netmonitor:local
+    build:
+      context: .
+      target: runtime
+      args: *build-args
+
+  netmonitor-agent:
+    image: netmonitor-agent:local
+    build:
+      context: .
+      target: agent
+      args: *build-args

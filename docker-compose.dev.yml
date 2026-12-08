@@ -27,15 +27,22 @@ services:
       - "127.0.0.1:${POSTGRES_DEV_PORT:-15432}:5432"
     volumes:
       # Mesma pasta-mãe do compose principal (a imagem 18 guarda os dados em
-      # /var/lib/postgresql/18/docker) e o mesmo script que cria o
-      # `netmonitor_logs`.
+      # /var/lib/postgresql/18/docker).
       - netmonitor-dev-postgres:/var/lib/postgresql
-      - ./docker/postgres/initdb:/docker-entrypoint-initdb.d:ro
+    # O mesmo `netmonitor_logs` do compose principal.
+    configs:
+      - source: postgres-logs-db
+        target: /docker-entrypoint-initdb.d/10-netmonitor-logs.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U netmonitor -d netmonitor_dev"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+configs:
+  postgres-logs-db:
+    content: |
+      CREATE DATABASE netmonitor_logs;
 
 volumes:
   netmonitor-dev-postgres:

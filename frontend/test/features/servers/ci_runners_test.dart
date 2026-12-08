@@ -369,6 +369,10 @@ void main() {
         'AGENT_ALLOW=read,deploy,runner',
       );
       expect(
+        buildAgentAllowRunnerLine(const <String>['read'], local: true),
+        'LOCAL_AGENT_ALLOW=read,runner',
+      );
+      expect(
         buildPreviewWorkflowSnippet(const <String>['linux-x64']),
         'runs-on: [self-hosted, netmonitor, linux-x64]',
       );

@@ -1,42 +1,29 @@
-# Stack do NetMonitor: aplicação, SPA, scheduler, Syslog e WireGuard no mesmo
-# serviço, e o agente local ao lado, dono do Docker deste host (ADR 014). Para
-# compartilhar diretamente a rede do host, use o override
-# `docker-compose.host.yml`, selecionável pelo `.env`.
+# NetMonitor — instalação por imagens publicadas.
 #
-# Sobe sem `.env` nenhum: as senhas e chaves são sorteadas no primeiro boot
-# pelo serviço `netmonitor-init` (ver `docker/init-secrets.sh`).
+#   docker compose up -d                          # instalar
+#   docker compose pull && docker compose up -d   # atualizar
+#
+# Não precisa de `.env`: senhas e chaves são sorteadas no primeiro boot. Para
+# mudar porta, fuso ou versão, crie um `.env` a partir do `.env.example`.
+# Referência de cada serviço e variável: docs/instalacao_docker.md
 
-# Blocos repetidos entre os serviços, escritos uma vez só.
-x-logging: &logging
-  driver: json-file
-  options:
-    max-size: 10m
-    max-file: '3'
+x-netmonitor-image: &netmonitor-image ghcr.io/maxupunk/netmonitor:${NETMONITOR_VERSION:-latest}
 
 x-service: &service
   restart: unless-stopped
   security_opt:
     - no-new-privileges:true
-  logging: *logging
-
-# A imagem da central, usada também pelo `netmonitor-init`: os dois declaram o
-# build para o compose nunca tentar baixar `netmonitor:latest` de um registry.
-x-netmonitor-image: &netmonitor-image
-  build:
-    context: .
-    target: runtime
-    # Compilações em paralelo no build (memória): ver o `.env.example`.
-    args:
-      CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-4}
-  image: netmonitor:latest
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: '3'
 
 services:
-  # Segredos da instalação (senha do banco, `JWT_SECRET`, `ENCRYPTION_KEY`):
-  # grava os do `.env`, mantém os que já existem no volume ou sorteia, e sai.
-  # Para ver os valores (guarde a `encryption_key` com o backup do banco):
-  #   docker compose run --rm netmonitor-init show
+  # Grava os segredos no volume (do `.env`, os já existentes ou sorteados) e sai.
+  # Ver os valores: docker compose run --rm netmonitor-init show
   netmonitor-init:
-    <<: *netmonitor-image
+    image: *netmonitor-image
     entrypoint: ["/usr/local/bin/init-secrets.sh"]
     network_mode: none
     environment:
@@ -47,227 +34,89 @@ services:
       - netmonitor-secrets:/secrets
     healthcheck:
       disable: true
-    logging: *logging
 
+  # API, interface web, scheduler, Syslog e WireGuard.
   netmonitor:
-    <<: [*netmonitor-image, *service]
-    # A interface não para, remove nem recria este container: o agente local
-    # recusa ação sobre quem tem esta label (derrubaria a própria tela).
+    <<: *service
+    image: *netmonitor-image
     labels:
       com.netmonitor.protected: "true"
-    # `ping_group_range` habilita o socket ICMP `SOCK_DGRAM` sem `CAP_NET_RAW`
-    # (SPIKE-03 / ADR 003) — é o que permite a aplicação pingar como `app`.
-    # Os outros dois são do WireGuard: roteamento entre peers e a marca de
-    # origem que o `wg-quick` exige.
     sysctls:
       net.ipv4.ping_group_range: "0 2147483647"
       net.ipv4.ip_forward: 1
       net.ipv4.conf.all.src_valid_mark: 1
-    # Fica com o watcher, o processo root do container. O entrypoint remove as
-    # capabilities antes de chamar a aplicação (`setpriv --inh-caps=-all`).
-    # Sem VPN? `WG_ENABLED=false` no `.env` e esta linha pode sair.
     cap_add:
-      - NET_ADMIN
-    # Quando o kernel do host não traz o módulo `wireguard` (ex.: Synology DSM),
-    # o watcher sobe a interface em userspace (`wireguard-go`) via `/dev/net/tun`.
-    # Liberar pelo cgroup em vez de `devices:` evita travar o boot caso o nó
-    # ainda não exista no host; o watcher o cria dentro do `/dev` do container.
+      - NET_ADMIN # só o watcher do WireGuard; a API roda sem capability
     device_cgroup_rules:
-      - "c 10:200 rwm"
-    # O batch do port scanner deriva do limite de descritores.
+      - "c 10:200 rwm" # /dev/net/tun, para o wireguard-go (NAS sem módulo)
     ulimits:
       nofile:
         soft: 8192
         hard: 65536
-    # Dentro do container `127.0.0.1` é o próprio container. Para fazer backup
-    # de um banco ou NAS que roda nesta máquina, cadastre o servidor como
-    # `host.docker.internal` — o Docker Desktop já o resolve; esta linha faz o
-    # mesmo no Docker do Linux.
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      # Interface web e API na mesma porta — não há mais duas.
       - "${APP_EXTERNAL_PORT:-3333}:${APP_PORT:-3333}"
-      # Porta UDP do WireGuard. No modo bridge, mapeia a porta pública para a
-      # porta de escuta do túnel (padrão 51820).
       - "${WG_EXTERNAL_PORT:-51820}:${WG_LISTEN_PORT:-51820}/udp"
-      # Syslog. O roteador manda para a 514, que é o padrão do protocolo e o
-      # que todo firmware assume; o processo escuta na 5514 porque roda com
-      # `CapEff` zerado (`setpriv --inh-caps=-all`) e não abre porta
-      # privilegiada. É esta linha que faz a ponte — sem `CAP_NET_BIND` na
-      # aplicação, que atravessaria a fronteira do §7 do AGENTS.md.
-      #
-      # ⚠ **A publicação reescreve o IP de origem.** Era o item aberto da
-      # ADR 008 e está medido: no Docker Desktop (Windows e macOS) sempre, e no
-      # Linux sempre que o `userland-proxy` entra no caminho, o pacote chega ao
-      # container vindo do gateway da bridge — `172.17.0.1`, `192.168.65.1` — e
-      # não do roteador. Como o vínculo log→dispositivo é por endereço, o parque
-      # inteiro vira uma origem só.
-      #
-      # O servidor detecta isso sozinho (`services/syslog/nat.rs`), passa a
-      # resolver pelo `HOSTNAME` que o equipamento envia e avisa na tela. Isso
-      # faz o recurso funcionar, mas depende de cada aparelho mandar um nome
-      # distinto — RouterOS sem `bsd-syslog=yes` não manda.
-      #
-      # **Para receber o endereço real**, troque a publicação por rede do host:
-      # comente o bloco `ports:` inteiro, acrescente `network_mode: host` ao
-      # serviço e defina `SYSLOG_EXTERNAL_PORT=5514`. Sem mapeamento não há
-      # tradução, e o processo continua sem capability nenhuma — só que aí a
-      # porta que o roteador precisa usar é a 5514, e é por isso que a variável
-      # existe: é ela que entra nos comandos que a tela gera.
       - "${SYSLOG_EXTERNAL_PORT:-514}:${SYSLOG_LISTEN_PORT:-5514}/udp"
       - "${SYSLOG_EXTERNAL_PORT:-514}:${SYSLOG_LISTEN_PORT:-5514}/tcp"
-      # Servidor btest (MikroTik Bandwidth Test) do teste de enlace, ADR 015.
-      # Fica fechado: só atende o IP de origem para o qual a central armou uma
-      # sessão. Como no syslog, a publicação pode reescrever o IP de origem
-      # (Docker Desktop, `userland-proxy`); aí o teste MikroTik → central não
-      # casa com a sessão e é preciso a rede do host (docker-compose.host.yml).
-      - "2000:2000/tcp"
+      - "2000:2000/tcp" # teste de enlace MikroTik (btest)
     environment:
       LOCO_ENV: production
-      # Chave do Ollaya, lida pela API (Decisor) no ponto de uso — o mesmo valor
-      # vai ao serviço `ollaya` abaixo, então não se digita em tela nenhuma.
-      OLLAYA_API_KEY: ${OLLAYA_API_KEY:-}
-      # Origem opcional das releases de modelos da IA (baixados sob demanda na tela):
-      DECIDER_MODELS_URL: ${DECIDER_MODELS_URL:-}
-      CHAT_MODELS_URL: ${CHAT_MODELS_URL:-}
-      # Pesquisa web da IA: `off` desliga; a URL troca o DuckDuckGo por um SearXNG.
-      AI_WEB_SEARCH: ${AI_WEB_SEARCH:-}
-      AI_WEB_SEARCH_URL: ${AI_WEB_SEARCH_URL:-}
-      OLLAYA_MODELS_DIR: /ollaya-models/models
       TZ: ${TZ:-America/Fortaleza}
-      # Porta real da API dentro do container. No modo host é também a porta que
-      # o navegador acessa; na bridge, `APP_EXTERNAL_PORT` pode ser diferente.
       APP_PORT: ${APP_PORT:-3333}
-      # Porta publicada no host. Entra nos comandos de instalação do agente
-      # remoto que chega pela rede local ou pela internet (pelo túnel VPN ele
-      # fala direto com a `APP_PORT`).
       APP_EXTERNAL_PORT: ${APP_EXTERNAL_PORT:-3333}
-      # Segredos por arquivo, do volume do `netmonitor-init` (convenção
-      # `<VAR>_FILE`, lida pelo binário antes do boot — `secret_files.rs`).
-      # Nenhum segredo fica no ambiente do container nem no `docker inspect`.
-      JWT_SECRET_FILE: /secrets/jwt_secret
-      ENCRYPTION_KEY_FILE: /secrets/encryption_key
-      # As URLs vão sem senha: o `sqlx` a lê do `PGPASSFILE`.
-      PGPASSFILE: /secrets/pgpass
-      # PostgreSQL do serviço `postgres`, logo abaixo (ADR 020). A URL é
-      # montada aqui, e não lida do `.env`: a `DATABASE_URL` de lá descreve o
-      # banco visto **da máquina**, e ela não vale aqui dentro. Para um Postgres
-      # externo, edite esta linha (e a `SYSLOG_DB_URL`) e remova o serviço.
-      # Fora dos testes o NetMonitor roda só em PostgreSQL: o boot recusa SQLite.
-      DATABASE_URL: postgres://netmonitor@postgres:5432/netmonitor
-      # Pool de conexões, em milissegundos. Repassados aqui porque o
-      # `config/*.yaml` vai assado dentro da imagem: sem estas linhas, ajustar
-      # os tempos exigiria `--build`.
-      DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-5000}
-      DB_IDLE_TIMEOUT: ${DB_IDLE_TIMEOUT:-300000}
-      DB_MIN_CONNECTIONS: ${DB_MIN_CONNECTIONS:-1}
-      # O PostgreSQL atende escritas concorrentes: com 10 conexões o
-      # scheduler, os polls SNMP, o syslog e as requisições não disputam a vez.
-      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-10}
-      # Token exigido no cadastro do primeiro usuário. Deixe vazio e o servidor
-      # sorteia um no primeiro boot, imprimindo-o no log (`docker compose logs
-      # netmonitor | grep setup_token`). Definir aqui só interessa a
-      # provisionamento automatizado, que precisa conhecer o valor antes de o
-      # container subir.
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3333}
       SETUP_TOKEN: ${SETUP_TOKEN:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       SCHEDULER_INTERVAL_SECONDS: ${SCHEDULER_INTERVAL_SECONDS:-5}
-      # Origem liberada no CORS. Só importa a quem serve a SPA de outro
-      # endereço: servida daqui, a origem é a mesma e o CORS nem entra em cena.
-      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3333}
-      # Token do probe remoto — o mesmo valor precisa ir no container de lá.
-      VPN_PROBE_TOKEN: ${VPN_PROBE_TOKEN:-default_vpn_probe_token}
-      # Porta UDP de escuta e externa da VPN WireGuard
-      WG_LISTEN_PORT: ${WG_LISTEN_PORT:-51820}
-      WG_EXTERNAL_PORT: ${WG_EXTERNAL_PORT:-51820}
-      # --- armazenamentos (destinos do backup das configurações) ---
-      # Raiz dos armazenamentos do tipo "Pasta no servidor": a tela só deixa
-      # escolher subpastas daqui. Fica no volume de dados, então sobrevive a
-      # recriar o container — mas não a perder o volume. Para gravar num disco
-      # externo ou NAS, monte-o dentro da raiz, por exemplo em `volumes:`:
-      #   - /mnt/nas/netmonitor:/data/storage/nas
-      # e cadastre a subpasta `nas`. Sem interpolação, pelo mesmo motivo da
-      # `DATABASE_URL`: é um caminho visto de dentro do container.
-      STORAGE_LOCAL_ROOT: /data/storage
-      # Registry de imagens (ADR 022): os blobs ficam fora da raiz dos
-      # armazenamentos, que o explorador lista e apaga.
-      REGISTRY_DIR: /data/registry
-      # --- servidor de syslog ---
-      # Banco **separado** no mesmo servidor (`netmonitor_logs`, criado pelo
-      # `docker/postgres/initdb/`): a ingestão e a retenção dos logs não
-      # incham o banco principal nem o backup dele. Sem interpolação do `.env`,
-      # pelo mesmo motivo da `DATABASE_URL`. Vazia, a variável põe os logs no
-      # banco principal.
-      SYSLOG_ENABLED: ${SYSLOG_ENABLED:-true}
+      # Segredos por arquivo: nada sensível no ambiente nem no `docker inspect`.
+      JWT_SECRET_FILE: /secrets/jwt_secret
+      ENCRYPTION_KEY_FILE: /secrets/encryption_key
+      PGPASSFILE: /secrets/pgpass
+      DATABASE_URL: postgres://netmonitor@postgres:5432/netmonitor
       SYSLOG_DB_URL: postgres://netmonitor@postgres:5432/netmonitor_logs
-      # Porta real dos listeners sem privilégio dentro do container. O override
-      # de rede host anuncia esta mesma porta aos equipamentos.
+      DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-5000}
+      DB_IDLE_TIMEOUT: ${DB_IDLE_TIMEOUT:-300000}
+      DB_MIN_CONNECTIONS: ${DB_MIN_CONNECTIONS:-1}
+      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-10}
+      STORAGE_LOCAL_ROOT: /data/storage
+      REGISTRY_DIR: /data/registry
+      SYSLOG_ENABLED: ${SYSLOG_ENABLED:-true}
       SYSLOG_UDP_PORT: ${SYSLOG_LISTEN_PORT:-5514}
       SYSLOG_TCP_PORT: ${SYSLOG_LISTEN_PORT:-5514}
-      # A porta que o **roteador** deve usar — a publicada acima, não a de
-      # escuta. Entra nos comandos que a tela gera e no acesso automático por
-      # SSH. Em `network_mode: host` não há publicação e o valor certo é 5514.
       SYSLOG_EXTERNAL_PORT: ${SYSLOG_EXTERNAL_PORT:-514}
-      # Endereços a tratar como gateway de NAT, além dos que o servidor descobre
-      # sozinho (a rota padrão do container e as faixas que o Docker aloca).
-      # Só é preciso preencher com `docker network create --subnet` fora do pool
-      # padrão, ou com um relay de syslog na frente. Lista separada por vírgula.
       SYSLOG_NAT_GATEWAYS: ${SYSLOG_NAT_GATEWAYS:-}
-      # Só grava log de IP que resolva para um dispositivo cadastrado ou que
-      # caia no CIDR de uma rede cadastrada. Ligar isto faz um host solto na
-      # rede encher o volume sozinho — a tela /logs mostra as fontes vistas
-      # justamente para não ser preciso.
       SYSLOG_ACCEPT_UNKNOWN_SOURCES: ${SYSLOG_ACCEPT_UNKNOWN_SOURCES:-false}
-      # --- teste de enlace (ADR 015) ---
-      # Escuta do servidor btest da central. Vazio desliga; porta ocupada só
-      # gera aviso no log, sem derrubar a API.
-      BTEST_LISTEN: ${BTEST_LISTEN-0.0.0.0:2000}
-      # Retenção: dias e tamanho, o que vencer primeiro. Medido em ~290 B por
-      # linha com os três índices (ADR 008).
       RETENTION_LOGS_DAYS: ${RETENTION_LOGS_DAYS:-7}
       RETENTION_LOGS_MAX_MB: ${RETENTION_LOGS_MAX_MB:-4096}
-      # Gerenciador Docker (ADR 014). A API **não** monta o socket da Engine:
-      # quem monta é o agente local, logo abaixo, e a API fala com ele pelo
-      # mesmo canal dos agentes remotos. No boot ela grava aqui o token dele
-      # — o arquivo só existe no volume que os dois compartilham. Sem esta
-      # variável o Docker deste host simplesmente não aparece na tela.
+      BTEST_LISTEN: ${BTEST_LISTEN-0.0.0.0:2000}
+      VPN_PROBE_TOKEN: ${VPN_PROBE_TOKEN:-default_vpn_probe_token}
+      WG_LISTEN_PORT: ${WG_LISTEN_PORT:-51820}
+      WG_EXTERNAL_PORT: ${WG_EXTERNAL_PORT:-51820}
       LOCAL_AGENT_TOKEN_FILE: /local-agent/token
-    # A API só sobe com o banco aceitando conexões: sem isso o primeiro boot
-    # (o `initdb` leva alguns segundos) derrubava as migrations.
+      OLLAYA_API_KEY: ${OLLAYA_API_KEY:-}
+      OLLAYA_MODELS_DIR: /ollaya-models/models
+      DECIDER_MODELS_URL: ${DECIDER_MODELS_URL:-}
+      CHAT_MODELS_URL: ${CHAT_MODELS_URL:-}
+      AI_WEB_SEARCH: ${AI_WEB_SEARCH:-}
+      AI_WEB_SEARCH_URL: ${AI_WEB_SEARCH_URL:-}
     depends_on:
       netmonitor-init:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
     volumes:
-      # Configuração do túnel em /data/wg e a pasta dos armazenamentos locais.
-      # O banco PostgreSQL mora no volume do serviço `postgres`.
       - netmonitor-data:/data
       - netmonitor-secrets:/secrets:ro
-      # Só o token do agente local: a API escreve, o agente lê.
       - netmonitor-local-agent:/local-agent
-      # Volume do Ollaya: permite instalar o modelo de decisão sob demanda pela tela.
       - ollaya-models:/ollaya-models
     read_only: true
     tmpfs:
       - /tmp:noexec,nosuid,size=100m
       - /run:noexec,nosuid,size=10m
-    healthcheck:
-      test: ["CMD-SHELL", "/usr/local/bin/healthcheck.sh"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
 
-  # PostgreSQL 18 (ADR 020): o banco do sistema e, em outro banco do mesmo
-  # servidor, os logs de syslog. Sem porta publicada — só a rede interna do
-  # compose o alcança. A senha é a do `netmonitor-init` (sorteada, ou a
-  # `POSTGRES_PASSWORD` do `.env`).
-  #
-  # ⚠ Trocar a senha depois do primeiro boot **não** troca a do banco: o
-  # `initdb` só roda com o volume vazio. Mude as duas
-  # (`ALTER USER netmonitor PASSWORD '...'`) ou recrie o volume.
+  # PostgreSQL 18: o banco do sistema e o dos logs de Syslog. Sem porta publicada.
   postgres:
     <<: *service
     image: postgres:18-alpine
@@ -278,33 +127,23 @@ services:
       POSTGRES_USER: netmonitor
       POSTGRES_DB: netmonitor
       POSTGRES_PASSWORD_FILE: /secrets/postgres_password
-      # `scram-sha-256` também nas conexões da rede do compose.
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
       TZ: ${TZ:-America/Fortaleza}
     command:
       - postgres
-      # Retenção dos logs apaga em blocos e o scheduler grava a cada ciclo:
-      # checkpoints espaçados e um WAL maior evitam picos de escrita no disco.
       - -c
       - max_wal_size=2GB
       - -c
       - checkpoint_timeout=15min
-      # Consulta presa não segura conexão do pool para sempre.
       - -c
       - idle_in_transaction_session_timeout=5min
+    configs:
+      - source: postgres-logs-db
+        target: /docker-entrypoint-initdb.d/10-netmonitor-logs.sql
     volumes:
-      # A partir do 18 a imagem guarda os dados em /var/lib/postgresql/18/docker:
-      # o volume vai na pasta-mãe, o que deixa um `pg_upgrade` futuro no lugar.
       - netmonitor-postgres:/var/lib/postgresql
-      # Cria o banco dos logs no primeiro boot (volume vazio).
-      - ./docker/postgres/initdb:/docker-entrypoint-initdb.d:ro
-      # Só a `postgres_password` é legível pelo usuário do banco (uid 70).
       - netmonitor-secrets:/secrets:ro
-    # O `/dev/shm` de 64 MB do Docker estoura em consultas paralelas grandes.
     shm_size: 256mb
-    # Por TCP, e não pelo socket: no primeiro boot a imagem roda o `initdb`
-    # num servidor temporário só no socket, e um teste por lá liberaria a API
-    # antes de o servidor de verdade (e o banco dos logs) existir.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U netmonitor -d netmonitor"]
       interval: 10s
@@ -312,141 +151,62 @@ services:
       retries: 5
       start_period: 30s
 
-  # Agente local (ADR 014): o Docker deste host, gerenciado pela tela. É ele —
-  # e não a API — que monta o socket da Engine; a API o comanda pelo canal dos
-  # agentes remotos (ADR 011), e o que ele aceita é decidido aqui, em
-  # `LOCAL_AGENT_ALLOW`: a central não amplia a lista. Um comprometimento da
-  # API, portanto, não vira root no host. Sem Docker para gerenciar? Remova
-  # este serviço; a tela de Docker fica só com os servidores remotos.
+  # Agente local: o único que monta o socket do Docker. O que ele aceita fazer
+  # é decidido aqui, em LOCAL_AGENT_ALLOW — a central não amplia a lista.
   netmonitor-agent:
     <<: *service
-    build:
-      context: .
-      target: agent
-      args:
-        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-4}
-    image: netmonitor-agent:latest
-    # Parar o agente cortaria o Docker da tela sem volta: ele mesmo recusa,
-    # e a label o marca para a tela não oferecer o botão.
+    image: ghcr.io/maxupunk/netmonitor-agent:${NETMONITOR_VERSION:-latest}
     labels:
       com.netmonitor.protected: "true"
     depends_on:
       - netmonitor
     environment:
-      # A API pela rede interna do compose. Não é a porta publicada: o agente
-      # fala direto com o container.
       AGENT_SERVER_URL: http://netmonitor:${APP_PORT:-3333}
-      # O token que a API grava no boot (`LOCAL_AGENT_TOKEN_FILE`). O agente
-      # relê o arquivo a cada tentativa de conexão: um token novo vale sem
-      # reiniciar nada.
       AGENT_TOKEN_FILE: /local-agent/token
-      # Política local. O padrão libera o que a tela oferece para este host:
-      # ver, ciclo de vida, pull/recriação, compose, exportar volume e rodar os
-      # monitores de container deste servidor (`monitor`) e o deploy contínuo
-      # de stacks (`deploy`, ADR 021). Para um host só de leitura,
-      # `read,monitor`.
-      # `build` (ADR 023) é a compilação no servidor: executa o Dockerfile dos
-      # repositórios cadastrados num builder BuildKit dedicado. Tire-a para
-      # não compilar neste host.
-      # `migrate` (ADR 026) move projetos entre servidores: entrega imagens
-      # locais e grava volumes recebidos de outro host.
-      # `runner` (ADR 029) fica FORA do padrão: roda os jobs do GitHub Actions
-      # (código de terceiros) em containers efêmeros ao lado da central. Para
-      # liberar, acrescente `,runner` em `LOCAL_AGENT_ALLOW` no `.env`.
       AGENT_ALLOW: ${LOCAL_AGENT_ALLOW:-read,lifecycle,update,compose,volume_export,monitor,deploy,build,migrate}
-      # Runners do GitHub (ADR 029), só com `runner` liberado acima. Vazio
-      # usa o padrão: a imagem oficial `ghcr.io/actions/actions-runner`, dois
-      # runners ao mesmo tempo, um núcleo do host livre e memória sem teto.
-      # AGENT_RUNNER_IMAGES: imagens liberadas, separadas por vírgula.
       AGENT_RUNNER_IMAGES: ${AGENT_RUNNER_IMAGES:-}
       AGENT_RUNNER_MAX: ${AGENT_RUNNER_MAX:-2}
-      # Teto de cada runner: núcleos (`2`, `1.5`) e memória (`4g`).
       AGENT_RUNNER_CPUS: ${AGENT_RUNNER_CPUS:-}
       AGENT_RUNNER_MEMORY: ${AGENT_RUNNER_MEMORY:-}
-      # Desliga o acesso à Engine sem reconstruir a imagem.
       DOCKER_ENABLED: ${DOCKER_ENABLED:-true}
       TZ: ${TZ:-America/Fortaleza}
     volumes:
-      # API nativa da Engine. Só este container a monta.
       - /var/run/docker.sock:/var/run/docker.sock
-      # Métricas do host (CPU, memória, disco) para o histórico.
       - /proc:/host/proc:ro
       - /:/host:ro
       - netmonitor-local-agent:/local-agent:ro
-      # Resultados que esperam a central voltar (buffer offline).
       - netmonitor-agent-state:/var/lib/netmonitor-agent
-      # Deploy contínuo (ADR 021): o único lugar que o agente escreve, num
-      # volume que o Docker cria — nenhuma pasta a preparar no host. O agente
-      # descobre o caminho do volume no host e o compose das stacks trabalha
-      # por ele (`docker/stacks/host_path.rs`). Prefere os arquivos à vista
-      # numa pasta? Troque por `- /srv/stacks:/stacks`.
       - netmonitor-stacks:/stacks
-      # Compose: os projetos precisam aparecer no mesmo caminho do host.
-      # Descomente e ajuste para as pastas dos seus projetos.
+      # Projetos compose deste host, no mesmo caminho do host:
       # - /srv:/srv:ro
-      # - /opt:/opt:ro
 
-  # Ollaya: serve os modelos de decisão do Decisor (escolhas rápidas da IA,
-  # sem tokens). Sobe junto e vazio — parado, sem modelo carregado, ocupa
-  # ~150 MB. O modelo é baixado sob demanda apenas quando solicitado em
-  # Configurações → IA → Decisor (ex.: `netmonitor/decima-network:v11`, 0,5 GB,
-  # 93% no benchmark das decisões do NetMonitor, 0,6 s em CPU, baixado da
-  # release `decider-models` do GitHub); `OLLAYA_KEEP_ALIVE` o descarrega
-  # depois do tempo ocioso.
-  # Sem RAM ou GPU sobrando aqui? Na mesma tela dá para apontar para um Ollaya
-  # em outra máquina ou para um provedor na nuvem (TypeSafe, OpenRouter,
-  # Cloudflare, OpenAI) — aí este serviço pode até ser removido.
-  # A API fala com ele pela rede interna (`http://ollaya:11435`), sem porta
-  # publicada. No modo host (`docker-compose.host.yml`) a API sai dessa rede: o
-  # override põe o Ollaya também na rede do host, só no loopback
-  # (`127.0.0.1`), e define `OLLAYA_URL`. Montado de
-  # outro jeito, a API ainda procura sozinha em 127.0.0.1:11435 e
-  # host.docker.internal:11435 (`decider/locate.rs`). GPU NVIDIA? Troque a imagem por `ghcr.io/ollaya-dev/ollaya:cuda`
-  # e acrescente `gpus: all`.
+  # Ollaya: modelos de decisão da IA, baixados sob demanda pela tela.
   ollaya:
     <<: *service
     image: ghcr.io/ollaya-dev/ollaya:latest
     environment:
       OLLAYA_HOST: 0.0.0.0:11435
-      # Tempo ocioso até descarregar o modelo e devolver a RAM. Carregar de
-      # novo custa de 5 a 15 s na primeira pergunta depois da pausa.
       OLLAYA_KEEP_ALIVE: ${OLLAYA_KEEP_ALIVE:-30m}
-      # Vazio = sem autenticação (só a rede interna o alcança). Definida no
-      # `.env`, o compose entrega o mesmo valor à API (serviço `netmonitor`).
       OLLAYA_API_KEY: ${OLLAYA_API_KEY:-}
     volumes:
-      # É aqui que o Ollaya guarda os modelos (o log mostra
-      # `models=/home/ollaya/.ollaya/models`). Montar em outro lugar deixa o
-      # download num volume anônimo, perdido a cada recriação do container.
       - ollaya-models:/home/ollaya/.ollaya
 
-  # Ollama: o LLM do chat da IA rodando nesta máquina, para usar o assistente
-  # sem internet. Sobe junto e vazio — parado, sem modelo carregado, ocupa
-  # pouca RAM. O modelo padrão (`lfm3-netmonitor:latest`, 1,8 GB, ajustado para
-  # redes, equipamentos, Docker, fibra óptica, Wi-Fi IEEE 802.11 e as 61
-  # ferramentas do NetMonitor) é baixado sob demanda direto da release
-  # `chat-models` do GitHub em Configurações → IA → Ollama e fica no volume
-  # `ollama-models`; `OLLAMA_KEEP_ALIVE` o descarrega depois do tempo ocioso.
-  # A API fala com ele pela rede interna (`http://ollama:11434/v1`), sem porta
-  # publicada; no modo host o override o põe no loopback e define
-  # `OLLAMA_URL`. Montado de outro jeito, a API procura sozinha em
-  # 127.0.0.1:11434 e host.docker.internal:11434 (`ai/local_server.rs`).
-  # GPU NVIDIA? Acrescente `gpus: all` (a imagem já traz o CUDA).
+  # Ollama: o LLM do chat da IA nesta máquina, baixado sob demanda pela tela.
   ollama:
     <<: *service
     image: ollama/ollama:latest
     environment:
       OLLAMA_HOST: 0.0.0.0:11434
-      # Tempo ocioso até descarregar o modelo e devolver a RAM.
       OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
-      # Janela de contexto de todo modelo. O chat fala o protocolo OpenAI
-      # (`/v1`), que ignora o `num_ctx` da tela: sem isto o Ollama usa a
-      # padrão dele (4096 com pouca VRAM) e corta em silêncio o prompt — as
-      # ferramentas somem e o modelo responde que "não existe função" para o
-      # que foi pedido. 16384 é a janela padrão de Configurações → IA.
       OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-16384}
     volumes:
       - ollama-models:/root/.ollama
+
+configs:
+  # Só roda com o volume do banco vazio (primeiro boot).
+  postgres-logs-db:
+    content: |
+      CREATE DATABASE netmonitor_logs;
 
 volumes:
   netmonitor-data:

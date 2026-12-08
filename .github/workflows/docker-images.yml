@@ -1,0 +1,269 @@
+name: Docker Images
+
+# Publica as imagens do NetMonitor no GitHub Container Registry a cada release:
+#
+#   ghcr.io/<dono>/netmonitor        central (`Dockerfile`, alvo `runtime`)
+#   ghcr.io/<dono>/netmonitor-agent  agente  (`Dockerfile`, alvo `agent`, ADR 011)
+#
+# Tags: `1.2.3`, `1.2`, `1`, `sha-<commit>` e `latest` (fora de pré-release).
+# As duas imagens saem sempre com a mesma versão: o compose usa uma
+# `NETMONITOR_VERSION` só, e o handshake do agente é estrito.
+#
+# Quem dispara é o job de release do `android-apk.yml` (a release é criada com
+# o `GITHUB_TOKEN`, e uma tag criada assim não dispara `push` em outro
+# workflow), uma tag `vX.Y.Z` empurrada à mão, ou a aba Actions.
+#
+# Cada arquitetura compila no runner nativo — Rust sob QEMU levaria horas — e o
+# job `publish` junta as duas num manifesto multi-arquitetura. Por fim, o
+# compose, o override de rede do host e o `.env.example` (como `env.example`) vão como anexos da
+# release: o `releases/latest/download/docker-compose.yml` do guia de
+# instalação sempre aponta para imagens que já existem.
+#
+# Depois da primeira publicação, marque os pacotes como públicos em
+# github.com/<dono>?tab=packages para os servidores baixarem sem `docker login`.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release a publicar (ex.: v1.0.5)"
+        required: true
+        type: string
+
+concurrency:
+  group: docker-images-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.image }} (${{ matrix.platform }})
+    strategy:
+      # O runner arm64 nem sempre está disponível para o repositório: a falha
+      # dele não pode derrubar a publicação amd64.
+      fail-fast: false
+      matrix:
+        image: [netmonitor, netmonitor-agent]
+        platform: [linux/amd64, linux/arm64]
+        include:
+          - image: netmonitor
+            target: runtime
+            description: Central do NetMonitor (API, interface web, Syslog e WireGuard)
+          - image: netmonitor-agent
+            target: agent
+            description: Agente do NetMonitor (Docker, host e monitores)
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            optional: false
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            optional: true
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.optional }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Validate tag
+        run: |
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag inválida: ${RELEASE_TAG} (esperado vX.Y.Z)."
+            exit 1
+          fi
+
+      - name: Checkout the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      # O nome do registry precisa ser minúsculo; o do dono do repositório
+      # pode não ser.
+      - name: Resolve image name
+        id: name
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "image=ghcr.io/${owner}/${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "arch=${PLATFORM#linux/}" >> "$GITHUB_OUTPUT"
+        env:
+          IMAGE: ${{ matrix.image }}
+          PLATFORM: ${{ matrix.platform }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Carrega localmente para o teste de fumaça antes de publicar qualquer byte.
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: ${{ matrix.image }}:smoke
+          # O segundo é o cache do job `docker-build` do CI (central, amd64).
+          cache-from: |
+            type=gha,scope=${{ matrix.image }}-${{ steps.name.outputs.arch }}
+            type=gha
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ steps.name.outputs.arch }}
+
+      # Agente: sem AGENT_SERVER_URL ele sai com código 2 e a mensagem de
+      # configuração — prova que o binário estático roda na imagem final.
+      - name: Smoke test (agent)
+        if: matrix.image == 'netmonitor-agent'
+        run: |
+          set +e
+          output=$(docker run --rm netmonitor-agent:smoke 2>&1)
+          code=$?
+          set -e
+          echo "$output"
+          test "$code" -eq 2
+          echo "$output" | grep -q "AGENT_SERVER_URL"
+          docker run --rm --entrypoint docker netmonitor-agent:smoke compose version
+
+      # Central: o binário roda, a SPA e os scripts do container estão na imagem.
+      - name: Smoke test (central)
+        if: matrix.image == 'netmonitor'
+        run: |
+          docker run --rm --entrypoint backend-cli netmonitor:smoke --help
+          docker run --rm --entrypoint sh netmonitor:smoke -c \
+            'test -s /app/web/index.html && test -x /usr/local/bin/init-secrets.sh && ls /app/agent-dist/netmonitor-agent-*'
+
+      - name: Push by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.name.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ steps.name.outputs.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.version=${{ env.RELEASE_TAG }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Export digest
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.image }}-${{ steps.name.outputs.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish ${{ matrix.image }}
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        image: [netmonitor, netmonitor-agent]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Resolve image name
+        id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${IMAGE}" >> "$GITHUB_OUTPUT"
+        env:
+          IMAGE: ${{ matrix.image }}
+
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # `latest` só fora de pré-release (`v1.2.3-rc.1` não vira `latest`).
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.name.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }}
+            type=semver,pattern={{major}},value=${{ env.RELEASE_TAG }}
+            type=sha,format=short
+          flavor: |
+            latest=${{ !contains(env.RELEASE_TAG, '-') }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch manifest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "${IMAGE}@sha256:%s " *)
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+
+      - name: Inspect
+        run: docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          VERSION: ${{ steps.meta.outputs.version }}
+
+  # Só depois das duas imagens publicadas: quem baixa o compose da release
+  # nunca encontra uma tag que ainda não existe.
+  compose:
+    name: Attach compose to release
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Validate compose
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.host.yml config --quiet
+
+      # A release normalmente já existe (criada pelo `android-apk.yml`); numa tag
+      # empurrada à mão ela é criada aqui.
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "${RELEASE_TAG}" > /dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" --verify-tag --title "${RELEASE_TAG}" --generate-notes
+          fi
+          # O GitHub renomeia anexo que começa com ponto: o modelo vai sem ele.
+          cp .env.example env.example
+          gh release upload "${RELEASE_TAG}" \
+            docker-compose.yml docker-compose.host.yml env.example --clobber

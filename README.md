@@ -2,9 +2,9 @@
 
 Monitoramento e gerenciamento de **redes** e de **servidores com Docker**, com
 backend em **Rust (Loco.rs)** e frontend em **Flutter (Web PWA + Android, Material Design 3)**. A stack
-inteira sobe por `docker compose`: um container com API, interface web, ciclo
-de monitores e servidor WireGuard, o **PostgreSQL 18** ao lado e o agente local
-que atende o Docker do host.
+inteira sobe de imagens publicadas, por `docker compose`: um container com API,
+interface web, ciclo de monitores e servidor WireGuard, o **PostgreSQL 18** ao
+lado e o agente local que atende o Docker do host.
 
 ## Principais recursos
 
@@ -45,178 +45,43 @@ no [ADR 017](docs/adr/017-arquitetura-modular.md) e no
 O `package.json` da raiz existe **só** para atalhos do frontend. Não há comando
 de backend em npm: o backend é `cargo`, rodado de dentro de `backend/`.
 
-## Subir a stack
+## Instalar
 
-```powershell
-docker compose up -d --build
-```
-
-Não há `.env` a preencher: a senha do banco, o `JWT_SECRET` e a
-`ENCRYPTION_KEY` são sorteados no primeiro boot pelo serviço `netmonitor-init`
-e ficam no volume `netmonitor-secrets`. O `.env` (a partir do `.env.example`)
-só é preciso para mudar algum padrão — portas, modo host, fuso.
-
-Interface e API na mesma porta: <http://localhost:3333>. A UDP 51820 é do
-WireGuard e só importa a quem usa a VPN.
-
-> ⚠ **Guarde a `encryption_key`** junto do backup do banco: ela cifra as senhas
-> de equipamentos, as chaves da VPN e os destinos de backup. Para vê-la:
-> `docker compose run --rm netmonitor-init show`. Um `docker compose down -v`
-> apaga os volumes — banco, segredos e stacks juntos.
-
-### Gerenciamento Docker
-
-O Docker deste host é gerenciado pelo **agente local** (serviço
-`netmonitor-agent` do compose, [ADR 014](docs/adr/014-docker-local-pelo-agente.md)):
-é ele, e não a API, que monta `/var/run/docker.sock`. A API o comanda pelo
-mesmo canal dos agentes de servidores remotos, então a página **Docker** trata
-este host e os remotos do mesmo jeito. Consultas de inventário e métricas
-ficam disponíveis a todos os perfis autenticados. Iniciar, parar, reiniciar ou
-remover containers, alterar redes, remover volumes/imagens, exportar dados de
-volumes e executar limpeza exigem administrador e entram na trilha de
-auditoria.
-
-O que o agente aceita é decidido no host, por `LOCAL_AGENT_ALLOW` no `.env`
-(padrão `read,lifecycle,update,compose,volume_export,monitor`), e a central não amplia
-a lista. Os containers da própria instalação (API e agente) levam a label
-`com.netmonitor.protected=true`: o agente recusa pará-los, removê-los ou
-recriá-los, e o projeto compose deles só aceita `pull`.
-
-> O socket Docker concede controle equivalente a administrador do host — por
-> isso ele fica no agente, sob a política local, e não no processo da API. Em
-> uma instalação que precise apenas de monitoramento de rede, remova o serviço
-> `netmonitor-agent` do [`docker-compose.yml`](docker-compose.yml).
-
-O agente se registra sozinho: no boot a API grava o token dele num volume que
-só os dois montam (`LOCAL_AGENT_TOKEN_FILE` / `AGENT_TOKEN_FILE`). A Engine
-pode ficar indisponível sem derrubar o restante do sistema: as telas distinguem
-explicitamente indisponibilidade de inventário vazio.
-
-Se a tela informar que o Docker deste servidor está indisponível, confira o
-agente local:
+São só imagens prontas — nada a clonar nem a compilar. Num servidor com Docker
+e o Compose 2.24.4+:
 
 ```bash
-docker compose ps netmonitor-agent
-docker compose logs --tail=100 netmonitor-agent
-docker compose exec netmonitor-agent ls -l /var/run/docker.sock
+mkdir netmonitor && cd netmonitor
+curl -fsSLO https://github.com/maxupunk/monitor-de-rede/releases/latest/download/docker-compose.yml
+docker compose up -d
 ```
 
-### Usar a rede do host
+Abra <http://IP-DO-SERVIDOR:3333>: o primeiro acesso pede o cadastro do
+administrador e o **token de instalação**, que sai no log
+(`docker compose logs netmonitor | grep setup_token`). Não há `.env` a
+preencher — senhas e chaves são sorteadas no primeiro boot.
 
-O modo padrão usa a bridge do Docker e publica portas do container no host. O
-modo host remove essa tradução: API, SPA, Syslog e WireGuard usam diretamente a
-pilha de rede da máquina. Ele é especialmente útil para preservar o IP de origem
-dos equipamentos que enviam Syslog.
+**Atualizar** é baixar as imagens novas; banco, configurações e históricos
+ficam nos volumes, e as migrations rodam sozinhas:
 
-#### 1. Ative o override no `.env`
-
-Crie o `.env` (pode partir do `.env.example`) com estas variáveis — os segredos
-não precisam estar nele:
-
-```dotenv
-COMPOSE_PATH_SEPARATOR=:
-COMPOSE_FILE=docker-compose.yml:docker-compose.host.yml
-APP_PORT=3334
-SYSLOG_LISTEN_PORT=5514
+```bash
+docker compose pull && docker compose up -d
 ```
 
-`COMPOSE_PATH_SEPARATOR=:` permite usar a mesma declaração de `COMPOSE_FILE` no
-Windows e no Linux. O arquivo principal continua definindo volumes, segurança e
-variáveis; [`docker-compose.host.yml`](docker-compose.host.yml) apenas troca a
-rede e remove as publicações incompatíveis.
+Os agentes dos servidores remotos se atualizam sozinhos ao reconectar.
 
-#### 2. Escolha as portas
+> ⚠ **Guarde a `encryption_key`** (`docker compose run --rm netmonitor-init show`)
+> junto do backup do banco: ela cifra as senhas de equipamentos, as chaves da
+> VPN e os destinos de backup.
 
-- `APP_PORT` é a porta real da interface web e da API. Escolha uma porta livre
-  no host; `APP_EXTERNAL_PORT` não é usada neste modo.
-- `SYSLOG_LISTEN_PORT` é simultaneamente a porta escutada e a porta que deve ser
-  informada aos equipamentos. Use uma porta livre e não privilegiada
-  (`>= 1024`), pois a aplicação roda sem capabilities. `SYSLOG_EXTERNAL_PORT`
-  não é usada no modo host.
-- Se a VPN estiver habilitada, a porta configurada em **VPN → Servidor → Porta
-  UDP** (ou `WG_LISTEN_PORT` no `.env`, padrão 51820) também precisa estar livre no host.
-  No modo host não existe mapeamento para corrigir uma diferença entre porta interna e externa.
+O [guia de instalação](docs/instalacao_docker.md) cobre o resto:
 
-Exemplo: com `APP_PORT=3334` e `SYSLOG_LISTEN_PORT=5514`, a interface fica em
-`http://IP-DO-HOST:3334` e o roteador deve enviar Syslog para
-`IP-DO-HOST:5514`. O campo “Endereço que o equipamento vai usar” recebe o IP ou
-hostname do **host Docker**, nunca `localhost` nem o IP interno do container.
-
-#### 3. Confira e inicie
-
-```powershell
-docker compose config
-docker compose up -d --build
-docker compose ps
-curl.exe -fsS http://localhost:3334/_health
-```
-
-No resultado de `docker compose config`, o serviço `netmonitor` deve ter
-`network_mode: host` e não deve ter um bloco `ports`. O healthcheck deve devolver
-`{"ok":true}`. O volume `netmonitor-data` é o mesmo nos dois modos, portanto a
-troca de rede não apaga configurações nem históricos.
-
-Libere no firewall do host somente o necessário para as redes que usarão o
-sistema:
-
-- TCP `APP_PORT` para a interface/API;
-- UDP e, se utilizado, TCP `SYSLOG_LISTEN_PORT` para Syslog;
-- UDP da porta configurada no servidor WireGuard, quando a VPN estiver ativa;
-- TCP 2000 (ou a porta de `BTEST_LISTEN`) para o teste de enlace MikroTik →
-  central ([ADR 015](docs/adr/015-teste-de-enlace.md)). O servidor btest só
-  atende o equipamento para o qual a central armou uma sessão; `BTEST_LISTEN=`
-  vazio o desliga.
-
-> **NAS / Synology DSM (kernels sem módulo `wireguard`):** o container usa
-> automaticamente o `wireguard-go` em userspace via `/dev/net/tun`. Caso o DSM
-> reinicie sem carregar o driver TUN (por não haver outro pacote VPN ativo),
-> agende uma tarefa disparada na inicialização como `root` em **Painel de
-> Controle → Agendador de Tarefas** executando `insmod /lib/modules/tun.ko`.
-
-#### Voltar ao modo bridge
-
-Comente `COMPOSE_FILE`, ajuste as portas publicadas e recrie o serviço:
-
-```dotenv
-# COMPOSE_FILE=docker-compose.yml:docker-compose.host.yml
-APP_EXTERNAL_PORT=3333
-APP_PORT=3333
-SYSLOG_EXTERNAL_PORT=514
-SYSLOG_LISTEN_PORT=5514
-```
-
-```powershell
-docker compose up -d --force-recreate
-```
-
-Na bridge, `APP_EXTERNAL_PORT` é a porta acessada pelo navegador e
-`SYSLOG_EXTERNAL_PORT` é a porta usada pelos equipamentos; elas são traduzidas
-para `APP_PORT` e `SYSLOG_LISTEN_PORT` dentro do container. Se o ambiente
-mascarar os IPs de origem, o NetMonitor ainda associa os logs pela identidade do
-equipamento obtida durante a ativação automática, mas o modo host preserva mais
-informação de rede para diagnóstico.
-
-### Primeiro acesso
-
-O servidor aplica as migrations pendentes ao subir. Banco novo não tem usuário,
-e é o próprio sistema que pede o cadastro: abra o endereço acima e ele leva a
-`/setup`, onde se informa nome, e-mail, senha e o **token de instalação**.
-
-O token sai no log do boot — a linha "instalação pendente":
-
-```powershell
-docker compose logs netmonitor | Select-String setup_token
-```
-
-Se a linha já rolou para fora do terminal:
-
-```powershell
-docker compose exec netmonitor backend-cli task auth_setup_token
-```
-
-Para fixá-lo de antemão (provisionamento automatizado), defina `SETUP_TOKEN` no
-`.env`. Concluído o cadastro o token deixa de ser aceito, e novos usuários
-passam a ser criados por quem já está autenticado.
+- fixar uma versão (`NETMONITOR_VERSION`);
+- portas e fuso (`.env`);
+- ajustes que sobrevivem às atualizações (`docker-compose.override.yml`);
+- **rede do host**, que preserva o IP de origem do Syslog;
+- o que o agente local pode fazer no Docker (`LOCAL_AGENT_ALLOW`);
+- como compilar a partir do código.
 
 ## Backend — comandos (`cd backend`)
 
@@ -244,7 +109,7 @@ alcança. Mesma imagem, outro comando:
 ```yaml
 services:
   probe:
-    image: netmonitor:latest
+    image: ghcr.io/maxupunk/netmonitor:latest
     command: ["backend-cli", "task", "probe_run"]
     environment:
       PROBE_SERVER_URL: http://IP-DO-SERVIDOR:3333
@@ -303,10 +168,9 @@ no `agent.env` do host: a central não consegue ampliá-la. `AGENT_DEVICE_CIDRS`
 `device_io` e `throughput`; IP público nunca é alvo.
 
 **Imagem do agente.** O `docker run` exibido usa
-`ghcr.io/maxupunk/netmonitor-agent:latest`, publicada pelo workflow
-`.github/workflows/agent-image.yml` (alvo `agent`, amd64 e arm64, com teste de
-fumaça antes de publicar). Ele roda ao criar uma tag `v*.*.*` ou pela aba
-Actions. Para fixar uma versão ou usar outro registry, defina `AGENT_IMAGE` na
+`ghcr.io/maxupunk/netmonitor-agent:latest`, publicada junto com a da central
+pelo workflow `.github/workflows/docker-images.yml` (amd64 e arm64, com teste
+de fumaça antes de publicar) a cada release. Para fixar uma versão ou usar outro registry, defina `AGENT_IMAGE` na
 central (ex.: `ghcr.io/maxupunk/netmonitor-agent:1.0.0`). A instalação systemd
 não depende da imagem: baixa o binário da própria central.
 
@@ -328,7 +192,7 @@ Os mesmos atalhos existem na raiz via `package.json`: `npm run dev:frontend`,
 
 ## Configuração
 
-`.env.example` lista todas as variáveis lidas — e só elas. A configuração viva
+Na instalação Docker, as variáveis estão no [guia de instalação](docs/instalacao_docker.md#personalizar). A configuração viva
 do backend está em `backend/config/{development,test,production}.yaml`;
 o `.env` apenas preenche os `get_env(...)` desses arquivos e as substituições do
 compose. O banco é apontado por **`DATABASE_URL`** (uma URL só, não campos

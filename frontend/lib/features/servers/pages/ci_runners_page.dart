@@ -238,9 +238,25 @@ class _CiRunnersPageState extends ConsumerState<CiRunnersPage> {
                       const SizedBox(height: 6),
                       Text(
                         'A conexão com ${firstConn.account} ainda não tem permissão '
-                        'para registrar runners self-hosted. Abra as permissões do '
-                        'app no GitHub, marque "Administration: Read & write", salve '
-                        'e aceite a atualização da instalação.',
+                        'para registrar runners self-hosted. Salvar a permissão no '
+                        'app não basta: o GitHub só a aplica à instalação existente '
+                        'depois que ela é aceita.',
+                        style: context.textTheme.bodySmall?.copyWith(
+                          color: warningColors.onContainer,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        '1. Em "Abrir permissões no GitHub", marque '
+                        '"Administration: Read & write" e salve.\n'
+                        '2. Abra github.com/settings/installations (ou, se o app '
+                        'estiver numa organização, Organização → Settings → '
+                        'GitHub Apps) e clique em "Configure" no app.\n'
+                        '3. No aviso do topo, clique em "Review request" e em '
+                        '"Accept new permissions". Em organização, quem aceita é '
+                        'um dono dela.\n'
+                        '4. Confira se o repositório está entre os liberados para o '
+                        'app e volte aqui em "Já concedi, conferir".',
                         style: context.textTheme.bodySmall?.copyWith(
                           color: warningColors.onContainer,
                         ),

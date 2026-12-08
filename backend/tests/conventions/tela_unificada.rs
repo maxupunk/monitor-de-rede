@@ -110,6 +110,29 @@ fn o_compose_oferece_bridge_e_host_com_portas_coerentes() {
     );
 }
 
+/// O compose e o override de host vão como anexos da release: quem instala
+/// baixa só eles, sem o repositório. Nada de `build:` nem de arquivo montado
+/// do repositório, e central e agente sempre na mesma versão (handshake
+/// estrito).
+#[test]
+fn o_compose_da_release_so_usa_imagens_publicadas() {
+    for arquivo in ["docker-compose.yml", "docker-compose.host.yml"] {
+        let conteudo = ler_raiz(arquivo);
+        for linha in conteudo.lines().map(str::trim) {
+            assert!(
+                !linha.starts_with("build:") && !linha.starts_with("- ./"),
+                "{arquivo} depende do repositório: `{linha}` (use o docker-compose.build.yml)"
+            );
+        }
+    }
+    let compose = ler_raiz("docker-compose.yml");
+    assert!(
+        compose.contains("ghcr.io/maxupunk/netmonitor:${NETMONITOR_VERSION:-latest}")
+            && compose.contains("ghcr.io/maxupunk/netmonitor-agent:${NETMONITOR_VERSION:-latest}"),
+        "central e agente precisam da mesma NETMONITOR_VERSION"
+    );
+}
+
 #[test]
 fn o_formulario_de_regra_e_um_componente_so_nas_duas_telas() {
     for tela in [

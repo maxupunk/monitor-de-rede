@@ -130,8 +130,11 @@ confundido com arquivo — e é por isso que a identificação do serviço saiu 
 
 ### Modos de instalação
 
-- **Standalone** — `docker compose up -d --build`. A aplicação e o agente
-  local do Docker; sem o serviço `netmonitor-agent`, um container só.
+- **Standalone** — `docker compose up -d` com as imagens publicadas
+  (`ghcr.io/maxupunk/netmonitor` e `netmonitor-agent`, mesma
+  `NETMONITOR_VERSION`; ver [instalação com Docker](instalacao_docker.md)). A
+  aplicação e o agente local do Docker; sem o serviço `netmonitor-agent`, um
+  container só. Compilar do código é o override `docker-compose.build.yml`.
 - **Central com probes remotos** — a mesma imagem em outro site, com
   `backend-cli task probe_run` e `PROBE_SERVER_URL` apontando para o
   servidor. O probe fala por HTTP autenticado; **nunca** acessa o banco.

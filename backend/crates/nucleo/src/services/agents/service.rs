@@ -92,7 +92,7 @@ pub fn check_tunnel_origin(
     }
 }
 
-/// Imagem do agente publicada pelo workflow `agent-image.yml` (alvo `agent`
+/// Imagem do agente publicada pelo workflow `docker-images.yml` (alvo `agent`
 /// do `Dockerfile`, amd64 e arm64). `AGENT_IMAGE` na central troca por outra —
 /// uma versão fixa ou um registry próprio.
 pub const DEFAULT_AGENT_IMAGE: &str = "ghcr.io/maxupunk/netmonitor-agent:latest";

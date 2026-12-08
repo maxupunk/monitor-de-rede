@@ -159,8 +159,10 @@ String suggestRunnerPoolName(String repository, String agentName) {
 }
 
 /// Monta a linha `AGENT_ALLOW=...` acrescentando `runner` às permissões atuais.
-String buildAgentAllowRunnerLine(List<String> currentPolicy) =>
-    buildAgentAllowLine(currentPolicy, 'runner');
+String buildAgentAllowRunnerLine(
+  List<String> currentPolicy, {
+  bool local = false,
+}) => buildAgentAllowLine(currentPolicy, 'runner', local: local);
 
 /// Prévia do array `runs-on` incluindo `self-hosted` e `netmonitor`.
 List<String> effectiveRunnerLabels(List<String> customLabels) {

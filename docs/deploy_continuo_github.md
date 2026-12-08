@@ -253,7 +253,7 @@ Os workflows suportados (`.github/workflows/ci.yaml` nos jobs `rustfmt`, `clippy
    - **Name**: `NETMONITOR_RUNNER_LABELS`
    - **Value**: `["self-hosted","netmonitor"]` (ou copie o snippet exibido no card do pool).
 
-Os workflows mantêm PRs de forks sempre em `ubuntu-latest`, e o `android-apk.yml` instala o Android SDK automaticamente com `android-actions/setup-android` apenas quando `runner.environment == 'self-hosted'`. Jobs que dependem de Docker (`test-postgres`, `docker-build`, `agent-image`) continuam no GitHub-hosted na v1.
+Os workflows mantêm PRs de forks sempre em `ubuntu-latest`, e o `android-apk.yml` instala o Android SDK automaticamente com `android-actions/setup-android` apenas quando `runner.environment == 'self-hosted'`. Jobs que dependem de Docker (`test-postgres`, `docker-build`, `docker-images`) continuam no GitHub-hosted na v1.
 
 **Para voltar imediatamente ao GitHub-hosted**: apague ou esvazie a variável `NETMONITOR_RUNNER_LABELS` no repositório. Os novos runs passam a rodar em `ubuntu-latest` na hora (jobs já enfileirados para `self-hosted` aguardam até 24 h ou podem ser cancelados e reexecutados).
 

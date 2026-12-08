@@ -12,7 +12,7 @@ use agent_protocol::{
     policy::Permission,
 };
 use netmonitor_core::{
-    agents::hub::AgentHub,
+    agents::{hub::AgentHub, identity},
     models::deploy_github_connections,
     shared::errors::{AppError, AppResult},
 };
@@ -43,7 +43,11 @@ pub struct AgentFacts {
     pub name: String,
     pub online: bool,
     pub allows_runner: bool,
-    /// A linha do `AGENT_ALLOW` com `runner` acrescentado, para copiar.
+    /// O agente local da central (serviço `netmonitor-agent` do compose),
+    /// cuja política vem de `LOCAL_AGENT_ALLOW` no `.env` da central.
+    pub local: bool,
+    /// A linha do `AGENT_ALLOW` (ou `LOCAL_AGENT_ALLOW`) com `runner`
+    /// acrescentado, para copiar.
     pub allow_line: String,
 }
 
@@ -175,16 +179,28 @@ fn agent_checks(facts: &Facts, out: &mut Vec<RunnerReadinessCheck>) {
             "A política local do agente aceita runners do GitHub.",
         ));
     } else {
+        let (detail, label) = if agent.local {
+            (
+                "Acrescente runner ao LOCAL_AGENT_ALLOW no .env da central e recrie o agente \
+                 (docker compose up -d netmonitor-agent): workflows do GitHub vão rodar nele.",
+                "Copiar LOCAL_AGENT_ALLOW",
+            )
+        } else {
+            (
+                "Acrescente runner ao AGENT_ALLOW do agente neste servidor e reinicie-o: \
+                 workflows do GitHub vão rodar nele.",
+                "Copiar AGENT_ALLOW",
+            )
+        };
         out.push(with_action(
             check(
                 "agent_permission",
                 Bad,
                 "O agente não libera runners",
-                "Acrescente runner ao AGENT_ALLOW do agente neste servidor e reinicie-o: \
-                 workflows do GitHub vão rodar nele.",
+                detail,
             ),
             RunnerCheckActionKind::Copy,
-            "Copiar AGENT_ALLOW",
+            label,
             Some(agent.allow_line.clone()),
         ));
     }
@@ -329,8 +345,11 @@ fn connection_checks(facts: &Facts, out: &mut Vec<RunnerReadinessCheck>) -> bool
                 "connection_permission",
                 Bad,
                 "Falta a permissão Administration no GitHub App",
-                "No GitHub, marque Administration: Read & write nas permissões do app, aceite \
-                 na instalação e clique em conferir.",
+                "Salvar a permissão no app não basta: a instalação já existente só a recebe \
+                 depois de aceita. Marque Administration: Read & write nas permissões do app e \
+                 salve; depois abra github.com/settings/installations (ou Organização → \
+                 Settings → GitHub Apps), clique em Configure no app, em Review request e em \
+                 Accept new permissions. Por fim, clique em conferir.",
             ),
             RunnerCheckActionKind::OpenUrl,
             "Abrir permissões do app",
@@ -466,17 +485,23 @@ pub fn assemble(facts: &Facts, wanted: &Wanted) -> RunnerReadinessView {
 
 // ── Coleta ───────────────────────────────────────────────────────────────
 
-fn allow_line(allowed: impl Iterator<Item = Permission>) -> String {
+fn allow_line(allowed: impl Iterator<Item = Permission>, local: bool) -> String {
     let mut names: Vec<String> = allowed
         .filter(|permission| *permission != Permission::Runner)
         .map(|permission| permission.to_string())
         .collect();
     names.push(Permission::Runner.to_string());
-    format!("AGENT_ALLOW={}", names.join(","))
+    let variable = if local {
+        "LOCAL_AGENT_ALLOW"
+    } else {
+        "AGENT_ALLOW"
+    };
+    format!("{variable}={}", names.join(","))
 }
 
 async fn agent_facts(ctx: &AppContext, agent_id: i64) -> Option<AgentFacts> {
     let probe = super::pools::find_agent(&ctx.db, agent_id).await.ok()?;
+    let local = identity::is_local(&probe);
     let session = AgentHub::from_context(ctx)
         .ok()
         .and_then(|hub| hub.get(agent_id));
@@ -485,17 +510,20 @@ async fn agent_facts(ctx: &AppContext, agent_id: i64) -> Option<AgentFacts> {
             name: probe.name,
             online: true,
             allows_runner: session.allows(Permission::Runner),
+            local,
             allow_line: allow_line(
                 Permission::ALL
                     .into_iter()
                     .filter(|permission| session.allows(*permission)),
+                local,
             ),
         },
         None => AgentFacts {
             name: probe.name,
             online: false,
             allows_runner: false,
-            allow_line: allow_line(std::iter::empty()),
+            local,
+            allow_line: allow_line(std::iter::empty(), local),
         },
     })
 }
@@ -603,6 +631,7 @@ mod tests {
             name: "central".into(),
             online: true,
             allows_runner: true,
+            local: false,
             allow_line: "AGENT_ALLOW=read,runner".into(),
         }
     }
@@ -781,9 +810,13 @@ mod tests {
     #[test]
     fn linha_do_agent_allow_acrescenta_runner_uma_vez() {
         assert_eq!(
-            allow_line([Permission::Read, Permission::Runner].into_iter()),
+            allow_line([Permission::Read, Permission::Runner].into_iter(), false),
             "AGENT_ALLOW=read,runner"
         );
-        assert_eq!(allow_line(std::iter::empty()), "AGENT_ALLOW=runner");
+        assert_eq!(allow_line(std::iter::empty(), false), "AGENT_ALLOW=runner");
+        assert_eq!(
+            allow_line([Permission::Read].into_iter(), true),
+            "LOCAL_AGENT_ALLOW=read,runner"
+        );
     }
 }
