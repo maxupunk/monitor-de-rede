@@ -166,7 +166,9 @@ jobs:
       - name: Upload digest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: digest-${{ matrix.image }}-${{ steps.name.outputs.arch }}
+          # `_` separa imagem e arquitetura: com `-`, o filtro da central
+          # (`digest-netmonitor-*`) pegaria também os do agente.
+          name: digests_${{ matrix.image }}_${{ steps.name.outputs.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
@@ -191,7 +193,7 @@ jobs:
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: digest-${{ matrix.image }}-*
+          pattern: digests_${{ matrix.image }}_*
           merge-multiple: true
           path: ${{ runner.temp }}/digests
 

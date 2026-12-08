@@ -64,6 +64,22 @@
      SQLite: o SQLite reporta todo inteiro como `INTEGER` e o `db entities`
      rodado contra ele produz `i64` onde o Postgres tem `INT4` — e aí o `sqlx`
      recusa a leitura em produção.
+   - **Instalação por imagens publicadas** (`docs/instalacao_docker.md`):
+     o `docker-compose.yml` e o `docker-compose.host.yml` vão como anexos da
+     release e são usados sem o repositório — nada de `build:` nem de
+     `- ./` montado (compilar fica no `docker-compose.build.yml`).
+     Eles precisam valer no **Compose do Synology**, que é antigo: nada de
+     `configs.content` (2.23.1+) nem outro recurso recente; o `!reset`
+     (2.24.4+) só no override de host. Os quatro compose passam por
+     `docker compose config --quiet` no CI.
+   - **Workflow `docker-images.yml`**: o nome de um artefato não pode ser
+     prefixo do de outro. `netmonitor` é prefixo de `netmonitor-agent`, então
+     o separador é `_` (`digests_<imagem>_<arq>`, filtro
+     `digests_<imagem>_*`); com `-`, a central juntou os digests do agente e a
+     publicação falhou com `not found`. Tag criada pelo `GITHUB_TOKEN` não
+     dispara `push` em outro workflow: quem chama o `docker-images.yml` é o
+     `gh workflow run` do `android-apk.yml`. Não republique uma tag antiga com
+     o workflow novo: o compose anexado sai do código daquela tag.
    - **Alinhamento de Dependências (frontend)**: ao atualizar/adicionar
      dependências em `frontend/pubspec.yaml`, rode `flutter pub get` em
      `frontend/` para sincronizar o `pubspec.lock`.
