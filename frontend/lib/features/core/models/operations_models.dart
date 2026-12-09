@@ -72,6 +72,7 @@ class ScheduledTask {
     this.ownerId,
     this.ownerName,
     this.running = false,
+    this.blockedReason,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -92,8 +93,14 @@ class ScheduledTask {
   final int? ownerId;
   final String? ownerName;
   final bool running;
+
+  /// Por que não roda agora (área desligada), decidido no backend. Com ele, a
+  /// tela não oferece "Executar agora" nem anuncia a próxima execução.
+  final String? blockedReason;
   final String createdAt;
   final String updatedAt;
+
+  bool get isBlocked => blockedReason != null && blockedReason!.isNotEmpty;
 
   factory ScheduledTask.fromJson(Map<String, dynamic> json) {
     return ScheduledTask(
@@ -113,6 +120,7 @@ class ScheduledTask {
       ownerId: parseIntOrNull(json['ownerId']),
       ownerName: json['ownerName'] as String?,
       running: json['running'] == true,
+      blockedReason: json['blockedReason'] as String?,
       createdAt: (json['createdAt'] ?? '').toString(),
       updatedAt: (json['updatedAt'] ?? '').toString(),
     );

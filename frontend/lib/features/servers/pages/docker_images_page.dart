@@ -107,7 +107,9 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
   Widget build(BuildContext context) {
     final docker = ref.watch(dockerProvider);
     final isAdmin = ref.watch(authProvider).isAdmin;
-    final canUpdate = isAdmin && docker.allows('update');
+    final canUpdate = isAdmin && docker.can('update');
+    // Remover e limpar imagens exigem `lifecycle` (e o servidor conectado).
+    final canLifecycle = isAdmin && docker.can('lifecycle');
     final term = _search.trim().toLowerCase();
     final filtered = docker.current.images
         .where((img) {
@@ -128,7 +130,7 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
           searchHint: 'Buscar imagem por tag, digest ou ID...',
           onSearchChanged: (v) => setState(() => _search = v),
           trailingActions: <Widget>[
-            if (isCompact && (canUpdate || isAdmin))
+            if (isCompact && (canUpdate || canLifecycle))
               PopupMenuButton<String>(
                 tooltip: 'Ações de imagens',
                 onSelected: (cmd) {
@@ -148,7 +150,7 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
                         title: Text('Baixar imagem'),
                       ),
                     ),
-                  if (isAdmin)
+                  if (canLifecycle)
                     const PopupMenuItem<String>(
                       value: 'prune',
                       child: ListTile(
@@ -166,7 +168,7 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
                   icon: const Icon(Icons.download_outlined, size: 18),
                   label: const Text('Baixar imagem'),
                 ),
-              if (isAdmin)
+              if (canLifecycle)
                 FilledButton.tonalIcon(
                   onPressed: _pruneImages,
                   icon: const Icon(Icons.cleaning_services_outlined, size: 18),
@@ -205,7 +207,7 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
                     '${createdAt != null ? ' · Criada em ${formatDate(createdAt)}' : ''}'
                     ' · ${countNoun(img.containers, 'container')}',
                   ),
-                  trailing: isAdmin
+                  trailing: canLifecycle
                       ? IconButton(
                           tooltip: 'Remover imagem',
                           icon: const Icon(Icons.delete_outline),

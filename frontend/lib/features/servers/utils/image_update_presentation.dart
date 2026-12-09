@@ -19,11 +19,25 @@ class ImageUpdateContainerGroup {
   final bool isComposeProject;
   final List<ImageUpdateContainerView> containers;
 
-  int get actionableUpdatesCount =>
-      containers.where((c) => c.hasUpdate && c.actionable).length;
+  /// Com versão nova publicada — inclusive as bloqueadas (offline, protegido).
+  List<ImageUpdateContainerView> get pendingUpdates =>
+      pendingImageUpdates(containers);
 
-  int get totalUpdatesCount => containers.where((c) => c.hasUpdate).length;
+  int get actionableUpdatesCount => actionableImageUpdates(containers).length;
+
+  int get totalUpdatesCount => pendingUpdates.length;
 }
+
+/// Os candidatos de um lote: só quem tem versão nova. A prévia separa os que
+/// serão aplicados dos bloqueados; os já atualizados nem entram.
+List<ImageUpdateContainerView> pendingImageUpdates(
+  Iterable<ImageUpdateContainerView> containers,
+) => containers.where((c) => c.hasUpdate).toList(growable: false);
+
+/// Os que o botão "Atualizar" aplica agora (`actionable`, decidido no backend).
+List<ImageUpdateContainerView> actionableImageUpdates(
+  Iterable<ImageUpdateContainerView> containers,
+) => containers.where((c) => c.actionable).toList(growable: false);
 
 /// Prévia determinística de um lote de atualização (incluídos em ordem vs excluídos).
 @immutable

@@ -42,9 +42,9 @@ class AlertsState {
   List<AlertEvent> get resolvedAlerts =>
       alertEvents.where((a) => a.isResolved).toList(growable: false);
 
-  int get criticalCount => activeAlerts
-      .where((a) => a.severity == 'critical' || a.severity == 'error')
-      .length;
+  /// O resumo do dashboard (KPI e card de alertas), de uma regra só.
+  AlertsAttention attention(DateTime now) =>
+      AlertsAttention.of(activeAlerts, now);
 
   AlertsState copyWith({
     List<AlertEvent>? alertEvents,

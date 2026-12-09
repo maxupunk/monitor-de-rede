@@ -127,7 +127,7 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
     final projects = composeProjectsOf(live.containers);
 
     final composeReady =
-        (selectedHost?.composeAvailable == true) && docker.allows('compose');
+        (selectedHost?.composeAvailable == true) && docker.can('compose');
     final canAct = composeReady && auth.isAdmin;
     final canAutomate = auth.roleIn(ProductArea.servers) == UserRole.admin;
     final probeId = docker.selectedHostKey.replaceFirst('agent-', '');
@@ -190,11 +190,16 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                           .where((c) => c.project == project.name)
                           .toList(growable: false) ??
                       const <ImageUpdateContainerView>[];
-                  final projectPendingUpdates = projectChecks
-                      .where((c) => c.hasUpdate)
-                      .length;
+                  final projectPendingUpdates = pendingImageUpdates(
+                    projectChecks,
+                  ).length;
+                  // O botão segue o `actionable` (backend), como na tela de
+                  // Atualizações; o chip conta as versões novas publicadas.
+                  final projectActionableUpdates = actionableImageUpdates(
+                    projectChecks,
+                  ).length;
                   final hostCanUpdate =
-                      updatesHost?.canUpdate ?? docker.allows('update');
+                      updatesHost?.canUpdate ?? docker.can('update');
                   return SectionCard(
                     title: project.name,
                     subtitle: project.services.isNotEmpty
@@ -234,7 +239,7 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                         if (canAutomate &&
                             hostCanUpdate &&
                             !project.protected &&
-                            projectPendingUpdates > 0)
+                            projectActionableUpdates > 0)
                           FilledButton.icon(
                             onPressed: () => _updateProjectImages(
                               project,

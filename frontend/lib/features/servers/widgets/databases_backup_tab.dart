@@ -209,16 +209,9 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
           if (_originFilter != 'all' && _originKey(c) != _originFilter) {
             return false;
           }
-          if (_healthFilter == 'failed') {
-            final pres = resolveDatabaseBackupCardPresentation(
-              c,
-              dbState.jobFor('backup', c.id),
-            );
-            final retryingFailure =
-                c.lastBackupStatus == 'failed' && pres.isRunning;
-            if (!pres.isFailed && !retryingFailure) {
-              return false;
-            }
+          if (_healthFilter == 'failed' &&
+              !needsBackupAttention(c, dbState.jobFor('backup', c.id))) {
+            return false;
           }
           if (_healthFilter == 'no_storage' && c.storageDestinationId != null) {
             return false;
@@ -233,12 +226,7 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
         .toList(growable: false);
 
     final failedCount = connections
-        .where(
-          (c) => resolveDatabaseBackupCardPresentation(
-            c,
-            dbState.jobFor('backup', c.id),
-          ).isFailed,
-        )
+        .where((c) => needsBackupAttention(c, dbState.jobFor('backup', c.id)))
         .length;
     final noStorageCount = connections
         .where((c) => c.storageDestinationId == null)

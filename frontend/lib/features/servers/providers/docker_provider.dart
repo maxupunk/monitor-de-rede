@@ -135,8 +135,16 @@ class DockerState {
   int get runningContainers => current.runningContainers;
   int get stoppedContainers => current.stoppedContainers;
 
+  /// A política (`AGENT_ALLOW`) do servidor selecionado permite a operação.
+  /// Só descreve o que o agente aceita; para mostrar uma ação use [can].
   bool allows(String permission) =>
       selectedHost?.policy.contains(permission) ?? false;
+
+  /// Fonte única de "posso fazer isto agora": servidor conectado **e**
+  /// permissão na política. Desconectado, a tela continua mostrando o último
+  /// estado, mas nenhuma ação que dependa do agente.
+  bool can(String permission) =>
+      (selectedHost?.online ?? false) && allows(permission);
 
   /// Query `?host=agent-<id>` omitindo o host padrão (o desta central).
   String get hostQuerySuffix {

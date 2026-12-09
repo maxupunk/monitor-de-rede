@@ -207,15 +207,10 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
       );
     }
 
-    final statusVisual = deployRunStatusMeta(run.status);
+    final target = deploys.targetById(run.targetId);
+    final isLive = deploys.isLiveRun(run);
+    final statusVisual = deployRunStatusMeta(run.status, live: isLive);
     final stages = computeDeployStageStates(run.stage, run.status);
-    DeployTargetView? target;
-    for (final app in deploys.applications) {
-      for (final t in app.targets) {
-        if (t.id == run.targetId) target = t;
-      }
-    }
-    final isLive = target?.live?.id == run.id;
     final hasWindow =
         target?.windowStart != null &&
         target?.windowEnd != null &&
@@ -438,7 +433,7 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
                   icon: const Icon(Icons.cancel_outlined),
                   label: const Text('Cancelar deploy'),
                 ),
-              if (run.status == 'succeeded' && !isLive)
+              if (deploys.canRestore(run))
                 FilledButton.tonalIcon(
                   onPressed: _acting ? null : _restoreVersion,
                   icon: const Icon(Icons.settings_backup_restore),

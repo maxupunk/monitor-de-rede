@@ -10,6 +10,7 @@ import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/file_download.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
+import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
@@ -312,8 +313,9 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
     final stateMeta = containerStateMeta(liveSummary.state);
     final actions = allowedContainerActions(
       container: liveSummary,
-      canLifecycle: isAdmin && docker.allows('lifecycle'),
-      canUpdate: isAdmin && docker.allows('update'),
+      canLifecycle: isAdmin && docker.can('lifecycle'),
+      canUpdate: isAdmin && docker.can('update'),
+      updateCheck: _watchUpdateCheck(),
     );
 
     final activeStream = _logStreamId != null
@@ -395,8 +397,16 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
               _buildUsageTab(metric),
               _buildOverviewTab(),
               _buildMountsTab(),
-              _buildNetworksTab(isAdmin, docker.current.networks),
-              _buildLogsTab(isAdmin, displayLogs, activeStream?.ended),
+              _buildNetworksTab(
+                isAdmin && docker.can('lifecycle'),
+                docker.current.networks,
+              ),
+              _buildLogsTab(
+                isAdmin,
+                isAdmin && docker.can('lifecycle'),
+                displayLogs,
+                activeStream?.ended,
+              ),
             ],
           ),
         ),
@@ -452,6 +462,18 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
     );
   }
 
+  /// A verificação de imagem deste container: uma busca só para o resumo e
+  /// para as ações (o botão "Atualizar" segue o `actionable` dela).
+  ImageUpdateContainerView? _watchUpdateCheck() {
+    final hostKey = ref.watch(dockerProvider.select((s) => s.selectedHostKey));
+    return ref
+        .watch(imageUpdatesProvider.select((s) => s.hostFor(hostKey)))
+        ?.findContainer(
+          containerId: widget.initialContainer.id,
+          name: containerDisplayName(widget.initialContainer),
+        );
+  }
+
   Widget _buildOverviewTab() {
     if (_loadingDetail) {
       return const LoadingStateView(message: 'Inspecionando container...');
@@ -464,10 +486,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
     final updatesHost = ref.watch(
       imageUpdatesProvider.select((s) => s.hostFor(hostKey)),
     );
-    final updateCheck = updatesHost?.findContainer(
-      containerId: d.id,
-      name: containerDisplayName(widget.initialContainer),
-    );
+    final updateCheck = _watchUpdateCheck();
     final updateMeta = updateCheck != null
         ? imageUpdateStatusMeta(updateCheck.status)
         : null;
@@ -589,7 +608,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
   }
 
   Widget _buildNetworksTab(
-    bool isAdmin,
+    bool canLifecycle,
     List<DockerNetworkSummary> allNetworks,
   ) {
     if (_loadingDetail) {
@@ -603,7 +622,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
 
     return ListView(
       children: <Widget>[
-        if (isAdmin && availableToConnect.isNotEmpty) ...<Widget>[
+        if (canLifecycle && availableToConnect.isNotEmpty) ...<Widget>[
           InlineFieldActionRow(
             field: AppDropdownFormField<String>(
               initialValue:
@@ -665,7 +684,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
                         ],
                       ),
                     ),
-                    if (isAdmin)
+                    if (canLifecycle)
                       Tooltip(
                         message: connected.length <= 1
                             ? 'O container precisa permanecer em pelo menos uma rede.'
@@ -688,6 +707,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
 
   Widget _buildLogsTab(
     bool isAdmin,
+    bool canClear,
     List<DockerLogEntry> entries,
     String? endedReason,
   ) {
@@ -773,7 +793,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
                           title: Text('Baixar'),
                         ),
                       ),
-                      if (isAdmin)
+                      if (canClear)
                         const PopupMenuItem<String>(
                           value: 'clear',
                           child: ListTile(
@@ -810,7 +830,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
                   icon: const Icon(Icons.download, size: 16),
                   label: const Text('Baixar'),
                 ),
-                if (isAdmin)
+                if (canClear)
                   TextButton.icon(
                     onPressed: _clearLogs,
                     icon: const Icon(Icons.delete_sweep_outlined, size: 16),

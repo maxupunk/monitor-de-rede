@@ -258,6 +258,7 @@ pub async fn request_manual_with_approval_policy(
     auto_approve: bool,
 ) -> AppResult<deploy_runs::Model> {
     let target = applications::find_target(&ctx.db, target_id).await?;
+    ensure_enabled(&target)?;
     let application = applications::find(&ctx.db, target.application_id).await?;
     let db = ctx.db.clone();
     let owner = application.clone();
@@ -287,6 +288,18 @@ pub async fn request_manual_with_approval_policy(
         },
     )
     .await
+}
+
+/// Alvo desativado não recebe deploy pedido à mão: a recusa vem na hora, e
+/// não depois, quando o despachante cancelaria o pedido já aceito.
+fn ensure_enabled(target: &deploy_targets::Model) -> AppResult<()> {
+    if target.enabled {
+        Ok(())
+    } else {
+        Err(AppError::validation(
+            "O alvo está desativado: ative-o antes de publicar",
+        ))
+    }
 }
 
 /// "Restaurar esta versão": a imagem **e** o `.env` de um deploy que deu
@@ -323,6 +336,7 @@ pub async fn request_restore_with_approval_policy(
         ));
     }
     let target = applications::find_target(&ctx.db, source.target_id).await?;
+    ensure_enabled(&target)?;
     let application = applications::find(&ctx.db, target.application_id).await?;
     let revision = Revision {
         commit_sha: source.commit_sha.clone(),
@@ -798,6 +812,14 @@ mod tests {
             .with_ymd_and_hms(2026, 11, 8, hour, 0, 0)
             .single()
             .expect("instante")
+    }
+
+    #[test]
+    fn alvo_desativado_recusa_o_pedido_na_entrada() {
+        let mut alvo = target(false, None);
+        assert!(ensure_enabled(&alvo).is_ok());
+        alvo.enabled = false;
+        assert!(ensure_enabled(&alvo).is_err());
     }
 
     #[test]

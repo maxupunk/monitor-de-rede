@@ -321,11 +321,12 @@ pub async fn list(db: &DatabaseConnection) -> AppResult<Vec<ScheduledTask>> {
         .all(db)
         .await?;
     let names = owner_names(db, &rows).await?;
+    let areas = netmonitor_core::areas::load(db).await?;
     Ok(rows
         .iter()
         .map(|row| {
             let owner = row.user_id.and_then(|id| names.get(&id).cloned());
-            view::task(row, owner)
+            view::task(row, owner, &areas)
         })
         .collect())
 }
@@ -345,7 +346,8 @@ async fn present(
 ) -> AppResult<ScheduledTask> {
     let names = owner_names(db, std::slice::from_ref(row)).await?;
     let owner = row.user_id.and_then(|id| names.get(&id).cloned());
-    Ok(view::task(row, owner))
+    let areas = netmonitor_core::areas::load(db).await?;
+    Ok(view::task(row, owner, &areas))
 }
 
 fn snapshot(row: &scheduled_tasks::Model) -> Value {

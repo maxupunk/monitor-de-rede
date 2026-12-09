@@ -147,8 +147,28 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
     _ => SemanticTone.info,
   };
 
-  List<AlertEvent> _filterEvents(List<AlertEvent> list) {
+  /// Os alertas desta tela: na aba de um equipamento, só os dele. A contagem
+  /// das abas usa o mesmo recorte da lista.
+  List<AlertEvent> _scoped(List<AlertEvent> list) => widget.deviceId == null
+      ? list
+      : list
+            .where((a) => a.deviceId == widget.deviceId)
+            .toList(growable: false);
+
+  /// Algum filtro (status, severidade ou busca) está escondendo alertas.
+  bool get _filtering =>
+      _statusFilter != 'all' ||
+      _severityFilter != 'all' ||
+      _searchCtrl.text.trim().isNotEmpty;
+
+  /// `byStatus: false` na aba Resolvidos: os chips de status são da aba
+  /// Ativos e, aplicados aqui, esvaziariam a lista.
+  List<AlertEvent> _filterEvents(
+    List<AlertEvent> list, {
+    bool byStatus = true,
+  }) {
     final q = _searchCtrl.text.trim().toLowerCase();
+    final now = DateTime.now();
     return list
         .where((a) {
           if (widget.deviceId != null && a.deviceId != widget.deviceId) {
@@ -157,7 +177,9 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
           if (_severityFilter != 'all' && a.severity != _severityFilter) {
             return false;
           }
-          if (_statusFilter != 'all' && a.status != _statusFilter) return false;
+          if (byStatus && !a.matchesStatusFilter(_statusFilter, now)) {
+            return false;
+          }
           if (q.isNotEmpty) {
             final match =
                 a.title.toLowerCase().contains(q) ||
@@ -399,8 +421,11 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
                       ? TabAlignment.start
                       : TabAlignment.fill,
                   tabs: <Widget>[
-                    Tab(text: 'Ativos (${state.activeAlerts.length})'),
-                    Tab(text: 'Resolvidos (${state.resolvedAlerts.length})'),
+                    Tab(text: 'Ativos (${_scoped(state.activeAlerts).length})'),
+                    Tab(
+                      text:
+                          'Resolvidos (${_scoped(state.resolvedAlerts).length})',
+                    ),
                     Tab(text: 'Regras (${state.alertRules.length})'),
                     const Tab(text: 'Histórico'),
                   ],
@@ -553,6 +578,14 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
           ],
           if (state.loading && state.alertEvents.isEmpty)
             const LoadingStateView(message: 'Carregando alertas...')
+          else if (active.isEmpty && _filtering)
+            const EmptyStateView(
+              title: 'Nenhum alerta com estes filtros',
+              description:
+                  'Há alertas ativos fora do filtro: limpe a busca ou troque o status e a severidade.',
+              icon: Icons.filter_alt_off_outlined,
+              tone: SemanticTone.info,
+            )
           else if (active.isEmpty)
             const EmptyStateView(
               title: 'Nenhum alerta ativo',
@@ -596,7 +629,7 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
   }
 
   Widget _buildResolvedTab(AlertsState state) {
-    final resolved = _filterEvents(state.resolvedAlerts);
+    final resolved = _filterEvents(state.resolvedAlerts, byStatus: false);
     if (resolved.isEmpty) {
       return ListView(
         padding: const EdgeInsets.only(top: 12),
@@ -863,10 +896,9 @@ class _AlertEventCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final aiSummary = alert.aiSummary;
-    final (
-      String statusLabel,
-      SemanticTone statusTone,
-    ) = switch (alert.status) {
+    final now = DateTime.now();
+    final (String statusLabel, SemanticTone statusTone) = switch (alert
+        .effectiveStatus(now)) {
       'acknowledged' => ('Reconhecido', SemanticTone.info),
       'silenced' => ('Silenciado', SemanticTone.caution),
       'recovering' => ('Recuperando', SemanticTone.success),
@@ -948,7 +980,7 @@ class _AlertEventCard extends StatelessWidget {
             runSpacing: 8,
             primaryFullWidthWhenOdd: true,
             children: <Widget>[
-              if (canWrite && alert.status == 'active')
+              if (canWrite && alert.canAcknowledge)
                 FilledButton.tonalIcon(
                   style: FilledButton.styleFrom(padding: compactBtnPadding),
                   onPressed: onAck,
@@ -986,16 +1018,20 @@ class _AlertEventCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(padding: compactBtnPadding),
-                  onPressed: onSilence,
-                  icon: const Icon(Icons.notifications_off_outlined, size: 16),
-                  label: const Text(
-                    'Silenciar',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                if (alert.canSilence(now))
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(padding: compactBtnPadding),
+                    onPressed: onSilence,
+                    icon: const Icon(
+                      Icons.notifications_off_outlined,
+                      size: 16,
+                    ),
+                    label: const Text(
+                      'Silenciar',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
-                ),
               ],
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(padding: compactBtnPadding),

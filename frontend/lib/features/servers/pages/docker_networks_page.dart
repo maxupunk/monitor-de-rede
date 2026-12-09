@@ -72,7 +72,9 @@ class _DockerNetworksPageState extends ConsumerState<DockerNetworksPage> {
   @override
   Widget build(BuildContext context) {
     final docker = ref.watch(dockerProvider);
-    final isAdmin = ref.watch(authProvider).isAdmin;
+    // Criar, remover, conectar e desconectar redes exigem `lifecycle`.
+    final canLifecycle =
+        ref.watch(authProvider).isAdmin && docker.can('lifecycle');
     final term = _search.trim().toLowerCase();
     final filtered = docker.current.networks
         .where((n) {
@@ -91,7 +93,7 @@ class _DockerNetworksPageState extends ConsumerState<DockerNetworksPage> {
           searchHint: 'Buscar rede Docker...',
           onSearchChanged: (v) => setState(() => _search = v),
           trailingActions: <Widget>[
-            if (isAdmin)
+            if (canLifecycle)
               isCompact
                   ? IconButton.filled(
                       tooltip: 'Nova rede',
@@ -194,7 +196,7 @@ class _DockerNetworksPageState extends ConsumerState<DockerNetworksPage> {
                             ],
                           ),
                         ),
-                        if (isAdmin && !net.isBuiltIn)
+                        if (canLifecycle && !net.isBuiltIn)
                           IconButton(
                             tooltip: 'Remover rede',
                             visualDensity: VisualDensity.compact,
@@ -366,8 +368,10 @@ class _NetworkDetailBodyState extends ConsumerState<_NetworkDetailBody> {
     }
     if (_error != null) return ErrorStateView(message: _error!, onRetry: _load);
     final d = _detail!;
-    final isAdmin = ref.watch(authProvider).isAdmin;
-    final allContainers = ref.watch(dockerProvider).current.containers;
+    final docker = ref.watch(dockerProvider);
+    final canLifecycle =
+        ref.watch(authProvider).isAdmin && docker.can('lifecycle');
+    final allContainers = docker.current.containers;
     final connectedIds = d.containers.map((c) => c.containerId).toSet();
     final unconnected = allContainers
         .where((c) => !connectedIds.contains(c.id))
@@ -405,7 +409,7 @@ class _NetworkDetailBodyState extends ConsumerState<_NetworkDetailBody> {
           ),
         ],
         const SizedBox(height: 12),
-        if (isAdmin && unconnected.isNotEmpty) ...<Widget>[
+        if (canLifecycle && unconnected.isNotEmpty) ...<Widget>[
           InlineFieldActionRow(
             field: AppDropdownFormField<String>(
               initialValue: unconnected.any((c) => c.id == _selectedContainerId)
@@ -466,7 +470,7 @@ class _NetworkDetailBodyState extends ConsumerState<_NetworkDetailBody> {
                         ],
                       ),
                     ),
-                    if (isAdmin)
+                    if (canLifecycle)
                       IconButton(
                         tooltip: 'Desconectar',
                         icon: const Icon(Icons.link_off),

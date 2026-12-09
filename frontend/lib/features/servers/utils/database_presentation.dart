@@ -34,6 +34,17 @@ class DatabaseBackupCardPresentation {
   bool get isRunning => effectiveStatus == 'running';
 }
 
+/// Entra no filtro "Com falha": falhou, ou falhou e um novo backup já está
+/// em andamento (o problema ainda não foi resolvido). Fonte única do filtro
+/// e do contador do chip.
+bool needsBackupAttention(
+  DatabaseConnectionResponse conn,
+  DatabaseJobSnapshot? activeBackupJob,
+) {
+  final pres = resolveDatabaseBackupCardPresentation(conn, activeBackupJob);
+  return pres.isFailed || (conn.lastBackupStatus == 'failed' && pres.isRunning);
+}
+
 bool _isBackupJobCurrent(
   DatabaseConnectionResponse conn,
   DatabaseJobSnapshot job,

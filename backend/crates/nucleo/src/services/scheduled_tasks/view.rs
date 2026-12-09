@@ -1,6 +1,7 @@
 //! Linhas do banco → contrato HTTP.
 
 use chrono::{DateTime, Utc};
+use netmonitor_core::areas::EnabledAreas;
 use sea_orm::prelude::DateTimeWithTimeZone;
 
 use super::{
@@ -33,7 +34,11 @@ pub fn iso_utc(at: DateTime<Utc>) -> String {
 
 /// Uma tarefa, com o nome de quem a assina.
 #[must_use]
-pub fn task(row: &scheduled_tasks::Model, owner_name: Option<String>) -> ScheduledTask {
+pub fn task(
+    row: &scheduled_tasks::Model,
+    owner_name: Option<String>,
+    areas: &EnabledAreas,
+) -> ScheduledTask {
     ScheduledTask {
         id: row.id,
         name: row.name.clone(),
@@ -54,6 +59,7 @@ pub fn task(row: &scheduled_tasks::Model, owner_name: Option<String>) -> Schedul
         owner_id: row.user_id,
         owner_name,
         running: RunGuard::is_running(SCOPE, row.id),
+        blocked_reason: super::areas::blocked_reason(areas, &row.tool),
         created_at: iso(&row.created_at),
         updated_at: iso(&row.updated_at),
     }

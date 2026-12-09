@@ -66,6 +66,27 @@ class DeploysState {
     return null;
   }
 
+  DeployTargetView? targetById(int id) {
+    for (final app in applications) {
+      for (final target in app.targets) {
+        if (target.id == id) return target;
+      }
+    }
+    return null;
+  }
+
+  /// A versão no ar do alvo do deploy (`target.live`, do backend). Fonte única
+  /// do selo "No ar" e do botão "Restaurar esta versão".
+  bool isLiveRun(DeployRunView run) =>
+      targetById(run.targetId)?.live?.id == run.id;
+
+  /// "Restaurar esta versão": deu certo, não é a do ar e o alvo está ativo
+  /// (alvo desativado é recusado pelo backend).
+  bool canRestore(DeployRunView run) =>
+      run.status == 'succeeded' &&
+      !isLiveRun(run) &&
+      (targetById(run.targetId)?.enabled ?? false);
+
   DeployRunView? runById(int id) {
     if (runs.containsKey(id)) return runs[id];
     for (final r in recentRuns) {

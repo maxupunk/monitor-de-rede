@@ -527,7 +527,7 @@ async fn ia_agenda_altera_roda_e_exclui_so_com_confirmacao() {
 #[test]
 fn ferramenta_de_area_desligada_e_pulada() {
     use netmonitor_core::areas::{Area, EnabledAreas};
-    use netmonitor_nucleo::services::scheduled_tasks::areas::disabled_area;
+    use netmonitor_nucleo::services::scheduled_tasks::areas::{blocked_reason, disabled_area};
 
     backend::registries::install_ai_tools();
     let mut enabled = EnabledAreas::all_on();
@@ -539,4 +539,8 @@ fn ferramenta_de_area_desligada_e_pulada() {
     );
     assert_eq!(disabled_area(&enabled, "list_devices"), None, "núcleo");
     assert_eq!(disabled_area(&enabled, "nao_existe"), None);
+    // O mesmo motivo que bloqueia a execução vai à tela (`blockedReason`).
+    assert!(blocked_reason(&enabled, "get_docker_containers")
+        .is_some_and(|reason| reason.contains("Servidores")));
+    assert_eq!(blocked_reason(&enabled, "list_devices"), None);
 }

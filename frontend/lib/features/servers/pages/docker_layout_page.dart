@@ -158,13 +158,22 @@ class _DockerLayoutScaffoldState extends ConsumerState<DockerLayoutScaffold> {
           tone: SemanticTone.secondary,
           compact: true,
         ),
+      // Desconectado, o snapshot é o último recebido: "Ao vivo" mentiria.
       if (current.lastUpdatedAt != null)
-        SemanticChip(
-          label: 'Ao vivo · ${formatRelativeTime(current.lastUpdatedAt)}',
-          tone: SemanticTone.success,
-          icon: Icons.sensors,
-          compact: true,
-        ),
+        (selectedHost?.online ?? false)
+            ? SemanticChip(
+                label: 'Ao vivo · ${formatRelativeTime(current.lastUpdatedAt)}',
+                tone: SemanticTone.success,
+                icon: Icons.sensors,
+                compact: true,
+              )
+            : SemanticChip(
+                label:
+                    'Último dado · ${formatRelativeTime(current.lastUpdatedAt)}',
+                tone: SemanticTone.warning,
+                icon: Icons.history,
+                compact: true,
+              ),
     ];
 
     final hostDropdown = docker.hosts.isNotEmpty

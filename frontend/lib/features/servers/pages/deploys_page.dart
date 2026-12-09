@@ -609,7 +609,10 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                         children: deploys.recentRuns
                             .take(15)
                             .map((run) {
-                              final vis = deployRunStatusMeta(run.status);
+                              final vis = deployRunStatusMeta(
+                                run.status,
+                                live: deploys.isLiveRun(run),
+                              );
                               return Padding(
                                 padding: const EdgeInsets.only(bottom: 8),
                                 child: ChoiceCard(
@@ -971,7 +974,7 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                   label: Text(
                     pending.status == 'awaiting_approval'
                         ? 'Revisar e publicar ${pending.shortSha}'
-                        : '${deployRunStatusMeta(pending.status).label} (${pending.shortSha})',
+                        : '${deployRunStatusMeta(pending.status, live: false).label} (${pending.shortSha})',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -992,8 +995,10 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                         vertical: 10,
                       ),
                     ),
-                    onPressed: () =>
-                        showDeployPublishDialog(context, target: target),
+                    // Alvo desativado não recebe deploy (o backend recusa).
+                    onPressed: target.enabled
+                        ? () => showDeployPublishDialog(context, target: target)
+                        : null,
                     icon: const Icon(Icons.publish, size: 16),
                     label: const Text(
                       'Publicar',

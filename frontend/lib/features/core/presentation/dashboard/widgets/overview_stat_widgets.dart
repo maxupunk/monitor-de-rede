@@ -16,6 +16,7 @@ class StatCardsWidget extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final monitors = ref.watch(monitorsProvider);
     final alerts = ref.watch(alertsProvider);
+    final attention = alerts.attention(DateTime.now());
     final totalDevices = monitors.devices.length;
     final onlineDevices = monitors.devices
         .where((d) => (d.status ?? '').toLowerCase() == 'online')
@@ -59,15 +60,9 @@ class StatCardsWidget extends ConsumerWidget {
         KpiCard(
           label: 'Alertas abertos',
           value: formatInteger(alerts.activeAlerts.length),
-          subtitle: alerts.criticalCount > 0
-              ? '${alerts.criticalCount} críticos'
-              : 'Operação estável',
+          subtitle: attention.headline,
           icon: Icons.notifications_active_outlined,
-          tone: alerts.criticalCount > 0
-              ? SemanticTone.error
-              : (alerts.activeAlerts.isNotEmpty
-                    ? SemanticTone.warning
-                    : SemanticTone.success),
+          tone: attention.tone,
           onTap: () => context.go('/alerts'),
         ),
       ],

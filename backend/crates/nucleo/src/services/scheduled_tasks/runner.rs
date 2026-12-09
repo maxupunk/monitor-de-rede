@@ -354,10 +354,9 @@ pub async fn start_manual(
 ) -> AppResult<(i64, JoinHandle<AppResult<ScheduledTaskRun>>)> {
     super::service::check_tool_permission(&task.tool, author)?;
     let enabled = netmonitor_core::areas::load(&ctx.db).await?;
-    if let Some(area) = super::areas::disabled_area(&enabled, &task.tool) {
+    if let Some(reason) = super::areas::blocked_reason(&enabled, &task.tool) {
         return Err(AppError::business_rule(format!(
-            "Não é possível rodar agora: a área {} está desligada (Configurações › Áreas)",
-            area.title()
+            "{reason}: não é possível rodar agora"
         )));
     }
     start_inner(

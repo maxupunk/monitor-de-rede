@@ -677,7 +677,7 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                                   ],
                                 )
                               : StatusIndicator.fromStatus(
-                                  alert.status,
+                                  alert.effectiveStatus(DateTime.now()),
                                   compact: true,
                                 ),
                         ),

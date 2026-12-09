@@ -66,6 +66,10 @@ class ImageUpdateContainerView {
 
   /// `host` | `project` | `container` | `label` | `default`
   final String modeSource;
+
+  /// Fonte única de "pode atualizar agora", decidida no backend
+  /// (`CheckStatus::is_actionable`): só há versão nova para aplicar, com o
+  /// servidor online e a permissão `update`. Botão, seleção e lote leem daqui.
   final bool actionable;
   final String? blockedReason;
   final String? previousImageId;

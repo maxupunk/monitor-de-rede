@@ -101,8 +101,8 @@ class _DockerContainersPageState extends ConsumerState<DockerContainersPage> {
       imageUpdatesProvider.select((s) => s.hostFor(docker.selectedHostKey)),
     );
     final isAdmin = ref.watch(authProvider).isAdmin;
-    final canLifecycle = isAdmin && docker.allows('lifecycle');
-    final canUpdate = isAdmin && docker.allows('update');
+    final canLifecycle = isAdmin && docker.can('lifecycle');
+    final canUpdate = isAdmin && docker.can('update');
     final allContainers = docker.current.containers;
     final counts = containerFilterCounts(allContainers);
     final filtered = filterDockerContainers(allContainers, _search, _filter);
@@ -266,14 +266,15 @@ class _DockerContainersPageState extends ConsumerState<DockerContainersPage> {
                       const Divider(height: 1),
                       ...group.containers.map((container) {
                         final metric = docker.current.metricFor(container.id);
+                        final updateCheck = updatesHost?.findContainer(
+                          containerId: container.id,
+                          name: containerDisplayName(container),
+                        );
                         final actions = allowedContainerActions(
                           container: container,
                           canLifecycle: canLifecycle,
                           canUpdate: canUpdate,
-                        );
-                        final updateCheck = updatesHost?.findContainer(
-                          containerId: container.id,
-                          name: containerDisplayName(container),
+                          updateCheck: updateCheck,
                         );
                         return _ContainerRowTile(
                           container: container,

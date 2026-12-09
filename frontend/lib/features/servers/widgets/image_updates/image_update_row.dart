@@ -52,14 +52,11 @@ class ImageUpdateRow extends StatelessWidget {
     final scheme = context.colorScheme;
     final statusMeta = imageUpdateStatusMeta(container.status);
     final tooltip = imageUpdateStatusTooltip(container);
+    // `actionable` já inclui servidor online e permissão `update` (backend).
     final canSelect =
-        canAdmin &&
-        hostCanUpdate &&
-        container.actionable &&
-        onToggleSelected != null;
+        canAdmin && container.actionable && onToggleSelected != null;
     final canUpdateNow =
         canAdmin &&
-        hostCanUpdate &&
         container.actionable &&
         activeRun == null &&
         onUpdate != null;

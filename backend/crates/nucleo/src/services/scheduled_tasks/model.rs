@@ -177,6 +177,9 @@ pub struct ScheduledTask {
     pub owner_name: Option<String>,
     /// Há uma execução em andamento agora.
     pub running: bool,
+    /// Por que ela não roda agora (área desligada); `None` quando roda. A
+    /// tela desliga "Executar agora" e esconde a próxima execução com isto.
+    pub blocked_reason: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -211,10 +211,12 @@ impl CheckStatus {
         )
     }
 
-    /// Pode ser atualizado pelo operador na tela (quando o agente tem `update`).
+    /// Há versão nova para aplicar. É a única regra de "pode atualizar": a
+    /// tela (`actionable`), o lote e a fila leem daqui — uma imagem já
+    /// atualizada não oferece atualização (o digest seria o mesmo).
     #[must_use]
     pub const fn is_actionable(self) -> bool {
-        matches!(self, Self::UpdateAvailable | Self::UpToDate)
+        matches!(self, Self::UpdateAvailable)
     }
 }
 

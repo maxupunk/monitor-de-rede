@@ -42,3 +42,15 @@ pub async fn consequence(db: &DatabaseConnection, area: Area) -> AppResult<Optio
 pub fn disabled_area(enabled: &EnabledAreas, tool: &str) -> Option<Area> {
     area_of_tool(tool).filter(|area| !enabled.is_enabled(*area))
 }
+
+/// Por que a tarefa não roda agora (nem agendada, nem à mão). Fonte única do
+/// `blockedReason` da tela e da recusa de [`super::runner::start_manual`].
+#[must_use]
+pub fn blocked_reason(enabled: &EnabledAreas, tool: &str) -> Option<String> {
+    disabled_area(enabled, tool).map(|area| {
+        format!(
+            "A área {} está desligada (Configurações › Áreas)",
+            area.title()
+        )
+    })
+}

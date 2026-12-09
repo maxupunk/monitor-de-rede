@@ -89,7 +89,8 @@ class _DockerVolumesPageState extends ConsumerState<DockerVolumesPage> {
   Widget build(BuildContext context) {
     final docker = ref.watch(dockerProvider);
     final isAdmin = ref.watch(authProvider).isAdmin;
-    final canExport = isAdmin && docker.allows('volume_export');
+    final canExport = isAdmin && docker.can('volume_export');
+    final canLifecycle = isAdmin && docker.can('lifecycle');
 
     final term = _search.trim().toLowerCase();
     final filtered = docker.current.volumes
@@ -145,7 +146,7 @@ class _DockerVolumesPageState extends ConsumerState<DockerVolumesPage> {
                           icon: const Icon(Icons.download_outlined),
                           onPressed: () => _exportVolume(vol.name),
                         ),
-                      if (isAdmin)
+                      if (canLifecycle)
                         IconButton(
                           tooltip: 'Remover volume',
                           icon: const Icon(Icons.delete_outline),

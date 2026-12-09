@@ -366,8 +366,10 @@ fn actionability(
             false,
             Some("Excluído por política ou label com.netmonitor.update=disabled".into()),
         ),
-        _ if !online => (false, Some("Servidor offline".into())),
-        _ if !can_update => (
+        // Offline e permissão só bloqueiam o que haveria para aplicar: numa
+        // imagem já atualizada não há o que bloquear.
+        status if status.is_actionable() && !online => (false, Some("Servidor offline".into())),
+        status if status.is_actionable() && !can_update => (
             false,
             Some("O agente não tem a permissão update em AGENT_ALLOW".into()),
         ),
@@ -558,6 +560,26 @@ pub async fn hydrate_overview(ctx: &AppContext) -> AppResult<ImageUpdatesOvervie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn so_a_atualizacao_disponivel_e_acionavel() {
+        assert_eq!(
+            actionability(CheckStatus::UpdateAvailable, true, true, None),
+            (true, None)
+        );
+        // Já atualizada: nem botão, nem bloqueio a explicar.
+        for (online, can_update) in [(true, true), (false, true), (true, false)] {
+            assert_eq!(
+                actionability(CheckStatus::UpToDate, online, can_update, None),
+                (false, None)
+            );
+        }
+        assert_eq!(
+            actionability(CheckStatus::UpdateAvailable, false, true, None).1,
+            Some("Servidor offline".into())
+        );
+        assert!(!actionability(CheckStatus::UpdateAvailable, true, false, None).0);
+    }
 
     #[test]
     fn snippet_do_workflow_contem_oidc_e_rota_de_imagens() {

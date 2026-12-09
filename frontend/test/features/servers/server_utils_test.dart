@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:netmonitor_app/features/servers/models/database_models.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
+import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/models/registry_models.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/utils/stacked_usage.dart';
@@ -10,6 +11,18 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 
 void main() {
   group('Docker protected container security rules (ADR 014)', () {
+    ImageUpdateContainerView makeCheck(
+      String status, {
+      required bool actionable,
+    }) => ImageUpdateContainerView(
+      name: 'netmonitor',
+      containerId: 'abcdef1234567890',
+      image: 'netmonitor:latest',
+      registry: 'docker.io',
+      status: status,
+      actionable: actionable,
+    );
+
     DockerContainerSummary makeContainer({
       String state = 'running',
       bool protectedFlag = false,
@@ -29,6 +42,26 @@ void main() {
         protected: protectedFlag,
       );
     }
+
+    test(
+      '"Atualizar" só aparece com versão nova acionável (mesma regra da tela de Atualizações)',
+      () {
+        for (final check in <ImageUpdateContainerView?>[
+          null,
+          makeCheck('up_to_date', actionable: false),
+          makeCheck('local_only', actionable: false),
+          makeCheck('managed_by_deploy', actionable: false),
+        ]) {
+          final keys = allowedContainerActions(
+            container: makeContainer(state: 'running'),
+            canLifecycle: true,
+            canUpdate: true,
+            updateCheck: check,
+          ).map((a) => a.key);
+          expect(keys, isNot(contains(DockerContainerActionKey.update)));
+        }
+      },
+    );
 
     test(
       'running container with protected=true allows ZERO destructive actions',
@@ -79,6 +112,7 @@ void main() {
           container: makeContainer(state: 'running', protectedFlag: false),
           canLifecycle: true,
           canUpdate: true,
+          updateCheck: makeCheck('update_available', actionable: true),
         );
         expect(
           actions.map((a) => a.key),

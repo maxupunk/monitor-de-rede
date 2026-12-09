@@ -556,10 +556,14 @@ class _DeployHistoryBodyState extends ConsumerState<_DeployHistoryBody> {
       return const EmptyStateView(title: 'Nenhum deploy neste alvo');
     }
 
+    final deploys = ref.watch(deploysProvider);
     return Column(
       children: _runs
           .map((run) {
-            final visual = deployRunStatusMeta(run.status);
+            final visual = deployRunStatusMeta(
+              run.status,
+              live: deploys.isLiveRun(run),
+            );
             return Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: ChoiceCard(

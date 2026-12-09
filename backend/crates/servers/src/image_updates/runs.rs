@@ -404,11 +404,15 @@ pub async fn create_revert<C: ConnectionTrait + TransactionTrait>(
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("create_revert vazio")))
 }
 
+/// A mesma regra do `actionable` da tela ([`CheckStatus::is_actionable`]).
+fn is_actionable(check: &image_update_checks::Model) -> bool {
+    CheckStatus::parse(&check.status).is_ok_and(CheckStatus::is_actionable)
+}
+
 /// Monta e grava os runs manuais de `POST /api/docker/{host}/updates/apply`.
 ///
-/// * `Containers(names)` aceita containers acionáveis (`update_available` ou
-///   `up_to_date`) e recusa os protegidos/fixados/gerenciados pelo Deploys.
-/// * `Project` e `All` selecionam todos os containers com `update_available`.
+/// Só entra container com versão nova ([`CheckStatus::is_actionable`]):
+/// `Containers(names)` recusa os demais; `Project` e `All` os ignoram.
 ///
 /// # Errors
 ///
@@ -432,8 +436,7 @@ pub async fn enqueue_manual<C: ConnectionTrait + TransactionTrait>(
                             "Container '{name}' não encontrado na verificação deste servidor"
                         ))
                     })?;
-                let status = CheckStatus::parse(&check.status).unwrap_or(CheckStatus::Pending);
-                if !status.is_actionable() {
+                if !is_actionable(check) {
                     return Err(AppError::validation(format!(
                         "Container '{name}' não pode ser atualizado (status: {})",
                         check.status
@@ -445,15 +448,9 @@ pub async fn enqueue_manual<C: ConnectionTrait + TransactionTrait>(
         }
         ApplySelection::Project(project) => checks
             .into_iter()
-            .filter(|c| {
-                c.project.as_deref() == Some(project.as_str())
-                    && c.status == CheckStatus::UpdateAvailable.as_str()
-            })
+            .filter(|c| c.project.as_deref() == Some(project.as_str()) && is_actionable(c))
             .collect(),
-        ApplySelection::All => checks
-            .into_iter()
-            .filter(|c| c.status == CheckStatus::UpdateAvailable.as_str())
-            .collect(),
+        ApplySelection::All => checks.into_iter().filter(is_actionable).collect(),
     };
     if selected.is_empty() {
         return Err(AppError::validation(

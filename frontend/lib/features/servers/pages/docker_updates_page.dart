@@ -248,9 +248,7 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
     final containers =
         hostView?.containers ?? const <ImageUpdateContainerView>[];
     final groups = groupImageUpdateContainers(containers);
-    final actionableUpdates = containers
-        .where((c) => c.hasUpdate && c.actionable)
-        .toList(growable: false);
+    final actionableUpdates = actionableImageUpdates(containers);
     final rateLimited = containers
         .where((c) => c.status == 'rate_limited')
         .toList(growable: false);
@@ -351,9 +349,7 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                             hostKey: hostKey,
                             title:
                                 'Atualizar todos (${actionableUpdates.length}) em ${selectedHost.name}',
-                            candidates: containers
-                                .where((c) => c.hasUpdate)
-                                .toList(growable: false),
+                            candidates: pendingImageUpdates(containers),
                             input: const ApplyImageUpdatesInput.all(),
                             hostCanUpdate: hostCanUpdate,
                             clearSelection: true,
@@ -542,7 +538,7 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                           : () => _confirmAndApply(
                               hostKey: hostKey,
                               title: 'Atualizar projeto ${group.label}',
-                              candidates: group.containers,
+                              candidates: group.pendingUpdates,
                               input: ApplyImageUpdatesInput.project(
                                 group.label,
                               ),

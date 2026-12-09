@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
+import 'package:netmonitor_app/theme/app_theme.dart';
 
 @immutable
 class AlertRuleCondition {
@@ -182,6 +183,51 @@ class AlertRuleTemplate {
 }
 
 @immutable
+/// Resumo dos alertas abertos para o dashboard: o KPI e o card leem daqui,
+/// e "críticos" conta só os que ainda precisam de alguém.
+@immutable
+class AlertsAttention {
+  const AlertsAttention({
+    required this.open,
+    required this.needingAttention,
+    required this.critical,
+  });
+
+  factory AlertsAttention.of(Iterable<AlertEvent> open, DateTime now) {
+    final needing = open.where((a) => a.needsAttention(now)).toList();
+    return AlertsAttention(
+      open: open.length,
+      needingAttention: needing.length,
+      critical: needing
+          .where((a) => a.severity == 'critical' || a.severity == 'error')
+          .length,
+    );
+  }
+
+  final int open;
+  final int needingAttention;
+  final int critical;
+
+  /// `error` com crítico pendente, `warning` com algo pendente, `info` quando
+  /// todos os abertos já foram reconhecidos ou silenciados, `success` sem
+  /// nenhum aberto.
+  SemanticTone get tone => critical > 0
+      ? SemanticTone.error
+      : needingAttention > 0
+      ? SemanticTone.warning
+      : open > 0
+      ? SemanticTone.info
+      : SemanticTone.success;
+
+  String get headline => critical > 0
+      ? '$critical críticos'
+      : needingAttention > 0
+      ? '$needingAttention exigem atenção'
+      : open > 0
+      ? 'Todos reconhecidos ou silenciados'
+      : 'Operação estável';
+}
+
 class AlertEvent {
   const AlertEvent({
     required this.id,
@@ -220,6 +266,36 @@ class AlertEvent {
   final String? resolvedAt;
 
   bool get isResolved => status == 'resolved';
+
+  /// O status como o backend o trata agora (`alerts::silence::is_silenced`):
+  /// um `silenced` com o prazo vencido volta a ser alerta. Fonte única do
+  /// selo, do filtro e das ações do cartão.
+  String effectiveStatus(DateTime now) {
+    if (status != 'silenced') return status;
+    final until = DateTime.tryParse(silencedUntil ?? '');
+    return until != null && until.isAfter(now) ? 'silenced' : 'active';
+  }
+
+  /// Precisa de alguém: aberto, nem reconhecido nem silenciado.
+  bool needsAttention(DateTime now) =>
+      !isResolved &&
+      status != 'acknowledged' &&
+      effectiveStatus(now) != 'silenced';
+
+  /// O backend reconhece qualquer alerta não resolvido
+  /// (`alerts::actions::acknowledge`); reconhecer de novo não muda nada.
+  bool get canAcknowledge => !isResolved && status != 'acknowledged';
+
+  bool canSilence(DateTime now) =>
+      !isResolved && effectiveStatus(now) != 'silenced';
+
+  /// Filtro de status da Central de Alertas. "Abertos" (`active`) são os que
+  /// precisam de alguém — inclusive oscilando e em recuperação.
+  bool matchesStatusFilter(String filter, DateTime now) => switch (filter) {
+    'all' => true,
+    'active' => needsAttention(now),
+    _ => effectiveStatus(now) == filter,
+  };
 
   Map<String, dynamic>? get aiSummary =>
       data?['aiSummary'] is Map ? asJsonMap(data!['aiSummary']) : null;

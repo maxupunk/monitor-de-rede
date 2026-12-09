@@ -22,16 +22,15 @@ class ActiveAlertsWidget extends ConsumerWidget {
     final alerts = ref.watch(alertsProvider);
     final auth = ref.watch(authProvider);
     final active = alerts.activeAlerts.take(6).toList(growable: false);
+    final attention = alerts.attention(DateTime.now());
 
     return SectionCard(
       title: 'Alertas ativos',
       subtitle: active.isEmpty
           ? 'Nenhum incidente aberto no momento'
-          : '${alerts.activeAlerts.length} incidentes requerem atenção',
+          : '${attention.open} abertos · ${attention.headline}',
       icon: Icons.notifications_active_outlined,
-      iconTone: alerts.criticalCount > 0
-          ? SemanticTone.error
-          : (active.isNotEmpty ? SemanticTone.warning : SemanticTone.success),
+      iconTone: attention.tone,
       trailing: TextButton(
         onPressed: () => context.go('/alerts'),
         child: const Text('Ver todos'),
@@ -105,7 +104,7 @@ class ActiveAlertsWidget extends ConsumerWidget {
                             ],
                           ),
                         ),
-                        if (auth.canWrite && alert.status == 'active')
+                        if (auth.canWrite && alert.canAcknowledge)
                           IconButton(
                             tooltip: 'Reconhecer alerta',
                             icon: const Icon(Icons.done_all, size: 20),

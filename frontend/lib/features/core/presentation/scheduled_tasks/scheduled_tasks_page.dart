@@ -289,6 +289,16 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                                 tone: SemanticTone.ai,
                                 compact: true,
                               ),
+                            if (task.isBlocked)
+                              Tooltip(
+                                message: task.blockedReason!,
+                                child: const SemanticChip(
+                                  label: 'Área desligada',
+                                  tone: SemanticTone.warning,
+                                  icon: Icons.block,
+                                  compact: true,
+                                ),
+                              ),
                             if (task.running)
                               const SemanticChip(
                                 label: 'Executando...',
@@ -302,6 +312,7 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                                   'succeeded' ||
                                   'ok' => 'Concluída',
                                   'failed' || 'error' => 'Falhou',
+                                  'skipped' => 'Não rodou',
                                   'running' => 'Executando',
                                   _ => task.lastStatus!,
                                 },
@@ -310,6 +321,7 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                                   'succeeded' ||
                                   'ok' => SemanticTone.success,
                                   'failed' || 'error' => SemanticTone.error,
+                                  'skipped' => SemanticTone.warning,
                                   _ => SemanticTone.info,
                                 },
                                 compact: true,
@@ -324,7 +336,7 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                         ),
                         const SizedBox(height: 8),
                         Text(
-                          'Próxima: ${task.nextRunAt != null ? formatShortDateTime(task.nextRunAt) : '—'} · '
+                          'Próxima: ${task.isBlocked ? 'bloqueada' : (task.nextRunAt != null ? formatShortDateTime(task.nextRunAt) : '—')} · '
                           'Última: ${formatRelativeTime(task.lastRunAt)}',
                           style: context.textTheme.bodySmall?.copyWith(
                             color: context.colorScheme.onSurfaceVariant,
@@ -345,7 +357,7 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                           children: <Widget>[
                             if (auth.canWrite)
                               FilledButton.tonalIcon(
-                                onPressed: task.running
+                                onPressed: task.running || task.isBlocked
                                     ? null
                                     : () async {
                                         try {

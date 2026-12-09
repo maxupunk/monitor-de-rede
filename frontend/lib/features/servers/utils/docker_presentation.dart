@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
+import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/utils/status_visual.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -314,10 +315,16 @@ dockerActionCatalog = <DockerContainerActionKey, DockerContainerActionMeta>{
 
 /// Calcula as ações permitidas respeitando ADR 014 (`com.netmonitor.protected=true`):
 /// Containers protegidos NUNCA permitem stop, restart, update ou remove — somente start se parado!
+///
+/// "Atualizar" segue a mesma regra da tela de Atualizações (`updateCheck.actionable`,
+/// decidida no backend): só com versão nova publicada. Sem verificação, imagem
+/// já atualizada, compilada no servidor, fixada, excluída ou do Deploy contínuo,
+/// o botão não aparece.
 List<DockerContainerActionMeta> allowedContainerActions({
   required DockerContainerSummary container,
   required bool canLifecycle,
   required bool canUpdate,
+  ImageUpdateContainerView? updateCheck,
 }) {
   final running = container.state == 'running';
   final isProtected = container.isProtected;
@@ -327,7 +334,9 @@ List<DockerContainerActionMeta> allowedContainerActions({
     keys.add(DockerContainerActionKey.stop);
   }
   if (canLifecycle && !isProtected) keys.add(DockerContainerActionKey.restart);
-  if (canUpdate && !isProtected) keys.add(DockerContainerActionKey.update);
+  if (canUpdate && !isProtected && (updateCheck?.actionable ?? false)) {
+    keys.add(DockerContainerActionKey.update);
+  }
   if (canLifecycle && !isProtected) keys.add(DockerContainerActionKey.remove);
   return keys.map((k) => dockerActionCatalog[k]!).toList(growable: false);
 }

@@ -4,8 +4,16 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// Apresentação e transições de estágio para Deploys Contínuos e Compilações (ADR 021 / ADR 023).
 
-StatusVisual deployRunStatusMeta(String status) {
+/// Selo de um deploy. `live` diz se ele é a versão no ar do alvo
+/// ([DeploysState.isLiveRun]): só ela é "No ar"; um deploy que deu certo e
+/// já foi substituído é "Publicado" — e é o que oferece "Restaurar".
+StatusVisual deployRunStatusMeta(String status, {required bool live}) {
   return switch (status) {
+    'succeeded' when !live => const StatusVisual(
+      label: 'Publicado',
+      tone: SemanticTone.secondary,
+      icon: Icons.history,
+    ),
     'awaiting_approval' => const StatusVisual(
       label: 'Aguarda aprovação',
       tone: SemanticTone.warning,
