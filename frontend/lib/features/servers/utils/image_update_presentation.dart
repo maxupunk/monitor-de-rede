@@ -34,10 +34,59 @@ List<ImageUpdateContainerView> pendingImageUpdates(
   Iterable<ImageUpdateContainerView> containers,
 ) => containers.where((c) => c.hasUpdate).toList(growable: false);
 
-/// Os que o botão "Atualizar" aplica agora (`actionable`, decidido no backend).
+/// Os que o botão "Atualizar" aplica agora ([ImageUpdateContainerView.canApply]).
 List<ImageUpdateContainerView> actionableImageUpdates(
   Iterable<ImageUpdateContainerView> containers,
-) => containers.where((c) => c.actionable).toList(growable: false);
+) => containers.where((c) => c.canApply).toList(growable: false);
+
+/// Por que parte das versões novas de um grupo não pode ser aplicada agora
+/// (motivos distintos, do backend); `null` quando todas podem.
+String? pendingBlockedSummary(Iterable<ImageUpdateContainerView> containers) {
+  final reasons = <String>{for (final c in containers) ?c.pendingBlockedReason};
+  return reasons.isEmpty ? null : reasons.join(' · ');
+}
+
+/// Ação que uma linha de verificação de imagem oferece.
+enum ImageUpdateRowAction { update, addCredential, openDeploys }
+
+/// O que uma linha mostra além do selo — decidido só em [planImageUpdateRow],
+/// para seleção, botões e aviso nunca contradizerem o selo.
+@immutable
+class ImageUpdateRowPlan {
+  const ImageUpdateRowPlan({
+    required this.selectable,
+    required this.actions,
+    this.blockedNote,
+  });
+
+  /// Pode entrar num lote ("Atualizar selecionados").
+  final bool selectable;
+  final List<ImageUpdateRowAction> actions;
+
+  /// "Atualização disponível" sem como aplicar agora: o motivo vai à vista.
+  final String? blockedNote;
+
+  bool offers(ImageUpdateRowAction action) => actions.contains(action);
+}
+
+ImageUpdateRowPlan planImageUpdateRow(
+  ImageUpdateContainerView container, {
+  required bool canAdmin,
+  required bool runActive,
+}) {
+  final canApply = canAdmin && container.canApply;
+  return ImageUpdateRowPlan(
+    selectable: canApply,
+    actions: <ImageUpdateRowAction>[
+      if (container.status == 'managed_by_deploy')
+        ImageUpdateRowAction.openDeploys,
+      if (canAdmin && container.status == 'unauthorized')
+        ImageUpdateRowAction.addCredential,
+      if (canApply && !runActive) ImageUpdateRowAction.update,
+    ],
+    blockedNote: runActive ? null : container.pendingBlockedReason,
+  );
+}
 
 /// Prévia determinística de um lote de atualização (incluídos em ordem vs excluídos).
 @immutable
@@ -334,22 +383,17 @@ List<ImageUpdateContainerGroup> groupImageUpdateContainers(
 }
 
 /// Separa containers elegíveis em ordem de execução e containers excluídos com motivo.
+///
+/// O motivo do excluído é o do backend (`blockedReason`): servidor offline e
+/// falta da permissão `update` já chegam distintos, sem regra paralela aqui.
 ImageUpdateBatchPreview buildImageUpdateBatchPreview(
-  List<ImageUpdateContainerView> candidates, {
-  required bool hostCanUpdate,
-}) {
+  List<ImageUpdateContainerView> candidates,
+) {
   final included = <ImageUpdateContainerView>[];
   final excluded = <({ImageUpdateContainerView container, String reason})>[];
 
   for (final c in candidates) {
-    if (!hostCanUpdate) {
-      excluded.add((
-        container: c,
-        reason: 'Servidor sem permissão "update" em AGENT_ALLOW.',
-      ));
-      continue;
-    }
-    if (!c.actionable) {
+    if (!c.canApply) {
       excluded.add((container: c, reason: imageUpdateStatusTooltip(c)));
       continue;
     }

@@ -74,12 +74,8 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
     ComposeProject project,
     String hostKey,
     List<ImageUpdateContainerView> projectChecks,
-    bool hostCanUpdate,
   ) async {
-    final preview = buildImageUpdateBatchPreview(
-      projectChecks,
-      hostCanUpdate: hostCanUpdate,
-    );
+    final preview = buildImageUpdateBatchPreview(projectChecks);
     final confirmed = await showImageUpdateBatchDialog(
       context,
       title: 'Atualizar projeto ${project.name}',
@@ -214,13 +210,18 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                       runSpacing: 4,
                       children: <Widget>[
                         if (projectPendingUpdates > 0)
-                          SemanticChip(
-                            label: projectPendingUpdates == 1
-                                ? '1 atualização'
-                                : '$projectPendingUpdates atualizações',
-                            tone: SemanticTone.warning,
-                            icon: Icons.system_update_alt,
-                            compact: true,
+                          Tooltip(
+                            message:
+                                pendingBlockedSummary(projectChecks) ??
+                                'Versão nova publicada no registry.',
+                            child: SemanticChip(
+                              label: projectPendingUpdates == 1
+                                  ? '1 atualização'
+                                  : '$projectPendingUpdates atualizações',
+                              tone: SemanticTone.warning,
+                              icon: Icons.system_update_alt,
+                              compact: true,
+                            ),
                           ),
                         SemanticChip(
                           label: '${project.running}/${project.containers}',
@@ -245,7 +246,6 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                               project,
                               docker.selectedHostKey,
                               projectChecks,
-                              hostCanUpdate,
                             ),
                             icon: const Icon(Icons.system_update_alt, size: 16),
                             label: const Text('Atualizar projeto'),

@@ -75,6 +75,23 @@ class ImageUpdateContainerView {
   final String? previousImageId;
 
   bool get hasUpdate => status == 'update_available';
+
+  /// "Atualizar" existe só onde o selo diz "Atualização disponível" **e** o
+  /// backend a libera agora. Selo e botão saem do mesmo [hasUpdate]: uma
+  /// imagem "Atualizada" nunca ganha o botão, mesmo que [actionable] venha
+  /// errado.
+  bool get canApply => hasUpdate && actionable;
+
+  /// Há versão nova que não pode ser aplicada agora — e o porquê, para a
+  /// tela nunca mostrar "Atualização disponível" sem ação nem explicação.
+  String? get pendingBlockedReason {
+    if (!hasUpdate || actionable) return null;
+    final reason = blockedReason?.trim();
+    return reason == null || reason.isEmpty
+        ? 'Não pode ser aplicada agora'
+        : reason;
+  }
+
   bool get hasPreviousImage =>
       previousImageId != null && previousImageId!.trim().isNotEmpty;
 

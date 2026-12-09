@@ -6,6 +6,7 @@ import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_container_detail_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -376,11 +377,14 @@ class _ContainerRowTile extends StatelessWidget {
                             compact: true,
                           ),
                           if (hasUpdate)
-                            const SemanticChip(
-                              label: 'Atualização',
-                              tone: SemanticTone.warning,
-                              icon: Icons.system_update_alt,
-                              compact: true,
+                            Tooltip(
+                              message: imageUpdateStatusTooltip(updateCheck!),
+                              child: const SemanticChip(
+                                label: 'Atualização',
+                                tone: SemanticTone.warning,
+                                icon: Icons.system_update_alt,
+                                compact: true,
+                              ),
                             ),
                           if (container.isProtected)
                             const Tooltip(

@@ -59,8 +59,13 @@ Map<String, dynamic> _hostUpdatesJson({
         'error': null,
         'mode': 'notify',
         'modeSource': 'host',
-        'actionable': true,
-        'blockedReason': null,
+        // Espelha `actionability` do backend.
+        'actionable': online && canUpdate,
+        'blockedReason': !online
+            ? 'Servidor offline'
+            : canUpdate
+            ? null
+            : 'O agente não tem a permissão update em AGENT_ALLOW',
         'previousImageId': 'sha256:0000000000000000',
       },
       <String, dynamic>{
@@ -335,10 +340,7 @@ void main() {
         'Containers avulsos',
       ]);
 
-      final preview = buildImageUpdateBatchPreview(
-        host.containers,
-        hostCanUpdate: true,
-      );
+      final preview = buildImageUpdateBatchPreview(host.containers);
       expect(preview.included.map((c) => c.name), <String>['web']);
       expect(preview.excluded.map((e) => e.container.name), <String>[
         'worker',
@@ -353,10 +355,7 @@ void main() {
       'mostra ordem de execução, aviso de 90 s e motivos dos excluídos',
       (tester) async {
         final host = ImageUpdatesHostView.fromJson(_hostUpdatesJson());
-        final preview = buildImageUpdateBatchPreview(
-          host.containers,
-          hostCanUpdate: true,
-        );
+        final preview = buildImageUpdateBatchPreview(host.containers);
         var confirmed = false;
 
         await tester.pumpWidget(
@@ -570,6 +569,7 @@ void main() {
         find.textContaining('próxima quando o servidor reconectar'),
         findsOneWidget,
       );
+      expect(find.widgetWithText(FilledButton, 'Atualizar'), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );

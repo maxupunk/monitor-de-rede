@@ -15,7 +15,7 @@ use netmonitor_core::models::{image_update_checks, image_update_policies, image_
 
 use crate::deploys::window::Window;
 
-use super::{CheckStatus, ModeSource, PolicyScope, RunStatus, RunTrigger, UpdateMode};
+use super::{check_is_actionable, ModeSource, PolicyScope, RunStatus, RunTrigger, UpdateMode};
 
 /// Política efetiva de um container após aplicar precedência e label soberana.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,7 +226,7 @@ pub fn should_auto(
     if policy.mode != UpdateMode::Auto {
         return false;
     }
-    if check.status != CheckStatus::UpdateAvailable.as_str() {
+    if !check_is_actionable(check) {
         return false;
     }
     let Some(remote_digest) = check.remote_digest.as_deref() else {
@@ -342,6 +342,7 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
+    use crate::image_updates::CheckStatus;
 
     fn ts(hour: u32, min: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 7, hour, min, 0)

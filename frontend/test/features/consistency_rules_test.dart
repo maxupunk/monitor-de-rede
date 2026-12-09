@@ -6,9 +6,11 @@ import 'package:netmonitor_app/features/core/models/alert_models.dart';
 import 'package:netmonitor_app/features/core/models/operations_models.dart';
 import 'package:netmonitor_app/features/servers/models/database_models.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
+import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/database_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/deploy_presentation.dart';
+import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 AlertEvent _alert(String status, {String? silencedUntil}) => AlertEvent(
@@ -36,6 +38,20 @@ DockerState _docker({required bool online}) => DockerState(
       policy: const <String>['read', 'lifecycle'],
     ),
   ],
+);
+
+ImageUpdateContainerView _check(
+  String status, {
+  bool actionable = false,
+  String? blockedReason,
+}) => ImageUpdateContainerView(
+  name: 'db',
+  containerId: 'c1',
+  image: 'postgres:18-alpine',
+  registry: 'docker.io',
+  status: status,
+  actionable: actionable,
+  blockedReason: blockedReason,
 );
 
 void main() {
@@ -82,6 +98,84 @@ void main() {
       }
       expect(_alert('acknowledged').canAcknowledge, isFalse);
       expect(_alert('resolved').canAcknowledge, isFalse);
+    });
+  });
+
+  group('Atualização de imagem: selo e botão saem da mesma regra', () {
+    test('"Atualizada" nunca oferece "Atualizar", mesmo com actionable', () {
+      final atualizada = _check('up_to_date', actionable: true);
+      expect(atualizada.canApply, isFalse);
+      final plan = planImageUpdateRow(
+        atualizada,
+        canAdmin: true,
+        runActive: false,
+      );
+      expect(plan.offers(ImageUpdateRowAction.update), isFalse);
+      expect(plan.selectable, isFalse);
+      expect(plan.blockedNote, isNull);
+      expect(
+        actionableImageUpdates(<ImageUpdateContainerView>[atualizada]),
+        isEmpty,
+      );
+    });
+
+    test('versão nova bloqueada mostra o motivo em vez de sumir', () {
+      final offline = _check(
+        'update_available',
+        blockedReason: 'Servidor offline',
+      );
+      final plan = planImageUpdateRow(
+        offline,
+        canAdmin: true,
+        runActive: false,
+      );
+      expect(plan.offers(ImageUpdateRowAction.update), isFalse);
+      expect(plan.blockedNote, 'Servidor offline');
+      expect(
+        pendingBlockedSummary(<ImageUpdateContainerView>[
+          offline,
+          _check('up_to_date'),
+        ]),
+        'Servidor offline',
+      );
+      expect(
+        buildImageUpdateBatchPreview(<ImageUpdateContainerView>[
+          offline,
+        ]).excluded.single.reason,
+        'Servidor offline',
+      );
+    });
+
+    test('versão nova liberada: botão, seleção e lote concordam', () {
+      final pronta = _check('update_available', actionable: true);
+      final plan = planImageUpdateRow(pronta, canAdmin: true, runActive: false);
+      expect(plan.offers(ImageUpdateRowAction.update), isTrue);
+      expect(plan.selectable, isTrue);
+      expect(plan.blockedNote, isNull);
+      expect(
+        buildImageUpdateBatchPreview(<ImageUpdateContainerView>[
+          pronta,
+        ]).included,
+        hasLength(1),
+      );
+      // Execução em andamento: sem segundo botão nem aviso de bloqueio.
+      expect(
+        planImageUpdateRow(
+          pronta,
+          canAdmin: true,
+          runActive: true,
+        ).offers(ImageUpdateRowAction.update),
+        isFalse,
+      );
+      // Quem não é administrador não aplica.
+      expect(
+        planImageUpdateRow(
+          pronta,
+          canAdmin: false,
+          runActive: false,
+        ).offers(ImageUpdateRowAction.update),
+        isFalse,
+      );
     });
   });
 

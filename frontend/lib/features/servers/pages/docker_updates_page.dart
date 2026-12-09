@@ -80,13 +80,9 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
     required String title,
     required List<ImageUpdateContainerView> candidates,
     required ApplyImageUpdatesInput input,
-    required bool hostCanUpdate,
     bool clearSelection = false,
   }) async {
-    final preview = buildImageUpdateBatchPreview(
-      candidates,
-      hostCanUpdate: hostCanUpdate,
-    );
+    final preview = buildImageUpdateBatchPreview(candidates);
     final confirmed = await showImageUpdateBatchDialog(
       context,
       title: title,
@@ -351,7 +347,6 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                                 'Atualizar todos (${actionableUpdates.length}) em ${selectedHost.name}',
                             candidates: pendingImageUpdates(containers),
                             input: const ApplyImageUpdatesInput.all(),
-                            hostCanUpdate: hostCanUpdate,
                             clearSelection: true,
                           ),
                     icon: const Icon(Icons.system_update_alt, size: 17),
@@ -440,7 +435,6 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                                     .map((c) => c.name)
                                     .toList(growable: false),
                               ),
-                              hostCanUpdate: hostCanUpdate,
                               clearSelection: true,
                             ),
                       icon: const Icon(Icons.system_update_alt, size: 17),
@@ -544,7 +538,6 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                               input: ApplyImageUpdatesInput.project(
                                 group.label,
                               ),
-                              hostCanUpdate: hostCanUpdate,
                             ),
                       icon: const Icon(Icons.system_update_alt, size: 15),
                       label: Text(
@@ -582,7 +575,6 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                         input: ApplyImageUpdatesInput.containers(<String>[
                           c.name,
                         ]),
-                        hostCanUpdate: hostCanUpdate,
                       ),
                       onOpenPolicy: canAdmin && agentId != null
                           ? () => showImageUpdatePolicyDialog(

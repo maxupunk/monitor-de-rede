@@ -316,8 +316,8 @@ dockerActionCatalog = <DockerContainerActionKey, DockerContainerActionMeta>{
 /// Calcula as ações permitidas respeitando ADR 014 (`com.netmonitor.protected=true`):
 /// Containers protegidos NUNCA permitem stop, restart, update ou remove — somente start se parado!
 ///
-/// "Atualizar" segue a mesma regra da tela de Atualizações (`updateCheck.actionable`,
-/// decidida no backend): só com versão nova publicada. Sem verificação, imagem
+/// "Atualizar" segue a mesma regra da tela de Atualizações (`updateCheck.canApply`,
+/// liberada no backend): só com versão nova publicada. Sem verificação, imagem
 /// já atualizada, compilada no servidor, fixada, excluída ou do Deploy contínuo,
 /// o botão não aparece.
 List<DockerContainerActionMeta> allowedContainerActions({
@@ -334,7 +334,7 @@ List<DockerContainerActionMeta> allowedContainerActions({
     keys.add(DockerContainerActionKey.stop);
   }
   if (canLifecycle && !isProtected) keys.add(DockerContainerActionKey.restart);
-  if (canUpdate && !isProtected && (updateCheck?.actionable ?? false)) {
+  if (canUpdate && !isProtected && (updateCheck?.canApply ?? false)) {
     keys.add(DockerContainerActionKey.update);
   }
   if (canLifecycle && !isProtected) keys.add(DockerContainerActionKey.remove);

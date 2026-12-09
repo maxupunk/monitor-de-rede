@@ -31,7 +31,7 @@ use crate::{
 };
 
 use super::{
-    auto,
+    auto, check_is_actionable,
     classify::{self, Classification, PreviousCheck, COMPOSE_SERVICE_LABEL},
     events,
     governor::{self, RegistryGovernor},
@@ -42,7 +42,7 @@ use super::{
     registry_client::{RegistryError, RemoteDigest},
     runs,
     settings::{self, ImageUpdateSettings},
-    CheckStatus, UpdateMode,
+    UpdateMode,
 };
 
 /// Frequência com que o verificador no líder confere se algum host venceu o
@@ -282,7 +282,7 @@ async fn check_host_inner(
             previous.and_then(|row| row.remote_digest.as_deref()),
         );
         let saved = upsert_check(&txn, probe_id, &item, &classified, previous, now).await?;
-        if saved.status == CheckStatus::UpdateAvailable.as_str()
+        if check_is_actionable(&saved)
             && saved.remote_digest.is_some()
             && saved.notified_digest != saved.remote_digest
         {

@@ -52,14 +52,19 @@ class ImageUpdateRow extends StatelessWidget {
     final scheme = context.colorScheme;
     final statusMeta = imageUpdateStatusMeta(container.status);
     final tooltip = imageUpdateStatusTooltip(container);
-    // `actionable` já inclui servidor online e permissão `update` (backend).
-    final canSelect =
-        canAdmin && container.actionable && onToggleSelected != null;
-    final canUpdateNow =
-        canAdmin &&
-        container.actionable &&
-        activeRun == null &&
-        onUpdate != null;
+    final plan = planImageUpdateRow(
+      container,
+      canAdmin: canAdmin,
+      runActive: activeRun != null,
+    );
+    final canSelect = plan.selectable && onToggleSelected != null;
+    final showUpdate =
+        plan.offers(ImageUpdateRowAction.update) && onUpdate != null;
+    final showCredentials =
+        plan.offers(ImageUpdateRowAction.addCredential) &&
+        onOpenCredentials != null;
+    final showDeploys =
+        plan.offers(ImageUpdateRowAction.openDeploys) && onOpenDeploys != null;
     final showDigestPair =
         (container.localDigest != null && container.localDigest!.isNotEmpty) ||
         (container.remoteDigest != null && container.remoteDigest!.isNotEmpty);
@@ -223,6 +228,28 @@ class ImageUpdateRow extends StatelessWidget {
               style: context.textTheme.bodySmall?.copyWith(color: scheme.error),
             ),
           ],
+          if (plan.blockedNote != null) ...<Widget>[
+            const SizedBox(height: 6),
+            Row(
+              children: <Widget>[
+                Icon(
+                  Icons.block,
+                  size: 16,
+                  color: context.semanticColors.warning,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Não dá para atualizar agora: ${plan.blockedNote}',
+                    style: context.textTheme.bodySmall?.copyWith(
+                      color: context.semanticColors.warning,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
           if (activeRun != null) ...<Widget>[
             const SizedBox(height: 8),
             _ActiveRunStrip(
@@ -235,34 +262,26 @@ class ImageUpdateRow extends StatelessWidget {
               onCancel: onCancelRun,
             ),
           ],
-          if (canUpdateNow ||
-              (canAdmin &&
-                  container.status == 'unauthorized' &&
-                  onOpenCredentials != null) ||
-              (container.status == 'managed_by_deploy' &&
-                  onOpenDeploys != null)) ...<Widget>[
+          if (showUpdate || showCredentials || showDeploys) ...<Widget>[
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
               runSpacing: 6,
               alignment: WrapAlignment.end,
               children: <Widget>[
-                if (container.status == 'managed_by_deploy' &&
-                    onOpenDeploys != null)
+                if (showDeploys)
                   OutlinedButton.icon(
                     onPressed: onOpenDeploys,
                     icon: const Icon(Icons.rocket_launch_outlined, size: 16),
                     label: const Text('Abrir em Deploys'),
                   ),
-                if (canAdmin &&
-                    container.status == 'unauthorized' &&
-                    onOpenCredentials != null)
+                if (showCredentials)
                   OutlinedButton.icon(
                     onPressed: onOpenCredentials,
                     icon: const Icon(Icons.vpn_key_outlined, size: 16),
                     label: const Text('Adicionar credencial'),
                   ),
-                if (canUpdateNow)
+                if (showUpdate)
                   FilledButton.tonalIcon(
                     onPressed: busy ? null : onUpdate,
                     icon: const Icon(Icons.system_update_alt, size: 16),

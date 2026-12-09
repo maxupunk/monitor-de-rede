@@ -220,6 +220,14 @@ impl CheckStatus {
     }
 }
 
+/// [`CheckStatus::is_actionable`] de uma verificação gravada — o que a fila,
+/// a atualização automática e o aviso de versão nova consultam. Status
+/// desconhecido não é acionável.
+#[must_use]
+pub fn check_is_actionable(check: &netmonitor_core::models::image_update_checks::Model) -> bool {
+    CheckStatus::parse(&check.status).is_ok_and(CheckStatus::is_actionable)
+}
+
 /// Origem de uma execução de atualização.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
