@@ -381,7 +381,9 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
           ),
           const SizedBox(height: 10),
         ],
-        if (!hostCanUpdate) ...<Widget>[
+        // Desconectado não é falta de permissão: o aviso de servidor
+        // desconectado (no layout) já explica por que não há ação.
+        if (selectedHost.online && !hostCanUpdate) ...<Widget>[
           _MissingUpdatePermissionBanner(policy: selectedHost.policy),
           const SizedBox(height: 10),
         ],
@@ -661,6 +663,9 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
       return 'Ainda não verificado';
     }
     final last = 'Última verificação ${formatRelativeTime(host.checkedAt)}';
+    if (!host.online) {
+      return '$last · próxima quando o servidor reconectar';
+    }
     if (host.nextCheckAt != null && host.nextCheckAt!.isNotEmpty) {
       return '$last · próxima ${formatDateTime(host.nextCheckAt)}';
     }

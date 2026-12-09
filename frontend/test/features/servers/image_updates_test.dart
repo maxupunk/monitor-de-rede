@@ -28,12 +28,13 @@ Map<String, dynamic> _hostUpdatesJson({
   String hostKey = 'agent-12',
   String hostName = 'srv-01',
   bool canUpdate = true,
+  bool online = true,
   int updateAvailable = 2,
 }) {
   return <String, dynamic>{
     'hostKey': hostKey,
     'hostName': hostName,
-    'online': true,
+    'online': online,
     'canUpdate': canUpdate,
     'checkedAt': '2026-12-05T21:00:00Z',
     'nextCheckAt': '2026-12-06T03:00:00Z',
@@ -162,9 +163,10 @@ class _FakeAuthNotifier extends AuthNotifier {
 }
 
 class _FakeDockerNotifier extends DockerNotifier {
-  _FakeDockerNotifier({required this.policy});
+  _FakeDockerNotifier({required this.policy, this.online = true});
 
   final List<String> policy;
+  final bool online;
 
   @override
   DockerState build() => DockerState(
@@ -173,7 +175,7 @@ class _FakeDockerNotifier extends DockerNotifier {
         key: 'agent-12',
         name: 'srv-01',
         kind: 'agent',
-        online: true,
+        online: online,
         agentId: 12,
         policy: policy,
         dockerAvailable: true,
@@ -521,4 +523,54 @@ void main() {
       },
     );
   });
+
+  testWidgets(
+    'servidor desconectado com "update" liberado não pede para liberar update',
+    (tester) async {
+      // O backend só marca canUpdate com o agente conectado: desconectado não
+      // é falta de permissão, e a próxima verificação espera a reconexão.
+      final host = ImageUpdatesHostView.fromJson(
+        _hostUpdatesJson(canUpdate: false, online: false),
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[
+            authProvider.overrideWith(_FakeAuthNotifier.new),
+            dockerProvider.overrideWith(
+              () => _FakeDockerNotifier(
+                policy: const <String>['read', 'update'],
+                online: false,
+              ),
+            ),
+            imageUpdatesProvider.overrideWith(
+              () => _FakeImageUpdatesNotifier(
+                ImageUpdatesState(
+                  hosts: <String, ImageUpdatesHostView>{'agent-12': host},
+                  loaded: true,
+                  policiesLoaded: true,
+                ),
+              ),
+            ),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: const Scaffold(
+              body: SingleChildScrollView(child: DockerUpdatesPage()),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(find.textContaining('só verifica'), findsNothing);
+      expect(find.textContaining('AGENT_ALLOW='), findsNothing);
+      expect(
+        find.textContaining('próxima quando o servidor reconectar'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
