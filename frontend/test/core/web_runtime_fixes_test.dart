@@ -35,6 +35,7 @@ import 'package:netmonitor_app/features/servers/pages/deploys_page.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
+import 'package:netmonitor_app/shared/widgets/app_tab_bar.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 class _AdminAuthNotifier extends AuthNotifier {
@@ -522,7 +523,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      TabBar tabBar() => tester.widget<TabBar>(find.byType(TabBar));
+      AppTabBar tabBar() => tester.widget<AppTabBar>(find.byType(AppTabBar));
       expect(tabBar().controller!.index, 0);
 
       tabNotifier.value = 'databases';
@@ -562,7 +563,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        TabBar tabBar() => tester.widget<TabBar>(find.byType(TabBar));
+        AppTabBar tabBar() => tester.widget<AppTabBar>(find.byType(AppTabBar));
         expect(tabBar().controller!.index, 0);
 
         queryNotifier.value = (tab: 'rules', catalog: null);
@@ -596,7 +597,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      TabBar tabBar() => tester.widget<TabBar>(find.byType(TabBar));
+      AppTabBar tabBar() => tester.widget<AppTabBar>(find.byType(AppTabBar));
       expect(tabBar().controller!.index, 0);
 
       tabNotifier.value = 'map';
@@ -636,7 +637,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        TabBar tabBar() => tester.widget<TabBar>(find.byType(TabBar));
+        AppTabBar tabBar() => tester.widget<AppTabBar>(find.byType(AppTabBar));
         expect(tabBar().controller!.index, 0);
 
         paramsNotifier.value = (tab: 'schedules', testId: 42, deviceId: 7);

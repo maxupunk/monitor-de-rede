@@ -286,26 +286,20 @@ class _EventsPageState extends ConsumerState<EventsPage>
                 child: _buildHeader(context, realtime, isCompact: isCompact),
               ),
             ),
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: PinnedSliverHeaderDelegate(
-                height: 48,
-                bottomBorder: true,
-                child: TabBar(
-                  controller: _tabController,
-                  isScrollable: isCompact,
-                  tabAlignment: isCompact
-                      ? TabAlignment.start
-                      : TabAlignment.fill,
-                  tabs: <Widget>[
-                    Tab(text: 'Tempo Real (${liveEvents.length})'),
-                    Tab(
-                      text:
-                          'Histórico (${history.meta?.total ?? history.items.length})',
-                    ),
-                  ],
+            AppTabBar.pinned(
+              controller: _tabController,
+              tabs: <AppTabItem>[
+                AppTabItem(
+                  label: 'Tempo Real',
+                  icon: Icons.sensors,
+                  count: liveEvents.length,
                 ),
-              ),
+                AppTabItem(
+                  label: 'Histórico',
+                  icon: Icons.history,
+                  count: history.meta?.total ?? history.items.length,
+                ),
+              ],
             ),
           ],
           body: TabBarView(

@@ -71,33 +71,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ),
               ),
             ),
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: PinnedSliverHeaderDelegate(
-                height: 52,
-                bottomBorder: true,
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Row(
-                    children: <Widget>[
-                      for (var i = 0; i < tabs.length; i++) ...<Widget>[
-                        if (i > 0) const SizedBox(width: 8),
-                        ChoiceChip(
-                          visualDensity: isCompact
-                              ? VisualDensity.compact
-                              : VisualDensity.standard,
-                          selected: i == activeIndex,
-                          avatar: Icon(tabs[i].tab.icon, size: 16),
-                          label: Text(tabs[i].tab.title),
-                          onSelected: (_) =>
-                              setState(() => _selectedTab = tabs[i].tab.value),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
+            AppTabBar.pinned(
+              tabs: <AppTabItem>[
+                for (final entry in tabs)
+                  AppTabItem(label: entry.tab.title, icon: entry.tab.icon),
+              ],
+              selectedIndex: activeIndex,
+              onSelected: (index) =>
+                  setState(() => _selectedTab = tabs[index].tab.value),
             ),
             SliverToBoxAdapter(
               child: Padding(

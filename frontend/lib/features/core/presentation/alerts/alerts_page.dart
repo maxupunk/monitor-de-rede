@@ -409,28 +409,28 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
                 child: _buildHeader(context, auth, isCompact: isCompact),
               ),
             ),
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: PinnedSliverHeaderDelegate(
-                height: 48,
-                bottomBorder: true,
-                child: TabBar(
-                  controller: _tabController,
-                  isScrollable: isCompact,
-                  tabAlignment: isCompact
-                      ? TabAlignment.start
-                      : TabAlignment.fill,
-                  tabs: <Widget>[
-                    Tab(text: 'Ativos (${_scoped(state.activeAlerts).length})'),
-                    Tab(
-                      text:
-                          'Resolvidos (${_scoped(state.resolvedAlerts).length})',
-                    ),
-                    Tab(text: 'Regras (${state.alertRules.length})'),
-                    const Tab(text: 'Histórico'),
-                  ],
+            AppTabBar.pinned(
+              controller: _tabController,
+              tabs: <AppTabItem>[
+                AppTabItem(
+                  label: 'Ativos',
+                  icon: Icons.notifications_active_outlined,
+                  count: _scoped(state.activeAlerts).length,
+                  countTone: SemanticTone.error,
                 ),
-              ),
+                AppTabItem(
+                  label: 'Resolvidos',
+                  icon: Icons.task_alt,
+                  count: _scoped(state.resolvedAlerts).length,
+                  countTone: SemanticTone.success,
+                ),
+                AppTabItem(
+                  label: 'Regras',
+                  icon: Icons.rule,
+                  count: state.alertRules.length,
+                ),
+                const AppTabItem(label: 'Histórico', icon: Icons.history),
+              ],
             ),
           ],
           body: TabBarView(

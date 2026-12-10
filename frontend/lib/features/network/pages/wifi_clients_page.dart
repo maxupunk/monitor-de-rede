@@ -250,51 +250,19 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
       builder: (context, constraints) {
         final isCompact = constraints.maxWidth < 680;
         final semantics = context.semanticColors;
-        final pluginColor = semantics.plugin;
-        final fleetTabLabel = configuredApsCount > 0
-            ? 'APs e Redes ($configuredApsCount)'
-            : 'APs e Redes';
-
-        final tabBar = TabBar(
-          controller: _tabController,
-          isScrollable: isCompact,
-          tabAlignment: isCompact ? TabAlignment.start : TabAlignment.fill,
-          indicatorColor: pluginColor,
-          labelColor: pluginColor,
-          labelPadding: EdgeInsets.symmetric(horizontal: isCompact ? 10 : 14),
-          tabs: <Widget>[
-            Tab(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  const Icon(Icons.list, size: 17),
-                  const SizedBox(width: 5),
-                  Text('Clientes (${filtered.length})'),
-                ],
-              ),
-            ),
-            const Tab(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(Icons.radar, size: 17),
-                  SizedBox(width: 5),
-                  Text('Mapa de Sinal'),
-                ],
-              ),
-            ),
-            Tab(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  const Icon(Icons.router_outlined, size: 17),
-                  const SizedBox(width: 5),
-                  Text(fleetTabLabel),
-                ],
-              ),
-            ),
-          ],
-        );
+        final tabs = <AppTabItem>[
+          AppTabItem(
+            label: 'Clientes',
+            icon: Icons.list,
+            count: filtered.length,
+          ),
+          const AppTabItem(label: 'Mapa de Sinal', icon: Icons.radar),
+          AppTabItem(
+            label: 'APs e Redes',
+            icon: Icons.router_outlined,
+            count: configuredApsCount > 0 ? configuredApsCount : null,
+          ),
+        ];
 
         return NestedScrollView(
           physics: _isMapTab ? const NeverScrollableScrollPhysics() : null,
@@ -515,14 +483,10 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                 ],
               ),
             ),
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: PinnedSliverHeaderDelegate(
-                height: tabBar.preferredSize.height + 1,
-                backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-                bottomBorder: true,
-                child: tabBar,
-              ),
+            AppTabBar.pinned(
+              controller: _tabController,
+              accentTone: SemanticTone.plugin,
+              tabs: tabs,
             ),
           ],
           body: TabBarView(

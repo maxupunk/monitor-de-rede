@@ -428,21 +428,20 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                   ],
                 ),
               ),
-              SliverPersistentHeader(
-                pinned: true,
-                delegate: PinnedSliverHeaderDelegate(
-                  height: 49,
-                  backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-                  bottomBorder: true,
-                  child: _DeviceDetailTabBar(
-                    key: ValueKey<String>(tabKeySignature),
-                    tabs: tabs,
-                    selectedIndex: activeIndex,
-                    onSelected: (index) {
-                      setState(() => _selectedTabId = tabs[index].id);
-                    },
-                  ),
-                ),
+              AppTabBar.pinned(
+                key: ValueKey<String>(tabKeySignature),
+                tabs: <AppTabItem>[
+                  for (final tab in tabs)
+                    AppTabItem(
+                      label: tab.title,
+                      icon: tab.icon,
+                      tone: tab.isPlugin ? SemanticTone.plugin : null,
+                    ),
+                ],
+                selectedIndex: activeIndex,
+                onSelected: (index) {
+                  setState(() => _selectedTabId = tabs[index].id);
+                },
               ),
               SliverPadding(
                 padding: const EdgeInsets.only(top: 12, bottom: 24),
@@ -452,127 +451,6 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
           ),
         );
       },
-    );
-  }
-}
-
-class _DeviceDetailTabBar extends StatefulWidget {
-  const _DeviceDetailTabBar({
-    super.key,
-    required this.tabs,
-    required this.selectedIndex,
-    required this.onSelected,
-  });
-
-  final List<_ResolvedTab> tabs;
-  final int selectedIndex;
-  final ValueChanged<int> onSelected;
-
-  @override
-  State<_DeviceDetailTabBar> createState() => _DeviceDetailTabBarState();
-}
-
-class _DeviceDetailTabBarState extends State<_DeviceDetailTabBar>
-    with SingleTickerProviderStateMixin {
-  late final TabController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = TabController(
-      length: widget.tabs.length,
-      vsync: this,
-      initialIndex: widget.selectedIndex.clamp(0, widget.tabs.length - 1),
-    );
-  }
-
-  @override
-  void didUpdateWidget(covariant _DeviceDetailTabBar oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    final nextIdx = widget.selectedIndex.clamp(0, widget.tabs.length - 1);
-    if (_controller.index != nextIdx) {
-      _controller.animateTo(nextIdx);
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = context.colorScheme;
-    final pluginColors = context.semanticColors.resolve(
-      SemanticTone.plugin,
-      scheme,
-    );
-    final activeTab = widget.tabs[widget.selectedIndex];
-
-    return TabBar(
-      controller: _controller,
-      isScrollable: true,
-      tabAlignment: TabAlignment.start,
-      dividerColor: Colors.transparent,
-      indicatorColor: activeTab.isPlugin
-          ? pluginColors.foreground
-          : scheme.primary,
-      labelPadding: const EdgeInsets.symmetric(horizontal: 12),
-      onTap: widget.onSelected,
-      tabs: <Widget>[
-        for (var i = 0; i < widget.tabs.length; i++)
-          Builder(
-            builder: (_) {
-              final tab = widget.tabs[i];
-              final selected = i == widget.selectedIndex;
-              final fg = tab.isPlugin
-                  ? (selected
-                        ? pluginColors.onContainer
-                        : pluginColors.foreground)
-                  : (selected ? scheme.primary : scheme.onSurfaceVariant);
-
-              return Tab(
-                child: Container(
-                  padding: tab.isPlugin
-                      ? const EdgeInsets.symmetric(horizontal: 8, vertical: 4)
-                      : EdgeInsets.zero,
-                  decoration: tab.isPlugin
-                      ? BoxDecoration(
-                          color: selected
-                              ? pluginColors.container
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: selected
-                                ? pluginColors.foreground
-                                : pluginColors.border,
-                          ),
-                        )
-                      : null,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Icon(tab.icon, size: 17, color: fg),
-                      const SizedBox(width: 6),
-                      Text(
-                        tab.title,
-                        maxLines: 1,
-                        softWrap: false,
-                        style: TextStyle(
-                          fontWeight: selected
-                              ? FontWeight.w800
-                              : FontWeight.w600,
-                          color: fg,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          ),
-      ],
     );
   }
 }

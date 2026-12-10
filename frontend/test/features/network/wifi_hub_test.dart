@@ -986,7 +986,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Notebook-Dev'), findsOneWidget);
-        expect(find.text('Clientes (1)'), findsOneWidget);
+        expect(find.bySemanticsLabel('Clientes (1)'), findsOneWidget);
         expect(wifiNotifier.refreshCalls, 0);
       },
     );
@@ -1111,7 +1111,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.text('APs e Redes (3)'), findsOneWidget);
+        expect(find.bySemanticsLabel('APs e Redes (3)'), findsOneWidget);
         expect(find.text('CAP-Matriz'), findsOneWidget);
 
         // Apenas UM botão de adicionar na aba APs e Redes (sem duplicação e texto padronizado).
@@ -1707,9 +1707,9 @@ void main() {
         expect(repoAlreadyRunning.runFleetActionCalls, isEmpty);
 
         // Troca para Clientes (desmonta PluginFleetEmbeddedView) e volta para APs e Redes.
-        await tester.tap(find.text('Clientes (0)'));
+        await tester.tap(find.bySemanticsLabel('Clientes (0)'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('APs e Redes (1)'));
+        await tester.tap(find.bySemanticsLabel('APs e Redes (1)'));
         await tester.pumpAndSettle();
         expect(repoAlreadyRunning.runFleetActionCalls, isEmpty);
 
@@ -1768,14 +1768,14 @@ void main() {
         await tester.pumpAndSettle();
 
         // Sai da aba APs e Redes -> chama PluginFleetEmbeddedView.dispose() -> forgetLaunched(141).
-        await tester.tap(find.text('Clientes (0)'));
+        await tester.tap(find.bySemanticsLabel('Clientes (0)'));
         await tester.pumpAndSettle();
 
         // Parâmetros do lote em andamento DEVEM continuar preservados!
         expect(appsNotifier.canRerun(901, 401), isTrue);
 
         // Volta para APs e Redes -> NÃO dispara segunda leitura concorrente!
-        await tester.tap(find.text('APs e Redes (1)'));
+        await tester.tap(find.bySemanticsLabel('APs e Redes (1)'));
         await tester.pumpAndSettle();
         expect(repoAutoRead.runFleetActionCalls.length, 1);
 
@@ -1791,7 +1791,7 @@ void main() {
             'devices': <Map<String, dynamic>>[],
           },
         });
-        await tester.tap(find.text('Clientes (0)'));
+        await tester.tap(find.bySemanticsLabel('Clientes (0)'));
         await tester.pumpAndSettle();
         expect(appsNotifier.canRerun(901, 401), isFalse);
       },
@@ -1947,7 +1947,7 @@ void main() {
         expect(repo.fetchAppsCalls, greaterThan(appsCallsBefore));
         expect(repo.fetchLibraryCalls, greaterThan(libCallsBefore));
         expect(repo.fetchFleetCalls.length, greaterThan(fleetCallsBefore));
-        expect(find.text('APs e Redes (1)'), findsOneWidget);
+        expect(find.bySemanticsLabel('APs e Redes (1)'), findsOneWidget);
 
         // 2) Dispara `wifi:snapshot`, `wifi:watched` e `wifi:roamed` no barramento SSE real!
         // Grava contadores antes dos eventos `wifi:*` para provar ZERO chamadas HTTP adicionais (AGENTS.md §9).
@@ -2024,7 +2024,7 @@ void main() {
         expect(repo.fetchFleetCalls.length, fleetCallsBeforeWifi);
         expect(countingWifi.refreshCalls, refreshCallsBeforeWifi);
 
-        expect(find.text('Clientes (1)'), findsOneWidget);
+        expect(find.bySemanticsLabel('Clientes (1)'), findsOneWidget);
         expect(find.text('Notebook-Diretoria'), findsOneWidget);
         expect(find.text('Notebook-Diretoria · AP-SSE-Novo'), findsOneWidget);
         expect(container.read(wifiClientsProvider).roams.length, 1);

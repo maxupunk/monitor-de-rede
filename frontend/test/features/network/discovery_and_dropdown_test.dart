@@ -190,7 +190,7 @@ void main() {
 
       expect(tester.takeException(), isNull);
       expect(find.text('Descoberta de Rede'), findsOneWidget);
-      expect(find.text('Resultados (25)'), findsOneWidget);
+      expect(find.bySemanticsLabel('Resultados (25)'), findsOneWidget);
       expect(find.text('Varrer'), findsOneWidget);
       expect(find.text('HeartOfGold-1'), findsOneWidget);
       expect(find.text('HeartOfGold-2'), findsOneWidget);
@@ -201,7 +201,7 @@ void main() {
 
       expect(tester.takeException(), isNull);
       // TabBar permanece fixo no topo enquanto novos itens aparecem.
-      expect(find.text('Resultados (25)'), findsOneWidget);
+      expect(find.bySemanticsLabel('Resultados (25)'), findsOneWidget);
     },
   );
 }

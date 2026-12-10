@@ -237,20 +237,22 @@ class _DeployEnvBodyState extends ConsumerState<_DeployEnvBody>
 
     final term = _searchController.text.trim().toLowerCase();
     final viewportSize = MediaQuery.sizeOf(context);
-    final isCompact = viewportSize.width < 480;
     final tabViewHeight = math.min(440.0, viewportSize.height * 0.56);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        TabBar(
+        AppTabBar(
           controller: _tabController,
-          isScrollable: isCompact,
-          tabAlignment: isCompact ? TabAlignment.start : TabAlignment.fill,
-          tabs: <Tab>[
-            const Tab(text: 'Editar'),
-            Tab(text: 'Histórico (${_versions.length})'),
+          backgroundColor: context.colorScheme.surface,
+          tabs: <AppTabItem>[
+            const AppTabItem(label: 'Editar', icon: Icons.edit_outlined),
+            AppTabItem(
+              label: 'Histórico',
+              icon: Icons.history,
+              count: _versions.length,
+            ),
           ],
         ),
         const SizedBox(height: 12),

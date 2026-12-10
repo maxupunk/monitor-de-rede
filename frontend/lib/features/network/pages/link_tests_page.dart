@@ -270,16 +270,18 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
     return LayoutBuilder(
       builder: (context, constraints) {
         final isCompact = constraints.maxWidth < 680;
-        final tabBar = TabBar(
-          controller: _tabController,
-          isScrollable: isCompact,
-          tabAlignment: isCompact ? TabAlignment.start : TabAlignment.fill,
-          labelPadding: const EdgeInsets.symmetric(horizontal: 14),
-          tabs: <Widget>[
-            Tab(text: 'Histórico (${state.total})'),
-            Tab(text: 'Agendamentos (${state.schedules.length})'),
-          ],
-        );
+        final tabs = <AppTabItem>[
+          AppTabItem(
+            label: 'Histórico',
+            icon: Icons.history,
+            count: state.total,
+          ),
+          AppTabItem(
+            label: 'Agendamentos',
+            icon: Icons.event_repeat,
+            count: state.schedules.length,
+          ),
+        ];
 
         return NestedScrollView(
           headerSliverBuilder: (context, innerBoxIsScrolled) => <Widget>[
@@ -374,15 +376,7 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                 ],
               ),
             ),
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: PinnedSliverHeaderDelegate(
-                height: tabBar.preferredSize.height + 1,
-                backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-                bottomBorder: true,
-                child: tabBar,
-              ),
-            ),
+            AppTabBar.pinned(controller: _tabController, tabs: tabs),
           ],
           body: TabBarView(
             controller: _tabController,

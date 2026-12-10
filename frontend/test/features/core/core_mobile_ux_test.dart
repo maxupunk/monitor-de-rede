@@ -371,7 +371,7 @@ void main() {
       expect(find.byType(UnifiedFilterBar), findsOneWidget);
       expect(find.text('Eventos'), findsOneWidget);
       expect(find.text('Pausar'), findsOneWidget);
-      expect(find.text('Tempo Real (2)'), findsOneWidget);
+      expect(find.bySemanticsLabel('Tempo Real (2)'), findsOneWidget);
       expect(find.text('Link principal degradado'), findsOneWidget);
       expect(find.text('Verificação de monitor'), findsOneWidget);
 
@@ -418,7 +418,7 @@ void main() {
 
       expect(find.byType(NestedScrollView), findsOneWidget);
       expect(find.byType(UnifiedFilterBar), findsOneWidget);
-      expect(find.text('Ativos (1)'), findsOneWidget);
+      expect(find.bySemanticsLabel('Ativos (1)'), findsOneWidget);
       expect(find.text('Link Backup fora do ar'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },

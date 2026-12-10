@@ -816,10 +816,8 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.byType(NestedScrollView), findsOneWidget);
-        final tabBar = tester.widget<TabBar>(find.byType(TabBar));
-        expect(tabBar.isScrollable, isTrue);
-        expect(tabBar.tabAlignment, TabAlignment.start);
-        expect(tabBar.indicatorColor, AppSemanticColors.light.plugin);
+        final tabBar = tester.widget<AppTabBar>(find.byType(AppTabBar));
+        expect(tabBar.accentTone, SemanticTone.plugin);
       },
     );
 

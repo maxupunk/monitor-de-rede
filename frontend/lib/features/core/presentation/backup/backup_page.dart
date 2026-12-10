@@ -131,23 +131,11 @@ class _BackupPageState extends ConsumerState<BackupPage>
                 ),
               ),
             ),
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: PinnedSliverHeaderDelegate(
-                height: 60,
-                bottomBorder: true,
-                child: TabBar(
-                  controller: tabController,
-                  isScrollable: isCompact,
-                  tabAlignment: isCompact
-                      ? TabAlignment.start
-                      : TabAlignment.fill,
-                  tabs: <Widget>[
-                    for (final t in tabs)
-                      Tab(icon: Icon(t.icon, size: 18), text: t.title),
-                  ],
-                ),
-              ),
+            AppTabBar.pinned(
+              controller: tabController,
+              tabs: <AppTabItem>[
+                for (final t in tabs) AppTabItem(label: t.title, icon: t.icon),
+              ],
             ),
           ],
           body: TabBarView(

@@ -671,9 +671,11 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(tester.takeException(), isNull);
-      final tabBar = tester.widget<TabBar>(find.byType(TabBar));
-      expect(tabBar.isScrollable, isTrue);
-      expect(tabBar.tabAlignment, TabAlignment.start);
+      final tabBar = tester.widget<AppTabBar>(find.byType(AppTabBar));
+      final wifiTab = tabBar.tabs.singleWhere(
+        (t) => t.label == 'Clientes Wi-Fi',
+      );
+      expect(wifiTab.tone, SemanticTone.plugin);
       expect(find.text('Clientes Wi-Fi'), findsOneWidget);
       final wifiTabText = tester.widget<Text>(find.text('Clientes Wi-Fi'));
       expect(wifiTabText.style?.color, isNotNull);

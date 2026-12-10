@@ -101,7 +101,6 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
     final isAdmin = ref.watch(authProvider).canManagePlugins;
     final fleet = appsState.fleets[widget.pluginId];
     final fleetError = appsState.fleetError(widget.pluginId);
-    final pluginColor = context.semanticColors.plugin;
 
     if (appsState.isFleetLoading(widget.pluginId) && fleet == null) {
       return const LoadingStateView(message: 'Carregando aplicativo...');
@@ -231,32 +230,11 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
               ],
             ),
           ),
-          SliverPersistentHeader(
-            pinned: true,
-            delegate: PinnedSliverHeaderDelegate(
-              height: 48,
-              backgroundColor: context.colorScheme.surface,
-              child: TabBar(
-                isScrollable: true,
-                tabAlignment: TabAlignment.start,
-                indicatorColor: pluginColor,
-                labelColor: pluginColor,
-                tabs: tabs
-                    .map(
-                      (t) => Tab(
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Icon(t.icon, size: 17),
-                            const SizedBox(width: 6),
-                            Text(t.label),
-                          ],
-                        ),
-                      ),
-                    )
-                    .toList(growable: false),
-              ),
-            ),
+          AppTabBar.pinned(
+            accentTone: SemanticTone.plugin,
+            tabs: <AppTabItem>[
+              for (final t in tabs) AppTabItem(label: t.label, icon: t.icon),
+            ],
           ),
         ],
         body: Padding(

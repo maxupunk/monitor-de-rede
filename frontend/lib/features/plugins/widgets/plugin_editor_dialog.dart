@@ -245,25 +245,21 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
 
   @override
   Widget build(BuildContext context) {
-    final pluginColor = context.semanticColors.plugin;
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        TabBar(
+        AppTabBar(
           controller: _tabCtrl,
-          isScrollable: true,
-          tabAlignment: TabAlignment.start,
-          indicatorColor: pluginColor,
-          labelColor: pluginColor,
-          tabs: const <Tab>[
-            Tab(text: 'Manifesto'),
-            Tab(text: 'Script'),
-            Tab(text: 'Uso'),
-            Tab(text: 'Testes'),
-            Tab(text: 'Prévia'),
-            Tab(text: 'Compatibilidade'),
+          accentTone: SemanticTone.plugin,
+          backgroundColor: context.colorScheme.surface,
+          tabs: const <AppTabItem>[
+            AppTabItem(label: 'Manifesto', icon: Icons.description_outlined),
+            AppTabItem(label: 'Script', icon: Icons.code),
+            AppTabItem(label: 'Uso', icon: Icons.menu_book_outlined),
+            AppTabItem(label: 'Testes', icon: Icons.science_outlined),
+            AppTabItem(label: 'Prévia', icon: Icons.visibility_outlined),
+            AppTabItem(label: 'Compatibilidade', icon: Icons.devices_outlined),
           ],
         ),
         const SizedBox(height: 12),

@@ -352,6 +352,32 @@ void main() {
     );
 
     test(
+      'Barra de Abas Canônica (DRY / AGENTS.md §12): TabBar só via AppTabBar',
+      () {
+        final pattern = RegExp(r'(?<![\w.])TabBar\(');
+        final violations = <String>[];
+
+        for (final file in dartFiles) {
+          for (var i = 0; i < file.strippedLines.length; i++) {
+            final line = file.strippedLines[i];
+            if (pattern.hasMatch(line)) {
+              violations.add('${file.relPath}:${i + 1}: ${line.trim()}');
+            }
+          }
+        }
+        expect(
+          violations,
+          isEmpty,
+          reason:
+              'Use AppTabBar (lib/shared/widgets/app_tab_bar.dart) em vez de '
+              'TabBar direto — ela rola, mostra setas quando as abas não cabem '
+              'e segue o padrão de /devices/{id}:\n'
+              '${violations.join('\n')}',
+        );
+      },
+    );
+
+    test(
       'Isolamento Estrito entre Áreas (ADR 017 / DIP): zero imports cruzados proibidos',
       () {
         final directiveStatementPattern = RegExp(

@@ -343,17 +343,26 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
     return LayoutBuilder(
       builder: (context, constraints) {
         final isCompact = constraints.maxWidth < 680;
-        final tabBar = TabBar(
-          controller: _tabController,
-          isScrollable: isCompact,
-          tabAlignment: isCompact ? TabAlignment.start : TabAlignment.fill,
-          labelPadding: const EdgeInsets.symmetric(horizontal: 14),
-          tabs: <Widget>[
-            Tab(text: 'Resultados (${allHosts.length})'),
-            Tab(text: 'Histórico (${discovery.runs.length})'),
-            Tab(text: 'Conflitos (${discovery.conflicts.length})'),
-          ],
-        );
+        final tabs = <AppTabItem>[
+          AppTabItem(
+            label: 'Resultados',
+            icon: Icons.lan_outlined,
+            count: allHosts.length,
+          ),
+          AppTabItem(
+            label: 'Histórico',
+            icon: Icons.history,
+            count: discovery.runs.length,
+          ),
+          AppTabItem(
+            label: 'Conflitos',
+            icon: Icons.report_problem_outlined,
+            count: discovery.conflicts.length,
+            countTone: discovery.conflicts.isEmpty
+                ? SemanticTone.primary
+                : SemanticTone.warning,
+          ),
+        ];
 
         return NestedScrollView(
           headerSliverBuilder: (context, innerBoxIsScrolled) => <Widget>[
@@ -405,15 +414,7 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
                 ],
               ),
             ),
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: PinnedSliverHeaderDelegate(
-                height: tabBar.preferredSize.height + 1,
-                backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-                bottomBorder: true,
-                child: tabBar,
-              ),
-            ),
+            AppTabBar.pinned(controller: _tabController, tabs: tabs),
           ],
           body: TabBarView(
             controller: _tabController,

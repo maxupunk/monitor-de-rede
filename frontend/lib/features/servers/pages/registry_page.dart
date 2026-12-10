@@ -240,84 +240,24 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
             ),
           const SizedBox(height: 12),
 
-          if (isCompact)
-            SizedBox(
-              width: double.infinity,
-              child: SegmentedButton<int>(
-                showSelectedIcon: false,
-                style: SegmentedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                ),
-                segments: <ButtonSegment<int>>[
-                  const ButtonSegment<int>(
-                    value: 0,
-                    label: Text('Imagens', maxLines: 1, softWrap: false),
-                  ),
-                  const ButtonSegment<int>(
-                    value: 1,
-                    label: Text('Tokens', maxLines: 1, softWrap: false),
-                  ),
-                  const ButtonSegment<int>(
-                    value: 2,
-                    label: Text('Segurança', maxLines: 1, softWrap: false),
-                  ),
-                  if (canAdmin)
-                    const ButtonSegment<int>(
-                      value: 3,
-                      label: Text('Ajustes', maxLines: 1, softWrap: false),
-                    ),
-                ],
-                selected: <int>{_tabIndex > 2 && !canAdmin ? 0 : _tabIndex},
-                onSelectionChanged: (set) =>
-                    setState(() => _tabIndex = set.first),
+          AppTabBar(
+            tabs: <AppTabItem>[
+              const AppTabItem(
+                label: 'Imagens',
+                icon: Icons.inventory_2_outlined,
               ),
-            )
-          else
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: SegmentedButton<int>(
-                showSelectedIcon: false,
-                style: SegmentedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                ),
-                segments: <ButtonSegment<int>>[
-                  const ButtonSegment<int>(
-                    value: 0,
-                    label: Text('Imagens', maxLines: 1, softWrap: false),
-                    icon: Icon(Icons.inventory_2_outlined),
-                  ),
-                  const ButtonSegment<int>(
-                    value: 1,
-                    label: Text('Tokens', maxLines: 1, softWrap: false),
-                    icon: Icon(Icons.vpn_key_outlined),
-                  ),
-                  const ButtonSegment<int>(
-                    value: 2,
-                    label: Text(
-                      'Vulnerabilidades',
-                      maxLines: 1,
-                      softWrap: false,
-                    ),
-                    icon: Icon(Icons.shield_outlined),
-                  ),
-                  if (canAdmin)
-                    const ButtonSegment<int>(
-                      value: 3,
-                      label: Text(
-                        'Configurações',
-                        maxLines: 1,
-                        softWrap: false,
-                      ),
-                      icon: Icon(Icons.tune),
-                    ),
-                ],
-                selected: <int>{_tabIndex > 2 && !canAdmin ? 0 : _tabIndex},
-                onSelectionChanged: (set) =>
-                    setState(() => _tabIndex = set.first),
+              const AppTabItem(label: 'Tokens', icon: Icons.vpn_key_outlined),
+              const AppTabItem(
+                label: 'Vulnerabilidades',
+                icon: Icons.shield_outlined,
               ),
-            ),
+              if (canAdmin)
+                const AppTabItem(label: 'Configurações', icon: Icons.tune),
+            ],
+            selectedIndex: _tabIndex > 2 && !canAdmin ? 0 : _tabIndex,
+            onSelected: (index) => setState(() => _tabIndex = index),
+          ),
+          const Divider(height: 1),
           const SizedBox(height: 16),
 
           if (reg.error != null) ...<Widget>[

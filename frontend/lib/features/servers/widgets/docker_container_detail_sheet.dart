@@ -375,16 +375,15 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
         ),
         const SizedBox(height: 12),
 
-        TabBar(
+        AppTabBar(
           controller: _tabController,
-          isScrollable: true,
-          tabAlignment: TabAlignment.start,
-          tabs: const <Tab>[
-            Tab(text: 'Consumo'),
-            Tab(text: 'Detalhes'),
-            Tab(text: 'Volumes'),
-            Tab(text: 'Redes'),
-            Tab(text: 'Logs'),
+          backgroundColor: context.colorScheme.surface,
+          tabs: const <AppTabItem>[
+            AppTabItem(label: 'Consumo', icon: Icons.speed),
+            AppTabItem(label: 'Detalhes', icon: Icons.info_outline),
+            AppTabItem(label: 'Volumes', icon: Icons.storage_outlined),
+            AppTabItem(label: 'Redes', icon: Icons.hub_outlined),
+            AppTabItem(label: 'Logs', icon: Icons.article_outlined),
           ],
         ),
         const SizedBox(height: 12),

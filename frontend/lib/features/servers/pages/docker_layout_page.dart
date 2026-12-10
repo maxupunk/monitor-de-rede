@@ -323,50 +323,29 @@ class _DockerLayoutScaffoldState extends ConsumerState<DockerLayoutScaffold> {
           ),
         ),
 
-        // Barra compacta fixa apenas para as 7 abas Docker
-        SliverPersistentHeader(
-          pinned: true,
-          delegate: PinnedSliverHeaderDelegate(
-            height: 44,
-            backgroundColor: context.colorScheme.surface,
-            bottomBorder: true,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: EdgeInsets.zero,
-              child: Row(
-                children: DockerTab.values
-                    .map((tab) {
-                      final selected = tab == widget.activeTab;
-                      final badgeCount = switch (tab) {
-                        DockerTab.updates =>
-                          pendingUpdates > 0 ? pendingUpdates : null,
-                        _ when !current.available => null,
-                        DockerTab.containers => current.containers.length,
-                        DockerTab.volumes => current.volumes.length,
-                        DockerTab.networks => current.networks.length,
-                        DockerTab.images => current.images.length,
-                        _ => null,
-                      };
-                      return Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: ChoiceChip(
-                          selected: selected,
-                          showCheckmark: false,
-                          visualDensity: VisualDensity.compact,
-                          avatar: Icon(tab.icon, size: 16),
-                          label: Text(
-                            badgeCount != null
-                                ? '${tab.label} ($badgeCount)'
-                                : tab.label,
-                          ),
-                          onSelected: (_) => _navigateTab(tab),
-                        ),
-                      );
-                    })
-                    .toList(growable: false),
+        AppTabBar.pinned(
+          tabs: <AppTabItem>[
+            for (final tab in DockerTab.values)
+              AppTabItem(
+                label: tab.label,
+                icon: tab.icon,
+                count: switch (tab) {
+                  DockerTab.updates =>
+                    pendingUpdates > 0 ? pendingUpdates : null,
+                  _ when !current.available => null,
+                  DockerTab.containers => current.containers.length,
+                  DockerTab.volumes => current.volumes.length,
+                  DockerTab.networks => current.networks.length,
+                  DockerTab.images => current.images.length,
+                  _ => null,
+                },
+                countTone: tab == DockerTab.updates
+                    ? SemanticTone.warning
+                    : SemanticTone.primary,
               ),
-            ),
-          ),
+          ],
+          selectedIndex: widget.activeTab.index,
+          onSelected: (index) => _navigateTab(DockerTab.values[index]),
         ),
 
         // Conteúdo principal alinhado às bordas do cabeçalho (sem double-padding)

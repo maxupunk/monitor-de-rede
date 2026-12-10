@@ -14,6 +14,7 @@ import 'package:netmonitor_app/features/auth/login_page.dart';
 import 'package:netmonitor_app/features/auth/setup_page.dart';
 import 'package:netmonitor_app/features/core/presentation/events/events_page.dart';
 import 'package:netmonitor_app/features/core/presentation/settings/settings_page.dart';
+import 'package:netmonitor_app/shared/widgets/app_tab_bar.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 Widget _wrap(Widget child, {List<Override> overrides = const <Override>[]}) {
@@ -186,7 +187,7 @@ void main() {
       expect(find.text('Geral'), findsOneWidget);
       expect(find.text('Conectividade'), findsOneWidget);
       expect(find.text('Notificações'), findsOneWidget);
-      expect(find.widgetWithText(ChoiceChip, 'Sistema'), findsOneWidget);
+      expect(find.widgetWithText(AppTabBar, 'Sistema'), findsOneWidget);
     },
   );
 }
