@@ -171,6 +171,7 @@ pub(crate) mod tests {
             rx_rate_bps: None,
             tx_rate_bps: None,
             mcs: None,
+            tx_phy: None,
             tx_retries_pct: None,
             inactive_ms: Some(inactive_ms),
             connected_s: None,
@@ -193,6 +194,9 @@ pub(crate) mod tests {
             error: None,
             stations,
             can_ping: false,
+            networks: Vec::new(),
+            can_steer: false,
+            can_disconnect: false,
         }
     }
 

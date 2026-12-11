@@ -12,6 +12,27 @@ use serde_json::Value;
 #[derive(Debug, Deserialize)]
 struct ClientsOutput {
     clients: Vec<StationReading>,
+    /// Opcional: plugin antigo não lista as redes; a plataforma as deduz das
+    /// estações.
+    #[serde(default)]
+    networks: Vec<NetworkReading>,
+}
+
+/// O que o papel `clients` trouxe: as estações e as redes no ar.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClientsReport {
+    pub stations: Vec<StationReading>,
+    pub networks: Vec<NetworkReading>,
+}
+
+/// Uma rede que o equipamento transmite (interface em modo AP).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct NetworkReading {
+    pub ssid: String,
+    pub bssid: Option<String>,
+    pub band: Option<String>,
+    pub channel: Option<u16>,
 }
 
 /// Uma estação como o equipamento a vê.
@@ -42,6 +63,9 @@ pub struct StationReading {
     pub rx_rate_bps: Option<u64>,
     pub tx_rate_bps: Option<u64>,
     pub mcs: Option<u8>,
+    /// Geração da modulação do envio do AP (`ht`, `vht`, `he`, `eht`): diz
+    /// como ler o `mcs` (no HT o índice inclui os fluxos). Opcional.
+    pub tx_phy: Option<String>,
     /// Contadores desde a associação.
     pub tx_packets: Option<u64>,
     pub tx_retries: Option<u64>,
@@ -58,14 +82,36 @@ pub struct PingReply {
     pub avg_ms: Option<f64>,
 }
 
-/// As estações da saída de `clients`.
+/// Saída dos papéis `steer` e `disconnect`: o que o AP fez.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ClientActionReply {
+    /// Frase curta para a tela.
+    pub summary: String,
+    /// `btm`, `btm+ban`, `ban` ou `disconnect`.
+    pub method: String,
+}
+
+/// A resposta de `steer` ou `disconnect`.
 ///
 /// # Errors
 ///
 /// Saída fora do contrato, com o motivo.
-pub fn parse_clients(output: Value) -> Result<Vec<StationReading>, String> {
+pub fn parse_client_action(output: Value) -> Result<ClientActionReply, String> {
+    serde_json::from_value(output)
+        .map_err(|error| format!("a resposta da ação veio fora do contrato ({error})"))
+}
+
+/// As estações e as redes da saída de `clients`.
+///
+/// # Errors
+///
+/// Saída fora do contrato, com o motivo.
+pub fn parse_clients(output: Value) -> Result<ClientsReport, String> {
     serde_json::from_value::<ClientsOutput>(output)
-        .map(|output| output.clients)
+        .map(|output| ClientsReport {
+            stations: output.clients,
+            networks: output.networks,
+        })
         .map_err(|error| format!("a lista de clientes veio fora do contrato ({error})"))
 }
 
@@ -91,7 +137,8 @@ mod tests {
             "clients": [{ "mac": "AA:BB:CC:DD:EE:01", "signal_dbm": -45, "noise_dbm": null,
                           "tx_packets": 100, "band": "5g" }]
         }))
-        .unwrap();
+        .unwrap()
+        .stations;
         assert_eq!(estacoes.len(), 1);
         assert_eq!(estacoes[0].signal_dbm, Some(-45));
         assert_eq!(estacoes[0].noise_dbm, None);
@@ -107,7 +154,8 @@ mod tests {
                 { "mac": "aa:bb:cc:dd:ee:02", "signal_dbm": -70 }
             ]
         }))
-        .unwrap();
+        .unwrap()
+        .stations;
         assert_eq!(estacoes[0].frequency_mhz, Some(5180));
         assert_eq!(estacoes[0].tx_power_dbm, Some(23));
         assert_eq!(
@@ -115,6 +163,28 @@ mod tests {
             "plugin antigo continua valendo"
         );
         assert_eq!(estacoes[1].tx_power_dbm, None);
+    }
+
+    #[test]
+    fn resposta_da_acao_no_aparelho() {
+        let resposta =
+            parse_client_action(json!({ "summary": "Pedido enviado", "method": "btm" })).unwrap();
+        assert_eq!(resposta.method, "btm");
+        assert!(parse_client_action(json!({ "summary": "ok" })).is_err());
+    }
+
+    #[test]
+    fn redes_no_ar_sao_opcionais() {
+        let antigo = parse_clients(json!({ "clients": [] })).unwrap();
+        assert!(antigo.networks.is_empty());
+        let novo = parse_clients(json!({
+            "clients": [],
+            "networks": [{ "ssid": "Casa", "bssid": "70:fe:ed:55:00:01", "band": "5g",
+                           "channel": 36 }]
+        }))
+        .unwrap();
+        assert_eq!(novo.networks[0].ssid, "Casa");
+        assert_eq!(novo.networks[0].channel, Some(36));
     }
 
     #[test]

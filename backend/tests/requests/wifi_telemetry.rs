@@ -67,13 +67,22 @@ async fn fake_ap() -> (u16, Stations) {
 
 /// Um "AP" com estas estações.
 async fn serve_ap(initial: Vec<Value>) -> (u16, Stations) {
+    serve_ap_with_networks(initial, Vec::new()).await
+}
+
+/// Um "AP" com estas estações e estas redes no ar.
+async fn serve_ap_with_networks(initial: Vec<Value>, networks: Vec<Value>) -> (u16, Stations) {
     let stations: Stations = Arc::new(Mutex::new(initial));
     let served = stations.clone();
     let app = Router::new().route(
         "/clients",
         get(move || {
             let clients = served.lock().unwrap().clone();
-            async move { json!({ "summary": "clientes", "clients": clients }).to_string() }
+            let networks = networks.clone();
+            async move {
+                json!({ "summary": "clientes", "clients": clients, "networks": networks })
+                    .to_string()
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -95,14 +104,24 @@ fn package() -> Value {
                 { "id": "ping", "title": "Latência", "effect": "read", "output": "kv",
                   "params": { "type": "object", "properties": {
                       "target": { "type": "string", "pattern": "[0-9a-fA-F.:]{2,45}" } },
-                      "required": ["target"] } }
+                      "required": ["target"] } },
+                { "id": "steer", "title": "Trocar de AP", "effect": "write", "output": "kv",
+                  "params": { "type": "object", "properties": {
+                      "mac": { "type": "string" }, "report": { "type": "string" },
+                      "ban_s": { "type": "integer" } } } },
+                { "id": "kick", "title": "Desconectar", "effect": "write", "output": "kv",
+                  "params": { "type": "object", "properties": {
+                      "mac": { "type": "string" }, "ban_s": { "type": "integer" } } } }
             ],
-            "wifi": { "clients": "clients", "ping": "ping" }
+            "wifi": { "clients": "clients", "ping": "ping", "steer": "steer",
+                      "disconnect": "kick" }
         },
         "script": "fn detect(device, params) { #{ firmware: \"1.0\" } }
 fn clients(device, params) { json_parse(device.get(\"/clients\").body) }
-fn ping(device, params) { #{ summary: params.target, sent: 3, received: 2, avg_ms: 4.5 } }",
-        "usage": "## Detectar\nVersão.\n## Clientes\nEstações.\n## Latência\nPing.",
+fn ping(device, params) { #{ summary: params.target, sent: 3, received: 2, avg_ms: 4.5 } }
+fn steer(device, params) { #{ summary: params.mac + \" \" + params.report + \" \" + params.ban_s, method: \"btm\" } }
+fn kick(device, params) { #{ summary: params.mac + \" \" + params.ban_s, method: \"disconnect\" } }",
+        "usage": "## Detectar\nVersão.\n## Clientes\nEstações.\n## Latência\nPing.\n## Trocar de AP\n802.11v.\n## Desconectar\nDerruba.",
         "tests": {
             "unit": [
                 { "action": "detect", "expect": { "firmware": "1.0" } },
@@ -110,7 +129,12 @@ fn ping(device, params) { #{ summary: params.target, sent: 3, received: 2, avg_m
                   "fixtures": [ { "http": "GET /clients", "body": "{\"clients\": []}" } ],
                   "expect": { "clients": [] } },
                 { "action": "ping", "params": { "target": "10.0.0.2" },
-                  "expect": { "sent": 3, "received": 2 } }
+                  "expect": { "sent": 3, "received": 2 } },
+                { "action": "steer",
+                  "params": { "mac": "aa:bb:cc:dd:ee:01", "report": "00", "ban_s": 0 },
+                  "expect": { "method": "btm" } },
+                { "action": "kick", "params": { "mac": "aa:bb:cc:dd:ee:01", "ban_s": 0 },
+                  "expect": { "method": "disconnect" } }
             ],
             "functional": [
                 { "action": "detect", "expectKeys": ["firmware"] },
@@ -334,6 +358,26 @@ async fn visualizador_nao_dispara_leitura_nem_ping() {
             .json(&json!({ "deviceId": ap.id, "target": "192.168.1.150" }))
             .await;
         assert_eq!(ping.status_code(), 403);
+        let mac = "aa:bb:cc:dd:ee:01";
+        for (path, body) in [
+            (
+                "/api/wifi/steer",
+                json!({ "deviceId": ap.id, "mac": mac, "targetDeviceId": ap.id + 1 }),
+            ),
+            (
+                "/api/wifi/disconnect",
+                json!({ "deviceId": ap.id, "mac": mac }),
+            ),
+            (
+                "/api/wifi/calibrations",
+                json!({ "deviceId": ap.id, "mac": mac, "meters": 3 }),
+            ),
+        ] {
+            let response = request.post(path).json(&body).await;
+            assert_eq!(response.status_code(), 403, "{path}");
+        }
+        let lista = request.get("/api/wifi/calibrations").await;
+        assert_eq!(lista.status_code(), 200, "ler pode");
     })
     .await;
 }
@@ -723,6 +767,120 @@ async fn historico_de_roaming_respeita_a_retencao_configurada() {
             .unwrap();
         assert_eq!(restantes.len(), 1);
         assert_eq!(restantes[0].from_device_id, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn troca_de_ap_desconexao_e_calibracao_agem_sobre_o_aparelho_certo() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session(&mut request, &ctx, Role::Admin).await;
+        let plugin = wifi_plugin(&request).await;
+        let (porta_sala, _) = serve_ap(vec![celular(-75)]).await;
+        let (porta_cozinha, _) = serve_ap_with_networks(
+            Vec::new(),
+            vec![
+                json!({ "ssid": "Visitas", "bssid": "70:FE:ED:55:00:09", "band": "2g", "channel": 6 }),
+                json!({ "ssid": "Casa", "bssid": "70:FE:ED:55:00:02", "band": "5g", "channel": 44 }),
+            ],
+        )
+        .await;
+        let (porta_garagem, _) = serve_ap_with_networks(
+            Vec::new(),
+            vec![json!({ "ssid": "Garagem", "bssid": "70:fe:ed:55:00:03", "band": "2g",
+                         "channel": 1 })],
+        )
+        .await;
+        let sala = attach_ap(&request, &ctx, plugin, "AP Sala", porta_sala).await;
+        let cozinha = attach_ap(&request, &ctx, plugin, "AP Cozinha", porta_cozinha).await;
+        let garagem = attach_ap(&request, &ctx, plugin, "AP Garagem", porta_garagem).await;
+        wifi::rounds::run(&ctx, Requester::watch()).await.unwrap();
+
+        let snapshot_sala = finished_snapshot(&ctx, sala.id).await;
+        assert_eq!(snapshot_sala["canSteer"], true);
+        assert_eq!(snapshot_sala["canDisconnect"], true);
+        assert_eq!(
+            snapshot_sala["networks"][0]["ssid"], "Casa",
+            "plugin sem a lista: as redes saem das estações"
+        );
+        let snapshot_cozinha = finished_snapshot(&ctx, cozinha.id).await;
+        assert_eq!(snapshot_cozinha["networks"].as_array().unwrap().len(), 2);
+        assert_eq!(snapshot_cozinha["networks"][0]["bssid"], "70:fe:ed:55:00:02");
+
+        // Troca: o relatório é o da rede "Casa" da cozinha (canal 44, classe 115).
+        let troca = request
+            .post("/api/wifi/steer")
+            .json(&json!({ "deviceId": sala.id, "mac": "AA-BB-CC-DD-EE-77",
+                           "targetDeviceId": cozinha.id, "force": true }))
+            .await;
+        assert_eq!(troca.status_code(), 200, "{}", troca.text());
+        let troca = json_of(&troca.text());
+        assert_eq!(troca["method"], "btm");
+        assert_eq!(
+            troca["message"],
+            format!("{CELULAR} 70feed5500020f000000732c09 20")
+        );
+
+        let mesmo_ap = request
+            .post("/api/wifi/steer")
+            .json(&json!({ "deviceId": sala.id, "mac": CELULAR, "targetDeviceId": sala.id }))
+            .await;
+        assert_eq!(mesmo_ap.status_code(), 422);
+        let sem_a_rede = request
+            .post("/api/wifi/steer")
+            .json(&json!({ "deviceId": sala.id, "mac": CELULAR, "targetDeviceId": garagem.id }))
+            .await;
+        assert_eq!(sem_a_rede.status_code(), 400);
+        assert!(sem_a_rede.text().contains("AP Garagem não transmite a rede Casa"));
+        let nao_esta_la = request
+            .post("/api/wifi/steer")
+            .json(&json!({ "deviceId": cozinha.id, "mac": CELULAR, "targetDeviceId": sala.id }))
+            .await;
+        assert_eq!(nao_esta_la.status_code(), 400);
+        assert!(nao_esta_la.text().contains("não está mais conectado a este AP"));
+
+        // Desconectar com bloqueio; acima de um dia é recusado.
+        let derruba = request
+            .post("/api/wifi/disconnect")
+            .json(&json!({ "deviceId": sala.id, "mac": CELULAR, "banS": 300 }))
+            .await;
+        assert_eq!(derruba.status_code(), 200, "{}", derruba.text());
+        assert_eq!(json_of(&derruba.text())["message"], format!("{CELULAR} 300"));
+        let longo = request
+            .post("/api/wifi/disconnect")
+            .json(&json!({ "deviceId": sala.id, "mac": CELULAR, "banS": 90_000 }))
+            .await;
+        assert_eq!(longo.status_code(), 422);
+
+        // Calibração: o celular está a 3 m da sala; a releitura usa o desvio.
+        let calibra = request
+            .post("/api/wifi/calibrations")
+            .json(&json!({ "deviceId": sala.id, "mac": CELULAR, "meters": 3 }))
+            .await;
+        assert_eq!(calibra.status_code(), 200, "{}", calibra.text());
+        let calibracao = json_of(&calibra.text());
+        assert_eq!(calibracao["band"], "5g");
+        assert!(calibracao["offsetDb"].as_f64().unwrap() > 10.0, "{calibracao}");
+        let distancia = finished_snapshot(&ctx, sala.id).await["stations"][0]["distance"].clone();
+        assert_eq!(distancia["operatorCalibrated"], true, "{distancia}");
+        assert_eq!(distancia["confidence"], "high");
+        assert!((distancia["meters"].as_f64().unwrap() - 3.0).abs() < 0.3);
+        let lista = json_of(&request.get("/api/wifi/calibrations").await.text());
+        assert_eq!(lista.as_array().unwrap().len(), 1);
+
+        let absurda = request
+            .post("/api/wifi/calibrations")
+            .json(&json!({ "deviceId": sala.id, "mac": CELULAR, "meters": 500 }))
+            .await;
+        assert_eq!(absurda.status_code(), 422);
+
+        let esquece = request
+            .delete(&format!("/api/wifi/calibrations/{CELULAR}"))
+            .await;
+        assert_eq!(esquece.status_code(), 204);
+        let lista = json_of(&request.get("/api/wifi/calibrations").await.text());
+        assert!(lista.as_array().unwrap().is_empty());
     })
     .await;
 }

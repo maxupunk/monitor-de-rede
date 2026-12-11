@@ -17,8 +17,8 @@ use loco_rs::prelude::*;
 use crate::{
     self as wifi,
     dtos::{
-        WifiPingInput, WifiRefreshInput, WifiRoamingQuery, WifiSettings, WifiWatchCreate,
-        WifiWatchUpdate,
+        WifiCalibrationInput, WifiDisconnectInput, WifiPingInput, WifiRefreshInput,
+        WifiRoamingQuery, WifiSettings, WifiSteerInput, WifiWatchCreate, WifiWatchUpdate,
     },
 };
 use netmonitor_core::{
@@ -49,6 +49,60 @@ async fn ping(
     Ok(format::json(
         wifi::ping(&ctx, &input, Some(user.id)).await?,
     )?)
+}
+
+/// `POST /api/wifi/steer` — pede a um aparelho que troque de AP (802.11v).
+/// Onde ele foi parar chega pelo SSE (`wifi:roamed`, `wifi:snapshot`).
+async fn steer(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Json(input): Json<WifiSteerInput>,
+) -> AppResult<Response> {
+    let user = authenticated_user(&ctx, &headers).await?;
+    Ok(format::json(
+        wifi::steer::steer(&ctx, &input, Some(user.id)).await?,
+    )?)
+}
+
+/// `POST /api/wifi/disconnect` — desconecta um aparelho, com bloqueio
+/// opcional da volta.
+async fn disconnect(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Json(input): Json<WifiDisconnectInput>,
+) -> AppResult<Response> {
+    let user = authenticated_user(&ctx, &headers).await?;
+    Ok(format::json(
+        wifi::steer::disconnect(&ctx, &input, Some(user.id)).await?,
+    )?)
+}
+
+/// `GET /api/wifi/calibrations` — as distâncias calibradas pelo operador.
+async fn calibrations(State(ctx): State<AppContext>) -> AppResult<Response> {
+    Ok(format::json(wifi::calibration::list(&ctx.db).await?)?)
+}
+
+/// `POST /api/wifi/calibrations` — "este aparelho está a X m deste AP".
+async fn calibrate(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Json(input): Json<WifiCalibrationInput>,
+) -> AppResult<Response> {
+    let user = authenticated_user(&ctx, &headers).await?;
+    Ok(format::json(
+        wifi::calibration::calibrate(&ctx, &input, Some(user.id)).await?,
+    )?)
+}
+
+/// `DELETE /api/wifi/calibrations/{mac}` — volta a estimar só pelo modelo.
+async fn uncalibrate(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(mac): Path<String>,
+) -> AppResult<Response> {
+    let user = authenticated_user(&ctx, &headers).await?;
+    wifi::calibration::remove(&ctx, &mac, Some(user.id)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `POST /api/wifi/watched` — passa a vigiar um aparelho (alerta se sumir).
@@ -117,6 +171,10 @@ pub fn routes() -> Routes {
         .prefix("/wifi")
         .add("/refresh", post(refresh))
         .add("/ping", post(ping))
+        .add("/steer", post(steer))
+        .add("/disconnect", post(disconnect))
+        .add("/calibrations", get(calibrations).post(calibrate))
+        .add("/calibrations/{mac}", delete(uncalibrate))
         .add("/watched", post(watch))
         .add("/watched/{id}", patch(rename).delete(unwatch))
         .add("/roaming", get(roaming))

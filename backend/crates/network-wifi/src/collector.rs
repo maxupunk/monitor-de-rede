@@ -21,9 +21,13 @@ use loco_rs::app::AppContext;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::json;
 
-use super::{contract, roaming, settings, station};
+use super::{
+    calibration::{self, Calibrations},
+    contract, roaming, settings, station,
+};
 use crate::dtos::{
-    WifiDeviceSnapshot, WifiEnvironment, WifiReadStatus, WifiRefreshStarted, WifiStation,
+    WifiDeviceSnapshot, WifiEnvironment, WifiNetwork, WifiReadStatus, WifiRefreshStarted,
+    WifiStation,
 };
 use netmonitor_core::{
     events::EventBus,
@@ -174,10 +178,12 @@ async fn read_all(
     vendors::service::ensure_loaded(&ctx.db).await;
     let settings = settings::load(&ctx.db).await.unwrap_or_default();
     let settings_ref = &settings;
+    let calibrations = calibration::load(&ctx.db).await.unwrap_or_default();
+    let calibrations_ref = &calibrations;
     let snapshots = futures::stream::iter(targets)
         .map(|(target, guard)| async move {
             let environment = settings_ref.environment_for(target.device.id);
-            let snapshot = read(ctx, &target, requester, environment).await;
+            let snapshot = read(ctx, &target, requester, environment, calibrations_ref).await;
             publish(ctx, &snapshot);
             drop(guard);
             snapshot
@@ -211,12 +217,25 @@ async fn read(
     target: &Target,
     requester: Requester,
     environment: WifiEnvironment,
+    calibrations: &Calibrations,
 ) -> WifiDeviceSnapshot {
-    let (status, error, stations) = match stations(ctx, target, requester, environment).await {
-        Ok(stations) => (WifiReadStatus::Ok, None, stations),
+    let (status, error, (stations, networks)) = match stations(
+        ctx,
+        target,
+        requester,
+        environment,
+        calibrations,
+    )
+    .await
+    {
+        Ok(read) => (WifiReadStatus::Ok, None, read),
         Err(error) => {
             tracing::warn!(%error, device_id = target.device.id, "falha ao ler os clientes Wi-Fi");
-            (WifiReadStatus::Failed, Some(error.to_string()), Vec::new())
+            (
+                WifiReadStatus::Failed,
+                Some(error.to_string()),
+                (Vec::new(), Vec::new()),
+            )
         }
     };
     snapshot(
@@ -225,6 +244,7 @@ async fn read(
         Some(Utc::now().to_rfc3339()),
         error,
         stations,
+        networks,
     )
 }
 
@@ -233,7 +253,8 @@ async fn stations(
     target: &Target,
     requester: Requester,
     environment: WifiEnvironment,
-) -> AppResult<Vec<WifiStation>> {
+    calibrations: &Calibrations,
+) -> AppResult<(Vec<WifiStation>, Vec<WifiNetwork>)> {
     let Target { device, source } = target;
     let output = source
         .run(
@@ -245,23 +266,38 @@ async fn stations(
             "Leitura dos clientes Wi-Fi".into(),
         )
         .await?;
-    let readings = contract::parse_clients(output).map_err(|error| {
+    let report = contract::parse_clients(output).map_err(|error| {
         AppError::service_unavailable(format!("O plugin `{}`: {error}.", source.slug))
     })?;
-    let mut stations: Vec<_> = readings
+    let mut stations: Vec<_> = report
+        .stations
         .into_iter()
-        .filter_map(|reading| station::build(reading, environment))
+        .filter_map(|reading| station::build(reading, environment, calibrations))
         .collect();
     station::sort_worst_first(&mut stations);
-    Ok(stations)
+    let networks = station::networks(report.networks, &stations);
+    Ok((stations, networks))
 }
 
 /// O estado "lendo", com o que a leitura anterior trouxe.
 fn reading_from(previous: Option<&WifiDeviceSnapshot>, target: &Target) -> WifiDeviceSnapshot {
-    let (read_at, stations) = previous
-        .map(|snapshot| (snapshot.read_at.clone(), snapshot.stations.clone()))
+    let (read_at, stations, networks) = previous
+        .map(|snapshot| {
+            (
+                snapshot.read_at.clone(),
+                snapshot.stations.clone(),
+                snapshot.networks.clone(),
+            )
+        })
         .unwrap_or_default();
-    snapshot(target, WifiReadStatus::Reading, read_at, None, stations)
+    snapshot(
+        target,
+        WifiReadStatus::Reading,
+        read_at,
+        None,
+        stations,
+        networks,
+    )
 }
 
 fn snapshot(
@@ -270,6 +306,7 @@ fn snapshot(
     read_at: Option<String>,
     error: Option<String>,
     stations: Vec<WifiStation>,
+    networks: Vec<WifiNetwork>,
 ) -> WifiDeviceSnapshot {
     WifiDeviceSnapshot {
         device_id: target.device.id,
@@ -279,6 +316,9 @@ fn snapshot(
         error,
         stations,
         can_ping: target.source.roles.ping.is_some(),
+        networks,
+        can_steer: target.source.roles.steer.is_some(),
+        can_disconnect: target.source.roles.disconnect.is_some(),
     }
 }
 
@@ -299,6 +339,38 @@ pub(super) fn current_snapshots(ctx: &AppContext) -> Vec<WifiDeviceSnapshot> {
     EventBus::from_context(ctx)
         .map(|bus| stored(&bus).collect())
         .unwrap_or_default()
+}
+
+/// O último estado de um equipamento.
+pub(crate) fn current_snapshot(ctx: &AppContext, device_id: i64) -> Option<WifiDeviceSnapshot> {
+    current_snapshots(ctx)
+        .into_iter()
+        .find(|snapshot| snapshot.device_id == device_id)
+}
+
+/// A estação `mac` como o equipamento a viu na última leitura — a base das
+/// ações sobre um aparelho (calibrar, trocar de AP, desconectar).
+///
+/// # Errors
+///
+/// `422` quando o aparelho não está mais no equipamento.
+pub(crate) fn current_station(
+    ctx: &AppContext,
+    device_id: i64,
+    mac: &str,
+) -> AppResult<WifiStation> {
+    current_snapshot(ctx, device_id)
+        .and_then(|snapshot| {
+            snapshot
+                .stations
+                .into_iter()
+                .find(|station| station.mac == mac)
+        })
+        .ok_or_else(|| {
+            AppError::business_rule(
+                "O aparelho não está mais conectado a este AP. Atualize os APs e tente de novo.",
+            )
+        })
 }
 
 /// Equipamento que perdeu o plugin Wi-Fi não volta a quem conectar depois.

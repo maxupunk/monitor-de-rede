@@ -256,6 +256,7 @@ mod tests {
             rx_rate_bps: None,
             tx_rate_bps: None,
             mcs: None,
+            tx_phy: None,
             tx_retries_pct: None,
             inactive_ms: None,
             connected_s: None,
@@ -282,6 +283,9 @@ mod tests {
             error: None,
             stations,
             can_ping: false,
+            networks: Vec::new(),
+            can_steer: false,
+            can_disconnect: false,
         }
     }
 

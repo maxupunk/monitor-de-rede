@@ -7,6 +7,10 @@ import 'package:netmonitor_app/features/network/models/wifi_models.dart';
 
 const int _recentRoamsCap = 50;
 
+/// O resultado de uma ação sobre um aparelho: a resposta ou o erro já
+/// traduzido para a tela.
+typedef WifiActionOutcome<T> = ({T? value, String? error});
+
 @immutable
 class WifiPingState {
   const WifiPingState({this.loading = false, this.result, this.error});
@@ -64,6 +68,8 @@ class WifiClientsState {
             deviceId: dev.deviceId,
             deviceName: dev.deviceName,
             canPing: dev.canPing,
+            canSteer: dev.canSteer,
+            canDisconnect: dev.canDisconnect,
             station: station,
           ),
         );
@@ -213,6 +219,92 @@ class WifiClientsNotifier extends Notifier<WifiClientsState> {
           key: WifiPingState(error: describeError(err)),
         },
       );
+    }
+  }
+
+  /// Pede ao aparelho que troque de AP (802.11v). Onde ele foi parar chega
+  /// pelo SSE (`wifi:roamed`/`wifi:snapshot`) — nada é consultado de novo.
+  Future<WifiActionOutcome<WifiClientActionResultModel>> steer({
+    required WifiStationRow row,
+    required int targetDeviceId,
+    required bool force,
+  }) {
+    return _clientAction('/wifi/steer', <String, dynamic>{
+      'deviceId': row.deviceId,
+      'mac': row.station.mac,
+      'targetDeviceId': targetDeviceId,
+      'force': force,
+    });
+  }
+
+  /// Desconecta o aparelho, impedindo a volta por [banS] segundos.
+  Future<WifiActionOutcome<WifiClientActionResultModel>> disconnect({
+    required WifiStationRow row,
+    required int banS,
+  }) {
+    return _clientAction('/wifi/disconnect', <String, dynamic>{
+      'deviceId': row.deviceId,
+      'mac': row.station.mac,
+      'banS': banS,
+    });
+  }
+
+  Future<WifiActionOutcome<WifiClientActionResultModel>> _clientAction(
+    String path,
+    Map<String, dynamic> body,
+  ) async {
+    try {
+      final raw = await ref
+          .read(apiClientProvider)
+          .post<dynamic>(
+            path,
+            timeout: const Duration(seconds: 45),
+            data: body,
+          );
+      return (
+        value: WifiClientActionResultModel.fromJson(asJsonMap(raw)),
+        error: null,
+      );
+    } catch (err) {
+      return (value: null, error: describeError(err));
+    }
+  }
+
+  /// "Este aparelho está a [meters] m deste AP agora." A distância nova chega
+  /// pelo SSE na releitura que o servidor dispara.
+  Future<WifiActionOutcome<WifiCalibrationModel>> calibrate({
+    required WifiStationRow row,
+    required double meters,
+  }) async {
+    try {
+      final raw = await ref
+          .read(apiClientProvider)
+          .post<dynamic>(
+            '/wifi/calibrations',
+            data: <String, dynamic>{
+              'deviceId': row.deviceId,
+              'mac': row.station.mac,
+              'meters': meters,
+            },
+          );
+      return (
+        value: WifiCalibrationModel.tryFromJson(asJsonMap(raw)),
+        error: null,
+      );
+    } catch (err) {
+      return (value: null, error: describeError(err));
+    }
+  }
+
+  /// Volta a estimar a distância do aparelho só pelo modelo.
+  Future<WifiActionOutcome<bool>> removeCalibration(String mac) async {
+    try {
+      await ref
+          .read(apiClientProvider)
+          .delete<dynamic>('/wifi/calibrations/${Uri.encodeComponent(mac)}');
+      return (value: true, error: null);
+    } catch (err) {
+      return (value: null, error: describeError(err));
     }
   }
 

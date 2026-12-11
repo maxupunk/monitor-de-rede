@@ -45,6 +45,8 @@ const WRITE_COMMANDS: &[&str] = &[
     r"(apt|apt-get|yum|dnf)\s+(install|remove|purge|upgrade|update|autoremove)",
     // OpenWrt / UCI
     r"uci\s+(set|add|add_list|del|del_list|delete|rename|reorder|commit|revert|import|batch)",
+    // hostapd pelo ubus: desconectar e mandar um aparelho para outro AP
+    r"ubus\s+call\s+\S+\s+(del_client|bss_transition_request|wnm_disassoc_imminent)",
     r"sysupgrade",
     r"firstboot",
     r"jffs2reset",
@@ -140,6 +142,7 @@ mod tests {
             "uci show network",
             "opkg list-installed",
             "ubus call system board",
+            "ubus call hostapd.phy0-ap0 get_clients",
             "ip addr show",
             "ls -la /tmp 2>/dev/null",
             "/system resource print",
@@ -175,6 +178,8 @@ mod tests {
             "/user add name=nm-test-a1 group=read password=x",
             "/tool bandwidth-server set enabled=yes authenticate=no",
             "/user remove nm-test-a1",
+            "ubus call hostapd.phy0-ap0 del_client '{\"addr\":\"aa:bb:cc:dd:ee:01\"}'",
+            "ubus call hostapd.phy1-ap0 bss_transition_request '{}'",
         ] {
             assert_eq!(classify_command(command), Effect::Write, "{command}");
         }

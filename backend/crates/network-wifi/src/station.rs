@@ -3,18 +3,24 @@
 //! distância aproximada de [`super::distance`].
 
 use super::{
-    contract::StationReading,
-    distance::{self, RadioSignal},
+    calibration::Calibrations,
+    contract::{NetworkReading, StationReading},
+    distance::{self, Downlink, Phy, RadioSignal},
     quality::{self, Reading},
 };
-use crate::dtos::{WifiBand, WifiEnvironment, WifiHealth, WifiStation};
+use crate::dtos::{WifiBand, WifiEnvironment, WifiHealth, WifiNetwork, WifiStation};
 use netmonitor_core::network_tools::neighbor_cache::normalize_mac;
 use netmonitor_network::vendors;
 
 /// A estação pronta, ou `None` quando falta o que a identifica (MAC válido)
-/// ou o que a classifica (sinal). O ambiente é o do AP onde ela está.
+/// ou o que a classifica (sinal). O ambiente é o do AP onde ela está; a
+/// calibração do aparelho, se houver, corrige a distância.
 #[must_use]
-pub fn build(reading: StationReading, environment: WifiEnvironment) -> Option<WifiStation> {
+pub fn build(
+    reading: StationReading,
+    environment: WifiEnvironment,
+    calibrations: &Calibrations,
+) -> Option<WifiStation> {
     let mac = normalize_mac(&reading.mac)?;
     let signal_dbm = reading.signal_dbm?;
     let vendor = vendors::lookup(&mac);
@@ -30,18 +36,7 @@ pub fn build(reading: StationReading, environment: WifiEnvironment) -> Option<Wi
     let band = reading.band.as_deref().and_then(band);
     let channel = reading.channel.filter(|channel| *channel > 0);
     let frequency_mhz = reading.frequency_mhz.filter(|mhz| *mhz > 0);
-    let distance = distance::estimate(
-        &RadioSignal {
-            // A média oscila menos que a última amostra.
-            signal_dbm: reading.signal_avg_dbm.unwrap_or(signal_dbm),
-            band,
-            channel,
-            frequency_mhz,
-            tx_power_dbm: reading.tx_power_dbm,
-        },
-        environment,
-    );
-    Some(WifiStation {
+    let mut station = WifiStation {
         mac,
         randomized_mac: vendor.locally_administered,
         vendor: vendor.vendor,
@@ -62,6 +57,11 @@ pub fn build(reading: StationReading, environment: WifiEnvironment) -> Option<Wi
         rx_rate_bps: reading.rx_rate_bps,
         tx_rate_bps: reading.tx_rate_bps,
         mcs: reading.mcs,
+        tx_phy: reading
+            .tx_phy
+            .as_deref()
+            .and_then(Phy::parse)
+            .map(|phy| phy.as_str().to_owned()),
         tx_retries_pct,
         inactive_ms: reading.inactive_ms,
         connected_s: reading.connected_s,
@@ -71,8 +71,74 @@ pub fn build(reading: StationReading, environment: WifiEnvironment) -> Option<Wi
         health,
         health_reason,
         link_score: quality::link_score(measures),
-        distance,
-    })
+        distance: None,
+    };
+    let offset = calibrations.offset(&station.mac, station.band);
+    station.distance = distance::estimate(&radio_signal(&station, offset), environment);
+    Some(station)
+}
+
+/// O que a estimativa de distância usa da estação: o sinal (a média, que
+/// oscila menos), o rádio, a taxa do AP para ela e o desvio calibrado.
+#[must_use]
+pub fn radio_signal(station: &WifiStation, calibration_offset_db: Option<f64>) -> RadioSignal {
+    RadioSignal {
+        signal_dbm: station.signal_avg_dbm.unwrap_or(station.signal_dbm),
+        band: station.band,
+        channel: station.channel,
+        frequency_mhz: station.frequency_mhz,
+        tx_power_dbm: station.tx_power_dbm,
+        downlink: station.mcs.map(|mcs| Downlink {
+            mcs,
+            phy: station.tx_phy.as_deref().and_then(Phy::parse),
+            width_mhz: station.channel_width_mhz,
+        }),
+        calibration_offset_db,
+    }
+}
+
+/// As redes que o equipamento transmite: as do plugin, ou — plugin antigo,
+/// que não as lista — as deduzidas das estações. Uma por BSSID (ou por SSID e
+/// banda, sem BSSID), em ordem de SSID e banda.
+#[must_use]
+pub fn networks(readings: Vec<NetworkReading>, stations: &[WifiStation]) -> Vec<WifiNetwork> {
+    let candidates: Vec<WifiNetwork> = if readings.is_empty() {
+        stations
+            .iter()
+            .filter_map(|station| {
+                Some(WifiNetwork {
+                    ssid: station.ssid.clone()?,
+                    bssid: station.bssid.clone(),
+                    band: station.band,
+                    channel: station.channel,
+                })
+            })
+            .collect()
+    } else {
+        readings
+            .into_iter()
+            .filter_map(|reading| {
+                Some(WifiNetwork {
+                    ssid: non_empty(Some(reading.ssid))?,
+                    bssid: non_empty(reading.bssid).and_then(|bssid| normalize_mac(&bssid)),
+                    band: reading.band.as_deref().and_then(band),
+                    channel: reading.channel.filter(|channel| *channel > 0),
+                })
+            })
+            .collect()
+    };
+    let mut unique: Vec<WifiNetwork> = Vec::new();
+    for network in candidates {
+        let same = |kept: &WifiNetwork| match (&kept.bssid, &network.bssid) {
+            (Some(a), Some(b)) => a == b,
+            _ => kept.ssid == network.ssid && kept.band == network.band,
+        };
+        if !unique.iter().any(same) {
+            unique.push(network);
+        }
+    }
+    unique.sort_by(|a, b| a.ssid.cmp(&b.ssid).then_with(|| a.channel.cmp(&b.channel)));
+    unique
 }
 
 /// Como chamar a estação num texto (alerta, histórico): o nome do DHCP, o
@@ -118,7 +184,7 @@ fn retries_pct(packets: Option<u64>, retries: Option<u64>) -> Option<f64> {
     Some((pct * 10.0).round() / 10.0)
 }
 
-fn band(value: &str) -> Option<WifiBand> {
+pub(crate) fn band(value: &str) -> Option<WifiBand> {
     match value {
         "2g" => Some(WifiBand::Band2g),
         "5g" => Some(WifiBand::Band5g),
@@ -156,7 +222,7 @@ mod tests {
 
     #[test]
     fn calcula_snr_retransmissao_e_classifica() {
-        let estacao = build(leitura(), WifiEnvironment::Office).unwrap();
+        let estacao = build(leitura(), WifiEnvironment::Office, &Calibrations::default()).unwrap();
         assert_eq!(estacao.mac, "aa:bb:cc:dd:ee:01");
         assert_eq!(estacao.hostname, None, "`*` do lease é sem nome");
         assert_eq!(estacao.band, Some(WifiBand::Band5g));
@@ -169,7 +235,8 @@ mod tests {
 
     #[test]
     fn traz_nota_do_enlace_e_distancia_no_ambiente_do_ap() {
-        let escritorio = build(leitura(), WifiEnvironment::Office).unwrap();
+        let escritorio =
+            build(leitura(), WifiEnvironment::Office, &Calibrations::default()).unwrap();
         assert_eq!(escritorio.link_score, 1.0);
         let distancia = escritorio.distance.expect("5 GHz canal 36");
         assert!(!distancia.calibrated, "o plugin não informou a potência");
@@ -180,6 +247,7 @@ mod tests {
                 ..leitura()
             },
             WifiEnvironment::Walls,
+            &Calibrations::default(),
         )
         .unwrap();
         let paredes = calibrada.distance.unwrap();
@@ -199,7 +267,8 @@ mod tests {
                 mac: "lixo".into(),
                 ..leitura()
             },
-            WifiEnvironment::Office
+            WifiEnvironment::Office,
+            &Calibrations::default()
         )
         .is_none());
         assert!(build(
@@ -207,7 +276,8 @@ mod tests {
                 signal_dbm: None,
                 ..leitura()
             },
-            WifiEnvironment::Office
+            WifiEnvironment::Office,
+            &Calibrations::default()
         )
         .is_none());
     }
@@ -223,11 +293,50 @@ mod tests {
                 ..leitura()
             },
             WifiEnvironment::Office,
+            &Calibrations::default(),
         )
         .unwrap();
         assert_eq!(sem_ruido.snr_db, None);
         assert_eq!(sem_ruido.snr_grade, None);
         assert_eq!(sem_ruido.tx_retries_pct, None);
+    }
+
+    #[test]
+    fn redes_vem_do_plugin_ou_das_estacoes() {
+        let estacao = build(leitura(), WifiEnvironment::Office, &Calibrations::default()).unwrap();
+        let com_ssid = WifiStation {
+            ssid: Some("Casa".into()),
+            bssid: Some("70:fe:ed:55:00:01".into()),
+            ..estacao
+        };
+        let deduzidas = networks(Vec::new(), &[com_ssid.clone(), com_ssid]);
+        assert_eq!(deduzidas.len(), 1, "uma por BSSID");
+        assert_eq!(deduzidas[0].band, Some(WifiBand::Band5g));
+
+        let do_plugin = networks(
+            vec![
+                NetworkReading {
+                    ssid: "Casa-5G".into(),
+                    bssid: Some("70:FE:ED:55:00:02".into()),
+                    band: Some("5g".into()),
+                    channel: Some(36),
+                },
+                NetworkReading {
+                    ssid: " ".into(),
+                    ..NetworkReading::default()
+                },
+                NetworkReading {
+                    ssid: "Casa".into(),
+                    bssid: None,
+                    band: Some("2g".into()),
+                    channel: Some(6),
+                },
+            ],
+            &[],
+        );
+        let nomes: Vec<_> = do_plugin.iter().map(|n| n.ssid.as_str()).collect();
+        assert_eq!(nomes, ["Casa", "Casa-5G"], "sem SSID fica de fora");
+        assert_eq!(do_plugin[1].bssid.as_deref(), Some("70:fe:ed:55:00:02"));
     }
 
     #[test]
@@ -243,6 +352,7 @@ mod tests {
                         ..leitura()
                     },
                     WifiEnvironment::Office,
+                    &Calibrations::default(),
                 )
                 .unwrap()
             })

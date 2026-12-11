@@ -12,6 +12,7 @@ import 'package:netmonitor_app/features/network/widgets/wifi/wifi_hub_empty_stat
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_hub_fleet_tab.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_hub_logic.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_signal_map_view.dart';
+import 'package:netmonitor_app/features/network/widgets/wifi/wifi_station_logic.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_station_sheets.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi_qr_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -161,6 +162,8 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
             .toSet()
             .toList()
           ..sort();
+
+    final ssidSummaries = wifiSsidSummaries(allRows);
 
     final query = _searchCtrl.text.trim().toLowerCase();
     final filtered = allRows
@@ -693,6 +696,21 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                         ),
                       ),
                     ),
+                  if (ssidSummaries.length > 1)
+                    SliverPadding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      sliver: SliverToBoxAdapter(
+                        child: _SsidSummaryStrip(
+                          summaries: ssidSummaries,
+                          selected: _ssidFilter,
+                          onSelected: (ssid) => setState(
+                            () => _ssidFilter = _ssidFilter == ssid
+                                ? 'all'
+                                : ssid,
+                          ),
+                        ),
+                      ),
+                    ),
                   if (filtered.isEmpty)
                     SliverToBoxAdapter(
                       child: WifiHubEmptyState(
@@ -747,12 +765,27 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                                   ),
                                 ],
                               ),
-                              subtitle: Text(
-                                '${row.deviceName} · ${st.ssid ?? '—'}'
-                                '${st.band != null ? ' (${st.band})' : ''}'
-                                '${st.ip != null ? ' · ${st.ip}' : ''}',
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
+                              subtitle: Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: <Widget>[
+                                    SemanticChip(
+                                      label: st.ssid ?? 'Rede desconhecida',
+                                      tone: SemanticTone.primary,
+                                      icon: Icons.wifi,
+                                      compact: true,
+                                    ),
+                                    Text(
+                                      '${wifiBandLabel(st.band)} · ${row.deviceName}'
+                                      '${st.ip != null ? ' · ${st.ip}' : ''}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ],
+                                ),
                               ),
                               trailing:
                                   (st.txRateBps != null || st.distance != null)
@@ -772,12 +805,38 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                                                 ),
                                           ),
                                         if (st.distance != null)
-                                          Text(
-                                            formatDistanceRange(
-                                              st.distance!.minM,
-                                              st.distance!.maxM,
+                                          Tooltip(
+                                            message: wifiConfidenceLabel(
+                                              st.distance!.confidence,
                                             ),
-                                            style: context.textTheme.labelSmall,
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: <Widget>[
+                                                if (st
+                                                    .distance!
+                                                    .operatorCalibrated) ...<
+                                                  Widget
+                                                >[
+                                                  Icon(
+                                                    Icons.verified,
+                                                    size: 12,
+                                                    color: context
+                                                        .semanticColors
+                                                        .success,
+                                                  ),
+                                                  const SizedBox(width: 2),
+                                                ],
+                                                Text(
+                                                  formatDistanceRange(
+                                                    st.distance!.minM,
+                                                    st.distance!.maxM,
+                                                  ),
+                                                  style: context
+                                                      .textTheme
+                                                      .labelSmall,
+                                                ),
+                                              ],
+                                            ),
                                           ),
                                       ],
                                     )
@@ -820,6 +879,51 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
           ),
         );
       },
+    );
+  }
+}
+
+/// Os SSIDs com aparelhos agora: quantos em cada rede e quantos pedem
+/// atenção. Tocar filtra a lista pela rede (de novo, limpa).
+class _SsidSummaryStrip extends StatelessWidget {
+  const _SsidSummaryStrip({
+    required this.summaries,
+    required this.selected,
+    required this.onSelected,
+  });
+
+  final List<WifiSsidSummary> summaries;
+  final String selected;
+  final ValueChanged<String> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: <Widget>[
+          for (final summary in summaries)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Tooltip(
+                message:
+                    '${countNoun(summary.apCount, 'AP', 'APs')} · '
+                    '${countNoun(summary.attention, 'aparelho pedindo', 'aparelhos pedindo')} atenção',
+                child: SemanticChip(
+                  label:
+                      '${summary.ssid} · ${summary.clients}'
+                      '${summary.attention > 0 ? ' (${summary.attention} com atenção)' : ''}',
+                  tone: summary.attention > 0
+                      ? SemanticTone.warning
+                      : SemanticTone.primary,
+                  icon: Icons.wifi,
+                  filled: selected == summary.ssid,
+                  onTap: () => onSelected(summary.ssid),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

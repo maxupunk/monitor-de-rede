@@ -109,3 +109,32 @@ String wifiSignalGradeLabel(String? grade, {String fallback = '—'}) {
     _ => raw,
   };
 }
+
+/// Banda Wi-Fi como a tela mostra (`5g` → "5 GHz").
+String wifiBandLabel(String? band, {String fallback = '—'}) {
+  return switch ((band ?? '').trim().toLowerCase()) {
+    '2g' => '2,4 GHz',
+    '5g' => '5 GHz',
+    '6g' => '6 GHz',
+    '' => fallback,
+    final other => other,
+  };
+}
+
+/// Confiança da distância estimada (`high`/`medium`/`low`).
+String wifiConfidenceLabel(String? confidence) {
+  return switch (confidence) {
+    'high' => 'Confiança alta',
+    'low' => 'Confiança baixa',
+    _ => 'Confiança média',
+  };
+}
+
+/// Tom da confiança da distância: alta é sucesso, baixa é atenção.
+SemanticTone wifiConfidenceTone(String? confidence) {
+  return switch (confidence) {
+    'high' => SemanticTone.success,
+    'low' => SemanticTone.warning,
+    _ => SemanticTone.info,
+  };
+}

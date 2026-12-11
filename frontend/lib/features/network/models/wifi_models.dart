@@ -9,13 +9,31 @@ class WifiDistanceModel {
     required this.maxM,
     required this.calibrated,
     required this.environment,
+    this.confidence = 'medium',
+    this.operatorCalibrated = false,
+    this.downlinkCapM,
+    this.basis = const <String>[],
   });
 
   final double meters;
   final double minM;
   final double maxM;
+
+  /// Potência e frequência lidas do rádio do AP.
   final bool calibrated;
   final String environment;
+
+  /// `high`, `medium` ou `low` — juntando sinal, taxa do AP e calibração.
+  final String confidence;
+
+  /// O operador informou a distância real deste aparelho.
+  final bool operatorCalibrated;
+
+  /// Teto que a taxa do AP para o aparelho (MCS) impõe à distância.
+  final double? downlinkCapM;
+
+  /// Por que a faixa é esta (uma frase por evidência, do servidor).
+  final List<String> basis;
 
   static WifiDistanceModel? tryFromJson(Object? raw) {
     if (raw is! Map) return null;
@@ -28,6 +46,92 @@ class WifiDistanceModel {
       maxM: parseDoubleOrNull(json['maxM']) ?? meters,
       calibrated: json['calibrated'] == true,
       environment: (json['environment'] as String?) ?? 'office',
+      confidence: (json['confidence'] as String?) ?? 'medium',
+      operatorCalibrated: json['operatorCalibrated'] == true,
+      downlinkCapM: parseDoubleOrNull(json['downlinkCapM']),
+      basis: asStringList(json['basis']),
+    );
+  }
+}
+
+/// Uma rede que um AP transmite (mesmo sem cliente nela).
+@immutable
+class WifiNetworkModel {
+  const WifiNetworkModel({
+    required this.ssid,
+    this.bssid,
+    this.band,
+    this.channel,
+  });
+
+  final String ssid;
+  final String? bssid;
+  final String? band;
+  final int? channel;
+
+  static WifiNetworkModel? tryFromJson(Map<String, dynamic> json) {
+    final ssid = (json['ssid'] as String?)?.trim();
+    if (ssid == null || ssid.isEmpty) return null;
+    return WifiNetworkModel(
+      ssid: ssid,
+      bssid: json['bssid'] as String?,
+      band: json['band'] as String?,
+      channel: parseIntOrNull(json['channel']),
+    );
+  }
+}
+
+/// Distância calibrada pelo operador para um aparelho, numa banda.
+@immutable
+class WifiCalibrationModel {
+  const WifiCalibrationModel({
+    required this.mac,
+    required this.band,
+    required this.offsetDb,
+    required this.deviceId,
+    required this.meters,
+    required this.calibratedAt,
+  });
+
+  final String mac;
+  final String band;
+  final double offsetDb;
+  final int deviceId;
+  final double meters;
+  final String calibratedAt;
+
+  static WifiCalibrationModel? tryFromJson(Map<String, dynamic> json) {
+    final mac = json['mac'] as String?;
+    final band = json['band'] as String?;
+    if (mac == null || band == null) return null;
+    return WifiCalibrationModel(
+      mac: mac,
+      band: band,
+      offsetDb: parseDoubleOrNull(json['offsetDb']) ?? 0,
+      deviceId: parseIntOrNull(json['deviceId']) ?? 0,
+      meters: parseDoubleOrNull(json['meters']) ?? 0,
+      calibratedAt: (json['calibratedAt'] as String?) ?? '',
+    );
+  }
+}
+
+/// O que o AP fez com um pedido de troca de AP ou desconexão.
+@immutable
+class WifiClientActionResultModel {
+  const WifiClientActionResultModel({
+    required this.message,
+    required this.method,
+  });
+
+  final String message;
+
+  /// `btm`, `btm+ban`, `ban` ou `disconnect`.
+  final String method;
+
+  factory WifiClientActionResultModel.fromJson(Map<String, dynamic> json) {
+    return WifiClientActionResultModel(
+      message: (json['message'] as String?) ?? 'Pedido enviado ao AP.',
+      method: (json['method'] as String?) ?? '',
     );
   }
 }
@@ -56,6 +160,8 @@ class WifiStationModel {
     this.snrDb,
     this.rxRateBps,
     this.txRateBps,
+    this.mcs,
+    this.txPhy,
     this.txRetriesPct,
     this.connectedS,
     this.healthReason,
@@ -80,6 +186,10 @@ class WifiStationModel {
   final int? snrDb;
   final double? rxRateBps;
   final double? txRateBps;
+  final int? mcs;
+
+  /// Geração do envio do AP (`ht`, `vht`, `he`, `eht`).
+  final String? txPhy;
   final double? txRetriesPct;
   final int? connectedS;
   final String signalGrade;
@@ -108,6 +218,8 @@ class WifiStationModel {
       snrDb: parseIntOrNull(json['snrDb']),
       rxRateBps: parseDoubleOrNull(json['rxRateBps']),
       txRateBps: parseDoubleOrNull(json['txRateBps']),
+      mcs: parseIntOrNull(json['mcs']),
+      txPhy: json['txPhy'] as String?,
       txRetriesPct: parseDoubleOrNull(json['txRetriesPct']),
       connectedS: parseIntOrNull(json['connectedS']),
       signalGrade: (json['signalGrade'] as String?) ?? 'good',
@@ -129,6 +241,9 @@ class WifiDeviceSnapshotModel {
     this.readAt,
     this.error,
     this.canPing = false,
+    this.canSteer = false,
+    this.canDisconnect = false,
+    this.networks = const <WifiNetworkModel>[],
   });
 
   final int deviceId;
@@ -138,6 +253,15 @@ class WifiDeviceSnapshotModel {
   final String? error;
   final List<WifiStationModel> stations;
   final bool canPing;
+
+  /// O plugin sabe pedir a um aparelho que troque de AP.
+  final bool canSteer;
+
+  /// O plugin sabe desconectar um aparelho.
+  final bool canDisconnect;
+
+  /// As redes que o AP transmite.
+  final List<WifiNetworkModel> networks;
 
   static WifiDeviceSnapshotModel? tryFromJson(Map<String, dynamic> json) {
     final deviceId = parseIntOrNull(json['deviceId']);
@@ -152,6 +276,12 @@ class WifiDeviceSnapshotModel {
         json['stations'],
       ).map(WifiStationModel.fromJson).toList(growable: false),
       canPing: json['canPing'] == true,
+      canSteer: json['canSteer'] == true,
+      canDisconnect: json['canDisconnect'] == true,
+      networks: asJsonMapList(json['networks'])
+          .map(WifiNetworkModel.tryFromJson)
+          .whereType<WifiNetworkModel>()
+          .toList(growable: false),
     );
   }
 }
@@ -163,11 +293,15 @@ class WifiStationRow {
     required this.deviceName,
     required this.canPing,
     required this.station,
+    this.canSteer = false,
+    this.canDisconnect = false,
   });
 
   final int deviceId;
   final String deviceName;
   final bool canPing;
+  final bool canSteer;
+  final bool canDisconnect;
   final WifiStationModel station;
 
   String get displayName =>

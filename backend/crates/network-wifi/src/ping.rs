@@ -6,11 +6,15 @@ use std::net::IpAddr;
 use loco_rs::app::AppContext;
 use serde_json::json;
 
-use super::{contract, contract::PingReply, quality};
+use super::{
+    contract,
+    contract::PingReply,
+    quality,
+    role::{self, RoleTarget},
+};
 use crate::dtos::{WifiPingInput, WifiPingResult};
 use netmonitor_core::shared::errors::{AppError, AppResult};
-use netmonitor_network::plugins::actions;
-use netmonitor_network::plugins::wifi_source::{self as source, Requester};
+use netmonitor_network::plugins::wifi_source::Requester;
 
 /// Mede a latência do equipamento até `input.target`.
 ///
@@ -28,23 +32,22 @@ pub async fn ping(
         .trim()
         .parse()
         .map_err(|_| AppError::validation("Informe o endereço IP da estação."))?;
-    let device = actions::device(ctx, input.device_id).await?;
-    let source = source::for_device(&ctx.db, device.id)
-        .await?
-        .ok_or_else(|| {
-            AppError::business_rule(format!("{} não tem um plugin de Wi-Fi ativo.", device.name))
-        })?;
-    let action = source.roles.ping.as_deref().ok_or_else(|| {
-        AppError::business_rule(format!(
-            "O plugin `{}` não mede latência até as estações.",
-            source.slug
-        ))
-    })?;
+    let RoleTarget {
+        device,
+        source,
+        action,
+    } = role::resolve(
+        ctx,
+        input.device_id,
+        |roles| roles.ping.as_ref(),
+        "não mede latência até as estações",
+    )
+    .await?;
     let output = source
         .run(
             ctx,
             device.id,
-            action,
+            &action,
             json!({ "target": target.to_string() }),
             Requester::user(user_id),
             format!("Latência até a estação {target}"),

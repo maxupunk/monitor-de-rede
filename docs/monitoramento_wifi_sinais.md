@@ -81,16 +81,20 @@ Princípios que não se negociam:
 ### 3.1 Bloco `wifi` no manifesto
 
 ```json
-"wifi": { "clients": "clients", "ping": "ping" }
+"wifi": { "clients": "clients", "ping": "ping", "steer": "steer", "disconnect": "disconnect" }
 ```
 
 | Papel | Obrigatório | Ação | Parâmetros |
 |---|---|---|---|
 | `clients` | sim | leitura (`effect: read`), sem revelar segredo | nenhum |
 | `ping` | não | leitura | exatamente `target` (texto: o IP da estação) |
+| `steer` | não | **escrita** (`effect: write`) | `mac` (texto), `report` (texto: o *neighbor report* do destino, em hex), `ban_s` (número: 0 = só pedir) |
+| `disconnect` | não | **escrita** | `mac` (texto), `ban_s` (número: segundos sem poder voltar) |
 
-`manifest::validate` recusa papel que cite ação inexistente, ação de escrita, ação que revela
-segredo ou parâmetro fora do contrato. O `ping` dispensa teste funcional (precisa de um
+`manifest::validate` recusa papel que cite ação inexistente, ação com efeito diferente do papel
+(leitura para `clients`/`ping`, escrita para `steer`/`disconnect`), ação que revela segredo ou
+parâmetro fora do contrato. O classificador de efeito (`plugins::effect`) também trata como
+escrita `ubus call … del_client|bss_transition_request|wnm_disassoc_imminent`. O `ping` dispensa teste funcional (precisa de um
 cliente conectado como alvo), como o `run` do teste de enlace.
 
 ### 3.2 Saída de `clients`
@@ -108,11 +112,17 @@ valor desconhecido como `null`:
 | `channel`, `channel_width_mhz` | inteiro | |
 | `signal_avg_dbm`, `noise_dbm` | inteiro | ruído do rádio — base do SNR |
 | `rx_rate_bps`, `tx_rate_bps` | inteiro | taxa física do enlace |
-| `mcs` | inteiro | |
+| `mcs` | inteiro | índice do envio do AP ao aparelho — evidência de distância (§4.3) |
+| `tx_phy` | `ht` \| `vht` \| `he` \| `eht` | geração do envio: diz como ler o `mcs` (no HT o índice inclui os fluxos) |
 | `tx_packets`, `tx_retries` | inteiro | contadores desde a associação |
 | `inactive_ms`, `connected_s` | inteiro | |
 | `frequency_mhz` | inteiro | frequência do rádio (`5180`) — base da distância (§4.3) |
 | `tx_power_dbm` | inteiro | potência configurada no rádio — base da distância (§4.3) |
+
+Ao lado de `clients`, a saída pode trazer `networks`: as redes que o AP transmite (interfaces em
+modo AP), mesmo sem cliente — `{ "ssid", "bssid", "band", "channel" }`. É o destino de uma troca
+de AP. Plugin antigo que não a traz continua valendo: a plataforma deduz as redes das estações
+(`station::networks`).
 
 `frequency_mhz` e `tx_power_dbm` são **opcionais**: plugin antigo, que não os informa, continua
 valendo. Sem frequência, a plataforma a deduz do canal (`2407 + 5·canal` em 2,4 GHz, `5000 + 5·canal`
@@ -124,6 +134,14 @@ confiável** (`calibrated: false`).
 
 `{ "sent": 3, "received": 2, "avg_ms": 4.5 }` — `avg_ms` é `null` sem resposta. Cliente que
 não responde é **perda**, não erro; erro é o roteador não conseguir medir.
+
+### 3.4 Saída de `steer` e `disconnect`
+
+`{ "summary": "frase para a tela", "method": "btm" | "btm+ban" | "ban" | "disconnect" }`. A
+central monta o `report` (corpo do elemento *Neighbor Report*: BSSID, informação do BSSID
+`0x0000000f`, classe de operação do canal, canal e PHY — `steer::neighbor_report`) a partir da
+rede do AP de destino com o mesmo SSID (a mesma banda primeiro). O plugin só entrega o pedido ao
+equipamento; quem decide aceitar a troca é o aparelho.
 
 ---
 
@@ -156,11 +174,14 @@ SNR de 20 dB".
 
 ### 4.3 Distância aproximada (`distance::estimate`)
 
-O mapa põe cada aparelho à distância que o sinal sugere, sempre como **faixa** ("~3–6 m"). Modelo
-de perda de percurso log-distância:
+O mapa põe cada aparelho à distância estimada, sempre como **faixa** ("~3–6 m"), com a
+**confiança** e o **porquê** (`WifiDistance.confidence` e `basis`, uma frase por evidência). Três
+evidências, juntadas em `distance.rs`:
+
+**1. O sinal que o aparelho manda ao AP** — modelo de perda de percurso log-distância:
 
 ```text
-perda medida  = potência do rádio (dBm) − sinal (dBm)          (a média do sinal, quando houver)
+perda medida  = potência do rádio (dBm) − sinal (dBm) − desvio calibrado   (a média do sinal, quando houver)
 PL(1 m)       = 20·log10(f em MHz) − 27,55 + perda extra de referência do ambiente
 d (metros)    = 10 ^ ((perda medida − PL(1 m)) / (10 · n))
 faixa         = a mesma conta com a perda −σ e +σ, arredondada para fora
@@ -173,22 +194,45 @@ faixa         = a mesma conta com a perda −σ e +σ, arredondada para fora
 | Escritório ou casa (padrão) | 3,0 | 7 dB | 6 dB |
 | Muitas paredes (alvenaria, lajes) | 3,8 | 10 dB | 8 dB |
 
-O ambiente padrão e o de cada AP ficam nas Configurações de Wi-Fi. Exemplo: 5 GHz (5180 MHz),
-23 dBm, sinal -58 dBm, escritório → perda 81 dB, PL(1 m) 53,7 dB, ≈ 8 m, faixa **~5–15 m**. A
-distância fica entre 0,5 m e 300 m.
+Exemplo: 5 GHz (5180 MHz), 23 dBm, sinal -58 dBm, escritório → perda 81 dB, PL(1 m) 53,7 dB, ≈ 8 m,
+faixa **~5–15 m**. A distância fica entre 0,5 m e 300 m.
+
+**2. A taxa que o AP usa para mandar ao aparelho (teto).** O controle de taxa só sobe o MCS se o
+aparelho decodifica; logo, o sinal que chega **nele** é ao menos a sensibilidade daquele MCS — e
+isso não depende da antena nem da potência do aparelho:
+
+```text
+sinal mínimo no aparelho = sensibilidade mínima do padrão (20 MHz) − 8 dB (receptor comum)
+                           + 3 dB a cada dobro da largura do canal
+perda máxima             = potência do AP − sinal mínimo + σ
+teto (downlinkCapM)      = d(perda máxima)
+```
+
+Sensibilidade mínima do padrão por modulação (MCS 0…13): -82, -79, -77, -74, -70, -66, -65, -64,
+-59, -57, -54, -52, -49, -46 dBm. Se o sinal sugere mais longe que o teto, vale o teto e o porquê
+diz que **o sinal fraco vem do próprio aparelho** (antena ou potência baixa) — o caso do aparelho
+perto com sinal ruim. Exemplo: -84 dBm em 5 GHz dariam dezenas de metros; com o AP mandando em VHT
+MCS 9 a 80 MHz, o teto fica em ~14 m. Sem `tx_phy`, o índice 8–11 é ambíguo (2 fluxos no Wi-Fi 4,
+256/1024-QAM depois) e não vira evidência; taxa legada (sem MCS) também não.
+
+**3. A calibração do operador.** No painel do aparelho, **Calibrar com a distância real**: com o
+aparelho a uma distância conhecida, o desvio dele em relação ao modelo (`perda medida − PL(d)`)
+fica guardado por MAC e banda (`calibration`, `system_settings` → `wifi.calibrations`) e corrige as
+leituras seguintes, com a faixa 40% mais estreita. É o que resolve o aparelho longe com sinal bom
+(antena forte) e o perto com sinal ruim de vez. Desvio acima de 35 dB é recusado: não é antena,
+é distância errada ou aparelho em outro AP.
+
+**Confiança:** **alta** com calibração; **média** com potência e frequência lidas do rádio;
+**baixa** com o padrão da banda (driver com `Tx-Power: unknown`).
 
 **Limitações** (por isso nunca é um número exato):
 
-- O sinal do `station dump` é o que o **aparelho** envia ao AP. A perda do caminho é a mesma nos
-  dois sentidos, mas o aparelho transmite em geral menos que o AP (celular 14–18 dBm); essa
-  diferença, mais antenas e o corpo de quem segura o celular, está embutida na perda extra de
-  referência de cada ambiente.
 - Paredes, portas, móveis e pessoas mudam o sinal em 5–10 dB no mesmo lugar; o `σ` alarga a faixa
   para cobrir isso. Um aparelho atrás de uma parede de concreto aparece mais longe do que está.
 - A distância é só do AP até o aparelho: sem planta baixa nem coordenadas, não há direção — o
-  ângulo no desenho é só para não sobrepor.
-- Sem `tx_power_dbm` (driver que mostra `Tx-Power: unknown`), vale o padrão da banda e o painel
-  avisa "menos confiável".
+  ângulo no desenho é só para não sobrepor. Triangular exigiria que os outros APs ouvissem o
+  aparelho (relatórios 802.11k de beacon), o que fica para o "cliente preso" (§9).
+- O teto pela taxa é só um teto: interferência baixa o MCS sem o aparelho estar longe.
 
 ### 4.4 Qualidade do enlace (`quality::link_score`)
 
@@ -210,7 +254,10 @@ cores do tema (`error` → `warning` → `success`).
 | `contract` | Desserializa a saída dos papéis (§3) — fora do contrato é erro com motivo. |
 | `station` | MAC normalizado (`neighbor_cache::normalize_mac`), fabricante e MAC privado (`vendors::lookup`), SNR, retransmissão e ordenação da pior para a melhor. |
 | `quality` | Faixas, saúde e a nota contínua do enlace (§4). Funções puras. |
-| `distance` | A distância aproximada pelo sinal (§4.3). Função pura. |
+| `distance` | A distância aproximada: sinal, teto pela taxa do AP e calibração, com confiança e porquê (§4.3). Função pura. |
+| `calibration` | A distância real informada pelo operador, por MAC e banda (`system_settings`, chave `wifi.calibrations`). |
+| `steer` | Trocar de AP (802.11v com o *neighbor report* do destino) e desconectar, pelos papéis `steer`/`disconnect` (§3.4). |
+| `role` | O papel Wi-Fi resolvido (equipamento, plugin, ação), com as mensagens de "não tem plugin" e "o plugin não faz isso". |
 | `settings` | As Configurações de Wi-Fi (`system_settings`, chave `wifi.settings`): intervalos, ambiente padrão e por AP, retenção e ping-pong, com os limites. |
 | `collector` | A leitura dos APs e a publicação no SSE; no fim de toda leitura, entrega a rodada ao `roaming`. |
 | `rounds` | Uma rodada da frota (ler todos os APs + procurar os vigiados); uma por vez no processo (`RunGuard`). |
@@ -237,6 +284,11 @@ DTOs em `dtos.rs` (bindings `frontend/src/bindings/Wifi*.ts`). A capacidade
 | `GET /api/wifi/roaming?mac=…&limit=…` | todos | **200** `WifiRoamEvent[]` — as trocas de AP do aparelho, da mais recente para a mais antiga (padrão 50, até 200). MAC inválido: 422. É a abertura do painel, sob demanda; as trocas seguintes chegam pelo SSE. |
 | `GET /api/wifi/settings` | todos | **200** `WifiSettings`. |
 | `PUT /api/wifi/settings` | operator, admin | **200** `WifiSettings` gravado. Fora do limite: 422 com o ajuste. Ambiente por AP igual ao padrão não é guardado. |
+| `POST /api/wifi/steer` corpo `{ "deviceId", "mac", "targetDeviceId", "force"? }` | operator, admin | **200** `WifiClientActionResult`. Pede a troca de AP; `force` desconecta quem ignorar e bloqueia a volta por 20 s. Mesmo AP: 422; aparelho fora do AP, destino sem a rede ou plugin sem o papel: 400. Onde ele foi parar chega pelo SSE (a central relê a frota 8 s depois). |
+| `POST /api/wifi/disconnect` corpo `{ "deviceId", "mac", "banS"? }` | operator, admin | **200** `WifiClientActionResult`. Bloqueio acima de 24 h: 422. |
+| `GET /api/wifi/calibrations` | todos | **200** `WifiCalibration[]`. |
+| `POST /api/wifi/calibrations` corpo `{ "deviceId", "mac", "meters" }` | operator, admin | **200** `WifiCalibration` — pelo estado atual do aparelho no AP; relê o AP. Distância fora de 0,5–100 m: 422; desvio incoerente: 400. |
+| `DELETE /api/wifi/calibrations/{mac}` | operator, admin | **204** — volta a estimar só pelo modelo. |
 
 ### 5.3 Leitura e SSE
 
@@ -315,7 +367,7 @@ pelo MAC, e só ele gera alerta.
 
 ---
 
-## 6. Plugin OpenWrt (`openwrt-wifi` 2.8.0)
+## 6. Plugin OpenWrt (`openwrt-wifi` 2.10.0)
 
 - **`clients`**: uma sessão SSH só. Para cada interface de `iw dev`: `iwinfo <if> info` (SSID,
   BSSID, modo, canal, frequência → banda e `frequency_mhz`, largura, `Tx-Power` → `tx_power_dbm`,
@@ -323,6 +375,14 @@ pelo MAC, e só ele gera alerta.
   (sinal, sinal médio, taxas, MCS, pacotes, retransmissões, inatividade, tempo conectado);
   depois `/tmp/dhcp.leases` e `/proc/net/arp` para nome e IP. Só entram estações de interfaces
   em modo **Master** — vizinhos do mesh 802.11s e o uplink não são clientes.
+  Traz também `tx_phy` (de `VHT-MCS`/`HE-MCS`/`EHT-MCS`/`MCS` no `tx bitrate`) e `networks`
+  (as interfaces Master com SSID, BSSID, banda e canal).
+- **`steer`**: acha o `hostapd.<if>` do aparelho (`ubus call … get_clients`) e manda
+  `bss_transition_request` com o relatório do destino (hostapd antigo: `wnm_disassoc_imminent`).
+  Com `ban_s` > 0, espera 4 s e, se ele continua lá, `del_client` com `ban_time`. Sem 802.11v na
+  rede e sem forçar, explica em vez de derrubar. Precisa do roaming rápido (`bss_transition`) na
+  rede para o pedido.
+- **`disconnect`**: `del_client` (desassocia, motivo 5) com `ban_time` opcional.
 - **`ping`**: `ping -c 3 -W 1 -q <alvo>` (busybox ou iputils), com o alvo validado pelo esquema
   e passado por `shell_quote`.
 - Testes unitários com fixtures reais: dois APs com mesh, roteador sem rádio, 2,4 GHz com
@@ -436,6 +496,11 @@ Nada muda no backend nem no frontend. Referências de leitura:
   ambiente por AP), linha do verde ao vermelho pela qualidade combinada, animação de roaming,
   histórico de trocas (30 dias), alerta de ping-pong e coletor ao vivo só com o mapa aberto
   (`openwrt-wifi` 2.8.0 informa potência e frequência).
+- [x] **SSID, distância por evidências e ações no aparelho** 🟢 Concluído — SSID em chip em cada
+  linha, resumo clicável por SSID e painel com rede, banda, AP e BSSID; distância com o teto pela
+  taxa do AP (MCS), calibração por aparelho, confiança e porquê (§4.3); **Trocar de AP** (802.11v,
+  com "forçar") e **Desconectar** (com bloqueio opcional), papéis `steer`/`disconnect`
+  (`openwrt-wifi` 2.10.0, §3.4); o painel acompanha o aparelho entre APs pelo SSE.
 - [ ] **Validação do mapa com os APs OpenWrt reais** (só leitura): conferir `Tx-Power` e frequência
   no `iwinfo` de produção, a faixa de distância contra a distância real de alguns aparelhos e um
   roaming de verdade entre os dois APs.

@@ -35,6 +35,13 @@ double? parseDoubleOrNull(Object? value) {
   return null;
 }
 
+/// Número digitado pelo usuário, aceitando a vírgula decimal do pt-BR
+/// (`"3,5"` → `3.5`). Vazio ou inválido é `null`.
+double? parseUserDecimal(String? text) {
+  final normalized = (text ?? '').trim().replaceAll(',', '.');
+  return parseDoubleOrNull(normalized);
+}
+
 bool parseBool(Object? value, {bool fallback = false}) {
   if (value == null) return fallback;
   if (value is bool) return value;

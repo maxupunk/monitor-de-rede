@@ -74,11 +74,12 @@ fn station_row(device: &str, station: &WifiStation) -> Value {
         "health": station.health,
         "reason": station.health_reason,
         "connected_min": station.connected_s.map(|seconds| seconds / 60),
-        // Faixa aproximada pelo sinal (o mapa); nunca uma medida.
-        "distance_m": station.distance.map(|distance| format!(
+        // Faixa aproximada (sinal, taxa do AP e calibração); nunca uma medida.
+        "distance_m": station.distance.as_ref().map(|distance| format!(
             "~{:.0}–{:.0}",
             distance.min_m, distance.max_m
         )),
+        "distance_confidence": station.distance.as_ref().map(|distance| distance.confidence),
     })
 }
 
@@ -262,6 +263,7 @@ mod tests {
             rx_rate_bps: None,
             tx_rate_bps: None,
             mcs: None,
+            tx_phy: None,
             tx_retries_pct: None,
             inactive_ms: None,
             connected_s: Some(600),
@@ -284,6 +286,9 @@ mod tests {
             error: None,
             stations,
             can_ping: false,
+            networks: Vec::new(),
+            can_steer: false,
+            can_disconnect: false,
         }
     }
 

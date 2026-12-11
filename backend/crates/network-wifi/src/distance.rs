@@ -1,10 +1,11 @@
-//! Distância aproximada entre o AP e o aparelho, pelo sinal (RSSI).
+//! Distância aproximada entre o AP e o aparelho, juntando tudo o que a
+//! leitura traz (`docs/monitoramento_wifi_sinais.md` §4.3).
 //!
-//! Modelo de perda de percurso log-distância (`docs/monitoramento_wifi_sinais.md`
-//! §4.3):
+//! **1. O sinal que o aparelho manda ao AP** (RSSI), no modelo de perda de
+//! percurso log-distância:
 //!
 //! ```text
-//! perda medida  = potência do rádio (dBm) − sinal (dBm)
+//! perda medida  = potência do rádio (dBm) − sinal (dBm) − desvio calibrado
 //! PL(d)         = PL(1 m) + 10 · n · log10(d / 1 m)
 //! PL(1 m)       = FSPL(1 m, f) + perda extra de referência do ambiente
 //! FSPL(1 m, f)  = 20 · log10(f em MHz) − 27,55
@@ -12,19 +13,44 @@
 //! ```
 //!
 //! A faixa sai do sombreamento (σ, em dB) do ambiente: a mesma conta com a
-//! perda medida −σ e +σ. O sinal do `station dump` é o que o **aparelho**
-//! envia ao AP; a perda é simétrica, mas o aparelho transmite em geral menos
-//! que o AP — essa diferença, mais antena e corpo, está na perda extra de
-//! referência de cada ambiente. Por isso a resposta é sempre uma faixa
-//! ("~3–6 m"), nunca um número exato.
+//! perda medida −σ e +σ.
 //!
-//! Função pura: o ambiente vem das Configurações de Wi-Fi (`settings`).
+//! **2. A taxa que o AP usa para mandar ao aparelho** (o MCS do `tx bitrate`).
+//! O controle de taxa só sobe o MCS se o aparelho decodifica — então o sinal
+//! que chega nele é, no mínimo, a sensibilidade daquele MCS. Isso dá um
+//! **teto** para a distância que não depende da antena nem da potência do
+//! aparelho: é o que separa "longe" de "perto, mas com antena ruim".
+//!
+//! **3. A calibração do operador** ("este aparelho está a 3 m"): o desvio do
+//! aparelho em relação ao modelo (antena, potência, capa, corpo) fica
+//! guardado por MAC e banda e corrige as leituras seguintes, com faixa mais
+//! estreita.
+//!
+//! A resposta é sempre uma faixa ("~3–6 m") com a confiança e o porquê.
+//! Função pura: o ambiente vem das Configurações de Wi-Fi (`settings`) e o
+//! desvio de [`super::calibration`].
 
-use crate::dtos::{WifiBand, WifiDistance, WifiEnvironment};
+use crate::dtos::{WifiBand, WifiConfidence, WifiDistance, WifiEnvironment};
 
 /// Nem o desenho nem a faixa passam disto: além, o sinal não diz mais nada.
 const MIN_METERS: f64 = 0.5;
 const MAX_METERS: f64 = 300.0;
+
+/// Com o aparelho calibrado, sobra só a variação do lugar: a faixa encolhe.
+const CALIBRATED_SPREAD: f64 = 0.6;
+
+/// Um desvio maior que isto não é antena nem potência: é medida errada.
+pub const MAX_CALIBRATION_OFFSET_DB: f64 = 35.0;
+
+/// Quanto um receptor comum é melhor que a sensibilidade mínima do padrão.
+const RECEIVER_MARGIN_DB: f64 = 8.0;
+
+/// Sensibilidade mínima do padrão 802.11 a 20 MHz, por modulação (índice 0
+/// a 13: BPSK 1/2 … 4096-QAM 5/6).
+const MIN_SENSITIVITY_20MHZ: [f64; 14] = [
+    -82.0, -79.0, -77.0, -74.0, -70.0, -66.0, -65.0, -64.0, -59.0, -57.0, -54.0, -52.0, -49.0,
+    -46.0,
+];
 
 /// Quanto o sinal cai com a distância num ambiente.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,6 +86,79 @@ pub const fn path_loss(environment: WifiEnvironment) -> PathLoss {
     }
 }
 
+/// Geração da modulação, que diz como ler o índice MCS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phy {
+    /// Wi-Fi 4: o índice inclui os fluxos (MCS 15 = 2 fluxos em MCS 7).
+    Ht,
+    Vht,
+    He,
+    Eht,
+}
+
+impl Phy {
+    /// `ht`, `vht`, `he` ou `eht`, como o plugin entrega.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ht" => Some(Self::Ht),
+            "vht" => Some(Self::Vht),
+            "he" => Some(Self::He),
+            "eht" => Some(Self::Eht),
+            _ => None,
+        }
+    }
+
+    /// Como a estação guarda a geração.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ht => "ht",
+            Self::Vht => "vht",
+            Self::He => "he",
+            Self::Eht => "eht",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ht => "Wi-Fi 4",
+            Self::Vht => "Wi-Fi 5",
+            Self::He => "Wi-Fi 6",
+            Self::Eht => "Wi-Fi 7",
+        }
+    }
+}
+
+/// Como o AP está mandando para o aparelho.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Downlink {
+    pub mcs: u8,
+    pub phy: Option<Phy>,
+    pub width_mhz: Option<u16>,
+}
+
+impl Downlink {
+    /// A modulação (0 a 13) do índice, ou `None` quando o índice é ambíguo
+    /// sem a geração (8 a 11 é 2 fluxos no Wi-Fi 4 e 256/1024-QAM depois).
+    fn modulation(self) -> Option<u8> {
+        match (self.phy, self.mcs) {
+            (Some(Phy::Ht), mcs) => Some(mcs % 8),
+            (Some(_), mcs) => Some(mcs).filter(|mcs| *mcs <= 13),
+            (None, mcs @ 0..=7) => Some(mcs),
+            (None, mcs @ 12..=31) => Some(mcs % 8),
+            (None, _) => None,
+        }
+    }
+
+    /// O sinal mínimo que o aparelho precisa receber para decodificar.
+    fn required_signal_dbm(self) -> Option<f64> {
+        let modulation = usize::from(self.modulation()?);
+        let doublings = f64::from(self.width_mhz.unwrap_or(20).max(20) / 20).log2();
+        Some(MIN_SENSITIVITY_20MHZ[modulation] - RECEIVER_MARGIN_DB + 3.0 * doublings)
+    }
+}
+
 /// O que a leitura diz do rádio e da estação.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RadioSignal {
@@ -69,6 +168,10 @@ pub struct RadioSignal {
     pub channel: Option<u16>,
     pub frequency_mhz: Option<u32>,
     pub tx_power_dbm: Option<i32>,
+    /// A taxa do AP para o aparelho, quando o plugin informa o MCS.
+    pub downlink: Option<Downlink>,
+    /// O desvio calibrado deste aparelho nesta banda (dB).
+    pub calibration_offset_db: Option<f64>,
 }
 
 /// Potência típica quando o rádio não informa: o teto comum de cada banda.
@@ -107,11 +210,21 @@ fn frequency(signal: &RadioSignal) -> Option<(f64, bool)> {
     }
 }
 
+/// A perda de referência a 1 m, no ambiente.
+fn reference_loss(frequency_mhz: f64, model: PathLoss) -> f64 {
+    20.0 * frequency_mhz.log10() - 27.55 + model.reference_extra_db
+}
+
 /// A distância (em metros) que explica uma perda, no ambiente.
 fn meters_for(loss_db: f64, frequency_mhz: f64, model: PathLoss) -> f64 {
-    let reference = 20.0 * frequency_mhz.log10() - 27.55 + model.reference_extra_db;
+    let reference = reference_loss(frequency_mhz, model);
     let meters = 10f64.powf((loss_db - reference) / (10.0 * model.exponent));
     meters.clamp(MIN_METERS, MAX_METERS)
+}
+
+/// A perda que o modelo prevê a uma distância.
+fn loss_at(meters: f64, frequency_mhz: f64, model: PathLoss) -> f64 {
+    reference_loss(frequency_mhz, model) + 10.0 * model.exponent * meters.max(MIN_METERS).log10()
 }
 
 /// O passo da faixa: 1 m de perto, 5 m a média distância, 10 m longe.
@@ -132,31 +245,153 @@ fn rounded(min: f64, max: f64) -> (f64, f64) {
     (low, high)
 }
 
-/// A distância aproximada, ou `None` sem banda nem frequência.
-#[must_use]
-pub fn estimate(signal: &RadioSignal, environment: WifiEnvironment) -> Option<WifiDistance> {
+/// O rádio como a conta o usa: frequência, banda e potência (lida ou o
+/// padrão da banda).
+struct Radio {
+    frequency_mhz: f64,
+    tx_power_dbm: i32,
+    /// Potência e frequência vieram do equipamento.
+    measured: bool,
+}
+
+fn radio(signal: &RadioSignal) -> Option<Radio> {
     let (frequency_mhz, frequency_known) = frequency(signal)?;
     let band = signal.band.unwrap_or(if frequency_mhz < 3000.0 {
         WifiBand::Band2g
     } else {
         WifiBand::Band5g
     });
-    let tx_power = signal
-        .tx_power_dbm
-        .unwrap_or_else(|| default_tx_power(band));
+    Some(Radio {
+        frequency_mhz,
+        tx_power_dbm: signal
+            .tx_power_dbm
+            .unwrap_or_else(|| default_tx_power(band)),
+        measured: signal.tx_power_dbm.is_some() && frequency_known,
+    })
+}
+
+/// O teto que a taxa do AP impõe: o aparelho decodifica aquele MCS, então a
+/// perda não passa de `potência − sinal mínimo` (+σ, para não apertar demais).
+fn downlink_cap(signal: &RadioSignal, radio: &Radio, model: PathLoss) -> Option<f64> {
+    let required = signal.downlink?.required_signal_dbm()?;
+    let max_loss = f64::from(radio.tx_power_dbm) - required + model.spread_db;
+    Some(meters_for(max_loss, radio.frequency_mhz, model))
+}
+
+const fn environment_label(environment: WifiEnvironment) -> &'static str {
+    match environment {
+        WifiEnvironment::Open => "ambiente aberto",
+        WifiEnvironment::Office => "escritório ou casa",
+        WifiEnvironment::Walls => "ambiente com muitas paredes",
+    }
+}
+
+/// O desvio deste aparelho em relação ao modelo, sabendo que ele está a
+/// `meters` do AP: positivo quando ele chega mais fraco que o esperado.
+/// `None` sem banda nem frequência para fazer a conta.
+#[must_use]
+pub fn calibration_offset(
+    signal: &RadioSignal,
+    environment: WifiEnvironment,
+    meters: f64,
+) -> Option<f64> {
+    let radio = radio(signal)?;
     let model = path_loss(environment);
-    let loss = f64::from(tx_power - signal.signal_dbm);
-    let meters = meters_for(loss, frequency_mhz, model);
-    let (min_m, max_m) = rounded(
-        meters_for(loss - model.spread_db, frequency_mhz, model),
-        meters_for(loss + model.spread_db, frequency_mhz, model),
-    );
+    let measured = f64::from(radio.tx_power_dbm - signal.signal_dbm);
+    let offset = measured - loss_at(meters, radio.frequency_mhz, model);
+    Some((offset * 10.0).round() / 10.0)
+}
+
+/// A distância aproximada, ou `None` sem banda nem frequência.
+#[must_use]
+pub fn estimate(signal: &RadioSignal, environment: WifiEnvironment) -> Option<WifiDistance> {
+    let radio = radio(signal)?;
+    let model = path_loss(environment);
+    let offset = signal.calibration_offset_db;
+    let spread = model.spread_db
+        * if offset.is_some() {
+            CALIBRATED_SPREAD
+        } else {
+            1.0
+        };
+    let loss = f64::from(radio.tx_power_dbm - signal.signal_dbm) - offset.unwrap_or(0.0);
+
+    let uplink = meters_for(loss, radio.frequency_mhz, model);
+    let mut meters = uplink;
+    let mut low = meters_for(loss - spread, radio.frequency_mhz, model);
+    let mut high = meters_for(loss + spread, radio.frequency_mhz, model);
+
+    let mut basis = vec![format!(
+        "Sinal de {} dBm que o aparelho manda ao AP, em {}.",
+        signal.signal_dbm,
+        environment_label(environment)
+    )];
+    if radio.measured {
+        basis.push(format!(
+            "Potência ({} dBm) e frequência ({:.0} MHz) lidas do rádio do AP.",
+            radio.tx_power_dbm, radio.frequency_mhz
+        ));
+    } else {
+        basis.push(format!(
+            "O AP não informou a potência ou a frequência: usado o padrão da banda ({} dBm).",
+            radio.tx_power_dbm
+        ));
+    }
+    if let Some(offset) = offset {
+        let direction = if offset >= 0.0 {
+            "mais fraco"
+        } else {
+            "mais forte"
+        };
+        basis.push(format!(
+            "Calibrado pelo operador: este aparelho chega {:.0} dB {direction} que o modelo.",
+            offset.abs()
+        ));
+    }
+
+    let cap = downlink_cap(signal, &radio, model);
+    if let (Some(cap), Some(downlink)) = (cap, signal.downlink) {
+        let rate = downlink.phy.map_or_else(
+            || format!("MCS {}", downlink.mcs),
+            |phy| format!("MCS {} ({})", downlink.mcs, phy.label()),
+        );
+        let (_, cap_rounded) = rounded(cap, cap);
+        if uplink > cap {
+            meters = cap;
+            high = high.min(cap);
+            low = low.min(meters);
+            basis.push(format!(
+                "O AP manda para ele em {rate}, o que só funciona até ~{cap_rounded:.0} m: \
+                 o sinal fraco vem do próprio aparelho (antena ou potência baixa), não da distância."
+            ));
+        } else if cap < high {
+            high = cap;
+            basis.push(format!(
+                "A taxa do AP para ele ({rate}) limita a faixa a ~{cap_rounded:.0} m."
+            ));
+        } else {
+            basis.push(format!("A taxa do AP para ele ({rate}) confirma a faixa."));
+        }
+    }
+
+    let (min_m, max_m) = rounded(low.min(meters), high.max(meters));
+    let confidence = if offset.is_some() {
+        WifiConfidence::High
+    } else if radio.measured {
+        WifiConfidence::Medium
+    } else {
+        WifiConfidence::Low
+    };
     Some(WifiDistance {
         meters: (meters * 10.0).round() / 10.0,
         min_m,
         max_m,
-        calibrated: signal.tx_power_dbm.is_some() && frequency_known,
+        calibrated: radio.measured,
         environment,
+        confidence,
+        operator_calibrated: offset.is_some(),
+        downlink_cap_m: cap.map(|cap| (cap * 10.0).round() / 10.0),
+        basis,
     })
 }
 
@@ -171,6 +406,8 @@ mod tests {
             channel: Some(36),
             frequency_mhz: Some(5180),
             tx_power_dbm: Some(23),
+            downlink: None,
+            calibration_offset_db: None,
         }
     }
 
@@ -274,6 +511,111 @@ mod tests {
         assert_eq!((colado.min_m, colado.max_m), (1.0, 2.0));
         let sumindo = estimate(&sinal(-100), WifiEnvironment::Open).unwrap();
         assert_eq!(sumindo.meters, MAX_METERS);
+    }
+
+    #[test]
+    fn taxa_alta_do_ap_poe_teto_no_aparelho_de_antena_fraca() {
+        // Pelo sinal (−84 dBm) ele estaria a dezenas de metros; mas o AP manda
+        // em VHT MCS 9 a 80 MHz, que exige ~−59 dBm no aparelho.
+        let fraco = RadioSignal {
+            downlink: Some(Downlink {
+                mcs: 9,
+                phy: Some(Phy::Vht),
+                width_mhz: Some(80),
+            }),
+            ..sinal(-84)
+        };
+        let so_sinal = estimate(&sinal(-84), WifiEnvironment::Office).unwrap();
+        let com_taxa = estimate(&fraco, WifiEnvironment::Office).unwrap();
+        let teto = com_taxa.downlink_cap_m.unwrap();
+        assert!(so_sinal.meters > 30.0, "{so_sinal:?}");
+        assert!(teto < 20.0, "{com_taxa:?}");
+        assert_eq!(com_taxa.meters, teto);
+        assert!(com_taxa.max_m <= 20.0 && com_taxa.min_m <= com_taxa.meters);
+        assert!(com_taxa.basis.iter().any(|b| b.contains("antena")));
+    }
+
+    #[test]
+    fn taxa_baixa_nao_aperta_quem_ja_esta_perto() {
+        let perto = RadioSignal {
+            downlink: Some(Downlink {
+                mcs: 0,
+                phy: None,
+                width_mhz: Some(20),
+            }),
+            ..sinal(-50)
+        };
+        let estimada = estimate(&perto, WifiEnvironment::Office).unwrap();
+        assert_eq!(
+            estimada.meters,
+            estimate(&sinal(-50), WifiEnvironment::Office)
+                .unwrap()
+                .meters
+        );
+        assert!(estimada.basis.iter().any(|b| b.contains("confirma")));
+    }
+
+    #[test]
+    fn mcs_ambiguo_sem_geracao_nao_vira_evidencia() {
+        let ambiguo = Downlink {
+            mcs: 9,
+            phy: None,
+            width_mhz: None,
+        };
+        assert_eq!(ambiguo.modulation(), None);
+        let ht = Downlink {
+            mcs: 15,
+            phy: Some(Phy::Ht),
+            width_mhz: None,
+        };
+        assert_eq!(ht.modulation(), Some(7), "2 fluxos em MCS 7");
+        assert_eq!(
+            Downlink {
+                mcs: 15,
+                phy: None,
+                width_mhz: None
+            }
+            .modulation(),
+            Some(7)
+        );
+        assert_eq!(Phy::parse("VHT"), Some(Phy::Vht));
+        assert_eq!(Phy::parse("legacy"), None);
+    }
+
+    #[test]
+    fn calibracao_acerta_o_aparelho_e_estreita_a_faixa() {
+        // O operador diz: está a 3 m. O sinal (−75) sugeria bem mais longe.
+        let leitura = sinal(-75);
+        let desvio = calibration_offset(&leitura, WifiEnvironment::Office, 3.0).unwrap();
+        assert!(desvio > 10.0, "chega bem mais fraco que o modelo: {desvio}");
+        let calibrada = estimate(
+            &RadioSignal {
+                calibration_offset_db: Some(desvio),
+                ..leitura
+            },
+            WifiEnvironment::Office,
+        )
+        .unwrap();
+        assert!((calibrada.meters - 3.0).abs() < 0.2, "{calibrada:?}");
+        assert!(calibrada.operator_calibrated);
+        assert_eq!(calibrada.confidence, WifiConfidence::High);
+        let sem = estimate(&leitura, WifiEnvironment::Office).unwrap();
+        assert!(calibrada.max_m - calibrada.min_m < sem.max_m - sem.min_m);
+        assert_eq!(sem.confidence, WifiConfidence::Medium);
+    }
+
+    #[test]
+    fn sem_potencia_a_confianca_e_baixa() {
+        let estimada = estimate(
+            &RadioSignal {
+                tx_power_dbm: None,
+                ..sinal(-60)
+            },
+            WifiEnvironment::Office,
+        )
+        .unwrap();
+        assert_eq!(estimada.confidence, WifiConfidence::Low);
+        assert!(estimada.basis.iter().any(|b| b.contains("padrão da banda")));
     }
 
     #[test]

@@ -386,6 +386,18 @@ pub struct WifiRoles {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub ping: Option<String>,
+    /// Pede a um aparelho que troque de AP (802.11v BSS Transition) e, com
+    /// `ban_s` > 0, desconecta e recusa a volta a este AP por esse tempo se
+    /// ele ignorar (escrita; parâmetros `mac`, `report` e `ban_s`). Sem ela, a
+    /// tela não oferece a troca.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub steer: Option<String>,
+    /// Desconecta um aparelho, recusando a volta por `ban_s` segundos
+    /// (escrita; parâmetros `mac` e `ban_s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub disconnect: Option<String>,
 }
 
 impl WifiRoles {
@@ -394,6 +406,8 @@ impl WifiRoles {
         [
             ("clients", Some(&self.clients)),
             ("ping", self.ping.as_ref()),
+            ("steer", self.steer.as_ref()),
+            ("disconnect", self.disconnect.as_ref()),
         ]
         .into_iter()
         .filter_map(|(role, action)| action.map(|action| (role, action.as_str())))
@@ -401,10 +415,31 @@ impl WifiRoles {
 }
 
 /// Os parâmetros que a plataforma passa a cada papel Wi-Fi.
-pub const WIFI_CONTRACTS: [(&str, &[(&str, ContractType)]); 2] = [
+pub const WIFI_CONTRACTS: [(&str, &[(&str, ContractType)]); 4] = [
     ("clients", &[]),
     ("ping", &[("target", ContractType::Text)]),
+    (
+        "steer",
+        &[
+            ("mac", ContractType::Text),
+            ("report", ContractType::Text),
+            ("ban_s", ContractType::Number),
+        ],
+    ),
+    (
+        "disconnect",
+        &[("mac", ContractType::Text), ("ban_s", ContractType::Number)],
+    ),
 ];
+
+/// O efeito que cada papel Wi-Fi precisa declarar: ler o equipamento, ou
+/// agir sobre um aparelho conectado.
+fn wifi_role_effect(role: &str) -> Effect {
+    match role {
+        "steer" | "disconnect" => Effect::Write,
+        _ => Effect::Read,
+    }
+}
 
 /// De que bloco é o contrato, para a mensagem apontar o lugar certo.
 struct ContractScope {
@@ -967,8 +1002,9 @@ fn validate_throughput(
     }
 }
 
-/// O bloco `wifi`: ações existentes, de leitura, que não revelam segredo e
-/// com os parâmetros do contrato fixo.
+/// O bloco `wifi`: ações existentes, com o efeito do papel (leitura, ou
+/// escrita para agir sobre um aparelho), que não revelam segredo e com os
+/// parâmetros do contrato fixo.
 fn validate_wifi(manifest: &PluginManifest, roles: &WifiRoles, problems: &mut Vec<String>) {
     for (role, id) in roles.declared() {
         let Some(action) = manifest.action(id) else {
@@ -977,9 +1013,16 @@ fn validate_wifi(manifest: &PluginManifest, roles: &WifiRoles, problems: &mut Ve
             ));
             continue;
         };
-        if action.effect != Effect::Read || action.reveals {
+        let effect = wifi_role_effect(role);
+        if action.effect != effect || action.reveals {
             problems.push(format!(
-                "`wifi.{role}` (`{id}`) precisa ser de leitura (`effect: read`) e não revelar segredo"
+                "`wifi.{role}` (`{id}`) precisa ser de {} (`effect: {}`) e não revelar segredo",
+                if effect == Effect::Read {
+                    "leitura"
+                } else {
+                    "escrita"
+                },
+                effect.as_str()
             ));
         }
         let contract = WIFI_CONTRACTS
@@ -1573,11 +1616,42 @@ mod tests {
                 { "id": "ping", "title": "Ping", "effect": "read",
                   "params": { "type": "object", "properties": {
                       "target": { "type": "string", "pattern": "[0-9a-fA-F.:]+" } },
-                      "required": ["target"] } }
+                      "required": ["target"] } },
+                { "id": "steer", "title": "Trocar de AP", "effect": "write",
+                  "params": { "type": "object", "properties": {
+                      "mac": { "type": "string" }, "report": { "type": "string" },
+                      "ban_s": { "type": "integer" } } } },
+                { "id": "kick", "title": "Desconectar", "effect": "write",
+                  "params": { "type": "object", "properties": {
+                      "mac": { "type": "string" }, "ban_s": { "type": "integer" } } } }
             ],
-            "wifi": { "clients": "clients", "ping": "ping" }
+            "wifi": { "clients": "clients", "ping": "ping", "steer": "steer",
+                      "disconnect": "kick" }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn papeis_que_agem_no_aparelho_precisam_ser_de_escrita() {
+        let mut leitura = com_wifi();
+        leitura.actions[3].effect = Effect::Read;
+        assert!(validate(&leitura)
+            .iter()
+            .any(|p| p.contains("`wifi.steer` (`steer`) precisa ser de escrita")));
+
+        let mut sem_banimento = com_wifi();
+        sem_banimento.actions[4].params = Some(json!({ "type": "object", "properties": {
+            "mac": { "type": "string" } } }));
+        assert!(validate(&sem_banimento)
+            .iter()
+            .any(|p| p.contains("`wifi.disconnect` (`kick`) precisa do parâmetro `ban_s`")));
+
+        // Os dois são opcionais: sem eles, a tela não oferece as ações.
+        let mut so_leitura = com_wifi();
+        let papeis = so_leitura.wifi.as_mut().unwrap();
+        papeis.steer = None;
+        papeis.disconnect = None;
+        assert!(validate(&so_leitura).is_empty());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 /// Banda do rádio onde a estação está.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../frontend/src/bindings/")]
 pub enum WifiBand {
     #[serde(rename = "2g")]
@@ -80,6 +80,8 @@ pub struct WifiStation {
     #[ts(type = "number | null")]
     pub tx_rate_bps: Option<u64>,
     pub mcs: Option<u8>,
+    /// Geração do envio do AP (`ht`, `vht`, `he`, `eht`), quando o plugin informa.
+    pub tx_phy: Option<String>,
     /// Retransmissões sobre o total enviado desde a associação (0–100).
     pub tx_retries_pct: Option<f64>,
     #[ts(type = "number | null")]
@@ -116,7 +118,7 @@ pub enum WifiEnvironment {
 }
 
 /// Distância aproximada pelo sinal: uma faixa, nunca um número exato.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../frontend/src/bindings/")]
 pub struct WifiDistance {
@@ -128,6 +130,116 @@ pub struct WifiDistance {
     /// padrão da banda — menos confiável.
     pub calibrated: bool,
     pub environment: WifiEnvironment,
+    /// O quanto dá para confiar na faixa, juntando todas as evidências.
+    pub confidence: WifiConfidence,
+    /// O operador informou a distância real deste aparelho (calibração).
+    pub operator_calibrated: bool,
+    /// O teto que a taxa do AP para o aparelho impõe (MCS): acima disso o
+    /// aparelho não decodificaria o que recebe.
+    pub downlink_cap_m: Option<f64>,
+    /// Por que a faixa é esta, em português (uma frase por evidência).
+    pub basis: Vec<String>,
+}
+
+/// Confiança da distância estimada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub enum WifiConfidence {
+    Low,
+    Medium,
+    High,
+}
+
+/// A calibração de um aparelho: a distância real informada pelo operador e o
+/// desvio do aparelho (antena, potência) em relação ao modelo, por banda.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct WifiCalibration {
+    /// `aa:bb:cc:dd:ee:ff`.
+    pub mac: String,
+    pub band: WifiBand,
+    /// Perda a mais (positivo: transmite mais fraco que o modelo) em dB.
+    pub offset_db: f64,
+    /// O AP onde a calibração foi feita.
+    #[ts(type = "number")]
+    pub device_id: i64,
+    /// A distância informada.
+    pub meters: f64,
+    /// O sinal no momento da calibração.
+    pub signal_dbm: i32,
+    /// RFC 3339.
+    pub calibrated_at: String,
+}
+
+/// Calibrar a distância de um aparelho: "ele está a X m deste AP agora".
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct WifiCalibrationInput {
+    /// O AP onde o aparelho está conectado.
+    #[ts(type = "number")]
+    pub device_id: i64,
+    pub mac: String,
+    /// A distância real até o AP, em metros.
+    pub meters: f64,
+}
+
+/// Uma rede transmitida por um AP (uma interface em modo AP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct WifiNetwork {
+    pub ssid: String,
+    /// `aa:bb:cc:dd:ee:ff`.
+    pub bssid: Option<String>,
+    pub band: Option<WifiBand>,
+    pub channel: Option<u16>,
+}
+
+/// Pedir que um aparelho troque de AP (802.11v BSS Transition).
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct WifiSteerInput {
+    /// O AP onde o aparelho está agora.
+    #[ts(type = "number")]
+    pub device_id: i64,
+    pub mac: String,
+    /// O AP para onde ele deve ir.
+    #[ts(type = "number")]
+    pub target_device_id: i64,
+    /// Se o aparelho ignorar o pedido, desconecta e bloqueia a volta a este
+    /// AP por alguns segundos.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Desconectar um aparelho de um AP, opcionalmente impedindo a volta.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct WifiDisconnectInput {
+    #[ts(type = "number")]
+    pub device_id: i64,
+    pub mac: String,
+    /// Por quantos segundos o AP recusa a volta (0 = pode voltar na hora).
+    #[serde(default)]
+    #[ts(optional)]
+    pub ban_s: Option<u32>,
+}
+
+/// O que o AP fez com o pedido; o resultado (onde o aparelho foi parar)
+/// chega pelo SSE na leitura seguinte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct WifiClientActionResult {
+    /// Frase para a tela.
+    pub message: String,
+    /// `btm`, `btm+ban`, `ban` ou `disconnect`.
+    pub method: String,
 }
 
 /// O ambiente de um AP específico, quando difere do padrão.
@@ -229,6 +341,15 @@ pub struct WifiDeviceSnapshot {
     pub stations: Vec<WifiStation>,
     /// O plugin do equipamento mede latência até as estações.
     pub can_ping: bool,
+    /// As redes que o equipamento transmite (mesmo sem cliente nelas).
+    #[serde(default)]
+    pub networks: Vec<WifiNetwork>,
+    /// O plugin sabe pedir a um aparelho que troque de AP.
+    #[serde(default)]
+    pub can_steer: bool,
+    /// O plugin sabe desconectar um aparelho.
+    #[serde(default)]
+    pub can_disconnect: bool,
 }
 
 /// Pedido de leitura: um equipamento, ou todos sem `deviceId`.
