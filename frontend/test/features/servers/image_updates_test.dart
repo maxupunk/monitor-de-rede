@@ -22,6 +22,7 @@ import 'package:netmonitor_app/features/servers/providers/image_updates_provider
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_batch_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_policy_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_row.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 Map<String, dynamic> _hostUpdatesJson({
@@ -347,6 +348,57 @@ void main() {
         'standalone-redis',
       ]);
       expect(preview.excluded.first.reason, contains('protegido'));
+    });
+  });
+
+  group('ImageUpdateRow — posição do botão Atualizar', () {
+    Future<void> pumpRow(WidgetTester tester, double width) async {
+      final web = ImageUpdatesHostView.fromJson(
+        _hostUpdatesJson(),
+      ).containers.firstWhere((c) => c.name == 'web');
+      expect(web.canApply, isTrue);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: width,
+                child: ImageUpdateRow(
+                  container: web,
+                  canAdmin: true,
+                  hostCanUpdate: true,
+                  selected: false,
+                  onToggleSelected: (_) {},
+                  onUpdate: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    testWidgets('tela larga: na linha do nome, sem linha extra', (
+      tester,
+    ) async {
+      await pumpRow(tester, 900);
+      final button = tester.getRect(
+        find.widgetWithText(FilledButton, 'Atualizar'),
+      );
+      final name = tester.getRect(find.text('web'));
+      expect(button.top, lessThan(name.bottom));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('celular: desce para baixo do nome', (tester) async {
+      await pumpRow(tester, 360);
+      final button = tester.getRect(
+        find.widgetWithText(FilledButton, 'Atualizar'),
+      );
+      final name = tester.getRect(find.text('web'));
+      expect(button.top, greaterThan(name.bottom));
+      expect(tester.takeException(), isNull);
     });
   });
 
