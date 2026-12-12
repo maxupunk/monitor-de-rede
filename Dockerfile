@@ -177,7 +177,7 @@ CMD ["spike_icmp_dgram", "1.1.1.1"]
 # únicos que o auxiliar usa. Cada par é `<arquitetura no Alpine>:<nome que a
 # Engine informa>` (`uname -m`), e o tar leva o segundo: é por ele que a
 # central escolhe o arquivo do host.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rsync-rootfs
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS rsync-rootfs
 RUN set -e; mkdir -p /rsync; \
     for pair in x86_64:x86_64 aarch64:aarch64 armv7:armv7l armhf:armv6l \
                 ppc64le:ppc64le s390x:s390x riscv64:riscv64; do \
