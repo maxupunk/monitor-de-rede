@@ -12,7 +12,7 @@ import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/agent_allow_line.dart';
-import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_connections_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/deploy/registry_credential_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/docker_update_history_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_batch_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_policy_dialog.dart';
@@ -127,6 +127,26 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
     } finally {
       if (mounted) setState(() => _acting = false);
     }
+  }
+
+  /// A credencial vale para o registry inteiro: salva, o host é conferido de
+  /// novo e as imagens dele saem de "Exige credencial" de uma vez.
+  Future<void> _addRegistryCredential(
+    String hostKey,
+    ImageUpdateContainerView container,
+  ) async {
+    final saved = await showRegistryCredentialDialog(
+      context,
+      registry: container.registry,
+      image: container.image,
+    );
+    if (saved == null || !mounted) return;
+    await _runAction(
+      () => ref.read(imageUpdatesProvider.notifier).checkHost(hostKey),
+      'Credencial de ${saved.registry ?? container.registry} salva: '
+          'conferindo as imagens de novo.',
+      'Credencial salva, mas a nova conferência falhou.',
+    );
   }
 
   Future<void> _revertContainer(
@@ -601,7 +621,7 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                       ),
                       onRevert: () => _revertContainer(hostKey, c),
                       onOpenCredentials: () =>
-                          showDeployConnectionsDialog(context),
+                          _addRegistryCredential(hostKey, c),
                       onOpenDeploys: () => context.go('/deploys'),
                       onApproveRun: hostView.activeRunFor(c.name) != null
                           ? () => _runAction(

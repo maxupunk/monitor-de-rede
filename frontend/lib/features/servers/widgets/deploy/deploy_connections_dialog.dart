@@ -4,28 +4,25 @@ import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/utils/network_address_utils.dart';
 import 'package:netmonitor_app/core/config/server_config.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/external_link.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/github_manifest_submit.dart';
+import 'package:netmonitor_app/features/servers/utils/registry_credentials.dart';
+import 'package:netmonitor_app/features/servers/widgets/deploy/registry_credential_form.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
-import 'package:url_launcher/url_launcher.dart';
 
-/// Diálogo de Conexões GitHub (GitHub App via manifest + tokens PAT — ADR 021).
+/// Diálogo de Conexões: o GitHub App (repositórios — ADR 021) e as
+/// credenciais de registry (imagens privadas), num lugar só.
 Future<void> showDeployConnectionsDialog(BuildContext context) {
   return showAdaptiveFormSheet<void>(
     context: context,
     title: 'Conexões com o GitHub',
-    subtitle: 'GitHub App da central (recomendado) ou token clássico PAT',
+    subtitle: 'GitHub App para os repositórios; credencial para as imagens',
     maxWidth: 740,
     builder: (_) => const _DeployConnectionsBody(),
   );
-}
-
-Future<void> _openExternal(String url) async {
-  final uri = Uri.tryParse(url);
-  if (uri == null) return;
-  await launchUrl(uri, mode: LaunchMode.externalApplication);
 }
 
 class _DeployConnectionsBody extends ConsumerStatefulWidget {
@@ -46,24 +43,13 @@ class _DeployConnectionsBodyState
   /// Com uma conexão feita, o formulário de outra fica recolhido.
   bool _showConnectForm = false;
   final Set<int> _busyConnections = <int>{};
-
-  final TextEditingController _credNameCtrl = TextEditingController();
-  final TextEditingController _credRegistryCtrl = TextEditingController(
-    text: 'ghcr.io',
-  );
-  final TextEditingController _credUserCtrl = TextEditingController();
-  final TextEditingController _credSecretCtrl = TextEditingController();
-  bool _savingCred = false;
   String? _error;
   String? _notice;
+  String? _credentialNotice;
 
   @override
   void dispose() {
     _orgCtrl.dispose();
-    _credNameCtrl.dispose();
-    _credRegistryCtrl.dispose();
-    _credUserCtrl.dispose();
-    _credSecretCtrl.dispose();
     super.dispose();
   }
 
@@ -93,7 +79,7 @@ class _DeployConnectionsBodyState
         manifestJson: manifest.manifest,
       );
       if (!submitted) {
-        await _openExternal(manifest.actionUrl);
+        await openExternalUrl(manifest.actionUrl);
         if (!mounted) return;
         setState(() {
           _creatingManifest = false;
@@ -124,9 +110,10 @@ class _DeployConnectionsBodyState
       if (!mounted) return;
       setState(
         () => _notice = updated.installed
-            ? 'Conexão com ${updated.account} conferida: instalada e pronta.'
-            : 'O app de ${updated.account} ainda não foi instalado em nenhum '
-                  'repositório.',
+            ? 'App ${updated.appSlug} (${updated.account}) conferido: '
+                  'instalado e pronto.'
+            : 'O app ${updated.appSlug} (${updated.account}) ainda não foi '
+                  'instalado em nenhum repositório.',
       );
     } catch (err) {
       if (!mounted) return;
@@ -144,7 +131,7 @@ class _DeployConnectionsBodyState
   Future<void> _removeConnection(DeployGithubConnectionView conn) async {
     final confirmed = await showConfirmActionDialog(
       context: context,
-      title: 'Remover a conexão com ${conn.account}?',
+      title: 'Remover o app ${conn.appSlug} de ${conn.account}?',
       message:
           'As aplicações ligadas a ela deixam de ler o repositório e de abrir '
           'o PR do workflow. O app continua existindo no GitHub: para apagá-lo, '
@@ -192,42 +179,6 @@ class _DeployConnectionsBodyState
     }
   }
 
-  Future<void> _saveCredential() async {
-    if (_credNameCtrl.text.trim().isEmpty ||
-        _credUserCtrl.text.trim().isEmpty) {
-      setState(() => _error = 'Informe nome e usuário da credencial.');
-      return;
-    }
-    setState(() {
-      _savingCred = true;
-      _error = null;
-    });
-    try {
-      await ref
-          .read(deploysProvider.notifier)
-          .saveCredential(
-            null,
-            DeployCredentialInput(
-              name: _credNameCtrl.text.trim(),
-              registry: _credRegistryCtrl.text.trim(),
-              username: _credUserCtrl.text.trim(),
-              secret: _credSecretCtrl.text,
-            ),
-          );
-      if (!mounted) return;
-      _credNameCtrl.clear();
-      _credUserCtrl.clear();
-      _credSecretCtrl.clear();
-      setState(() => _savingCred = false);
-    } catch (err) {
-      if (!mounted) return;
-      setState(() {
-        _error = describeError(err, fallback: 'Erro ao salvar credencial.');
-        _savingCred = false;
-      });
-    }
-  }
-
   Widget _sectionTitle(String text) {
     return Text(
       text,
@@ -242,28 +193,29 @@ class _DeployConnectionsBodyState
     final deploys = ref.watch(deploysProvider);
     final connections = deploys.githubConnections;
     final formVisible = connections.isEmpty || _showConnectForm;
+    final muted = context.textTheme.bodySmall?.copyWith(
+      color: context.colorScheme.onSurfaceVariant,
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        _sectionTitle('GitHub App da central'),
+        _sectionTitle('GitHub App — repositórios'),
         const SizedBox(height: 6),
         Text(
-          'A chave privada do GitHub App nunca sai da central; o agente recebe '
-          'apenas tokens de 1h somente leitura.',
-          style: context.textTheme.bodySmall?.copyWith(
-            color: context.colorScheme.onSurfaceVariant,
-          ),
+          'Lê os repositórios e abre o PR do workflow. A chave privada nunca '
+          'sai da central; o agente recebe apenas tokens de 1h somente leitura.',
+          style: muted,
         ),
         const SizedBox(height: 10),
-        for (final conn in connections)
+        for (final account in groupGithubConnections(connections))
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: _GithubConnectionTile(
-              connection: conn,
-              busy: _busyConnections.contains(conn.id),
-              onRefresh: () => _refreshConnection(conn),
-              onRemove: () => _removeConnection(conn),
+            child: _GithubAccountCard(
+              group: account,
+              busyIds: _busyConnections,
+              onRefresh: _refreshConnection,
+              onRemove: _removeConnection,
               onOpenRunners: () {
                 Navigator.of(context).pop();
                 GoRouter.maybeOf(context)?.go('/deploys/runners');
@@ -272,6 +224,10 @@ class _DeployConnectionsBodyState
           ),
         if (_notice != null) ...<Widget>[
           NestedPanel(tone: SemanticTone.info, child: Text(_notice!)),
+          const SizedBox(height: 8),
+        ],
+        if (_error != null) ...<Widget>[
+          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
           const SizedBox(height: 8),
         ],
         if (formVisible)
@@ -295,80 +251,43 @@ class _DeployConnectionsBodyState
             ),
           ),
         const Divider(height: 28),
-        _sectionTitle('Tokens clássicos (PAT / ghcr.io)'),
-        const SizedBox(height: 8),
-        ...deploys.credentials.map(
-          (cred) => ListTile(
+        _sectionTitle('Credenciais de registry — imagens privadas'),
+        const SizedBox(height: 6),
+        Text(
+          'Para conferir e baixar imagens privadas (ghcr.io, Docker Hub…). '
+          'Uma por registry e usuário: cadastrar de novo substitui o token.',
+          style: muted,
+        ),
+        const SizedBox(height: 4),
+        for (final cred in deploys.credentials)
+          ListTile(
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.vpn_key_outlined),
             title: Text(
               cred.name,
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
-            subtitle: Text('${cred.username} · ${cred.registry ?? 'GitHub'}'),
+            subtitle: Text(
+              '${cred.username} · ${credentialRegistryHost(cred)}',
+            ),
             trailing: IconButton(
-              tooltip: 'Remover token',
+              tooltip: 'Remover credencial',
+              color: context.colorScheme.error,
               icon: const Icon(Icons.delete_outline),
               onPressed: () => _removeCredential(cred),
             ),
           ),
-        ),
         const SizedBox(height: 8),
-        ResponsiveFieldRow(
-          breakpoint: 480,
-          spacing: 8,
-          runSpacing: 8,
-          children: <Widget>[
-            TextField(
-              controller: _credNameCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Nome',
-                isDense: true,
-              ),
-            ),
-            TextField(
-              controller: _credRegistryCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Registry',
-                isDense: true,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        ResponsiveFieldRow(
-          breakpoint: 480,
-          spacing: 8,
-          runSpacing: 8,
-          children: <Widget>[
-            TextField(
-              controller: _credUserCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Usuário',
-                isDense: true,
-              ),
-            ),
-            TextField(
-              controller: _credSecretCtrl,
-              obscureText: true,
-              decoration: const InputDecoration(
-                labelText: 'Token / PAT',
-                isDense: true,
-              ),
-            ),
-          ],
-        ),
-        if (_error != null) ...<Widget>[
-          const SizedBox(height: 10),
-          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+        if (_credentialNotice != null) ...<Widget>[
+          NestedPanel(
+            tone: SemanticTone.success,
+            child: Text(_credentialNotice!),
+          ),
+          const SizedBox(height: 8),
         ],
-        const SizedBox(height: 10),
-        Align(
-          alignment: Alignment.centerRight,
-          child: OutlinedButton.icon(
-            onPressed: _savingCred ? null : _saveCredential,
-            icon: const Icon(Icons.add),
-            label: const Text('Adicionar token'),
+        RegistryCredentialForm(
+          onSaved: (saved) => setState(
+            () => _credentialNotice = 'Credencial "${saved.name}" salva.',
           ),
         ),
       ],
@@ -376,144 +295,201 @@ class _DeployConnectionsBodyState
   }
 }
 
-/// Uma conexão: em que pé ela está e o próximo passo, em destaque.
-class _GithubConnectionTile extends StatelessWidget {
-  const _GithubConnectionTile({
-    required this.connection,
-    required this.busy,
+/// Uma conta (ou organização) do GitHub e os apps da central nela — dois
+/// apps na mesma conta são uma conta só.
+class _GithubAccountCard extends StatelessWidget {
+  const _GithubAccountCard({
+    required this.group,
+    required this.busyIds,
     required this.onRefresh,
     required this.onRemove,
     required this.onOpenRunners,
   });
 
-  final DeployGithubConnectionView connection;
-  final bool busy;
-  final VoidCallback onRefresh;
-  final VoidCallback onRemove;
+  final GithubAccountConnections group;
+  final Set<int> busyIds;
+  final ValueChanged<DeployGithubConnectionView> onRefresh;
+  final ValueChanged<DeployGithubConnectionView> onRemove;
   final VoidCallback onOpenRunners;
 
   @override
   Widget build(BuildContext context) {
-    final conn = connection;
-    final hasInstallUrl = conn.installUrl.isNotEmpty;
+    final apps = group.apps;
     return NestedPanel(
-      tone: conn.installed ? SemanticTone.success : SemanticTone.warning,
+      tone: group.allInstalled ? SemanticTone.success : SemanticTone.warning,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Row(
             children: <Widget>[
               Icon(
-                conn.organization ? Icons.corporate_fare : Icons.person_outline,
+                group.organization
+                    ? Icons.corporate_fare
+                    : Icons.person_outline,
                 size: 20,
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  conn.account,
+                  group.account,
                   style: context.textTheme.titleSmall?.copyWith(
                     fontWeight: FontWeight.w800,
                   ),
                 ),
               ),
-              if (busy)
-                const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: <Widget>[
-              SemanticChip(
-                compact: true,
-                tone: conn.installed
-                    ? SemanticTone.success
-                    : SemanticTone.warning,
-                icon: conn.installed
-                    ? Icons.check_circle_outline
-                    : Icons.pending_outlined,
-                label: conn.installed ? 'Conectado' : 'Falta instalar',
-              ),
-              SemanticChip(
-                compact: true,
-                tone: conn.canWrite ? SemanticTone.primary : SemanticTone.info,
-                icon: conn.canWrite ? Icons.edit_note : Icons.visibility,
-                label: conn.canWrite ? 'Lê e abre PR' : 'Só leitura',
-              ),
-              SemanticChip(
-                compact: true,
-                tone: SemanticTone.info,
-                icon: Icons.apps,
-                label: 'App ${conn.appSlug}',
-              ),
-              if (conn.canManageRunners)
-                const SemanticChip(
-                  compact: true,
-                  tone: SemanticTone.success,
-                  icon: Icons.directions_run_outlined,
-                  label: 'Runners',
-                ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Text(
-            conn.installed
-                ? 'Pronto: a central já enxerga os repositórios escolhidos na '
-                      'instalação.'
-                : 'O app foi criado. Falta instalá-lo e escolher os '
-                      'repositórios que a central pode ler.',
-            style: context.textTheme.bodySmall,
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            alignment: WrapAlignment.end,
-            spacing: 8,
-            runSpacing: 6,
-            children: <Widget>[
-              if (hasInstallUrl && !conn.installed)
-                FilledButton.icon(
-                  onPressed: busy ? null : () => _openExternal(conn.installUrl),
-                  icon: const Icon(Icons.download_done, size: 16),
-                  label: const Text('Instalar nos repositórios'),
-                ),
-              if (hasInstallUrl && conn.installed)
-                OutlinedButton.icon(
-                  onPressed: busy ? null : () => _openExternal(conn.installUrl),
-                  icon: const Icon(Icons.folder_copy_outlined, size: 16),
-                  label: const Text('Escolher repositórios'),
-                ),
-              if (conn.installed)
-                OutlinedButton.icon(
-                  onPressed: busy ? null : onOpenRunners,
+              if (group.anyInstalled)
+                TextButton.icon(
+                  onPressed: onOpenRunners,
                   icon: const Icon(Icons.directions_run_outlined, size: 16),
                   label: const Text('Runners do GitHub'),
                 ),
-              OutlinedButton.icon(
-                onPressed: busy ? null : onRefresh,
-                icon: const Icon(Icons.refresh, size: 16),
-                label: const Text('Conferir'),
-              ),
-              if (conn.settingsUrl.isNotEmpty)
-                IconButton(
-                  tooltip: 'Configurações do app no GitHub',
-                  onPressed: () => _openExternal(conn.settingsUrl),
-                  icon: const Icon(Icons.open_in_new, size: 18),
-                ),
-              IconButton(
-                tooltip: 'Remover conexão',
-                color: context.colorScheme.error,
-                onPressed: busy ? null : onRemove,
-                icon: const Icon(Icons.delete_outline, size: 18),
-              ),
             ],
           ),
+          if (apps.length > 1) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(
+              '${apps.length} apps da central nesta conta. Funciona, mas um só '
+              'basta: inclua nele os repositórios e remova os outros.',
+              style: context.textTheme.bodySmall,
+            ),
+          ],
+          for (final (index, app) in apps.indexed) ...<Widget>[
+            if (index > 0)
+              const Divider(height: 20)
+            else
+              const SizedBox(height: 8),
+            _GithubAppRow(
+              connection: app,
+              busy: busyIds.contains(app.id),
+              onRefresh: () => onRefresh(app),
+              onRemove: () => onRemove(app),
+            ),
+          ],
         ],
       ),
+    );
+  }
+}
+
+/// Um app: em que pé ele está e o próximo passo, em destaque.
+class _GithubAppRow extends StatelessWidget {
+  const _GithubAppRow({
+    required this.connection,
+    required this.busy,
+    required this.onRefresh,
+    required this.onRemove,
+  });
+
+  final DeployGithubConnectionView connection;
+  final bool busy;
+  final VoidCallback onRefresh;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final conn = connection;
+    final hasInstallUrl = conn.installUrl.isNotEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        // O nome do app é o que separa dois apps da mesma conta.
+        Row(
+          children: <Widget>[
+            Icon(Icons.apps, size: 18, color: context.colorScheme.primary),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                conn.appSlug,
+                style: context.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            if (busy)
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: <Widget>[
+            SemanticChip(
+              compact: true,
+              tone: conn.installed
+                  ? SemanticTone.success
+                  : SemanticTone.warning,
+              icon: conn.installed
+                  ? Icons.check_circle_outline
+                  : Icons.pending_outlined,
+              label: conn.installed ? 'Conectado' : 'Falta instalar',
+            ),
+            SemanticChip(
+              compact: true,
+              tone: conn.canWrite ? SemanticTone.primary : SemanticTone.info,
+              icon: conn.canWrite ? Icons.edit_note : Icons.visibility,
+              label: conn.canWrite ? 'Lê e abre PR' : 'Só leitura',
+            ),
+            if (conn.canManageRunners)
+              const SemanticChip(
+                compact: true,
+                tone: SemanticTone.success,
+                icon: Icons.directions_run_outlined,
+                label: 'Runners',
+              ),
+          ],
+        ),
+        if (!conn.installed) ...<Widget>[
+          const SizedBox(height: 6),
+          Text(
+            'O app foi criado. Falta instalá-lo e escolher os repositórios '
+            'que a central pode ler.',
+            style: context.textTheme.bodySmall,
+          ),
+        ],
+        const SizedBox(height: 8),
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 8,
+          runSpacing: 6,
+          children: <Widget>[
+            if (hasInstallUrl && !conn.installed)
+              FilledButton.icon(
+                onPressed: busy ? null : () => openExternalUrl(conn.installUrl),
+                icon: const Icon(Icons.download_done, size: 16),
+                label: const Text('Instalar nos repositórios'),
+              ),
+            if (hasInstallUrl && conn.installed)
+              OutlinedButton.icon(
+                onPressed: busy ? null : () => openExternalUrl(conn.installUrl),
+                icon: const Icon(Icons.folder_copy_outlined, size: 16),
+                label: const Text('Escolher repositórios'),
+              ),
+            OutlinedButton.icon(
+              onPressed: busy ? null : onRefresh,
+              icon: const Icon(Icons.refresh, size: 16),
+              label: const Text('Conferir'),
+            ),
+            if (conn.settingsUrl.isNotEmpty)
+              IconButton(
+                tooltip: 'Configurações do app no GitHub',
+                onPressed: () => openExternalUrl(conn.settingsUrl),
+                icon: const Icon(Icons.open_in_new, size: 18),
+              ),
+            IconButton(
+              tooltip: 'Remover conexão',
+              color: context.colorScheme.error,
+              onPressed: busy ? null : onRemove,
+              icon: const Icon(Icons.delete_outline, size: 18),
+            ),
+          ],
+        ),
+      ],
     );
   }
 }
