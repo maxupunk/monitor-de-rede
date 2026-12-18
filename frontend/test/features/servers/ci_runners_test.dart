@@ -241,6 +241,7 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
   final List<RunnerHostView> initialHosts;
   RunnerReadinessView? readinessResult;
   final List<RunnerPoolInput> createdInputs = <RunnerPoolInput>[];
+  final List<(int, RunnerPoolPatch)> updatedPools = <(int, RunnerPoolPatch)>[];
   final List<(int, RunnerHostLimitsInput)> updatedHostLimits =
       <(int, RunnerHostLimitsInput)>[];
   int readinessCalls = 0;
@@ -251,6 +252,12 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
 
   @override
   Future<void> fetchPools() async {}
+
+  @override
+  Future<RunnerPoolView> updatePool(int id, RunnerPoolPatch patch) async {
+    updatedPools.add((id, patch));
+    return state.pools.firstWhere((pool) => pool.id == id);
+  }
 
   @override
   Future<RunnerHostView> updateHostLimits(
@@ -829,6 +836,45 @@ void main() {
 
         expect(copied, <String>[pool.workflowSnippet, pool.fallbackSnippet]);
         expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'pool em status error exibe botão Retomar e envia enabled: true',
+      (tester) async {
+        final pool = RunnerPoolView.fromJson(
+          _poolJson(id: 5, status: 'error', idle: 0, busy: 0),
+        );
+        final notifier = _FakeCiRunnersNotifier(
+          initialPools: <RunnerPoolView>[pool],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              ciRunnersProvider.overrideWith(() => notifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: SingleChildScrollView(
+                  padding: const EdgeInsets.all(12),
+                  child: RunnerPoolCard(pool: pool, canAdmin: true),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Retomar'), findsOneWidget);
+        expect(find.byIcon(Icons.play_arrow), findsOneWidget);
+        await tester.tap(find.text('Retomar'));
+        await tester.pumpAndSettle();
+
+        expect(notifier.updatedPools, hasLength(1));
+        expect(notifier.updatedPools.single.$1, 5);
+        expect(notifier.updatedPools.single.$2.enabled, isTrue);
       },
     );
   });

@@ -18,7 +18,7 @@ use netmonitor_core::{
 };
 
 use crate::{
-    ci_runners::{events, hosts, pools, readiness, supervisor::RunnerSupervisor},
+    ci_runners::{events, hosts, pools, readiness},
     controllers::deploys::audit,
     dtos::ci_runners::{
         RunnerForkApprovalInput, RunnerHistoryQuery, RunnerHostInput, RunnerPoolInput,
@@ -35,11 +35,6 @@ async fn pool_view(ctx: &AppContext, id: i64) -> AppResult<RunnerPoolView> {
     pools::view(ctx, id)
         .await?
         .ok_or_else(|| AppError::not_found("Pool de runners não encontrado"))
-}
-
-async fn notify_change(ctx: &AppContext, pool_id: i64) {
-    events::publish_pool(ctx, pool_id).await;
-    RunnerSupervisor::from_context(ctx).nudge(pool_id);
 }
 
 async fn list(State(ctx): State<AppContext>) -> AppResult<Response> {
@@ -92,7 +87,7 @@ async fn create(
         ),
     )
     .await;
-    notify_change(&ctx, row.id).await;
+    events::notify_pool_change(&ctx, row.id).await;
     let view = pool_view(&ctx, row.id).await?;
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
@@ -117,7 +112,7 @@ async fn update(
         ),
     )
     .await;
-    notify_change(&ctx, row.id).await;
+    events::notify_pool_change(&ctx, row.id).await;
     Ok(format::json(pool_view(&ctx, row.id).await?)?)
 }
 
@@ -135,7 +130,7 @@ async fn remove(
         format!("Remoção do pool de runners do GitHub '{}' pedida", row.name),
     )
     .await;
-    notify_change(&ctx, row.id).await;
+    events::notify_pool_change(&ctx, row.id).await;
     Ok(StatusCode::ACCEPTED.into_response())
 }
 
@@ -153,7 +148,7 @@ async fn stop_runner(
         format!("Parada do runner do GitHub '{}' pedida", runner.name),
     )
     .await;
-    notify_change(&ctx, pool_id).await;
+    events::notify_pool_change(&ctx, pool_id).await;
     Ok(StatusCode::ACCEPTED.into_response())
 }
 
@@ -185,10 +180,7 @@ async fn update_host(
 ) -> AppResult<Response> {
     let by = author(&ctx, &headers).await?;
     let limits = hosts::validate(&input)?;
-    hosts::save(&ctx.db, agent_id, &limits, &by).await?;
-    let view = hosts::view(&ctx, agent_id)
-        .await?
-        .ok_or_else(|| AppError::not_found("Servidor (agente) não encontrado"))?;
+    let view = hosts::apply(&ctx, agent_id, &limits, &by).await?;
     let cpus_label = view
         .cpus
         .map_or_else(|| "sem teto de CPU".to_string(), |c| format!("{c} vCPU"));
@@ -207,8 +199,6 @@ async fn update_host(
         ),
     )
     .await;
-    events::publish_host(&ctx, agent_id).await;
-    RunnerSupervisor::from_context(&ctx).nudge_all();
     Ok(format::json(view)?)
 }
 

@@ -19,6 +19,7 @@ pub mod ai;
 pub mod alerts;
 pub mod areas;
 pub mod audit;
+pub mod build;
 pub mod classifier;
 pub mod cluster;
 pub mod dashboard;

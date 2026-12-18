@@ -5,7 +5,7 @@
 
 use backend::app::App;
 use loco_rs::{app::AppContext, testing::prelude::*, TestServer};
-use netmonitor_core::models::{ci_runners, deploy_github_connections, users};
+use netmonitor_core::models::{ci_runner_pools, ci_runners, deploy_github_connections, users};
 use netmonitor_servers::{
     ci_runners::pools::{self, Draft, PublicAck},
     dtos::ci_runners::RunnerPoolInput,
@@ -394,6 +394,25 @@ async fn limites_por_servidor_sao_editados_pelo_admin_e_validam_pools() {
             .json(&json!({ "cpus": 4.0 }))
             .await;
         assert_eq!(over_cpu.status_code(), 422, "{}", over_cpu.text());
+
+        // Pool em erro com falhas acumuladas volta para starting ao receber enabled=true.
+        let mut failing: ci_runner_pools::ActiveModel = pool.clone().into();
+        failing.status = Set("error".into());
+        failing.failures = Set(5);
+        failing.last_error = Set(Some(
+            "Este host já roda 2 runner(s), o teto de AGENT_RUNNER_MAX".into(),
+        ));
+        failing.update(&ctx.db).await.expect("forçar erro");
+
+        let resumed = request
+            .patch(&format!("/api/deploys/runners/github/pools/{}", pool.id))
+            .json(&json!({ "enabled": true }))
+            .await;
+        assert_eq!(resumed.status_code(), 200, "{}", resumed.text());
+        let resumed = body(&resumed.text());
+        assert_eq!(resumed["status"], "starting");
+        assert_eq!(resumed["enabled"], true);
+        assert!(resumed["lastError"].is_null());
     })
     .await;
 }

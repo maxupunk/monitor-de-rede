@@ -370,7 +370,9 @@ pub async fn update<C: ConnectionTrait + TransactionTrait>(
         hosts::check_pool(&host, next_desired, &next_limits)?;
     }
     if let Some(enabled) = patch.enabled {
-        if enabled != row.enabled {
+        // Retomar um pool em erro é o operador pedindo outra tentativa.
+        let resuming_error = enabled && row.status == PoolStatus::Error.as_str();
+        if enabled != row.enabled || resuming_error {
             active.enabled = Set(enabled);
             if enabled {
                 active.status = Set(PoolStatus::Starting.as_str().to_string());

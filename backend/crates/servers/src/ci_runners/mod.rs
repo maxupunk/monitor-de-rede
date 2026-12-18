@@ -4,6 +4,8 @@
 //! remove os containers efêmeros pelas operações fechadas
 //! `DockerCall::Runner*`, sob a permissão `runner`.
 //!
+//! * [`ai_tools`] — diagnóstico e ações de runners para a IA e o servidor MCP;
+//! * [`diagnosis`] — regras puras de diagnóstico por servidor e pool;
 //! * [`hosts`] — limites de runners por servidor (quantidade geral e tetos por
 //!   runner);
 //! * [`pools`] — cadastro e validação dos pools, e a hidratação da tela;
@@ -13,6 +15,8 @@
 //! * [`plan`], [`supervisor`], [`events`] — a reconciliação no líder e o
 //!   tempo real pelo SSE.
 
+pub mod ai_tools;
+pub mod diagnosis;
 pub mod events;
 pub mod github;
 pub mod hosts;

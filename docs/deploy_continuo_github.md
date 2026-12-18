@@ -270,6 +270,13 @@ sudo iptables -I DOCKER-USER -s "$SUBNET" -m conntrack --ctstate ESTABLISHED,REL
 
 > A regra `ESTABLISHED,RELATED` inserida por último fica no topo da cadeia, permitindo o retorno de conexões de saída para a internet enquanto bloqueia novas conexões originadas pelos runners para a rede interna.
 
+### 9.6 Diagnóstico e configuração pela IA / MCP
+
+O catálogo canônico expõe duas ferramentas para o chat da IA e para agentes externos via MCP ([`docs/mcp.md`](mcp.md)):
+
+- **`get_ci_runners`** (escopo `deploys:read`): retorna a versão da central, os limites configurados por servidor, o teto local ao vivo de cada agente (`agentCeiling`), os pools/runners e uma lista de achados (`findings`) com causa e correção — diferenciando explicitamente agente local da central de **agente remoto** (o `.env` da central não vale para agentes remotos; qualquer ajuste de ambiente ou atualização de imagem/binário de um agente remoto precisa ser feito no próprio servidor remoto).
+- **`ci_runner_action`** (escopo `deploys:write`, somente administrador, auditada): permite ajustar limites por servidor (`set_host_limits`), atualizar pool (`update_pool`), retomar pool em erro (`resume_pool`, o mesmo que clicar em **Retomar** na tela) e pedir parada de um runner vivo (`stop_runner`).
+
 ---
 
 ## 10. Atualizar containers pelo CI (ADR 030)

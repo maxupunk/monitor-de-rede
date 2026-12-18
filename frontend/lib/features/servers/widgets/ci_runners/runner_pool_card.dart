@@ -59,14 +59,12 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
 
   Future<void> _toggleEnabled() async {
     if (_busy) return;
+    final shouldResume = !widget.pool.enabled || widget.pool.status == 'error';
     setState(() => _busy = true);
     try {
       await ref
           .read(ciRunnersProvider.notifier)
-          .updatePool(
-            widget.pool.id,
-            RunnerPoolPatch(enabled: !widget.pool.enabled),
-          );
+          .updatePool(widget.pool.id, RunnerPoolPatch(enabled: shouldResume));
     } catch (err) {
       _showError(err, 'Erro ao pausar ou retomar o pool.');
     } finally {
@@ -341,12 +339,16 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
                 OutlinedButton.icon(
                   onPressed: _busy || isRemoving ? null : _toggleEnabled,
                   icon: Icon(
-                    pool.enabled
+                    pool.enabled && pool.status != 'error'
                         ? Icons.pause_circle_outline
-                        : Icons.play_circle_outline,
+                        : Icons.play_arrow,
                     size: 18,
                   ),
-                  label: Text(pool.enabled ? 'Pausar' : 'Retomar'),
+                  label: Text(
+                    pool.enabled && pool.status != 'error'
+                        ? 'Pausar'
+                        : 'Retomar',
+                  ),
                 ),
                 TextButton.icon(
                   onPressed: () =>

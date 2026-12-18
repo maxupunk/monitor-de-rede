@@ -449,6 +449,8 @@ pub fn ai_tool_catalog() -> Vec<Box<dyn AiToolHandler>> {
         Box::new(netmonitor_servers::deploys::ai_tools::BuildStatus),
         Box::new(netmonitor_servers::deploys::ai_tools::BuildLog),
         Box::new(netmonitor_servers::deploys::ai_tools::DeployAction),
+        Box::new(netmonitor_servers::ci_runners::ai_tools::CiRunnerStatus),
+        Box::new(netmonitor_servers::ci_runners::ai_tools::CiRunnerAction),
         Box::new(netmonitor_servers::docker::transfers::ai_tools::DockerTransfers),
         Box::new(netmonitor_servers::docker::transfers::ai_tools::DockerTransferAction),
         Box::new(platform::PlatformStatus::new(vec![

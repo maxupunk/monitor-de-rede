@@ -565,12 +565,20 @@ async fn agent_facts(ctx: &AppContext, agent_id: i64) -> Option<AgentFacts> {
     })
 }
 
-async fn host_facts(ctx: &AppContext, agent_id: i64) -> Result<RunnerReadiness, String> {
+pub(crate) async fn host_facts_for_image(
+    ctx: &AppContext,
+    agent_id: i64,
+    image: &str,
+) -> Result<RunnerReadiness, String> {
     let host = hosts::resolve(ctx, HostKey::agent(agent_id)).map_err(|error| error.to_string())?;
     host.runners
-        .runner_readiness(&default_runner_image())
+        .runner_readiness(image)
         .await
         .map_err(|error| error.to_string())
+}
+
+async fn host_facts(ctx: &AppContext, agent_id: i64) -> Result<RunnerReadiness, String> {
+    host_facts_for_image(ctx, agent_id, &default_runner_image()).await
 }
 
 fn connection_facts(row: &deploy_github_connections::Model) -> ConnectionFacts {

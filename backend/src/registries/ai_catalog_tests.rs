@@ -43,7 +43,11 @@ fn ferramenta_de_deploy_declara_a_exposicao_mcp() {
     let deploy_tools: Vec<_> = ai_tool_catalog()
         .into_iter()
         .filter(|handler| handler.area() == Area::Servers)
-        .filter(|handler| handler.name().contains("deploy") || handler.name().contains("build"))
+        .filter(|handler| {
+            handler.name().contains("deploy")
+                || handler.name().contains("build")
+                || handler.name().contains("ci_runner")
+        })
         .collect();
     assert!(!deploy_tools.is_empty());
     for handler in deploy_tools {
@@ -388,10 +392,13 @@ async fn exporta_o_contrato_do_chat() {
 }
 
 /// O que toda pergunta de verdade paga em cada rodada, antes de qualquer
-/// dado: o system prompt e o núcleo de ferramentas. Medido em 3.044
-/// tokens (era 3.028, 3.021, 3.038, depois 2.795, 2.589, 2.675, 2.727 e 2.970). Subir o teto é
+/// dado: o system prompt e o núcleo de ferramentas. Medido em 3.055
+/// tokens (era 3.044, 3.028, 3.021, 3.038, depois 2.795, 2.589, 2.675, 2.727 e 2.970). Subir o teto é
 /// decisão, não acidente: cada token a mais aqui se paga em toda rodada de
-/// toda pergunta. Última subida (3.035 → 3.045): `get_docker_transfers` e
+/// toda pergunta. Última subida (3.045 → 3.060): `get_ci_runners` e
+/// `ci_runner_action` na linha do grupo `docker` (diagnóstico e configuração
+/// de runners do GitHub pela IA/MCP, ADR 029 — decisão do produto em
+/// 2026-12-18), ~11 tokens. Antes (3.035 → 3.045): `get_docker_transfers` e
 /// `docker_transfer_action` na linha do grupo `docker` (consultar e decidir
 /// sobre migrações entre servidores, ADR 026 — decisão do produto em
 /// 2026-11-30), ~16 tokens. Antes (3.025 → 3.035): `get_deploy_readiness` na
@@ -416,7 +423,7 @@ async fn exporta_o_contrato_do_chat() {
 /// (2.650 → 2.700): o grupo `audit` e a `list_plugin_apps`, ~25 tokens.
 #[test]
 fn custo_fixo_por_rodada_cabe_no_orcamento() {
-    const BUDGET: u64 = 3_045;
+    const BUDGET: u64 = 3_060;
     install_dashboard_widgets();
     install_ai_tools();
     let settings = AiSettings {

@@ -113,7 +113,7 @@ impl McpScope {
                 "Consultar aplicações, prontidão, execuções, compilações e logs de deploy."
             }
             Self::DeploysWrite => {
-                "Iniciar compilações, publicar revisões, restaurar versões e cancelar deploys ou builds."
+                "Iniciar compilações, publicar revisões, restaurar versões, cancelar deploys ou builds e configurar runners do GitHub (limites e pools)."
             }
             Self::DeploysApprove => {
                 "Aprovar ou recusar deploys pendentes que exigem aprovação manual."
@@ -173,7 +173,10 @@ pub fn is_mcp_safe(handler: &dyn AiToolHandler) -> bool {
     match handler.mcp_exposure() {
         McpExposure::Hidden => false,
         McpExposure::PluginAction => true,
-        McpExposure::ByKind | McpExposure::DeploysRead | McpExposure::DeploysAction => !matches!(
+        McpExposure::ByKind
+        | McpExposure::DeploysRead
+        | McpExposure::DeploysWrite
+        | McpExposure::DeploysAction => !matches!(
             handler.kind(),
             ToolKind::Interactive | ToolKind::DeviceAccess
         ),
@@ -191,7 +194,7 @@ pub fn scope_for_tool(handler: &dyn AiToolHandler) -> Option<McpScope> {
     match handler.mcp_exposure() {
         McpExposure::Hidden => None,
         McpExposure::DeploysRead => Some(McpScope::DeploysRead),
-        McpExposure::DeploysAction => Some(McpScope::DeploysWrite),
+        McpExposure::DeploysWrite | McpExposure::DeploysAction => Some(McpScope::DeploysWrite),
         McpExposure::PluginAction => Some(McpScope::PluginsRead),
         McpExposure::ByKind => match handler.kind() {
             ToolKind::Passive => Some(McpScope::Read),
@@ -501,12 +504,28 @@ mod tests {
             admin: false,
             exposure: McpExposure::ByKind,
         };
+        let runner_write = StubTool {
+            name: "ci_runner_action",
+            area: Area::Servers,
+            kind: ToolKind::Action,
+            admin: true,
+            exposure: McpExposure::DeploysWrite,
+        };
 
         assert_eq!(scope_for_tool(&deploy_read), Some(McpScope::DeploysRead));
+        assert_eq!(scope_for_tool(&runner_write), Some(McpScope::DeploysWrite));
         assert_eq!(scope_for_tool(&docker_write), Some(McpScope::DockerWrite));
         assert_eq!(scope_for_tool(&ping), Some(McpScope::Diagnostics));
         assert_eq!(scope_for_tool(&silence), Some(McpScope::OperationsWrite));
         assert_eq!(scope_for_tool(&summary), Some(McpScope::Read));
+        assert!(!token_allows_listing(
+            &runner_write,
+            &[McpScope::DeploysRead]
+        ));
+        assert!(token_allows_listing(
+            &runner_write,
+            &[McpScope::DeploysWrite]
+        ));
     }
 
     #[test]

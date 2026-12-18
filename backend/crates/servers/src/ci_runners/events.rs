@@ -86,6 +86,13 @@ pub async fn publish_pool(ctx: &AppContext, pool_id: i64) {
     }
 }
 
+/// Publica o pool no SSE (mais ocupação do host) e acorda o supervisor para
+/// aplicar a mudança sem esperar o próximo ciclo.
+pub async fn notify_pool_change(ctx: &AppContext, pool_id: i64) {
+    publish_pool(ctx, pool_id).await;
+    super::supervisor::RunnerSupervisor::from_context(ctx).nudge(pool_id);
+}
+
 /// Esquece o snapshot do pool e publica `{ "id": pool_id, "deleted": true }`.
 pub fn publish_deleted(ctx: &AppContext, pool_id: i64) {
     let Ok(bus) = EventBus::from_context(ctx) else {

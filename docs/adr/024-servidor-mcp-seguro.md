@@ -135,7 +135,7 @@ produção.
    | `read` | Consultas de leitura (resumo, dispositivos, monitores, alertas, logs, Docker, topologia, auditoria se admin) | Não (`get_audit_log` segue `admin_only`) |
    | `diagnostics` | Testes ativos de rede (`ping_host`, `traceroute`, `dns_lookup`, `scan_ports`, `run_playbook`) | Não (requer acesso à área) |
    | `deploys:read` | Consulta de aplicações, alvos, prontidão (`get_deploy_readiness`), execuções, compilações e logs | Não (requer leitura em Servidores) |
-   | `deploys:write` | Disparar compilação (`build`, com `noCache` opcional), publicar (`deploy`), restaurar (`restore`) e cancelar pendentes (`cancel`; o que aguarda aprovação só com `deploys:approve`, porque cancelá-lo é recusá-lo) | Sim (Servidores) |
+   | `deploys:write` | Disparar compilação (`build`, com `noCache` opcional), publicar (`deploy`), restaurar (`restore`), cancelar pendentes (`cancel`; o que aguarda aprovação só com `deploys:approve`, porque cancelá-lo é recusá-lo) e configurar runners do GitHub (`ci_runner_action`, via `McpExposure::DeploysWrite`) | Sim (Servidores) |
    | `deploys:approve` | Aprovar ou recusar execuções paradas em `awaiting_approval` | Sim (Servidores) |
    | `docker:write` | Ações em containers via `docker_container_action` (containers protegidos seguem recusados pelo agente) | Sim (Servidores) |
    | `operations:write` | Ações operacionais no Núcleo (silenciar/reconhecer alertas, manutenção, monitores, regras, tarefas agendadas, layout) | Não (requer escrita no Núcleo) |

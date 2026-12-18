@@ -25,7 +25,7 @@ use netmonitor_core::{
     },
 };
 
-use super::{pools, PoolStatus, RunnerStatus};
+use super::{events, pools, supervisor::RunnerSupervisor, PoolStatus, RunnerStatus};
 use crate::{dtos::ci_runners::RunnerHostInput, views::ci_runners::RunnerHostView};
 
 /// Padrão de runners simultâneos de um servidor sem configuração explícita.
@@ -192,6 +192,27 @@ pub async fn save<C: ConnectionTrait + TransactionTrait>(
     };
     txn.commit().await?;
     Ok(saved)
+}
+
+/// Grava os limites de um servidor, publica o snapshot SSE `deploys:runner-host`,
+/// acorda o supervisor e devolve a view atualizada.
+///
+/// # Errors
+///
+/// `404` se o agente não existir; banco.
+pub async fn apply(
+    ctx: &AppContext,
+    agent_id: i64,
+    limits: &HostLimits,
+    by: &str,
+) -> AppResult<RunnerHostView> {
+    save(&ctx.db, agent_id, limits, by).await?;
+    let view = view(ctx, agent_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Servidor (agente) não encontrado"))?;
+    events::publish_host(ctx, agent_id).await;
+    RunnerSupervisor::from_context(ctx).nudge_all();
+    Ok(view)
 }
 
 fn desired_for_pools(pools: &[ci_runner_pools::Model]) -> HashMap<i64, u32> {

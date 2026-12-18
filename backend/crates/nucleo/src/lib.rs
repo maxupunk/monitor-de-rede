@@ -30,13 +30,7 @@ pub use netmonitor_core::models;
 /// backups: a do pacote e o commit do build, quando houver.
 #[must_use]
 pub fn app_version() -> String {
-    format!(
-        "{} ({})",
-        env!("CARGO_PKG_VERSION"),
-        option_env!("BUILD_SHA")
-            .or(option_env!("GITHUB_SHA"))
-            .unwrap_or("dev")
-    )
+    netmonitor_core::build::app_version()
 }
 
 /// Banco dos testes de unidade do Núcleo: o esquema do núcleo e o da VPN, que

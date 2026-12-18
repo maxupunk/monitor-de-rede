@@ -92,7 +92,9 @@ pub enum McpExposure {
     ByKind,
     /// Consulta de deploy (`deploys:read`).
     DeploysRead,
-    /// A ação de deploy: o escopo depende da subação (executar ou aprovar).
+    /// Ação da área Servidores sob `deploys:write`, sem subação (admin-only).
+    DeploysWrite,
+    /// Ação de deploy: o escopo depende da subação (executar ou aprovar).
     DeploysAction,
     /// Ação de plugin ativo (`run_plugin_action`): exige `plugins:read` para
     /// ações de leitura e `plugins:write` para escrita, sempre só em plugins

@@ -89,7 +89,7 @@ repositório.
 | `read` | Consultas somente leitura: resumo do sistema, equipamentos, monitores, alertas, logs, hosts/containers Docker, topologia e auditoria (esta última só para admin) | Não |
 | `diagnostics` | Testes ativos de rede: `ping_host`, `traceroute`, `dns_lookup`, `scan_ports` e `run_playbook` | Não (acesso à área) |
 | `deploys:read` | Listar aplicações, alvos e execuções (`get_deploys`), checar prontidão (`get_deploy_readiness`), consultar compilações (`get_builds`) e ler logs (`get_deploy_log`, `get_build_log`) | Não (leitura em Servidores) |
-| `deploys:write` | Disparar compilação (`build`, com opção `noCache`), publicar (`deploy`), restaurar versão anterior (`restore`) e cancelar execuções/compilações pendentes (`cancel`; execução em **Aguarda aprovação** só com `deploys:approve`, porque cancelá-la é recusá-la) | Sim (Servidores) |
+| `deploys:write` | Disparar compilação (`build`, com opção `noCache`), publicar (`deploy`), restaurar versão anterior (`restore`), cancelar execuções/compilações pendentes (`cancel`; execução em **Aguarda aprovação** só com `deploys:approve`, porque cancelá-la é recusá-la) e configurar runners do GitHub (`ci_runner_action`: limites por servidor, atualização/retomada de pools e parada de runners) | Sim (Servidores) |
 | `deploys:approve` | Aprovar ou recusar execuções paradas em **Aguarda aprovação** (`awaiting_approval`) | Sim (Servidores) |
 | `docker:write` | Iniciar, parar ou reiniciar containers via `docker_container_action` (containers protegidos seguem bloqueados pelo agente) | Sim (Servidores) |
 | `operations:write` | Ações no Núcleo: reconhecer/silenciar alertas, criar janela de manutenção, monitores, regras de alerta, tarefas agendadas e layout do dashboard | Não (escrita no Núcleo) |
