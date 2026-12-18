@@ -45,6 +45,8 @@ impl CloudExplorer {
         config: &StorageConfig,
         provider: Option<StorageProvider>,
     ) -> Result<Self, StorageError> {
+        install_http_transport();
+
         // Construtor **tipado** (`from_iter::<services::S3>`), e não o
         // `via_iter("s3", …)` por nome de scheme. O segundo depende de um
         // registro global que só existe com a feature `auto-register-services`;
@@ -325,7 +327,25 @@ impl StorageExplorer for CloudExplorer {
     }
 }
 
-/// Erro de configuração recusada pelo próprio builder do provider.
+/// Garante o transporte HTTP (reqwest) padrão do `opendal` no processo.
+///
+/// Desde o 0.59 o transporte não vem embutido: quem o instala é o ctor da
+/// feature `auto-register-services`, desligada aqui (`default-features =
+/// false`, pelo mesmo motivo do construtor tipado acima). Sem esta chamada
+/// todo service HTTP falha já na primeira requisição com `ConfigInvalid`
+/// ("call HttpTransporter::install_default before using HTTP services") — que
+/// chega ao operador como "confira bucket, região e endpoint", mesmo com os
+/// dados corretos.
+///
+/// Fica no adapter, e não no `after_context`, porque é requisito do `opendal`:
+/// quem usa um [`StorageExplorer`] não precisa saber disso, e vale em todo
+/// processo (servidor, `task`, testes de unidade). A chamada é idempotente
+/// (*first-wins* no transporte, `Once` no registro), então repeti-la a cada
+/// destino montado custa só uma checagem atômica.
+fn install_http_transport() {
+    opendal::install_default();
+}
+
 /// O que dizer ao operador sobre uma falha do `opendal`.
 ///
 /// O texto cru do `opendal` carrega a operação, a URL inteira (duas vezes) e a
@@ -695,6 +715,35 @@ mod tests {
             CloudExplorer::new(&sftp, None),
             Err(StorageError::InvalidConfig)
         ));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_endpoint_is_not_reported_as_an_invalid_config() {
+        // Regressão: sem o transporte HTTP instalado, o `opendal` recusava
+        // toda requisição com `ConfigInvalid` antes de sair do processo, e o
+        // operador via "confira bucket, região e endpoint" com dados corretos.
+        // A porta 1 recusa a conexão: o erro tem de ser de rede.
+        let explorer = CloudExplorer::new(
+            &StorageConfig::S3(S3Config {
+                bucket: "backups".to_string(),
+                endpoint: Some("http://127.0.0.1:1".to_string()),
+                access_key_id: "chave".to_string(),
+                secret_access_key: Some("segredo".to_string()),
+                ..S3Config::default()
+            }),
+            Some(StorageProvider::CloudflareR2),
+        )
+        .expect("adapter");
+
+        let error = explorer
+            .test_connection()
+            .await
+            .expect_err("a porta 1 não aceita conexão");
+
+        assert!(
+            !error.to_string().contains("recusou a configuração"),
+            "falha de rede reportada como configuração inválida: {error}"
+        );
     }
 
     #[test]
