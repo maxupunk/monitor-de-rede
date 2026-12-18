@@ -152,7 +152,7 @@ curl -fsSL -o .env https://github.com/maxupunk/monitor-de-rede/releases/latest/d
 | `BTEST_LISTEN` | `0.0.0.0:2000` | servidor do teste de enlace MikroTik; vazio desliga |
 | `DB_MAX_CONNECTIONS` | `10` | conexões do pool (`DB_MIN_CONNECTIONS`, `DB_CONNECT_TIMEOUT`, `DB_IDLE_TIMEOUT` em ms) |
 | `DOCKER_ENABLED` | `true` | `false` desliga o acesso do agente local à Engine |
-| `AGENT_RUNNER_IMAGES`, `AGENT_RUNNER_MAX`, `AGENT_RUNNER_CPUS`, `AGENT_RUNNER_MEMORY` | — / `2` | runners do GitHub ([ADR 029](adr/029-runners-github-pelo-agente.md)), com `runner` no `LOCAL_AGENT_ALLOW` |
+| `AGENT_RUNNER_IMAGES` | — | imagens aceitas nos runners do GitHub ([ADR 029](adr/029-runners-github-pelo-agente.md)), com `runner` no `LOCAL_AGENT_ALLOW`. Limites de quantidade, CPU e memória ficam na tela (**Runners do GitHub → Limites por servidor**); `AGENT_RUNNER_MAX`, `AGENT_RUNNER_CPUS` e `AGENT_RUNNER_MEMORY` seguem como teto rígido opcional e avançado no ambiente do agente (sem eles vale o configurado na central) |
 | `OLLAYA_API_KEY` | — | exige `Authorization: Bearer` no Ollaya; a central recebe o mesmo valor |
 | `OLLAYA_KEEP_ALIVE` / `OLLAMA_KEEP_ALIVE` | `30m` | quanto tempo um modelo da IA fica carregado sem uso |
 | `OLLAMA_CONTEXT_LENGTH` | `16384` | janela de contexto do chat (o `/v1` ignora o `num_ctx` da tela) |

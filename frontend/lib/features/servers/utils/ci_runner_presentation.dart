@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/core/models/agent_permission_models.dart';
+import 'package:netmonitor_app/features/servers/models/agent_models.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
 import 'package:netmonitor_app/features/servers/utils/status_visual.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -189,4 +190,99 @@ String buildRunnerLabelsVariableValue(List<String> labels) {
       : effectiveRunnerLabels(labels);
   final escaped = effective.map((l) => '"$l"').join(',');
   return '[$escaped]';
+}
+
+/// Resumo dos tetos de CPU e memória por runner em um servidor.
+String formatRunnerHostResourceSummary(double? cpus, String? memory) {
+  final trimmedMem = memory?.trim() ?? '';
+  final parts = <String>[
+    if (cpus != null) '${formatDecimal(cpus, maxDigits: 2)} vCPU',
+    if (trimmedMem.isNotEmpty) trimmedMem,
+  ];
+  if (parts.isEmpty) return 'sem teto por runner';
+  return 'até ${parts.join(' · ')} por runner';
+}
+
+/// Resolve os limites efetivos de um servidor, aplicando o padrão quando ainda
+/// não houver entrada vinda da API.
+RunnerHostView effectiveRunnerHostLimits(
+  int agentId, {
+  required List<RunnerHostView> hosts,
+  List<AgentView> agents = const <AgentView>[],
+  List<RunnerPoolView> pools = const <RunnerPoolView>[],
+}) {
+  RunnerHostView? existing;
+  for (final host in hosts) {
+    if (host.agentId == agentId) {
+      existing = host;
+      break;
+    }
+  }
+  AgentView? agent;
+  for (final item in agents) {
+    if (item.id == agentId) {
+      agent = item;
+      break;
+    }
+  }
+  final agentPools = pools.where((p) => p.agentId == agentId).toList();
+
+  if (existing != null) {
+    return existing.copyWith(
+      agentName: agent?.name.isNotEmpty == true ? agent!.name : null,
+      agentOnline: agent?.connected,
+    );
+  }
+
+  final fallbackName =
+      agent?.name ?? agentPools.firstOrNull?.agentName ?? 'Servidor #$agentId';
+  final fallbackOnline =
+      agent?.connected ?? agentPools.firstOrNull?.agentOnline ?? false;
+  final liveRunners = agentPools.fold<int>(
+    0,
+    (acc, p) => acc + p.counts.totalLive,
+  );
+  final desiredRunners = agentPools
+      .where((p) => p.enabled)
+      .fold<int>(0, (acc, p) => acc + p.desiredRunners);
+
+  return RunnerHostView(
+    agentId: agentId,
+    agentName: fallbackName,
+    agentOnline: fallbackOnline,
+    maxRunners: kDefaultHostMaxRunners,
+    liveRunners: liveRunners,
+    desiredRunners: desiredRunners,
+  );
+}
+
+/// Mescla servidores elegíveis (`policy` com `runner`), servidores com pools e
+/// entradas já carregadas em `hosts`, ordenados por nome (case-insensitive).
+List<RunnerHostView> mergeRunnerHosts({
+  required List<RunnerHostView> hosts,
+  required List<AgentView> agents,
+  required List<RunnerPoolView> pools,
+}) {
+  final ids = <int>{
+    for (final host in hosts) host.agentId,
+    for (final pool in pools) pool.agentId,
+    for (final agent in agents)
+      if (agent.host.policy.contains('runner')) agent.id,
+  };
+  final merged =
+      <RunnerHostView>[
+        for (final id in ids)
+          effectiveRunnerHostLimits(
+            id,
+            hosts: hosts,
+            agents: agents,
+            pools: pools,
+          ),
+      ]..sort((a, b) {
+        final byName = a.agentName.toLowerCase().compareTo(
+          b.agentName.toLowerCase(),
+        );
+        return byName != 0 ? byName : a.agentId.compareTo(b.agentId);
+      });
+  return List<RunnerHostView>.unmodifiable(merged);
 }

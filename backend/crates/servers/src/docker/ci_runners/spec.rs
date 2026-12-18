@@ -57,19 +57,7 @@ impl fmt::Debug for RunnerSpec {
 /// lado vale o do outro).
 #[must_use]
 pub fn effective_limits(requested: &RunnerLimits, local: &RunnerLimits) -> RunnerLimits {
-    let cpus = match (requested.cpus, local.cpus) {
-        (Some(asked), Some(cap)) => Some(asked.min(cap)),
-        (asked, cap) => asked.or(cap),
-    };
-    let memory = match (&requested.memory, &local.memory) {
-        (Some(asked), Some(cap)) => match (parse_memory(asked), parse_memory(cap)) {
-            (Some(a), Some(c)) if a > c => Some(cap.clone()),
-            (Some(_), _) => Some(asked.clone()),
-            (None, _) => Some(cap.clone()),
-        },
-        (asked, cap) => asked.clone().or_else(|| cap.clone()),
-    };
-    RunnerLimits { cpus, memory }
+    requested.capped_by(local)
 }
 
 #[allow(clippy::cast_possible_truncation)]

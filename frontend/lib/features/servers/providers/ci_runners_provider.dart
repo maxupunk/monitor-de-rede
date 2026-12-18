@@ -5,20 +5,22 @@ import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
 
-/// Estado em memória dos pools de self-hosted runners do GitHub (ADR 029).
+/// Estado em memória dos pools e limites por servidor de runners (ADR 029).
 ///
-/// Atualizações ao vivo chegam exclusivamente via SSE (`deploys:runner-pool`).
-/// Zero polling.
+/// Atualizações ao vivo chegam exclusivamente via SSE (`deploys:runner-pool` e
+/// `deploys:runner-host`). Zero polling.
 @immutable
 class CiRunnersState {
   const CiRunnersState({
     this.pools = const <RunnerPoolView>[],
+    this.hosts = const <RunnerHostView>[],
     this.loading = false,
     this.loaded = false,
     this.error,
   });
 
   final List<RunnerPoolView> pools;
+  final List<RunnerHostView> hosts;
   final bool loading;
   final bool loaded;
   final String? error;
@@ -30,8 +32,16 @@ class CiRunnersState {
     return null;
   }
 
+  RunnerHostView? hostFor(int agentId) {
+    for (final host in hosts) {
+      if (host.agentId == agentId) return host;
+    }
+    return null;
+  }
+
   CiRunnersState copyWith({
     List<RunnerPoolView>? pools,
+    List<RunnerHostView>? hosts,
     bool? loading,
     bool? loaded,
     String? error,
@@ -39,6 +49,7 @@ class CiRunnersState {
   }) {
     return CiRunnersState(
       pools: pools ?? this.pools,
+      hosts: hosts ?? this.hosts,
       loading: loading ?? this.loading,
       loaded: loaded ?? this.loaded,
       error: clearError ? null : (error ?? this.error),
@@ -46,10 +57,11 @@ class CiRunnersState {
   }
 }
 
-/// Gerencia pools de runners do GitHub (ADR 029).
+/// Gerencia pools de runners do GitHub e limites por servidor (ADR 029).
 ///
 /// HTTP ocorre apenas na carga inicial e em ações explícitas do usuário;
-/// snapshots e remoções chegam pelo barramento SSE (`deploys:runner-pool`).
+/// snapshots e remoções chegam pelo barramento SSE (`deploys:runner-pool` e
+/// `deploys:runner-host`).
 class CiRunnersNotifier extends Notifier<CiRunnersState> {
   @override
   CiRunnersState build() => const CiRunnersState();
@@ -68,15 +80,40 @@ class CiRunnersNotifier extends Notifier<CiRunnersState> {
     return List<RunnerPoolView>.unmodifiable(next);
   }
 
-  /// Carga pontual da lista de pools ao abrir a página ou clicar em Atualizar.
+  List<RunnerHostView> _upsertHostSorted(
+    List<RunnerHostView> current,
+    RunnerHostView host,
+  ) {
+    final next = <RunnerHostView>[
+      for (final item in current)
+        if (item.agentId != host.agentId) item,
+      host,
+    ]..sort(_compareHostsByName);
+    return List<RunnerHostView>.unmodifiable(next);
+  }
+
+  static int _compareHostsByName(RunnerHostView a, RunnerHostView b) {
+    final byName = a.agentName.toLowerCase().compareTo(
+      b.agentName.toLowerCase(),
+    );
+    return byName != 0 ? byName : a.agentId.compareTo(b.agentId);
+  }
+
+  /// Carga pontual da lista de pools e limites por servidor.
+  Future<void> load() => fetchPools();
+
+  /// Carga pontual da lista de pools e limites ao abrir a página ou atualizar.
   Future<void> fetchPools() async {
     state = state.copyWith(loading: true, clearError: true);
     try {
       final raw = await _api.get<Map<String, dynamic>>('/deploys/runners');
-      final parsed = asJsonList(raw['pools'], RunnerPoolView.fromJson)
+      final parsedPools = asJsonList(raw['pools'], RunnerPoolView.fromJson)
         ..sort((a, b) => a.id.compareTo(b.id));
+      final parsedHosts = asJsonList(raw['hosts'], RunnerHostView.fromJson)
+        ..sort(_compareHostsByName);
       state = state.copyWith(
-        pools: List<RunnerPoolView>.unmodifiable(parsed),
+        pools: List<RunnerPoolView>.unmodifiable(parsedPools),
+        hosts: List<RunnerHostView>.unmodifiable(parsedHosts),
         loading: false,
         loaded: true,
       );
@@ -89,6 +126,34 @@ class CiRunnersNotifier extends Notifier<CiRunnersState> {
         ),
       );
     }
+  }
+
+  /// Aplica diretamente o payload SSE de `deploys:runner-host` sem chamar a API.
+  void applyHostPayload(Map<String, dynamic> payload) {
+    final parsed = RunnerHostView.tryFromJson(payload);
+    if (parsed == null) return;
+    state = state.copyWith(
+      hosts: _upsertHostSorted(state.hosts, parsed),
+      loaded: true,
+    );
+  }
+
+  /// Atualiza os limites de runners de um servidor (`PUT /deploys/runners/github/hosts/{agentId}`).
+  Future<RunnerHostView> updateHostLimits(
+    int agentId,
+    RunnerHostLimitsInput input,
+  ) async {
+    final raw = await _api.put<Map<String, dynamic>>(
+      '/deploys/runners/github/hosts/$agentId',
+      data: input.toJson(),
+    );
+    final updated = RunnerHostView.fromJson(raw);
+    state = state.copyWith(
+      hosts: _upsertHostSorted(state.hosts, updated),
+      loaded: true,
+      clearError: true,
+    );
+    return updated;
   }
 
   /// Aplica diretamente o payload SSE de `deploys:runner-pool` sem chamar a API.

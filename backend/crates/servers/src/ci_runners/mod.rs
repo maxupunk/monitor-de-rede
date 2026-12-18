@@ -4,6 +4,8 @@
 //! remove os containers efêmeros pelas operações fechadas
 //! `DockerCall::Runner*`, sob a permissão `runner`.
 //!
+//! * [`hosts`] — limites de runners por servidor (quantidade geral e tetos por
+//!   runner);
 //! * [`pools`] — cadastro e validação dos pools, e a hidratação da tela;
 //! * [`github`] — a configuração JIT, a remoção do runner, a visibilidade e
 //!   a política de PR de fork, pelo GitHub App;
@@ -13,6 +15,7 @@
 
 pub mod events;
 pub mod github;
+pub mod hosts;
 pub mod plan;
 pub mod pools;
 pub mod readiness;

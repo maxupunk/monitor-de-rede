@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use agent_protocol::{
     docker::{
-        ci_runners::{RunnerChunk, RunnerContainer, RunnerExit, RunnerStartRequest},
+        ci_runners::{RunnerChunk, RunnerContainer, RunnerExit, RunnerLimits, RunnerStartRequest},
         DockerError,
     },
     policy::Permission,
@@ -47,6 +47,7 @@ use netmonitor_core::{
 
 use super::{
     events, github,
+    hosts::{self as runner_hosts, HostLimits},
     plan::{self, Action},
     pools, PoolStatus, RunnerStatus,
 };
@@ -373,6 +374,37 @@ async fn probe_agent(ctx: &AppContext, probe_id: i64) -> AgentProbeState {
     }
 }
 
+/// Conta quantos runners vivos existem em **todos** os pools de cada probe.
+async fn live_counts_for_probes(
+    ctx: &AppContext,
+    probe_ids: &[i64],
+) -> AppResult<HashMap<i64, usize>> {
+    if probe_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let all_pools = ci_runner_pools::Entity::find()
+        .filter(ci_runner_pools::Column::ProbeId.is_in(probe_ids.iter().copied()))
+        .all(&ctx.db)
+        .await?;
+    if all_pools.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let pool_probe: HashMap<i64, i64> = all_pools.iter().map(|p| (p.id, p.probe_id)).collect();
+    let pool_ids: Vec<i64> = pool_probe.keys().copied().collect();
+    let runners = ci_runners::Entity::find()
+        .filter(ci_runners::Column::PoolId.is_in(pool_ids))
+        .filter(ci_runners::Column::Status.is_in(RunnerStatus::LIVE.map(RunnerStatus::as_str)))
+        .all(&ctx.db)
+        .await?;
+    let mut counts: HashMap<i64, usize> = HashMap::new();
+    for runner in runners {
+        if let Some(&probe_id) = pool_probe.get(&runner.pool_id) {
+            *counts.entry(probe_id).or_default() += 1;
+        }
+    }
+    Ok(counts)
+}
+
 /// Executa uma rodada de reconciliação para o escopo pedido.
 async fn reconcile(
     ctx: &AppContext,
@@ -396,22 +428,58 @@ async fn reconcile(
         }
     }
 
+    let probe_ids: Vec<i64> = probe_states.keys().copied().collect();
+    let host_limits_map = runner_hosts::all(&ctx.db).await?;
+    let live_by_probe = live_counts_for_probes(ctx, &probe_ids).await?;
+    let mut budgets: HashMap<i64, usize> = probe_ids
+        .iter()
+        .map(|&probe_id| {
+            let max = host_limits_map
+                .get(&probe_id)
+                .map_or(HostLimits::default().max_runners, |l| l.max_runners);
+            let live = live_by_probe.get(&probe_id).copied().unwrap_or(0);
+            (probe_id, runner_hosts::budget(max, live))
+        })
+        .collect();
+
+    // Pools são percorridos por id crescente (`load_pools`): em disputa de
+    // vagas no mesmo servidor, o pool mais antigo tem prioridade.
+    let default_host_limits = HostLimits::default();
     for pool in pools {
+        let probe_id = pool.probe_id;
         let state = probe_states
-            .get(&pool.probe_id)
+            .get(&probe_id)
             .unwrap_or(&AgentProbeState::Offline);
-        if let Err(error) = reconcile_pool(ctx, supervisor, pool, state, now, run_cancel).await {
+        let host_limit = host_limits_map
+            .get(&probe_id)
+            .unwrap_or(&default_host_limits);
+        let host_budget = budgets.entry(probe_id).or_default();
+        if let Err(error) = reconcile_pool(
+            ctx,
+            supervisor,
+            pool,
+            state,
+            host_limit,
+            host_budget,
+            now,
+            run_cancel,
+        )
+        .await
+        {
             tracing::warn!(%error, "falha ao reconciliar pool de runners");
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_pool(
     ctx: &AppContext,
     supervisor: &RunnerSupervisor,
     mut pool: ci_runner_pools::Model,
     agent_state: &AgentProbeState,
+    host_limit: &HostLimits,
+    host_budget: &mut usize,
     now: DateTime<Utc>,
     run_cancel: &CancellationToken,
 ) -> AppResult<()> {
@@ -557,12 +625,22 @@ async fn reconcile_pool(
                 if !fork_verified {
                     continue;
                 }
+                if *host_budget == 0 {
+                    tracing::debug!(
+                        pool_id,
+                        probe_id = pool.probe_id,
+                        "limite de runners do servidor atingido; aguardando vaga"
+                    );
+                    continue;
+                }
+                *host_budget -= 1;
                 let created = insert_starting_runner(ctx, &pool).await?;
                 spawn_start_runner(
                     ctx.clone(),
                     supervisor.clone(),
                     pool.clone(),
                     created,
+                    host_limit.limits.clone(),
                     run_cancel.clone(),
                 );
                 changed = true;
@@ -571,6 +649,7 @@ async fn reconcile_pool(
                 supervisor.cancel_pool_waits(pool_id);
                 delete_pool_row(ctx, pool_id).await?;
                 events::publish_deleted(ctx, pool_id);
+                events::publish_host(ctx, pool.probe_id).await;
                 return Ok(());
             }
         }
@@ -929,10 +1008,12 @@ fn spawn_start_runner(
     supervisor: RunnerSupervisor,
     pool: ci_runner_pools::Model,
     runner: ci_runners::Model,
+    host_limits: RunnerLimits,
     run_cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
-        if let Err(error) = start_runner_once(&ctx, &supervisor, &pool, &runner, &run_cancel).await
+        if let Err(error) =
+            start_runner_once(&ctx, &supervisor, &pool, &runner, &host_limits, &run_cancel).await
         {
             let message = error.to_string();
             tracing::warn!(
@@ -952,6 +1033,7 @@ async fn start_runner_once(
     supervisor: &RunnerSupervisor,
     pool: &ci_runner_pools::Model,
     runner: &ci_runners::Model,
+    host_limits: &RunnerLimits,
     run_cancel: &CancellationToken,
 ) -> AppResult<()> {
     let repository = pool
@@ -1000,7 +1082,7 @@ async fn start_runner_once(
         name: runner.name.clone(),
         image: pool.image.clone(),
         jit_config: jit.config,
-        limits: pools::stored_limits(pool),
+        limits: pools::stored_limits(pool).capped_by(host_limits),
         // Defesa em profundidade: cache de ferramentas sempre desligado em repo público.
         tool_cache: pool.tool_cache && !pool.public_repository,
     };

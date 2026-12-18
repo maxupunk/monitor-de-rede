@@ -172,9 +172,6 @@ services:
       AGENT_TOKEN_FILE: /local-agent/token
       AGENT_ALLOW: ${LOCAL_AGENT_ALLOW:-read,lifecycle,update,compose,volume_export,monitor,deploy,build,migrate}
       AGENT_RUNNER_IMAGES: ${AGENT_RUNNER_IMAGES:-}
-      AGENT_RUNNER_MAX: ${AGENT_RUNNER_MAX:-2}
-      AGENT_RUNNER_CPUS: ${AGENT_RUNNER_CPUS:-}
-      AGENT_RUNNER_MEMORY: ${AGENT_RUNNER_MEMORY:-}
       DOCKER_ENABLED: ${DOCKER_ENABLED:-true}
       TZ: ${TZ:-America/Fortaleza}
     volumes:

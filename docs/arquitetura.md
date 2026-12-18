@@ -857,14 +857,18 @@ configuração JIT de uso único pelo GitHub App (`Scope::Runners`,
 operações fechadas `DockerCall::Runner*` (protocolo 10, permissão `runner`
 fora do padrão). Cada runner sobe como container efêmero (`AutoRemove`) na rede
 isolada `netmonitor-runners` (sem ICC, sem `docker.sock`, sem bind do host e
-sem privilégio), com imagem restrita a `AGENT_RUNNER_IMAGES` e teto local de
-CPU, memória e quantidade (`AGENT_RUNNER_MAX/CPUS/MEMORY`). A configuração JIT
-vai apenas como `Secret` em `ACTIONS_RUNNER_INPUT_JITCONFIG` (redigido por
-`is_sensitive_name`). O `RunnerSupervisor` (no `shared_store`, rodando só no
-líder) reconcilia pools em `ci_runner_pools`/`ci_runners`, acompanha a saída
-por `RunnerWait` (idempotente) e publica snapshots no SSE `deploys:runner-pool`
-sem polling; repositórios públicos exigem política de PR de fork em
-`all_external_contributors`, termo auditado e cache desabilitado.
+sem privilégio), com imagem restrita a `AGENT_RUNNER_IMAGES`, limites
+operacionais por servidor configurados na central (`ci_runner_hosts`, com teto
+geral de runners simultâneos e tetos opcionais de CPU/memória por runner) e
+teto rígido local opcional no ambiente do agente (`AGENT_RUNNER_MAX/CPUS/MEMORY`,
+padrão 32 quando omitido). A configuração JIT vai apenas como `Secret` em
+`ACTIONS_RUNNER_INPUT_JITCONFIG` (redigido por `is_sensitive_name`). O
+`RunnerSupervisor` (no `shared_store`, rodando só no líder) reconcilia pools em
+`ci_runner_pools`/`ci_runners`, respeita o orçamento de cada servidor, acompanha
+a saída por `RunnerWait` (idempotente) e publica snapshots nos tópicos SSE
+`deploys:runner-pool` e `deploys:runner-host` sem polling; repositórios públicos
+exigem política de PR de fork em `all_external_contributors`, termo auditado e
+cache desabilitado.
 
 **Limpeza do resíduo de projeto** ([ADR 032](adr/032-limpar-residuo-de-projeto.md),
 `crates/servers/src/docker/project_prune/`). As regras são puras (`plan`): a

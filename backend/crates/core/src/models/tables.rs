@@ -16,8 +16,8 @@ use std::collections::HashSet;
 use loco_rs::Result;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-/// As 76 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
-pub const CREATION_ORDER: [&str; 76] = [
+/// As 77 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
+pub const CREATION_ORDER: [&str; 77] = [
     "users",
     "sites",
     "probes",
@@ -94,6 +94,7 @@ pub const CREATION_ORDER: [&str; 76] = [
     // Runners do GitHub (ADR 029). Depois de `probes` e da conexão com o
     // GitHub; os runners depois do pool.
     "ci_runner_pools",
+    "ci_runner_hosts",
     "ci_runners",
     // Atualização de imagens nos servidores Docker (ADR 030). Depois de
     // `probes` e `deploy_credentials`.
@@ -141,7 +142,7 @@ pub const LOG_TABLES: [&str; 2] = ["device_logs", "log_templates"];
 /// Nome legível de cada tabela, para as telas que falam de banco (o espaço
 /// ocupado, o conteúdo de um backup). Um teste garante que nenhuma tabela do
 /// esquema fique sem nome.
-const LABELS: [(&str, &str); 79] = [
+const LABELS: [(&str, &str); 80] = [
     ("users", "Usuários"),
     ("sites", "Sites"),
     ("probes", "Agentes e sondas"),
@@ -203,6 +204,7 @@ const LABELS: [(&str, &str); 79] = [
     ("deploy_runs", "Execuções de deploy"),
     ("docker_transfers", "Migrações entre servidores"),
     ("ci_runner_pools", "Pools de runners do GitHub"),
+    ("ci_runner_hosts", "Limites de runners por servidor"),
     ("ci_runners", "Runners do GitHub"),
     (
         "image_update_policies",
@@ -343,9 +345,9 @@ mod tests {
 
     #[test]
     fn cobre_todas_as_tabelas_sem_repetir() {
-        assert_eq!(CREATION_ORDER.len(), 76);
+        assert_eq!(CREATION_ORDER.len(), 77);
         let unicas: HashSet<&&str> = CREATION_ORDER.iter().collect();
-        assert_eq!(unicas.len(), 76, "há nome de tabela repetido");
+        assert_eq!(unicas.len(), 77, "há nome de tabela repetido");
     }
 
     #[test]

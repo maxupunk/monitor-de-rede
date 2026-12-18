@@ -2,15 +2,20 @@
 //! de criar um pool (`DockerCall::RunnerReadiness`).
 //!
 //! A política é **do host** (ADR 011): `AGENT_RUNNER_IMAGES` (as imagens
-//! liberadas), `AGENT_RUNNER_MAX` (quantos ao mesmo tempo) e
-//! `AGENT_RUNNER_CPUS`/`AGENT_RUNNER_MEMORY` (o teto de cada um). A central
-//! não amplia nada disso.
+//! liberadas) e os tetos locais opcionais `AGENT_RUNNER_MAX` (quantos ao mesmo
+//! tempo, padrão [`MAX_RUNNERS_PER_HOST`]) e
+//! `AGENT_RUNNER_CPUS`/`AGENT_RUNNER_MEMORY` (teto opcional de cada um).
+//! Os limites operacionais ficam na central (`ci_runner_hosts`); o ambiente do
+//! agente atua apenas como teto rígido local opcional. A central não amplia
+//! nada disso.
 
 use std::collections::HashMap;
 
 use bollard::container::ListContainersOptions;
 
-use agent_protocol::docker::ci_runners::{image_repository, validate_runner_image};
+use agent_protocol::docker::ci_runners::{
+    image_repository, validate_runner_image, MAX_RUNNERS_PER_HOST,
+};
 
 use super::{
     RunnerContainer, RunnerLimits, RunnerReadiness, DEFAULT_RUNNER_IMAGE, RUNNER_NAME_LABEL,
@@ -21,16 +26,12 @@ use crate::docker::{call, client, DockerError};
 /// Imagens liberadas, separadas por vírgula: repositórios
 /// (`ghcr.io/actions/actions-runner`) ou referências exatas (`repo:tag`).
 pub const IMAGES_ENV: &str = "AGENT_RUNNER_IMAGES";
-/// Runners ao mesmo tempo neste host.
+/// Teto rígido local opcional de runners ao mesmo tempo neste host.
 pub const MAX_ENV: &str = "AGENT_RUNNER_MAX";
-/// Teto de CPU de cada runner (núcleos, ex.: `2` ou `1.5`).
+/// Teto rígido local opcional de CPU de cada runner (núcleos, ex.: `2` ou `1.5`).
 pub const CPUS_ENV: &str = "AGENT_RUNNER_CPUS";
-/// Teto de memória de cada runner (ex.: `4g`).
+/// Teto rígido local opcional de memória de cada runner (ex.: `4g`).
 pub const MEMORY_ENV: &str = "AGENT_RUNNER_MEMORY";
-/// Padrão de `AGENT_RUNNER_MAX`.
-pub const DEFAULT_MAX_RUNNERS: u32 = 2;
-/// Teto absoluto de `AGENT_RUNNER_MAX`.
-const MAX_RUNNERS_CAP: u32 = 32;
 /// Abaixo disto de memória por runner, a prontidão avisa.
 const LOW_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Abaixo disto de disco livre, a prontidão avisa.
@@ -82,8 +83,8 @@ impl RunnerPolicy {
         }
         let max_runners = max
             .and_then(|raw| raw.trim().parse::<u32>().ok())
-            .unwrap_or(DEFAULT_MAX_RUNNERS)
-            .min(MAX_RUNNERS_CAP);
+            .unwrap_or(MAX_RUNNERS_PER_HOST)
+            .min(MAX_RUNNERS_PER_HOST);
         let cpus = cpus
             .and_then(|raw| raw.trim().parse::<f64>().ok())
             .filter(|cpus| cpus.is_finite() && *cpus > 0.0)
@@ -134,10 +135,12 @@ pub fn warnings(readiness: &RunnerReadiness) -> Vec<String> {
         "Os jobs saem para a rede do host pela bridge: bloqueie a LAN com uma regra DOCKER-USER se o código do workflow não deve alcançá-la".to_string(),
     ];
     if readiness.max_runners == 0 {
-        warnings.push(format!("{MAX_ENV}=0: este host não aceita runners"));
+        warnings.push(format!(
+            "{MAX_ENV}=0: o teto local deste agente impede runners"
+        ));
     } else if readiness.running >= readiness.max_runners {
         warnings.push(format!(
-            "O teto de {} runner(s) deste host ({MAX_ENV}) já está em uso",
+            "O teto local deste agente ({MAX_ENV}={}) já está em uso",
             readiness.max_runners
         ));
     }
@@ -275,13 +278,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn padrao_e_a_imagem_oficial_dois_runners_e_um_nucleo_livre() {
+    fn padrao_e_a_imagem_oficial_teto_maximo_e_um_nucleo_livre() {
         let policy = RunnerPolicy::parse(None, None, None, None, Some(8));
         assert_eq!(
             policy.allowed_images,
             vec![DEFAULT_RUNNER_IMAGE.to_string()]
         );
-        assert_eq!(policy.max_runners, DEFAULT_MAX_RUNNERS);
+        assert_eq!(policy.max_runners, MAX_RUNNERS_PER_HOST);
         assert_eq!(policy.limits.cpus, Some(7.0));
         assert_eq!(policy.limits.memory, None);
         assert_eq!(
@@ -316,11 +319,11 @@ mod tests {
             fallback.allowed_images,
             vec![DEFAULT_RUNNER_IMAGE.to_string()]
         );
-        assert_eq!(fallback.max_runners, DEFAULT_MAX_RUNNERS);
+        assert_eq!(fallback.max_runners, MAX_RUNNERS_PER_HOST);
         assert_eq!(fallback.limits, RunnerLimits::default());
         assert_eq!(
             RunnerPolicy::parse(None, Some("1000"), None, None, None).max_runners,
-            MAX_RUNNERS_CAP
+            MAX_RUNNERS_PER_HOST
         );
     }
 

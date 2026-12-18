@@ -3,6 +3,7 @@ pub mod ai_conversations;
 pub mod alert_events;
 pub mod alert_rules;
 pub mod audit_logs;
+pub mod ci_runner_hosts;
 pub mod ci_runner_pools;
 pub mod ci_runners;
 pub mod container_metrics_1m;

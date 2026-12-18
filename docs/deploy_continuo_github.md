@@ -218,18 +218,17 @@ A emissão da configuração JIT (`generate-jitconfig`) e a conferência de prot
 
 ### 9.2 Liberar o agente no servidor
 
-A permissão `runner` fica **fora do padrão** (inclusive no agente local da central) porque executa código de workflows no host. No servidor escolhido, habilite a permissão na política local e ajuste os tetos de recursos:
+A permissão `runner` fica **fora do padrão** (inclusive no agente local da central) porque executa código de workflows no host. No servidor escolhido, habilite a permissão na política local (e, se usar imagem customizada, libere-a em `AGENT_RUNNER_IMAGES`):
 
 ```bash
 AGENT_ALLOW=read,lifecycle,monitor,runner
-# Opcionais (tetos locais aplicados mesmo que a central peça mais):
+# Opcional (vazio = só a imagem oficial ghcr.io/actions/actions-runner):
 AGENT_RUNNER_IMAGES=ghcr.io/actions/actions-runner
-AGENT_RUNNER_MAX=2
-AGENT_RUNNER_CPUS=4
-AGENT_RUNNER_MEMORY=8g
 ```
 
-Reinicie o agente após alterar o ambiente. O agente só aceita imagens cujo repositório conste em `AGENT_RUNNER_IMAGES` e sempre aplica o menor valor entre o pedido do pool e o teto local.
+Reinicie o agente após alterar o ambiente. O agente só aceita imagens cujo repositório conste em `AGENT_RUNNER_IMAGES`.
+
+Os limites operacionais — quantidade máxima de runners simultâneos no servidor (padrão `2`, até `32`) e tetos opcionais de CPU e memória por runner — são configurados direto na tela **Servidores → Runners do GitHub → Limites por servidor** (ou em **Configurações → Servidores**), sem editar `.env` nem reiniciar o agente. Reduzir um limite não interrompe runners em execução: como são efêmeros, o supervisor apenas deixa de abrir novos até a contagem caber no novo teto.
 
 ### 9.3 Criar o pool no assistente (4 passos)
 
@@ -237,7 +236,7 @@ Acesse **Servidores → Runners do GitHub** (`/deploys/runners`) e clique em **N
 
 1. **Servidor**: escolha um agente online com Docker e permissão `runner` (agentes inelegíveis mostram o motivo e o trecho de `AGENT_ALLOW` pronto para copiar).
 2. **Repositório**: selecione a conexão GitHub App com `can_manage_runners` e escolha o repositório.
-3. **Rótulos e capacidade**: defina nome do pool, rótulos extras além de `self-hosted` e `netmonitor` (ex.: `linux-x64`), quantidade desejada de runners prontos (padrão `1`, respeitando `AGENT_RUNNER_MAX`) e limites de CPU/memória. Em repositório público, o cache de ferramentas (`tool_cache`) fica bloqueado.
+3. **Rótulos e capacidade**: defina nome do pool, rótulos extras além de `self-hosted` e `netmonitor` (ex.: `linux-x64`), quantidade desejada de runners prontos (padrão `1`, respeitando o limite configurado para o servidor) e limites de CPU/memória (ajustáveis na própria etapa via **Ajustar limites**). Em repositório público, o cache de ferramentas (`tool_cache`) fica bloqueado.
 4. **Conferência**: a tela executa a checagem ao vivo (`POST /api/deploys/runners/github/readiness`) com ações corretivas item a item. Em **repositório público**, exige obrigatoriamente:
    - aprovação de PRs de fork configurada como `all_external_contributors` (ajustável em um clique pelo botão na própria conferência);
    - marcação do termo de ciência (registrado na auditoria).

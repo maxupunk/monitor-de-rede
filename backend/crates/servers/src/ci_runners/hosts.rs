@@ -1,0 +1,418 @@
+//! Limites de runners por servidor (ADR 029).
+//!
+//! Cada servidor (agente) tem uma linha opcional em `ci_runner_hosts` com o
+//! limite geral de runners simultâneos (`max_runners`, padrão 2, de 0 a 32) e
+//! tetos opcionais por runner (`runner_cpus` / `runner_memory`). Sem linha,
+//! vale [`HostLimits::default`].
+//!
+//! Reduzir o limite não interrompe runners em execução: eles são efêmeros e o
+//! supervisor apenas deixa de abrir novos até a contagem caber no teto.
+
+use std::collections::HashMap;
+
+use loco_rs::app::AppContext;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set,
+    TransactionSession, TransactionTrait,
+};
+
+use agent_protocol::docker::ci_runners::{parse_memory, RunnerLimits, MAX_RUNNERS_PER_HOST};
+use netmonitor_core::{
+    models::{ci_runner_hosts, ci_runner_pools, ci_runners},
+    shared::{
+        errors::{AppError, AppResult},
+        transaction::begin_write,
+    },
+};
+
+use super::{pools, PoolStatus, RunnerStatus};
+use crate::{dtos::ci_runners::RunnerHostInput, views::ci_runners::RunnerHostView};
+
+/// Padrão de runners simultâneos de um servidor sem configuração explícita.
+pub const DEFAULT_MAX_RUNNERS: i32 = 2;
+
+/// Os limites configurados na central para um servidor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostLimits {
+    pub max_runners: u32,
+    pub limits: RunnerLimits,
+}
+
+impl Default for HostLimits {
+    fn default() -> Self {
+        Self {
+            max_runners: u32::try_from(DEFAULT_MAX_RUNNERS).unwrap_or(2),
+            limits: RunnerLimits::default(),
+        }
+    }
+}
+
+impl HostLimits {
+    #[must_use]
+    pub fn from_model(row: &ci_runner_hosts::Model) -> Self {
+        let max_runners = u32::try_from(row.max_runners.max(0))
+            .unwrap_or(0)
+            .min(MAX_RUNNERS_PER_HOST);
+        Self {
+            max_runners,
+            limits: RunnerLimits {
+                cpus: pools::parse_cpus(row.runner_cpus.as_deref()),
+                memory: row.runner_memory.clone(),
+            },
+        }
+    }
+}
+
+/// Valida os limites vindos da tela.
+///
+/// # Errors
+///
+/// `Validation` quando `max_runners` sai de `0..=32` ou CPU/memória são inválidas.
+pub fn validate(input: &RunnerHostInput) -> AppResult<HostLimits> {
+    let cap = i32::try_from(MAX_RUNNERS_PER_HOST).unwrap_or(32);
+    if !(0..=cap).contains(&input.max_runners) {
+        return Err(AppError::validation(format!(
+            "Limite de runners inválido: de 0 a {cap}"
+        )));
+    }
+    let limits = pools::validate_limits(input.cpus, input.memory.as_deref())?;
+    Ok(HostLimits {
+        max_runners: u32::try_from(input.max_runners).unwrap_or(0),
+        limits,
+    })
+}
+
+/// Confere se um pool cabe nos limites configurados para o servidor.
+///
+/// # Errors
+///
+/// `Validation` quando `desired`, CPU ou memória passam do teto do servidor.
+pub fn check_pool(host: &HostLimits, desired: i32, limits: &RunnerLimits) -> AppResult<()> {
+    let wanted = u32::try_from(desired.max(0)).unwrap_or(0);
+    if desired < 0 || wanted > host.max_runners {
+        return Err(AppError::validation(format!(
+            "Este servidor aceita até {} runner(s). Aumente o limite em Runners do GitHub → Limites por servidor.",
+            host.max_runners
+        )));
+    }
+    if let (Some(asked), Some(cap)) = (limits.cpus, host.limits.cpus) {
+        if asked > cap {
+            return Err(AppError::validation(format!(
+                "CPU pedida ({asked}) passa do teto deste servidor ({cap} vCPU). Ajuste em Runners do GitHub → Limites por servidor."
+            )));
+        }
+    }
+    if let (Some(asked), Some(cap)) = (&limits.memory, &host.limits.memory) {
+        if let (Some(asked_bytes), Some(cap_bytes)) = (parse_memory(asked), parse_memory(cap)) {
+            if asked_bytes > cap_bytes {
+                return Err(AppError::validation(format!(
+                    "Memória pedida ({asked}) passa do teto deste servidor ({cap}). Ajuste em Runners do GitHub → Limites por servidor."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Quantos runners novos ainda podem ser abertos neste servidor.
+#[must_use]
+pub fn budget(max: u32, live: usize) -> usize {
+    usize::try_from(max)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(live)
+}
+
+/// Limites de um servidor; devolve o padrão quando ainda não há registro.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn find<C: ConnectionTrait>(db: &C, probe_id: i64) -> AppResult<HostLimits> {
+    let row = ci_runner_hosts::Entity::find()
+        .filter(ci_runner_hosts::Column::ProbeId.eq(probe_id))
+        .one(db)
+        .await?;
+    Ok(row
+        .as_ref()
+        .map_or_else(HostLimits::default, HostLimits::from_model))
+}
+
+/// Mapa `probe_id -> HostLimits` de todos os servidores com limite gravado.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn all<C: ConnectionTrait>(db: &C) -> AppResult<HashMap<i64, HostLimits>> {
+    let rows = ci_runner_hosts::Entity::find().all(db).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.probe_id, HostLimits::from_model(&row)))
+        .collect())
+}
+
+/// Grava (upsert) os limites de um servidor. O agente precisa existir e não
+/// estar revogado.
+///
+/// # Errors
+///
+/// `404` se o agente não existir; banco.
+pub async fn save<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    probe_id: i64,
+    limits: &HostLimits,
+    by: &str,
+) -> AppResult<ci_runner_hosts::Model> {
+    let txn = begin_write(db).await?;
+    pools::find_agent(&txn, probe_id).await?;
+    let max_runners = i32::try_from(limits.max_runners).unwrap_or(DEFAULT_MAX_RUNNERS);
+    let runner_cpus = pools::cpus_text(limits.limits.cpus);
+    let runner_memory = limits.limits.memory.clone();
+    let existing = ci_runner_hosts::Entity::find()
+        .filter(ci_runner_hosts::Column::ProbeId.eq(probe_id))
+        .one(&txn)
+        .await?;
+    let saved = if let Some(row) = existing {
+        let mut active: ci_runner_hosts::ActiveModel = row.into();
+        active.max_runners = Set(max_runners);
+        active.runner_cpus = Set(runner_cpus);
+        active.runner_memory = Set(runner_memory);
+        active.updated_by = Set(Some(by.to_string()));
+        active.update(&txn).await?
+    } else {
+        ci_runner_hosts::ActiveModel {
+            probe_id: Set(probe_id),
+            max_runners: Set(max_runners),
+            runner_cpus: Set(runner_cpus),
+            runner_memory: Set(runner_memory),
+            updated_by: Set(Some(by.to_string())),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?
+    };
+    txn.commit().await?;
+    Ok(saved)
+}
+
+fn desired_for_pools(pools: &[ci_runner_pools::Model]) -> HashMap<i64, u32> {
+    let mut totals: HashMap<i64, u32> = HashMap::new();
+    for pool in pools {
+        if pool.enabled && pool.status != PoolStatus::Removing.as_str() {
+            let desired = u32::try_from(pool.desired_runners.max(0)).unwrap_or(0);
+            *totals.entry(pool.probe_id).or_default() += desired;
+        }
+    }
+    totals
+}
+
+async fn live_counts_by_probe<C: ConnectionTrait>(
+    db: &C,
+    pools: &[ci_runner_pools::Model],
+) -> AppResult<HashMap<i64, u32>> {
+    if pools.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let pool_probe: HashMap<i64, i64> = pools.iter().map(|pool| (pool.id, pool.probe_id)).collect();
+    let pool_ids: Vec<i64> = pool_probe.keys().copied().collect();
+    let runners = ci_runners::Entity::find()
+        .filter(ci_runners::Column::PoolId.is_in(pool_ids))
+        .filter(ci_runners::Column::Status.is_in(RunnerStatus::LIVE.map(RunnerStatus::as_str)))
+        .all(db)
+        .await?;
+    let mut counts: HashMap<i64, u32> = HashMap::new();
+    for runner in runners {
+        if let Some(&probe_id) = pool_probe.get(&runner.pool_id) {
+            *counts.entry(probe_id).or_default() += 1;
+        }
+    }
+    Ok(counts)
+}
+
+/// Todos os servidores (agentes), ordenados pelo nome, com seus limites e
+/// ocupação atual de runners.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn views(ctx: &AppContext) -> AppResult<Vec<RunnerHostView>> {
+    let agents = pools::agents(ctx).await?;
+    let rows: HashMap<i64, ci_runner_hosts::Model> = ci_runner_hosts::Entity::find()
+        .all(&ctx.db)
+        .await?
+        .into_iter()
+        .map(|row| (row.probe_id, row))
+        .collect();
+    let all_pools = ci_runner_pools::Entity::find().all(&ctx.db).await?;
+    let desired = desired_for_pools(&all_pools);
+    let live = live_counts_by_probe(&ctx.db, &all_pools).await?;
+
+    let mut out: Vec<RunnerHostView> = agents
+        .into_iter()
+        .map(|(agent_id, agent)| {
+            let row = rows.get(&agent_id);
+            let limits = row.map_or_else(HostLimits::default, HostLimits::from_model);
+            RunnerHostView::new(
+                agent_id,
+                &agent,
+                &limits,
+                row,
+                live.get(&agent_id).copied().unwrap_or(0),
+                desired.get(&agent_id).copied().unwrap_or(0),
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.agent_name
+            .to_lowercase()
+            .cmp(&b.agent_name.to_lowercase())
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+    Ok(out)
+}
+
+/// Um servidor específico (payload do SSE `deploys:runner-host`); `None` se o
+/// agente não existir.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn view(ctx: &AppContext, probe_id: i64) -> AppResult<Option<RunnerHostView>> {
+    let agents = pools::agents(ctx).await?;
+    let Some(agent) = agents.get(&probe_id) else {
+        return Ok(None);
+    };
+    let row = ci_runner_hosts::Entity::find()
+        .filter(ci_runner_hosts::Column::ProbeId.eq(probe_id))
+        .one(&ctx.db)
+        .await?;
+    let host_pools = ci_runner_pools::Entity::find()
+        .filter(ci_runner_pools::Column::ProbeId.eq(probe_id))
+        .all(&ctx.db)
+        .await?;
+    let desired = desired_for_pools(&host_pools)
+        .get(&probe_id)
+        .copied()
+        .unwrap_or(0);
+    let live = live_counts_by_probe(&ctx.db, &host_pools)
+        .await?
+        .get(&probe_id)
+        .copied()
+        .unwrap_or(0);
+    let limits = row
+        .as_ref()
+        .map_or_else(HostLimits::default, HostLimits::from_model);
+    Ok(Some(RunnerHostView::new(
+        probe_id,
+        agent,
+        &limits,
+        row.as_ref(),
+        live,
+        desired,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valida_limites_do_servidor() {
+        let ok = validate(&RunnerHostInput {
+            max_runners: 6,
+            cpus: Some(2.5),
+            memory: Some("8G".into()),
+        })
+        .expect("válido");
+        assert_eq!(ok.max_runners, 6);
+        assert_eq!(ok.limits.cpus, Some(2.5));
+        assert_eq!(ok.limits.memory.as_deref(), Some("8g"));
+
+        let zero = validate(&RunnerHostInput {
+            max_runners: 0,
+            cpus: None,
+            memory: Some("  ".into()),
+        })
+        .expect("zero desliga");
+        assert_eq!(zero.max_runners, 0);
+        assert!(zero.limits.memory.is_none());
+
+        assert!(validate(&RunnerHostInput {
+            max_runners: -1,
+            cpus: None,
+            memory: None,
+        })
+        .is_err());
+        assert!(validate(&RunnerHostInput {
+            max_runners: 33,
+            cpus: None,
+            memory: None,
+        })
+        .is_err());
+        assert!(validate(&RunnerHostInput {
+            max_runners: 2,
+            cpus: Some(0.0),
+            memory: None,
+        })
+        .is_err());
+        assert!(validate(&RunnerHostInput {
+            max_runners: 2,
+            cpus: None,
+            memory: Some("quatro".into()),
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn check_pool_recusa_excesso_de_quantidade_cpu_ou_memoria() {
+        let host = HostLimits {
+            max_runners: 3,
+            limits: RunnerLimits {
+                cpus: Some(2.0),
+                memory: Some("4g".into()),
+            },
+        };
+        assert!(check_pool(
+            &host,
+            3,
+            &RunnerLimits {
+                cpus: Some(2.0),
+                memory: Some("4096m".into()),
+            }
+        )
+        .is_ok());
+        assert!(check_pool(&host, 0, &RunnerLimits::default()).is_ok());
+
+        let too_many = check_pool(&host, 4, &RunnerLimits::default()).expect_err("excesso");
+        assert!(too_many.to_string().contains("Limites por servidor"));
+
+        let too_cpu = check_pool(
+            &host,
+            1,
+            &RunnerLimits {
+                cpus: Some(4.0),
+                memory: None,
+            },
+        )
+        .expect_err("cpu");
+        assert!(too_cpu.to_string().contains("CPU"));
+
+        let too_mem = check_pool(
+            &host,
+            1,
+            &RunnerLimits {
+                cpus: None,
+                memory: Some("8g".into()),
+            },
+        )
+        .expect_err("memória");
+        assert!(too_mem.to_string().contains("Memória"));
+    }
+
+    #[test]
+    fn budget_nunca_fica_negativo() {
+        assert_eq!(budget(4, 1), 3);
+        assert_eq!(budget(2, 2), 0);
+        assert_eq!(budget(2, 5), 0);
+        assert_eq!(budget(0, 0), 0);
+    }
+}

@@ -8,6 +8,7 @@ import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_wizard_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_connections_dialog.dart';
@@ -151,19 +152,23 @@ class _CiRunnersPageState extends ConsumerState<CiRunnersPage> {
         ],
         if (isInitialLoading)
           const LoadingStateView(message: 'Carregando runners do GitHub...')
-        else if (runnersState.pools.isEmpty)
-          _buildEmptyState(
-            context,
-            canAdmin: canAdmin,
-            connections: connections,
-            installedConnections: installedConnections,
-            hasRunnerCapableConnection: hasRunnerCapableConnection,
-          )
-        else
-          for (final pool in runnersState.pools) ...<Widget>[
-            RunnerPoolCard(pool: pool, canAdmin: canAdmin),
-            const SizedBox(height: 14),
-          ],
+        else ...<Widget>[
+          const RunnerHostLimitsCard(),
+          const SizedBox(height: 16),
+          if (runnersState.pools.isEmpty)
+            _buildEmptyState(
+              context,
+              canAdmin: canAdmin,
+              connections: connections,
+              installedConnections: installedConnections,
+              hasRunnerCapableConnection: hasRunnerCapableConnection,
+            )
+          else
+            for (final pool in runnersState.pools) ...<Widget>[
+              RunnerPoolCard(pool: pool, canAdmin: canAdmin),
+              const SizedBox(height: 14),
+            ],
+        ],
       ],
     );
   }

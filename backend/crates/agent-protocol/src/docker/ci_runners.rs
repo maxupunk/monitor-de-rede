@@ -32,6 +32,8 @@ pub const DEFAULT_RUNNER_IMAGE_TAG: &str = "2.338.2";
 pub const RUNNER_NAME_PREFIX: &str = "netmonitor-";
 /// Prefixo do volume de cache de ferramentas de um pool.
 pub const RUNNER_CACHE_VOLUME_PREFIX: &str = "netmonitor-runner-cache-";
+/// Teto absoluto de runners ao mesmo tempo em um servidor (central e agente).
+pub const MAX_RUNNERS_PER_HOST: u32 = 32;
 /// Teto de núcleos que um pedido pode declarar.
 const MAX_RUNNER_CPUS: f64 = 1024.0;
 
@@ -78,6 +80,24 @@ impl RunnerLimits {
             }
         }
         Ok(())
+    }
+    /// O menor entre estes limites e `ceiling`, item a item (o que faltar de
+    /// um lado vale o do outro).
+    #[must_use]
+    pub fn capped_by(&self, ceiling: &Self) -> Self {
+        let cpus = match (self.cpus, ceiling.cpus) {
+            (Some(asked), Some(cap)) => Some(asked.min(cap)),
+            (asked, cap) => asked.or(cap),
+        };
+        let memory = match (&self.memory, &ceiling.memory) {
+            (Some(asked), Some(cap)) => match (parse_memory(asked), parse_memory(cap)) {
+                (Some(a), Some(c)) if a > c => Some(cap.clone()),
+                (Some(_), _) => Some(asked.clone()),
+                (None, _) => Some(cap.clone()),
+            },
+            (asked, cap) => asked.clone().or_else(|| cap.clone()),
+        };
+        Self { cpus, memory }
     }
 }
 
@@ -259,9 +279,10 @@ pub struct RunnerReadiness {
     pub image_allowed: bool,
     pub image_present: bool,
     pub allowed_images: Vec<String>,
+    /// Teto local opcional do agente (`AGENT_RUNNER_MAX`, padrão [`MAX_RUNNERS_PER_HOST`]).
     pub max_runners: u32,
     pub running: u32,
-    /// O teto local (`AGENT_RUNNER_CPUS`/`AGENT_RUNNER_MEMORY`).
+    /// Teto local opcional do agente (`AGENT_RUNNER_CPUS`/`AGENT_RUNNER_MEMORY`).
     pub limits: RunnerLimits,
     pub host_cpus: Option<u32>,
     pub host_memory_bytes: Option<u64>,
@@ -396,5 +417,25 @@ mod tests {
             serde_json::to_value(RunnerChunk::Listening).unwrap()["type"],
             "listening"
         );
+    }
+
+    #[test]
+    fn capped_by_aplica_o_menor_dos_limites() {
+        let ceiling = RunnerLimits {
+            cpus: Some(2.0),
+            memory: Some("4g".into()),
+        };
+        let higher = RunnerLimits {
+            cpus: Some(4.0),
+            memory: Some("8g".into()),
+        };
+        let lower = RunnerLimits {
+            cpus: Some(1.0),
+            memory: Some("512m".into()),
+        };
+        assert_eq!(higher.capped_by(&ceiling), ceiling);
+        assert_eq!(lower.capped_by(&ceiling), lower);
+        assert_eq!(RunnerLimits::default().capped_by(&ceiling), ceiling);
+        assert_eq!(lower.capped_by(&RunnerLimits::default()), lower);
     }
 }

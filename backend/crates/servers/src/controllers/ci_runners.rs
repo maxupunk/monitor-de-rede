@@ -18,10 +18,11 @@ use netmonitor_core::{
 };
 
 use crate::{
-    ci_runners::{events, pools, readiness, supervisor::RunnerSupervisor},
+    ci_runners::{events, hosts, pools, readiness, supervisor::RunnerSupervisor},
     controllers::deploys::audit,
     dtos::ci_runners::{
-        RunnerForkApprovalInput, RunnerHistoryQuery, RunnerPoolInput, RunnerPoolPatch,
+        RunnerForkApprovalInput, RunnerHistoryQuery, RunnerHostInput, RunnerPoolInput,
+        RunnerPoolPatch,
     },
     views::ci_runners::{RunnerHistoryView, RunnerPoolView, RunnerPoolsView},
 };
@@ -44,6 +45,7 @@ async fn notify_change(ctx: &AppContext, pool_id: i64) {
 async fn list(State(ctx): State<AppContext>) -> AppResult<Response> {
     Ok(format::json(RunnerPoolsView {
         pools: pools::views(&ctx).await?,
+        hosts: hosts::views(&ctx).await?,
     })?)
 }
 
@@ -175,12 +177,48 @@ async fn fork_approval(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+async fn update_host(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(agent_id): Path<i64>,
+    Json(input): Json<RunnerHostInput>,
+) -> AppResult<Response> {
+    let by = author(&ctx, &headers).await?;
+    let limits = hosts::validate(&input)?;
+    hosts::save(&ctx.db, agent_id, &limits, &by).await?;
+    let view = hosts::view(&ctx, agent_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Servidor (agente) não encontrado"))?;
+    let cpus_label = view
+        .cpus
+        .map_or_else(|| "sem teto de CPU".to_string(), |c| format!("{c} vCPU"));
+    let mem_label = view
+        .memory
+        .as_deref()
+        .map_or_else(|| "sem teto de memória".to_string(), ToString::to_string);
+    audit(
+        &ctx,
+        &headers,
+        AuditAction::Update,
+        (agent_id, &view.agent_name),
+        format!(
+            "Limites de runners do servidor {}: até {}, {}, {}",
+            view.agent_name, view.max_runners, cpus_label, mem_label
+        ),
+    )
+    .await;
+    events::publish_host(&ctx, agent_id).await;
+    RunnerSupervisor::from_context(&ctx).nudge_all();
+    Ok(format::json(view)?)
+}
+
 pub fn routes() -> Routes {
     Routes::new()
         .prefix("/deploys/runners")
         .add("/", get(list))
         .add("/{id}/history", get(history))
         .add("/github/readiness", post(check))
+        .add("/github/hosts/{agent_id}", put(update_host))
         .add("/github/pools", post(create))
         .add("/github/pools/{id}", patch(update).delete(remove))
         .add(

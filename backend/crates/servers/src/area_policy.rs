@@ -71,6 +71,7 @@ impl AreaPolicy for ServersPolicy {
             "deploy_runs",
             "docker_transfers",
             "ci_runner_pools",
+            "ci_runner_hosts",
             "ci_runners",
             "image_update_policies",
             "image_update_checks",

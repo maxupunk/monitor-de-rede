@@ -97,3 +97,18 @@ pub struct RunnerHistoryQuery {
     #[ts(type = "number | null")]
     pub per_page: Option<u64>,
 }
+
+/// Limites de runners de um servidor (`PUT /api/deploys/runners/github/hosts/{agent_id}`).
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct RunnerHostInput {
+    pub max_runners: i32,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cpus: Option<f64>,
+    /// No formato do Docker (`4g`, `512m`). Vazio ou ausente remove o teto.
+    #[serde(default)]
+    #[ts(optional)]
+    pub memory: Option<String>,
+}

@@ -21,6 +21,8 @@ import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_card.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_wizard_dialog.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -139,6 +141,27 @@ class _CountingNoHttpApiClient extends ApiClient {
   }
 }
 
+class _StubRunnersApiClient extends ApiClient {
+  _StubRunnersApiClient(this.responseData)
+    : super(
+        baseUrlProvider: () => 'http://127.0.0.1:1/api',
+        tokenProvider: () => null,
+        onUnauthorized: () {},
+      );
+
+  final Map<String, dynamic> responseData;
+
+  @override
+  Future<T> get<T>(
+    String path, {
+    Map<String, dynamic>? queryParameters,
+    Duration? timeout,
+    CancelToken? cancelToken,
+  }) async {
+    return responseData as T;
+  }
+}
+
 class _FakeAuthNotifier extends AuthNotifier {
   _FakeAuthNotifier(this._role);
 
@@ -210,19 +233,51 @@ class _FakeDeploysNotifier extends DeploysNotifier {
 class _FakeCiRunnersNotifier extends CiRunnersNotifier {
   _FakeCiRunnersNotifier({
     this.initialPools = const <RunnerPoolView>[],
+    this.initialHosts = const <RunnerHostView>[],
     this.readinessResult,
   });
 
   final List<RunnerPoolView> initialPools;
+  final List<RunnerHostView> initialHosts;
   RunnerReadinessView? readinessResult;
   final List<RunnerPoolInput> createdInputs = <RunnerPoolInput>[];
+  final List<(int, RunnerHostLimitsInput)> updatedHostLimits =
+      <(int, RunnerHostLimitsInput)>[];
   int readinessCalls = 0;
 
   @override
-  CiRunnersState build() => CiRunnersState(pools: initialPools, loaded: true);
+  CiRunnersState build() =>
+      CiRunnersState(pools: initialPools, hosts: initialHosts, loaded: true);
 
   @override
   Future<void> fetchPools() async {}
+
+  @override
+  Future<RunnerHostView> updateHostLimits(
+    int agentId,
+    RunnerHostLimitsInput input,
+  ) async {
+    updatedHostLimits.add((agentId, input));
+    final existing = state.hostFor(agentId);
+    final updated = RunnerHostView(
+      agentId: agentId,
+      agentName: existing?.agentName ?? 'Servidor #$agentId',
+      agentOnline: existing?.agentOnline ?? true,
+      maxRunners: input.maxRunners,
+      cpus: input.cpus,
+      memory: input.memory,
+      liveRunners: existing?.liveRunners ?? 0,
+      desiredRunners: existing?.desiredRunners ?? 0,
+    );
+    state = state.copyWith(
+      hosts: <RunnerHostView>[
+        for (final h in state.hosts)
+          if (h.agentId != agentId) h,
+        updated,
+      ],
+    );
+    return updated;
+  }
 
   @override
   Future<RunnerReadinessView> checkReadiness(RunnerPoolInput input) async {
@@ -331,6 +386,90 @@ void main() {
         );
         expect(container.read(ciRunnersProvider).pools, isEmpty);
         expect(fakeApi.calls, 0);
+      },
+    );
+
+    test(
+      'aplica payload SSE deploys:runner-host sem HTTP e fetchPools lê hosts ordenados',
+      () async {
+        final fakeApi = _CountingNoHttpApiClient();
+        final sseContainer = ProviderContainer(
+          overrides: <Override>[apiClientProvider.overrideWithValue(fakeApi)],
+        );
+        addTearDown(sseContainer.dispose);
+
+        sseContainer.read(areaRealtimeCoordinatorProvider);
+        final sse = sseContainer.read(sseServiceProvider.notifier);
+        expect(sse.hasRoute('deploys:runner-host'), isTrue);
+
+        sse.dispatchForTest(
+          const SseEvent(
+            type: 'deploys:runner-host',
+            timestamp: '2026-12-18T17:00:00Z',
+            data: <String, dynamic>{
+              'agentId': 2,
+              'agentName': 'zeta-node',
+              'agentOnline': true,
+              'maxRunners': 4,
+              'cpus': 2.5,
+              'memory': '4g',
+              'liveRunners': 1,
+              'desiredRunners': 2,
+            },
+          ),
+        );
+        sse.dispatchForTest(
+          const SseEvent(
+            type: 'deploys:runner-host',
+            timestamp: '2026-12-18T17:01:00Z',
+            data: <String, dynamic>{
+              'agentId': 1,
+              'agentName': 'Alpha-node',
+              'agentOnline': true,
+              'maxRunners': 6,
+              'cpus': null,
+              'memory': null,
+              'liveRunners': 0,
+              'desiredRunners': 3,
+            },
+          ),
+        );
+
+        final sseState = sseContainer.read(ciRunnersProvider);
+        expect(sseState.hosts.map((h) => h.agentName).toList(), <String>[
+          'Alpha-node',
+          'zeta-node',
+        ]);
+        expect(sseState.hostFor(2)?.maxRunners, 4);
+        expect(sseState.hostFor(2)?.cpus, 2.5);
+        expect(fakeApi.calls, 0);
+
+        final stubApi = _StubRunnersApiClient(<String, dynamic>{
+          'pools': <Map<String, dynamic>>[_poolJson(id: 1)],
+          'hosts': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'agentId': 12,
+              'agentName': 'central',
+              'agentOnline': true,
+              'maxRunners': 8,
+              'cpus': 4.0,
+              'memory': '8g',
+              'liveRunners': 1,
+              'desiredRunners': 1,
+            },
+          ],
+        });
+        final fetchContainer = ProviderContainer(
+          overrides: <Override>[apiClientProvider.overrideWithValue(stubApi)],
+        );
+        addTearDown(fetchContainer.dispose);
+
+        await fetchContainer.read(ciRunnersProvider.notifier).fetchPools();
+        final loaded = fetchContainer.read(ciRunnersProvider);
+        expect(loaded.pools, hasLength(1));
+        expect(loaded.hosts, hasLength(1));
+        expect(loaded.hostFor(12)?.maxRunners, 8);
+        expect(loaded.hostFor(12)?.memory, '8g');
       },
     );
   });
@@ -690,6 +829,306 @@ void main() {
 
         expect(copied, <String>[pool.workflowSnippet, pool.fallbackSnippet]);
         expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('RunnerHostLimitsSheet e RunnerHostLimitsCard', () {
+    testWidgets(
+      'RunnerHostLimitsBody recusa memória inválida e CPU <= 0, aceita vírgula e envia RunnerHostLimitsInput',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 900);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        const host = RunnerHostView(
+          agentId: 12,
+          agentName: 'central',
+          agentOnline: true,
+          maxRunners: 2,
+          cpus: 2.0,
+          memory: '4g',
+          liveRunners: 1,
+          desiredRunners: 1,
+        );
+        final notifier = _FakeCiRunnersNotifier(
+          initialHosts: const <RunnerHostView>[host],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              ciRunnersProvider.overrideWith(() => notifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: const Scaffold(
+                body: SingleChildScrollView(
+                  padding: EdgeInsets.all(16),
+                  child: RunnerHostLimitsBody(host: host),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final cpuField = find.widgetWithText(
+          TextFormField,
+          'Teto de CPU por runner (vCPUs)',
+        );
+        final memField = find.widgetWithText(
+          TextFormField,
+          'Teto de memória por runner',
+        );
+
+        // CPU <= 0 e memória inválida bloqueiam o envio
+        await tester.enterText(cpuField, '0');
+        await tester.enterText(memField, '4tb');
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Salvar limites'));
+        await tester.pumpAndSettle();
+
+        expect(notifier.updatedHostLimits, isEmpty);
+        expect(find.text('Informe um número maior que 0.'), findsOneWidget);
+        expect(
+          find.text('Use número inteiro + b, k, m ou g (ex.: 512m, 4g).'),
+          findsOneWidget,
+        );
+
+        // Aumenta maxRunners para 3, informa CPU com vírgula e memória válida
+        await tester.tap(find.byTooltip('Aumentar limite'));
+        await tester.enterText(cpuField, '1,5');
+        await tester.enterText(memField, '2048m');
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Salvar limites'));
+        await tester.pumpAndSettle();
+
+        expect(notifier.updatedHostLimits, hasLength(1));
+        final (agentId, sent) = notifier.updatedHostLimits.single;
+        expect(agentId, 12);
+        expect(sent.maxRunners, 3);
+        expect(sent.cpus, 1.5);
+        expect(sent.memory, '2048m');
+      },
+    );
+
+    testWidgets(
+      'RunnerHostLimitsCard exibe servidores elegíveis e aviso quando desiredRunners > maxRunners',
+      (tester) async {
+        tester.view.physicalSize = const Size(1000, 900);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final notifier = _FakeCiRunnersNotifier(
+          initialHosts: const <RunnerHostView>[
+            RunnerHostView(
+              agentId: 12,
+              agentName: 'central',
+              agentOnline: true,
+              maxRunners: 2,
+              cpus: 2.0,
+              memory: '4g',
+              liveRunners: 2,
+              desiredRunners: 5,
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              authProvider.overrideWith(
+                () => _FakeAuthNotifier(UserRole.admin),
+              ),
+              agentsProvider.overrideWith(
+                () => _FakeAgentsNotifier(<AgentView>[
+                  _agent(id: 12, name: 'central'),
+                  _agent(
+                    id: 15,
+                    name: 'edge-sem-entrada',
+                    policy: const <String>['read', 'runner'],
+                  ),
+                ]),
+              ),
+              ciRunnersProvider.overrideWith(() => notifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: const Scaffold(
+                body: SingleChildScrollView(
+                  padding: EdgeInsets.all(16),
+                  child: RunnerHostLimitsCard(),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Limites por servidor'), findsOneWidget);
+        expect(find.text('central'), findsOneWidget);
+        expect(find.text('2/2 em uso'), findsOneWidget);
+        expect(find.text('até 2 vCPU · 4g por runner'), findsOneWidget);
+        expect(find.text('Os pools pedem 5; o limite é 2.'), findsOneWidget);
+        // Agente elegível sem entrada explícita em `hosts` cai no padrão 2
+        expect(find.text('edge-sem-entrada'), findsOneWidget);
+        expect(find.text('0/2 em uso'), findsOneWidget);
+        expect(find.text('sem teto por runner'), findsOneWidget);
+        expect(find.text('Ajustar'), findsNWidgets(2));
+      },
+    );
+
+    testWidgets(
+      'Wizard mostra servidor com maxRunners == 0 como inelegível e respeita teto no passo 3',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 1100);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final notifier = _FakeCiRunnersNotifier(
+          initialHosts: const <RunnerHostView>[
+            RunnerHostView(
+              agentId: 12,
+              agentName: 'central',
+              agentOnline: true,
+              maxRunners: 0,
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              agentsProvider.overrideWith(
+                () => _FakeAgentsNotifier(<AgentView>[
+                  _agent(id: 12, name: 'central'),
+                ]),
+              ),
+              deploysProvider.overrideWith(
+                () => _FakeDeploysNotifier(<DeployGithubConnectionView>[
+                  _ghConn(),
+                ]),
+              ),
+              ciRunnersProvider.overrideWith(() => notifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: const Scaffold(
+                body: SingleChildScrollView(
+                  padding: EdgeInsets.all(16),
+                  child: RunnerPoolWizardBody(initialStep: 0),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Limite zerado (0)'), findsOneWidget);
+        expect(
+          find.text(
+            'Limite de runners zerado neste servidor (0). Ajuste em Limites por servidor.',
+          ),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'Wizard passo 3 permite passar de 10 até host.maxRunners e valida CPU/memória contra o teto do servidor',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 1100);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final notifier = _FakeCiRunnersNotifier(
+          initialHosts: const <RunnerHostView>[
+            RunnerHostView(
+              agentId: 12,
+              agentName: 'central',
+              agentOnline: true,
+              maxRunners: 12,
+              cpus: 1.5,
+              memory: '2g',
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              agentsProvider.overrideWith(
+                () => _FakeAgentsNotifier(<AgentView>[
+                  _agent(id: 12, name: 'central'),
+                ]),
+              ),
+              deploysProvider.overrideWith(
+                () => _FakeDeploysNotifier(<DeployGithubConnectionView>[
+                  _ghConn(),
+                ]),
+              ),
+              ciRunnersProvider.overrideWith(() => notifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: const Scaffold(
+                body: SingleChildScrollView(
+                  padding: EdgeInsets.all(16),
+                  child: RunnerPoolWizardBody(
+                    presetAgentId: 12,
+                    presetConnectionId: 3,
+                    presetRepository: 'maxupunk/monitor-de-rede',
+                    initialStep: 2,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text(
+            'Limite do servidor: 12 runners · até 1,5 vCPU · 2g por runner',
+          ),
+          findsOneWidget,
+        );
+        // Pré-preenchido respeitando o teto (1,5 vCPU e 2g)
+        final cpuField = find.widgetWithText(
+          TextFormField,
+          'Limite de CPU (vCPUs)',
+        );
+        final memField = find.widgetWithText(
+          TextFormField,
+          'Limite de memória',
+        );
+        expect(tester.widget<TextFormField>(cpuField).controller?.text, '1,5');
+        expect(tester.widget<TextFormField>(memField).controller?.text, '2g');
+
+        // Permite aumentar além de 10 até 12
+        for (var i = 0; i < 10; i++) {
+          await tester.tap(find.byTooltip('Aumentar'));
+          await tester.pump();
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('11'), findsOneWidget);
+
+        // Ultrapassar o teto do servidor mostra erro inline e bloqueia Continuar
+        await tester.enterText(cpuField, '2');
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Não pode ultrapassar o teto do servidor (1,5 vCPU).'),
+          findsOneWidget,
+        );
+        final continueBtn = tester.widget<FilledButton>(
+          find.ancestor(
+            of: find.text('Continuar'),
+            matching: find.byWidgetPredicate((w) => w is FilledButton),
+          ),
+        );
+        expect(continueBtn.onPressed, isNull);
       },
     );
   });

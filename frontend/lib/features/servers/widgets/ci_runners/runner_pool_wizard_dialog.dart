@@ -1,6 +1,11 @@
+import 'dart:math' as math;
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/form_validators.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/agent_models.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
@@ -9,6 +14,7 @@ import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.da
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/agent_allow_line.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_readiness_panel.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_workflow_snippet.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_repository_picker.dart';
@@ -81,6 +87,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   String _repository = '';
   bool _selectedRepoIsPublic = false;
   bool _nameEditedManually = false;
+  bool _resourcesEditedManually = false;
   bool _archLabelSeeded = false;
 
   final List<String> _customLabels = <String>[];
@@ -94,10 +101,38 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   bool _creating = false;
   String? _error;
 
-  bool _isAgentEligible(AgentView agent) =>
-      agent.connected &&
-      agent.host.docker.available &&
-      agent.host.policy.contains('runner');
+  bool _isAgentEligible(AgentView agent, CiRunnersState runnersState) {
+    if (!agent.connected ||
+        !agent.host.docker.available ||
+        !agent.host.policy.contains('runner')) {
+      return false;
+    }
+    final hostLimits = runnersState.hostFor(agent.id);
+    if (hostLimits != null && hostLimits.maxRunners <= 0) {
+      return false;
+    }
+    return true;
+  }
+
+  RunnerHostView _currentHostLimits(
+    CiRunnersState runnersState,
+    List<AgentView> agents,
+  ) {
+    if (_agentId == null) {
+      return const RunnerHostView(
+        agentId: 0,
+        agentName: '',
+        agentOnline: false,
+        maxRunners: kDefaultHostMaxRunners,
+      );
+    }
+    return effectiveRunnerHostLimits(
+      _agentId!,
+      hosts: runnersState.hosts,
+      agents: agents,
+      pools: runnersState.pools,
+    );
+  }
 
   AgentView? _selectedAgent(List<AgentView> agents) {
     if (_agentId == null) return null;
@@ -142,8 +177,12 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     }
 
     final initialAgents = ref.read(agentsProvider).agents;
-    _agentId ??= initialAgents.where(_isAgentEligible).firstOrNull?.id;
-    _seedDefaultsForAgent(_selectedAgent(initialAgents));
+    final initialRunners = ref.read(ciRunnersProvider);
+    _agentId ??= initialAgents
+        .where((a) => _isAgentEligible(a, initialRunners))
+        .firstOrNull
+        ?.id;
+    _seedDefaultsForAgent(_selectedAgent(initialAgents), initialRunners);
 
     final initialConns = ref.read(deploysProvider).githubConnections;
     final initialConn =
@@ -157,6 +196,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   Future<void> _bootstrap() async {
     final agentsState = ref.read(agentsProvider);
     final deploysState = ref.read(deploysProvider);
+    final runnersState = ref.read(ciRunnersProvider);
 
     final tasks = <Future<void>>[];
     if (!agentsState.loaded && agentsState.agents.isEmpty) {
@@ -165,6 +205,9 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     if (deploysState.overview == null) {
       tasks.add(ref.read(deploysProvider.notifier).fetchOverview());
     }
+    if (!runnersState.loaded && !runnersState.loading) {
+      tasks.add(ref.read(ciRunnersProvider.notifier).fetchPools());
+    }
     if (tasks.isNotEmpty) {
       await Future.wait<void>(tasks);
     }
@@ -172,10 +215,14 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
 
     final agents = ref.read(agentsProvider).agents;
     final conns = ref.read(deploysProvider).githubConnections;
+    final nextRunners = ref.read(ciRunnersProvider);
 
     setState(() {
-      _agentId ??= agents.where(_isAgentEligible).firstOrNull?.id;
-      _seedDefaultsForAgent(_selectedAgent(agents));
+      _agentId ??= agents
+          .where((a) => _isAgentEligible(a, nextRunners))
+          .firstOrNull
+          ?.id;
+      _seedDefaultsForAgent(_selectedAgent(agents), nextRunners);
       _connectionId ??= _preferredConnection(conns)?.id;
       _syncSuggestedName(agents);
     });
@@ -190,12 +237,42 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     }
   }
 
-  void _seedDefaultsForAgent(AgentView? agent) {
-    if (agent == null || _archLabelSeeded) return;
-    _archLabelSeeded = true;
-    final archLabel = suggestRunnerArchLabel(agent.host.arch);
-    if (!_customLabels.contains(archLabel)) {
-      _customLabels.add(archLabel);
+  void _seedDefaultsForAgent(AgentView? agent, CiRunnersState runnersState) {
+    if (agent == null) return;
+    if (!_archLabelSeeded) {
+      _archLabelSeeded = true;
+      final archLabel = suggestRunnerArchLabel(agent.host.arch);
+      if (!_customLabels.contains(archLabel)) {
+        _customLabels.add(archLabel);
+      }
+    }
+    _applyResourceDefaultsForHost(agent.id, runnersState);
+  }
+
+  void _applyResourceDefaultsForHost(int agentId, CiRunnersState runnersState) {
+    final host = runnersState.hostFor(agentId);
+    final maxRunners = host?.maxRunners ?? kDefaultHostMaxRunners;
+    if (maxRunners > 0 && _desiredRunners > maxRunners) {
+      _desiredRunners = maxRunners;
+    }
+    if (_resourcesEditedManually) return;
+    if (host?.cpus != null) {
+      final effectiveCpu = math.min(2.0, host!.cpus!);
+      _cpusCtrl.text = formatDecimal(effectiveCpu, maxDigits: 2);
+    } else {
+      _cpusCtrl.text = '2';
+    }
+    const defaultMemory = '4g';
+    final defaultMemBytes = FormValidators.parseDockerMemoryBytes(
+      defaultMemory,
+    )!;
+    final hostMemBytes = FormValidators.parseDockerMemoryBytes(host?.memory);
+    if (host?.memory != null &&
+        hostMemBytes != null &&
+        hostMemBytes < defaultMemBytes) {
+      _memoryCtrl.text = host!.memory!;
+    } else {
+      _memoryCtrl.text = defaultMemory;
     }
   }
 
@@ -250,8 +327,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     if (agentId == null || connectionId == null || repo.isEmpty) {
       return null;
     }
-    final cpusRaw = _cpusCtrl.text.trim().replaceAll(',', '.');
-    final cpus = cpusRaw.isEmpty ? null : double.tryParse(cpusRaw);
+    final cpus = parseUserDecimal(_cpusCtrl.text);
     final name = _nameCtrl.text.trim().isNotEmpty
         ? _nameCtrl.text.trim()
         : suggestRunnerPoolName(
@@ -407,15 +483,47 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     });
   }
 
-  bool _canAdvanceFrom(int step) {
-    return switch (step) {
-      0 => _agentId != null,
-      1 =>
-        _connectionId != null &&
-            normalizeGithubRepository(_repository).contains('/'),
-      2 => _nameCtrl.text.trim().isNotEmpty && _desiredRunners >= 1,
-      _ => false,
-    };
+  FormFieldValidator<String> _cpuValidator(RunnerHostView host) {
+    return FormValidators.positiveDecimal(
+      max: host.cpus ?? 1024,
+      maxMessage: host.cpus != null
+          ? 'Não pode ultrapassar o teto do servidor (${formatDecimal(host.cpus, maxDigits: 2)} vCPU).'
+          : null,
+    );
+  }
+
+  FormFieldValidator<String> _memoryValidator(RunnerHostView host) {
+    return FormValidators.dockerMemory(
+      maxBytes: FormValidators.parseDockerMemoryBytes(host.memory),
+      maxMessage: host.memory != null
+          ? 'Não pode ultrapassar o teto do servidor (${host.memory}).'
+          : null,
+    );
+  }
+
+  bool _canAdvanceFrom(
+    int step,
+    CiRunnersState runnersState,
+    List<AgentView> agents,
+  ) {
+    if (step == 0) {
+      final selected = _selectedAgent(agents);
+      return selected != null && _isAgentEligible(selected, runnersState);
+    }
+    if (step == 1) {
+      return _connectionId != null &&
+          normalizeGithubRepository(_repository).contains('/');
+    }
+    if (step == 2) {
+      final host = _currentHostLimits(runnersState, agents);
+      return _nameCtrl.text.trim().isNotEmpty &&
+          host.maxRunners > 0 &&
+          _desiredRunners >= 1 &&
+          _desiredRunners <= host.maxRunners &&
+          _cpuValidator(host)(_cpusCtrl.text) == null &&
+          _memoryValidator(host)(_memoryCtrl.text) == null;
+    }
+    return false;
   }
 
   bool get _isPublicRepo =>
@@ -446,18 +554,20 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   Widget build(BuildContext context) {
     final agentsState = ref.watch(agentsProvider);
     final deploys = ref.watch(deploysProvider);
+    final runnersState = ref.watch(ciRunnersProvider);
     final dockerAgents = agentsState.agents
         .where((a) => a.host.docker.available)
         .toList(growable: false);
     final eligibleAgents = dockerAgents
-        .where(_isAgentEligible)
+        .where((a) => _isAgentEligible(a, runnersState))
         .toList(growable: false);
     final ineligibleAgents = dockerAgents
-        .where((a) => !_isAgentEligible(a))
+        .where((a) => !_isAgentEligible(a, runnersState))
         .toList(growable: false);
     final selectedAgent = _selectedAgent(agentsState.agents);
     final connections = deploys.githubConnections;
     final selectedConnection = _connectionById(connections, _connectionId);
+    final currentHost = _currentHostLimits(runnersState, agentsState.agents);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -486,6 +596,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             loading: agentsState.loading && dockerAgents.isEmpty,
             eligible: eligibleAgents,
             ineligible: ineligibleAgents,
+            runnersState: runnersState,
           )
         else if (_step == 1)
           _buildStepRepository(
@@ -495,7 +606,11 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             agents: agentsState.agents,
           )
         else if (_step == 2)
-          _buildStepCapacity(context)
+          _buildStepCapacity(
+            context,
+            host: currentHost,
+            runnersState: runnersState,
+          )
         else
           _buildStepReadiness(context, selectedAgent: selectedAgent),
         if (_error != null) ...<Widget>[
@@ -523,7 +638,8 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
               const SizedBox.shrink(),
             if (_step < 3)
               FilledButton.icon(
-                onPressed: _canAdvanceFrom(_step)
+                onPressed:
+                    _canAdvanceFrom(_step, runnersState, agentsState.agents)
                     ? () => _goNext(agentsState.agents)
                     : null,
                 icon: const Icon(Icons.arrow_forward, size: 16),
@@ -552,6 +668,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     required bool loading,
     required List<AgentView> eligible,
     required List<AgentView> ineligible,
+    required CiRunnersState runnersState,
   }) {
     if (loading) {
       return const LoadingStateView(message: 'Carregando servidores Docker...');
@@ -588,8 +705,9 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             onTap: () => setState(() {
               _agentId = agent.id;
               _archLabelSeeded = false;
+              _resourcesEditedManually = false;
               _customLabels.clear();
-              _seedDefaultsForAgent(agent);
+              _seedDefaultsForAgent(agent, runnersState);
               _syncSuggestedName(ref.read(agentsProvider).agents);
             }),
           ),
@@ -606,7 +724,12 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
           ),
           const SizedBox(height: 8),
           for (final agent in ineligible) ...<Widget>[
-            _IneligibleAgentCard(agent: agent),
+            _IneligibleAgentCard(
+              agent: agent,
+              maxRunners:
+                  runnersState.hostFor(agent.id)?.maxRunners ??
+                  kDefaultHostMaxRunners,
+            ),
             const SizedBox(height: 8),
           ],
         ],
@@ -726,18 +849,68 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     );
   }
 
-  Widget _buildStepCapacity(BuildContext context) {
+  Widget _buildStepCapacity(
+    BuildContext context, {
+    required RunnerHostView host,
+    required CiRunnersState runnersState,
+  }) {
     final isPublic = _isPublicRepo;
+    final hostMax = host.maxRunners > 0 ? host.maxRunners : 1;
+    final desired = _desiredRunners.clamp(1, hostMax);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        NestedPanel(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              Text(
+                'Limite do servidor: ${countNoun(host.maxRunners, 'runner')} · ${formatRunnerHostResourceSummary(host.cpus, host.memory)}',
+                style: context.textTheme.bodySmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (_agentId != null)
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final updated = await showRunnerHostLimitsSheet(
+                      context,
+                      host: host,
+                    );
+                    if (updated != null && mounted) {
+                      setState(() {
+                        if (updated.maxRunners > 0 &&
+                            _desiredRunners > updated.maxRunners) {
+                          _desiredRunners = updated.maxRunners;
+                        }
+                        if (!_resourcesEditedManually) {
+                          _applyResourceDefaultsForHost(
+                            updated.agentId,
+                            ref.read(ciRunnersProvider),
+                          );
+                        }
+                      });
+                    }
+                  },
+                  icon: const Icon(Icons.tune, size: 16),
+                  label: const Text('Ajustar limites'),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
         TextField(
           controller: _nameCtrl,
           decoration: const InputDecoration(
             labelText: 'Nome do pool',
             hintText: 'monitor-de-rede-central',
           ),
-          onChanged: (_) => _nameEditedManually = true,
+          onChanged: (_) => setState(() => _nameEditedManually = true),
         ),
         const SizedBox(height: 12),
         Row(
@@ -793,21 +966,21 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             const SizedBox(width: 8),
             IconButton(
               tooltip: 'Diminuir',
-              onPressed: _desiredRunners > 1
-                  ? () => setState(() => _desiredRunners--)
+              onPressed: desired > 1
+                  ? () => setState(() => _desiredRunners = desired - 1)
                   : null,
               icon: const Icon(Icons.remove_circle_outline),
             ),
             Text(
-              '$_desiredRunners',
+              '$desired',
               style: context.textTheme.titleMedium?.copyWith(
                 fontWeight: FontWeight.w800,
               ),
             ),
             IconButton(
               tooltip: 'Aumentar',
-              onPressed: _desiredRunners < 10
-                  ? () => setState(() => _desiredRunners++)
+              onPressed: desired < hostMax
+                  ? () => setState(() => _desiredRunners = desired + 1)
                   : null,
               icon: const Icon(Icons.add_circle_outline),
             ),
@@ -819,8 +992,9 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
           spacing: 10,
           runSpacing: 10,
           children: <Widget>[
-            TextField(
+            TextFormField(
               controller: _cpusCtrl,
+              autovalidateMode: AutovalidateMode.onUserInteraction,
               keyboardType: const TextInputType.numberWithOptions(
                 decimal: true,
               ),
@@ -828,16 +1002,21 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
                 labelText: 'Limite de CPU (vCPUs)',
                 hintText: '2',
               ),
+              validator: _cpuValidator(host),
+              onChanged: (_) => setState(() => _resourcesEditedManually = true),
             ),
-            TextField(
+            TextFormField(
               controller: _memoryCtrl,
+              autovalidateMode: AutovalidateMode.onUserInteraction,
               decoration: const InputDecoration(
                 labelText: 'Limite de memória',
                 hintText: '4g',
                 helperText:
-                    'Número inteiro + k, m ou g. Ex.: 512m, 4g (1,5 GB = 1536m).',
+                    'Número inteiro + b, k, m ou g. Ex.: 512m, 4g (1,5 GB = 1536m).',
                 helperMaxLines: 2,
               ),
+              validator: _memoryValidator(host),
+              onChanged: (_) => setState(() => _resourcesEditedManually = true),
             ),
           ],
         ),
@@ -925,28 +1104,37 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
 }
 
 class _IneligibleAgentCard extends StatelessWidget {
-  const _IneligibleAgentCard({required this.agent});
+  const _IneligibleAgentCard({required this.agent, required this.maxRunners});
 
   final AgentView agent;
+  final int maxRunners;
 
   @override
   Widget build(BuildContext context) {
     final missingPermission = !agent.host.policy.contains('runner');
+    final zeroLimit = agent.connected && !missingPermission && maxRunners <= 0;
     final reason = !agent.connected
         ? 'Agente offline no momento.'
-        : agent.local
-        ? 'A permissão "runner" não está liberada para o agente local da '
-              'central. Acrescente-a ao LOCAL_AGENT_ALLOW no .env da central '
-              '(a linha abaixo) e recrie o agente: '
-              'docker compose up -d netmonitor-agent. A política é local '
-              'ao servidor — a central não a amplia sozinha.'
-        : 'A permissão "runner" não está liberada em AGENT_ALLOW neste '
-              'servidor. Acrescente a linha abaixo à configuração do agente e '
-              'reinicie-o.';
+        : missingPermission
+        ? (agent.local
+              ? 'A permissão "runner" não está liberada para o agente local da '
+                    'central. Acrescente-a ao LOCAL_AGENT_ALLOW no .env da central '
+                    '(a linha abaixo) e recrie o agente: '
+                    'docker compose up -d netmonitor-agent. A política é local '
+                    'ao servidor — a central não a amplia sozinha.'
+              : 'A permissão "runner" não está liberada em AGENT_ALLOW neste '
+                    'servidor. Acrescente a linha abaixo à configuração do agente e '
+                    'reinicie-o.')
+        : zeroLimit
+        ? 'Limite de runners zerado neste servidor (0). Ajuste em Limites por servidor.'
+        : 'Servidor indisponível para runners.';
     final envLine = buildAgentAllowRunnerLine(
       agent.host.policy,
       local: agent.local,
     );
+    final badgeLabel = !agent.connected
+        ? 'Offline'
+        : (missingPermission ? 'Sem permissão runner' : 'Limite zerado (0)');
 
     return NestedPanel(
       tone: SemanticTone.warning,
@@ -971,7 +1159,7 @@ class _IneligibleAgentCard extends StatelessWidget {
                 tone: !agent.connected
                     ? SemanticTone.error
                     : SemanticTone.warning,
-                label: !agent.connected ? 'Offline' : 'Sem permissão runner',
+                label: badgeLabel,
               ),
             ],
           ),

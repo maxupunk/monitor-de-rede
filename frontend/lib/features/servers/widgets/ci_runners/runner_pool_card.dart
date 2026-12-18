@@ -1,7 +1,11 @@
+import 'dart:math' as math;
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/form_validators.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
 import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
@@ -33,7 +37,13 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
   }
 
   Future<void> _changeDesired(int delta) async {
-    final next = (widget.pool.desiredRunners + delta).clamp(0, 10);
+    final hostMax =
+        ref.read(ciRunnersProvider).hostFor(widget.pool.agentId)?.maxRunners ??
+        kMaxRunnersPerHost;
+    final upper = delta < 0
+        ? math.max(widget.pool.desiredRunners, hostMax)
+        : hostMax;
+    final next = (widget.pool.desiredRunners + delta).clamp(0, upper);
     if (next == widget.pool.desiredRunners || _busy) return;
     setState(() => _busy = true);
     try {
@@ -122,6 +132,9 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
   @override
   Widget build(BuildContext context) {
     final pool = widget.pool;
+    final hostMax =
+        ref.watch(ciRunnersProvider).hostFor(pool.agentId)?.maxRunners ??
+        kMaxRunnersPerHost;
     final scheme = context.colorScheme;
     final poolStatus = runnerPoolStatusMeta(pool.status);
     final warningColors = context.semanticColors.resolve(
@@ -315,7 +328,9 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
                         tooltip: 'Aumentar quantidade',
                         visualDensity: VisualDensity.compact,
                         onPressed:
-                            _busy || isRemoving || pool.desiredRunners >= 10
+                            _busy ||
+                                isRemoving ||
+                                pool.desiredRunners >= hostMax
                             ? null
                             : () => _changeDesired(1),
                         icon: const Icon(Icons.add, size: 18),
@@ -521,6 +536,7 @@ class _EditRunnerPoolBody extends ConsumerStatefulWidget {
 }
 
 class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
+  final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
   late final TextEditingController _nameCtrl;
   late final TextEditingController _cpusCtrl;
   late final TextEditingController _memoryCtrl;
@@ -536,7 +552,7 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
     _nameCtrl = TextEditingController(text: widget.pool.name);
     _cpusCtrl = TextEditingController(
       text: widget.pool.cpus != null
-          ? formatDecimal(widget.pool.cpus, maxDigits: 1).replaceAll(',', '.')
+          ? formatDecimal(widget.pool.cpus, maxDigits: 2)
           : '',
     );
     _memoryCtrl = TextEditingController(text: widget.pool.memory ?? '');
@@ -583,15 +599,9 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
       setState(() => _error = 'Informe um nome para o pool.');
       return;
     }
-    final cpusRaw = _cpusCtrl.text.trim().replaceAll(',', '.');
-    double? cpus;
-    if (cpusRaw.isNotEmpty) {
-      cpus = double.tryParse(cpusRaw);
-      if (cpus == null || cpus <= 0) {
-        setState(() => _error = 'Informe um número válido de vCPUs.');
-        return;
-      }
-    }
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    final cpusText = _cpusCtrl.text.trim();
+    final cpus = cpusText.isEmpty ? null : parseUserDecimal(cpusText);
     setState(() {
       _saving = true;
       _error = null;
@@ -621,117 +631,142 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        TextField(
-          controller: _nameCtrl,
-          decoration: const InputDecoration(labelText: 'Nome do pool'),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: <Widget>[
-            Expanded(
-              child: TextField(
-                controller: _labelCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Adicionar rótulo',
-                  hintText: 'linux-x64',
-                ),
-                onSubmitted: (_) => _addLabel(),
-              ),
-            ),
-            const SizedBox(width: 8),
-            OutlinedButton(
-              onPressed: _addLabel,
-              child: const Text('Adicionar'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: <Widget>[
-            const SemanticChip(
-              label: 'self-hosted',
-              tone: SemanticTone.secondary,
-              compact: true,
-            ),
-            const SemanticChip(
-              label: 'netmonitor',
-              tone: SemanticTone.secondary,
-              compact: true,
-            ),
-            for (final label in _labels)
-              InputChip(
-                label: Text(label),
-                onDeleted: () => setState(() => _labels.remove(label)),
-              ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: <Widget>[
-            const Text('Quantidade desejada:'),
-            const SizedBox(width: 8),
-            IconButton(
-              onPressed: _desired > 0 ? () => setState(() => _desired--) : null,
-              icon: const Icon(Icons.remove_circle_outline),
-            ),
-            Text(
-              '$_desired',
-              style: context.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-            IconButton(
-              onPressed: _desired < 10
-                  ? () => setState(() => _desired++)
-                  : null,
-              icon: const Icon(Icons.add_circle_outline),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        ResponsiveFieldRow(
-          breakpoint: 440,
-          spacing: 10,
-          runSpacing: 10,
-          children: <Widget>[
-            TextField(
-              controller: _cpusCtrl,
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
-              ),
-              decoration: const InputDecoration(
-                labelText: 'Limite de CPU (vCPUs)',
-                hintText: '2',
-              ),
-            ),
-            TextField(
-              controller: _memoryCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Limite de memória',
-                hintText: '4g',
-              ),
-            ),
-          ],
-        ),
-        if (_error != null) ...<Widget>[
-          const SizedBox(height: 10),
-          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
-        ],
-        const SizedBox(height: 16),
-        Align(
-          alignment: Alignment.centerRight,
-          child: FilledButton.icon(
-            onPressed: _saving ? null : _save,
-            icon: const Icon(Icons.save_outlined, size: 18),
-            label: Text(_saving ? 'Salvando…' : 'Salvar alterações'),
+    final hostLimits = ref
+        .watch(ciRunnersProvider)
+        .hostFor(widget.pool.agentId);
+    final maxDesired = hostLimits?.maxRunners ?? kMaxRunnersPerHost;
+
+    return Form(
+      key: _formKey,
+      autovalidateMode: AutovalidateMode.onUserInteraction,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          TextField(
+            controller: _nameCtrl,
+            decoration: const InputDecoration(labelText: 'Nome do pool'),
           ),
-        ),
-      ],
+          const SizedBox(height: 12),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: TextField(
+                  controller: _labelCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Adicionar rótulo',
+                    hintText: 'linux-x64',
+                  ),
+                  onSubmitted: (_) => _addLabel(),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton(
+                onPressed: _addLabel,
+                child: const Text('Adicionar'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: <Widget>[
+              const SemanticChip(
+                label: 'self-hosted',
+                tone: SemanticTone.secondary,
+                compact: true,
+              ),
+              const SemanticChip(
+                label: 'netmonitor',
+                tone: SemanticTone.secondary,
+                compact: true,
+              ),
+              for (final label in _labels)
+                InputChip(
+                  label: Text(label),
+                  onDeleted: () => setState(() => _labels.remove(label)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: <Widget>[
+              const Text('Quantidade desejada:'),
+              const SizedBox(width: 8),
+              IconButton(
+                onPressed: _desired > 0
+                    ? () => setState(() => _desired--)
+                    : null,
+                icon: const Icon(Icons.remove_circle_outline),
+              ),
+              Text(
+                '$_desired',
+                style: context.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              IconButton(
+                onPressed: _desired < maxDesired
+                    ? () => setState(() => _desired++)
+                    : null,
+                icon: const Icon(Icons.add_circle_outline),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          ResponsiveFieldRow(
+            breakpoint: 440,
+            spacing: 10,
+            runSpacing: 10,
+            children: <Widget>[
+              TextFormField(
+                controller: _cpusCtrl,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: const InputDecoration(
+                  labelText: 'Limite de CPU (vCPUs)',
+                  hintText: '2',
+                ),
+                validator: FormValidators.positiveDecimal(
+                  max: hostLimits?.cpus ?? 1024,
+                  maxMessage: hostLimits?.cpus != null
+                      ? 'Não pode ultrapassar o teto do servidor (${formatDecimal(hostLimits!.cpus, maxDigits: 2)} vCPU).'
+                      : null,
+                ),
+              ),
+              TextFormField(
+                controller: _memoryCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Limite de memória',
+                  hintText: '4g',
+                ),
+                validator: FormValidators.dockerMemory(
+                  maxBytes: FormValidators.parseDockerMemoryBytes(
+                    hostLimits?.memory,
+                  ),
+                  maxMessage: hostLimits?.memory != null
+                      ? 'Não pode ultrapassar o teto do servidor (${hostLimits!.memory}).'
+                      : null,
+                ),
+              ),
+            ],
+          ),
+          if (_error != null) ...<Widget>[
+            const SizedBox(height: 10),
+            NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+          ],
+          const SizedBox(height: 16),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.icon(
+              onPressed: _saving ? null : _save,
+              icon: const Icon(Icons.save_outlined, size: 18),
+              label: Text(_saving ? 'Salvando…' : 'Salvar alterações'),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

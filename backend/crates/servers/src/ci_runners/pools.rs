@@ -12,7 +12,9 @@ use sea_orm::{
     QueryOrder, Set, TransactionSession, TransactionTrait,
 };
 
-use agent_protocol::docker::ci_runners::{default_runner_image, RunnerLimits};
+use agent_protocol::docker::ci_runners::{
+    default_runner_image, RunnerLimits, MAX_RUNNERS_PER_HOST,
+};
 use netmonitor_core::{
     agents::{hub::AgentHub, identity},
     models::{ci_runner_pools, ci_runners, deploy_github_connections, probes},
@@ -23,7 +25,7 @@ use netmonitor_core::{
     },
 };
 
-use super::{github, readiness, PoolStatus, RunnerStatus, SCOPE_REPOSITORY};
+use super::{github, hosts, readiness, PoolStatus, RunnerStatus, SCOPE_REPOSITORY};
 use crate::{
     deploys::{access, connections, github::split_repository},
     dtos::ci_runners::{RunnerPoolInput, RunnerPoolPatch},
@@ -36,8 +38,6 @@ use crate::{
 pub const BASE_LABELS: [&str; 2] = ["self-hosted", "netmonitor"];
 /// Teto de rótulos extras por pool.
 pub const MAX_LABELS: usize = 10;
-/// Teto de runners prontos por pool (o agente ainda aplica o dele).
-pub const MAX_DESIRED: i32 = 10;
 const MAX_NAME: usize = 80;
 const MAX_LABEL: usize = 50;
 
@@ -102,13 +102,14 @@ pub fn validate_labels(labels: &[String]) -> AppResult<Vec<String>> {
 
 /// # Errors
 ///
-/// `Validation` fora de `0..=10`.
+/// `Validation` fora de `0..=32` (teto absoluto por servidor).
 pub fn validate_desired(desired: i32) -> AppResult<i32> {
-    if (0..=MAX_DESIRED).contains(&desired) {
+    let cap = i32::try_from(MAX_RUNNERS_PER_HOST).unwrap_or(32);
+    if (0..=cap).contains(&desired) {
         Ok(desired)
     } else {
         Err(AppError::validation(format!(
-            "Quantidade de runners inválida: de 0 a {MAX_DESIRED}"
+            "Quantidade de runners inválida: de 0 a {cap}"
         )))
     }
 }
@@ -207,10 +208,16 @@ pub fn full_labels(extra: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Converte o texto gravado de vCPUs em `f64`.
+#[must_use]
+pub(crate) fn parse_cpus(raw: Option<&str>) -> Option<f64> {
+    raw.and_then(|value| value.parse().ok())
+}
+
 /// A CPU gravada (texto, para não depender de ponto flutuante no banco).
 #[must_use]
 pub fn stored_cpus(pool: &ci_runner_pools::Model) -> Option<f64> {
-    pool.cpus.as_deref().and_then(|raw| raw.parse().ok())
+    parse_cpus(pool.cpus.as_deref())
 }
 
 /// O teto gravado no pool, pronto para o `RunnerStartRequest`.
@@ -222,7 +229,7 @@ pub fn stored_limits(pool: &ci_runner_pools::Model) -> RunnerLimits {
     }
 }
 
-fn cpus_text(cpus: Option<f64>) -> Option<String> {
+pub(crate) fn cpus_text(cpus: Option<f64>) -> Option<String> {
     cpus.map(|value| value.to_string())
 }
 
@@ -287,6 +294,8 @@ pub async fn create<C: ConnectionTrait + TransactionTrait>(
 ) -> AppResult<ci_runner_pools::Model> {
     let txn = begin_write(db).await?;
     ensure_unique_name(&txn, &draft.name, None).await?;
+    let host = hosts::find(&txn, draft.agent_id).await?;
+    hosts::check_pool(&host, draft.desired_runners, &draft.limits)?;
     let row = ci_runner_pools::ActiveModel {
         name: Set(draft.name.clone()),
         probe_id: Set(draft.agent_id),
@@ -343,15 +352,22 @@ pub async fn update<C: ConnectionTrait + TransactionTrait>(
     if let Some(labels) = patch.labels.as_deref() {
         active.labels = Set(labels_json(&validate_labels(labels)?)?);
     }
+    let mut next_desired = row.desired_runners;
     if let Some(desired) = patch.desired_runners {
-        active.desired_runners = Set(validate_desired(desired)?);
+        next_desired = validate_desired(desired)?;
+        active.desired_runners = Set(next_desired);
     }
+    let mut next_limits = stored_limits(&row);
     if patch.cpus.is_some() || patch.memory.is_some() {
-        let cpus = patch.cpus.or_else(|| stored_cpus(&row));
+        let cpus = patch.cpus.or(next_limits.cpus);
         let memory = patch.memory.as_deref().or(row.memory.as_deref());
-        let limits = validate_limits(cpus, memory)?;
-        active.cpus = Set(cpus_text(limits.cpus));
-        active.memory = Set(limits.memory);
+        next_limits = validate_limits(cpus, memory)?;
+        active.cpus = Set(cpus_text(next_limits.cpus));
+        active.memory = Set(next_limits.memory.clone());
+    }
+    if patch.desired_runners.is_some() || patch.cpus.is_some() || patch.memory.is_some() {
+        let host = hosts::find(&txn, row.probe_id).await?;
+        hosts::check_pool(&host, next_desired, &next_limits)?;
     }
     if let Some(enabled) = patch.enabled {
         if enabled != row.enabled {
@@ -544,7 +560,7 @@ pub async fn require_fork_approval<C: ConnectionTrait>(
     Ok(repository)
 }
 
-async fn agents(ctx: &AppContext) -> AppResult<HashMap<i64, PoolAgent>> {
+pub(crate) async fn agents(ctx: &AppContext) -> AppResult<HashMap<i64, PoolAgent>> {
     let hub = AgentHub::from_context(ctx).ok();
     Ok(identity::list(&ctx.db)
         .await?
@@ -662,7 +678,8 @@ mod tests {
     #[test]
     fn quantidade_nome_escopo_e_repositorio() {
         assert!(validate_desired(-1).is_err());
-        assert!(validate_desired(11).is_err());
+        assert!(validate_desired(33).is_err());
+        assert_eq!(validate_desired(32).expect("teto"), 32);
         assert_eq!(validate_desired(0).expect("zero"), 0);
         assert!(validate_name("   ").is_err());
         assert!(validate_name(&"x".repeat(81)).is_err());

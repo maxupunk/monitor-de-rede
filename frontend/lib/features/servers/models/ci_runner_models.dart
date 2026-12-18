@@ -1,6 +1,119 @@
 import 'package:flutter/foundation.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 
+/// Teto absoluto de runners simultâneos por servidor (ADR 029).
+const int kMaxRunnersPerHost = 32;
+
+/// Teto padrão de runners simultâneos por servidor quando ainda não configurado.
+const int kDefaultHostMaxRunners = 2;
+
+/// Limite de runners simultâneos e recursos por runner de um servidor (ADR 029).
+/// Também é o payload do evento SSE `deploys:runner-host`.
+@immutable
+class RunnerHostView {
+  const RunnerHostView({
+    required this.agentId,
+    required this.agentName,
+    required this.agentOnline,
+    this.maxRunners = kDefaultHostMaxRunners,
+    this.cpus,
+    this.memory,
+    this.liveRunners = 0,
+    this.desiredRunners = 0,
+    this.updatedBy,
+    this.updatedAt,
+  });
+
+  final int agentId;
+  final String agentName;
+  final bool agentOnline;
+  final int maxRunners;
+  final double? cpus;
+  final String? memory;
+  final int liveRunners;
+  final int desiredRunners;
+  final String? updatedBy;
+  final String? updatedAt;
+
+  RunnerHostView copyWith({
+    String? agentName,
+    bool? agentOnline,
+    int? maxRunners,
+    double? cpus,
+    bool clearCpus = false,
+    String? memory,
+    bool clearMemory = false,
+    int? liveRunners,
+    int? desiredRunners,
+    String? updatedBy,
+    String? updatedAt,
+  }) {
+    return RunnerHostView(
+      agentId: agentId,
+      agentName: agentName ?? this.agentName,
+      agentOnline: agentOnline ?? this.agentOnline,
+      maxRunners: maxRunners ?? this.maxRunners,
+      cpus: clearCpus ? null : (cpus ?? this.cpus),
+      memory: clearMemory ? null : (memory ?? this.memory),
+      liveRunners: liveRunners ?? this.liveRunners,
+      desiredRunners: desiredRunners ?? this.desiredRunners,
+      updatedBy: updatedBy ?? this.updatedBy,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
+  static RunnerHostView? tryFromJson(Map<String, dynamic> json) {
+    final agentId = parseIntOrNull(json['agentId']);
+    if (agentId == null || agentId <= 0) return null;
+    return RunnerHostView.fromJson(json);
+  }
+
+  factory RunnerHostView.fromJson(Map<String, dynamic> json) {
+    final rawMemory = json['memory'] as String?;
+    final trimmedMemory = rawMemory?.trim();
+    return RunnerHostView(
+      agentId: parseIntOrNull(json['agentId']) ?? 0,
+      agentName: (json['agentName'] as String?) ?? '',
+      agentOnline: parseBool(json['agentOnline']),
+      maxRunners: (parseIntOrNull(json['maxRunners']) ?? kDefaultHostMaxRunners)
+          .clamp(0, kMaxRunnersPerHost),
+      cpus: parseDoubleOrNull(json['cpus']),
+      memory: (trimmedMemory != null && trimmedMemory.isNotEmpty)
+          ? trimmedMemory
+          : null,
+      liveRunners: parseIntOrNull(json['liveRunners']) ?? 0,
+      desiredRunners: parseIntOrNull(json['desiredRunners']) ?? 0,
+      updatedBy: json['updatedBy'] as String?,
+      updatedAt: json['updatedAt'] as String?,
+    );
+  }
+}
+
+/// DTO de atualização dos limites de runners de um servidor (`PUT /deploys/runners/github/hosts/{agentId}`).
+@immutable
+class RunnerHostLimitsInput {
+  const RunnerHostLimitsInput({
+    required this.maxRunners,
+    this.cpus,
+    this.memory,
+  });
+
+  final int maxRunners;
+  final double? cpus;
+  final String? memory;
+
+  Map<String, dynamic> toJson() {
+    final trimmedMemory = memory?.trim();
+    return <String, dynamic>{
+      'maxRunners': maxRunners,
+      'cpus': cpus,
+      'memory': (trimmedMemory != null && trimmedMemory.isNotEmpty)
+          ? trimmedMemory
+          : null,
+    };
+  }
+}
+
 /// Contadores ao vivo de runners efêmeros de um pool (ADR 029).
 @immutable
 class RunnerCounts {

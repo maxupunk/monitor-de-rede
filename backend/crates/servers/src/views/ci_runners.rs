@@ -7,9 +7,9 @@
 use serde::Serialize;
 use ts_rs::TS;
 
-use netmonitor_core::models::{ci_runner_pools, ci_runners};
+use netmonitor_core::models::{ci_runner_hosts, ci_runner_pools, ci_runners};
 
-use crate::ci_runners::{pools, RunnerStatus};
+use crate::ci_runners::{hosts::HostLimits, pools, RunnerStatus};
 
 /// O `runs-on` que cai no GitHub-hosted quando a variável do repositório
 /// não existe (o pool fora do ar não trava a fila).
@@ -184,12 +184,58 @@ impl RunnerPoolView {
     }
 }
 
+/// Limites e ocupação de runners de um servidor (agente).
+///
+/// Também é o payload do SSE `deploys:runner-host`.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct RunnerHostView {
+    #[ts(type = "number")]
+    pub agent_id: i64,
+    pub agent_name: String,
+    pub agent_online: bool,
+    pub max_runners: i32,
+    pub cpus: Option<f64>,
+    pub memory: Option<String>,
+    pub live_runners: u32,
+    pub desired_runners: u32,
+    pub updated_by: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl RunnerHostView {
+    #[must_use]
+    pub fn new(
+        agent_id: i64,
+        agent: &PoolAgent,
+        limits: &HostLimits,
+        row: Option<&ci_runner_hosts::Model>,
+        live_runners: u32,
+        desired_runners: u32,
+    ) -> Self {
+        Self {
+            agent_id,
+            agent_name: agent.name.clone(),
+            agent_online: agent.online,
+            max_runners: i32::try_from(limits.max_runners).unwrap_or(i32::MAX),
+            cpus: limits.limits.cpus,
+            memory: limits.limits.memory.clone(),
+            live_runners,
+            desired_runners,
+            updated_by: row.and_then(|item| item.updated_by.clone()),
+            updated_at: row.map(|item| timestamp(&item.updated_at)),
+        }
+    }
+}
+
 /// `GET /api/deploys/runners`.
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../frontend/src/bindings/")]
 pub struct RunnerPoolsView {
     pub pools: Vec<RunnerPoolView>,
+    pub hosts: Vec<RunnerHostView>,
 }
 
 /// `GET /api/deploys/runners/{id}/history`.

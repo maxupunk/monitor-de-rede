@@ -34,6 +34,7 @@ import 'package:netmonitor_app/features/servers/providers/storages_provider.dart
 import 'package:netmonitor_app/features/servers/widgets/database_info_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/databases_backup_tab.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_summary_card.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_settings_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/storages_backup_tab.dart';
 
@@ -386,6 +387,12 @@ final AreaContribution serversArea = AreaContribution(
       builder: (_) => const ImageUpdateSettingsCard(),
     ),
     SettingsCardContribution(
+      tab: 'servidores',
+      order: 20,
+      area: ProductArea.servers,
+      builder: (_) => const RunnerHostLimitsCard(),
+    ),
+    SettingsCardContribution(
       tab: 'sistema',
       order: 20,
       area: ProductArea.core,
@@ -473,6 +480,11 @@ final AreaContribution serversArea = AreaContribution(
       ephemeral: true,
       handle: (data, _, _) =>
           ref.read(ciRunnersProvider.notifier).applyPoolPayload(data),
+    ),
+    'deploys:runner-host': SseRoute(
+      ephemeral: true,
+      handle: (data, _, _) =>
+          ref.read(ciRunnersProvider.notifier).applyHostPayload(data),
     ),
     'deploys:updated': SseRoute(
       ephemeral: true,

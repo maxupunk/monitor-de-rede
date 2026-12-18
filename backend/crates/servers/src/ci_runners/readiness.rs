@@ -19,6 +19,7 @@ use netmonitor_core::{
 
 use super::{
     github::{self as gh, ForkApproval, Visibility, REQUIRED_FORK_APPROVAL},
+    hosts::{self as runner_hosts, HostLimits},
     pools::{validate_desired, validate_limits, validate_repository, Draft},
     SCOPE_REPOSITORY,
 };
@@ -66,6 +67,7 @@ pub struct ConnectionFacts {
 pub struct Facts {
     pub agent: Option<AgentFacts>,
     pub host: Option<Result<RunnerReadiness, String>>,
+    pub host_limits: HostLimits,
     pub connection: Option<ConnectionFacts>,
     pub repository: Option<Result<Visibility, String>>,
     pub fork: Option<Result<ForkApproval, String>>,
@@ -212,6 +214,26 @@ fn memory_detail(limits: &RunnerLimits, host: &RunnerReadiness) -> Option<String
     (wanted > total).then(|| "A memória pedida passa da memória do servidor.".to_string())
 }
 
+fn host_limits_detail(limits: &RunnerLimits, host_limits: &HostLimits) -> Option<String> {
+    if let (Some(asked), Some(cap)) = (limits.cpus, host_limits.limits.cpus) {
+        if asked > cap {
+            return Some(format!(
+                "CPU pedida ({asked}) passa do teto deste servidor ({cap} vCPU). Ajuste em Runners do GitHub → Limites por servidor."
+            ));
+        }
+    }
+    if let (Some(asked), Some(cap)) = (&limits.memory, &host_limits.limits.memory) {
+        if let (Some(asked_bytes), Some(cap_bytes)) = (parse_memory(asked), parse_memory(cap)) {
+            if asked_bytes > cap_bytes {
+                return Some(format!(
+                    "Memória pedida ({asked}) passa do teto deste servidor ({cap}). Ajuste em Runners do GitHub → Limites por servidor."
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn host_checks(facts: &Facts, wanted: &Wanted, out: &mut Vec<RunnerReadinessCheck>) {
     let Some(host) = &facts.host else {
         return;
@@ -292,15 +314,22 @@ fn host_checks(facts: &Facts, wanted: &Wanted, out: &mut Vec<RunnerReadinessChec
         )
     });
     let desired = u32::try_from(wanted.desired_runners).unwrap_or(0);
-    out.push(if desired > host.max_runners {
+    let server_max = facts.host_limits.max_runners;
+    out.push(if desired > server_max {
         check(
             "capacity",
             Bad,
-            format!("Até {} runner(s) neste servidor", host.max_runners),
+            format!("Até {server_max} runner(s) neste servidor"),
             format!(
-                "Pedidos {desired}; o agente permite {} (AGENT_RUNNER_MAX).",
-                host.max_runners
+                "Pedidos {desired}; o servidor permite {server_max}. Aumente o limite em Runners do GitHub → Limites por servidor."
             ),
+        )
+    } else if let Some(detail) = host_limits_detail(&wanted.limits, &facts.host_limits) {
+        check(
+            "capacity",
+            Bad,
+            "Recursos acima do limite do servidor",
+            detail,
         )
     } else if let Some(detail) = memory_detail(&wanted.limits, host) {
         check("capacity", Warn, "Memória acima do servidor", detail)
@@ -310,11 +339,19 @@ fn host_checks(facts: &Facts, wanted: &Wanted, out: &mut Vec<RunnerReadinessChec
             Good,
             "Capacidade suficiente",
             format!(
-                "{desired} de até {} runner(s); {} rodando agora.",
-                host.max_runners, host.running
+                "{desired} de até {server_max} runner(s); {} rodando agora.",
+                host.running
             ),
         )
     });
+    if host.max_runners < server_max {
+        out.push(check(
+            "agent_limit",
+            Warn,
+            format!("O agente deste servidor aceita só {}", host.max_runners),
+            "Defina AGENT_RUNNER_MAX no agente ou atualize-o (agentes antigos usam 2).",
+        ));
+    }
     for warning in &host.warnings {
         out.push(check("docker", Warn, "Aviso do servidor", warning.clone()));
     }
@@ -577,6 +614,9 @@ pub async fn gather(
     repository: &str,
 ) -> Facts {
     let agent = agent_facts(ctx, agent_id).await;
+    let host_limits = runner_hosts::find(&ctx.db, agent_id)
+        .await
+        .unwrap_or_default();
     let host = match &agent {
         Some(agent) if agent.online && agent.allows_runner => Some(host_facts(ctx, agent_id).await),
         _ => None,
@@ -592,6 +632,7 @@ pub async fn gather(
     Facts {
         agent,
         host,
+        host_limits,
         connection,
         repository,
         fork,
@@ -644,7 +685,7 @@ mod tests {
             image_allowed: true,
             image_present: true,
             allowed_images: vec!["ghcr.io/actions/actions-runner".into()],
-            max_runners: 2,
+            max_runners: agent_protocol::docker::ci_runners::MAX_RUNNERS_PER_HOST,
             running: 0,
             ..Default::default()
         }
@@ -663,6 +704,7 @@ mod tests {
         Facts {
             agent: Some(agent()),
             host: Some(Ok(host())),
+            host_limits: HostLimits::default(),
             connection: Some(connection()),
             repository: Some(Ok(Visibility { private })),
             fork: (!private).then(|| {
@@ -792,6 +834,43 @@ mod tests {
         many.desired_runners = 3;
         let view = assemble(&facts(true, ""), &many);
         assert_eq!(status_of(&view, "capacity"), vec![RunnerCheckStatus::Error]);
+        let cap = view
+            .checks
+            .iter()
+            .find(|item| item.key == "capacity")
+            .expect("capacity");
+        assert!(cap.detail.contains("Limites por servidor"));
+
+        // Recursos acima do teto do servidor viram erro.
+        let mut capped = facts(true, "");
+        capped.host_limits = HostLimits {
+            max_runners: 4,
+            limits: RunnerLimits {
+                cpus: Some(2.0),
+                memory: Some("4g".into()),
+            },
+        };
+        let mut heavy = wanted();
+        heavy.limits.cpus = Some(4.0);
+        let heavy_view = assemble(&capped, &heavy);
+        assert_eq!(
+            status_of(&heavy_view, "capacity"),
+            vec![RunnerCheckStatus::Error]
+        );
+
+        // Agente antigo/limitado abaixo do limite configurado gera aviso.
+        let mut older_agent = facts(true, "");
+        older_agent.host_limits.max_runners = 6;
+        older_agent.host = Some(Ok(RunnerReadiness {
+            max_runners: 2,
+            ..host()
+        }));
+        let warn_view = assemble(&older_agent, &wanted());
+        assert!(warn_view.can_create);
+        assert_eq!(
+            status_of(&warn_view, "agent_limit"),
+            vec![RunnerCheckStatus::Warning]
+        );
 
         let mut offline = facts(true, "");
         offline.agent = Some(AgentFacts {

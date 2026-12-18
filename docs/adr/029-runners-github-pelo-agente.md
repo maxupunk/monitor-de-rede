@@ -115,3 +115,12 @@ Os workflows selecionam o runner pela variável de repositório `NETMONITOR_RUNN
 - **Fallback automático da variável**: alternar `NETMONITOR_RUNNER_LABELS` quando um pool ficar indisponível (`variables: write`).
 - **Imagem própria com Android SDK / Flutter**: pré-empacotar ferramentas pesadas e liberar via `AGENT_RUNNER_IMAGES`, reduzindo tempo de setup no `android-apk.yml`.
 - **Docker dentro dos jobs**: avaliar DinD rootless em sidecar isolado em ADR dedicado.
+
+## Adendo (2026-12-18) — Limites por servidor na central
+
+Os limites operacionais de runners (quantidade simultânea por servidor e tetos opcionais de CPU/memória por runner) passam a ser configurados pela interface da central na tabela `ci_runner_hosts` (migration `m20261218_000001_ci_runner_hosts`, uma linha por `probe_id`, padrão `max_runners = 2` com seed automático para servidores que já possuem pools):
+
+- **Central aplica os limites**: valida criação/edição de pools (sem o antigo teto fixo de 10 por pool), limita o orçamento de novos runners no `RunnerSupervisor` (em disputa no mesmo servidor, o pool mais antigo tem prioridade; reduzir o limite não interrompe runners em execução) e aplica `RunnerLimits::capped_by` antes de enviar `RunnerStartRequest`.
+- **Variáveis do agente como teto rígido opcional**: `AGENT_RUNNER_MAX`, `AGENT_RUNNER_CPUS` e `AGENT_RUNNER_MEMORY` saem do `docker-compose.yml` e `.env.example`, mas permanecem suportadas no ambiente do agente como teto local soberano avançado (ADR 011). Sem `AGENT_RUNNER_MAX`, o agente adota o teto absoluto `MAX_RUNNERS_PER_HOST = 32` em vez de 2. `AGENT_RUNNER_IMAGES` permanece no ambiente do agente como lista de segurança.
+- **Sem incremento de `PROTOCOL_VERSION`**: `RunnerReadiness` não muda de formato; agentes antigos continuam reportando 2 e a conferência emite aviso orientando atualizar o agente ou definir `AGENT_RUNNER_MAX`.
+- **Tempo real e usabilidade**: `GET /api/deploys/runners` retorna também `hosts`, `PUT /api/deploys/runners/github/hosts/{agent_id}` atualiza (somente administrador, auditado) e o SSE `deploys:runner-host` mantém o card **Limites por servidor** sincronizado tanto no topo de `/deploys/runners` quanto em **Configurações → Servidores**.

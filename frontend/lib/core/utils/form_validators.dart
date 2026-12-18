@@ -20,6 +20,10 @@ class FormValidators {
     r'^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$',
   );
   static final RegExp _cronFieldRegex = RegExp(r'^[\d*/,\-]+$');
+  static final RegExp _dockerMemoryRegex = RegExp(
+    r'^(\d+)([kmgb]?)$',
+    caseSensitive: false,
+  );
 
   static FormFieldValidator<String> compose(
     List<FormFieldValidator<String>> validators,
@@ -184,6 +188,69 @@ class FormValidators {
       final parsed = int.tryParse(trimmed);
       if (parsed == null || parsed < min || parsed > max) {
         return message ?? 'Informe um valor entre $min e $max.';
+      }
+      return null;
+    };
+  }
+
+  /// Número decimal positivo opcional (aceita ponto ou vírgula, `0 < v <= max`).
+  static FormFieldValidator<String> positiveDecimal({
+    double max = 1024,
+    String? message,
+    String? maxMessage,
+  }) {
+    return (value) {
+      final trimmed = value?.trim() ?? '';
+      if (trimmed.isEmpty) return null;
+      final normalized = trimmed.replaceAll(',', '.');
+      final parsed = double.tryParse(normalized);
+      if (parsed == null || !parsed.isFinite || parsed <= 0) {
+        return message ?? 'Informe um número maior que 0.';
+      }
+      if (parsed > max) {
+        final formattedMax = max == max.truncateToDouble()
+            ? max.toInt().toString()
+            : max.toString();
+        return maxMessage ?? 'Informe um valor de no máximo $formattedMax.';
+      }
+      return null;
+    };
+  }
+
+  /// Converte expressão de memória Docker (`512m`, `4g`, `1024k`, `1048576b`)
+  /// para bytes, compatível com `parse_memory` do backend.
+  static int? parseDockerMemoryBytes(String? raw) {
+    final trimmed = raw?.trim().toLowerCase() ?? '';
+    if (trimmed.isEmpty) return null;
+    final match = _dockerMemoryRegex.firstMatch(trimmed);
+    if (match == null) return null;
+    final amount = int.tryParse(match.group(1)!);
+    if (amount == null || amount <= 0) return null;
+    final unit = match.group(2) ?? '';
+    final multiplier = switch (unit) {
+      'k' => 1024,
+      'm' => 1024 * 1024,
+      'g' => 1024 * 1024 * 1024,
+      _ => 1,
+    };
+    return amount * multiplier;
+  }
+
+  /// Limite opcional de memória Docker (`^\d+[kmgb]?$` case-insensitive, > 0).
+  static FormFieldValidator<String> dockerMemory({
+    int? maxBytes,
+    String? message,
+    String? maxMessage,
+  }) {
+    return (value) {
+      final trimmed = value?.trim() ?? '';
+      if (trimmed.isEmpty) return null;
+      final bytes = parseDockerMemoryBytes(trimmed);
+      if (bytes == null) {
+        return message ?? 'Use número inteiro + b, k, m ou g (ex.: 512m, 4g).';
+      }
+      if (maxBytes != null && bytes > maxBytes) {
+        return maxMessage ?? 'Ultrapassa o teto de memória do servidor.';
       }
       return null;
     };

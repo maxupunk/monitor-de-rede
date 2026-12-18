@@ -116,17 +116,14 @@ async fn start(
     let alive = readiness::running(&readiness::list().await?);
     if alive >= policy.max_runners {
         return Err(DockerError::Validation(format!(
-            "Este host já roda {alive} runner(s), o teto de {}",
+            "Este host já roda {alive} runner(s), o teto local deste agente ({})",
             readiness::MAX_ENV
         )));
     }
     let client = client()?;
     ensure_network(&client).await?;
     let image_digest = ensure_image(&client, &request.image, events).await?;
-    let built = spec::build(
-        request,
-        &spec::effective_limits(&request.limits, &policy.limits),
-    );
+    let built = spec::build(request, &request.limits.capped_by(&policy.limits));
     let created = helper_call(client.create_container(
         Some(CreateContainerOptions {
             name: built.name.as_str(),

@@ -298,6 +298,102 @@ async fn operador_ve_os_pools_mas_nao_muda() {
             .json(&json!({ "connectionId": row.id, "repository": "maxupunk/monitor-de-rede" }))
             .await;
         assert_eq!(fork.status_code(), 403, "{}", fork.text());
+        let host_put = request
+            .put(&format!("/api/deploys/runners/github/hosts/{}", agent.id))
+            .json(&json!({ "maxRunners": 4 }))
+            .await;
+        assert_eq!(host_put.status_code(), 403, "{}", host_put.text());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn limites_por_servidor_sao_editados_pelo_admin_e_validam_pools() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session(&mut request, &ctx, "admin", json!({})).await;
+        let (agent, _) = enrolled_agent(&ctx, "debian-ci").await;
+        let row = connection(&ctx, true).await;
+
+        // Padrão antes de configurar: maxRunners = 2, sem tetos de CPU/memória.
+        let initial = body(&request.get("/api/deploys/runners").await.text());
+        let hosts = initial["hosts"].as_array().expect("hosts");
+        let host = hosts
+            .iter()
+            .find(|item| item["agentId"] == agent.id)
+            .expect("host padrão");
+        assert_eq!(host["maxRunners"], 2);
+        assert!(host["cpus"].is_null());
+        assert!(host["memory"].is_null());
+
+        // Entradas inválidas são recusadas com 422.
+        let too_high = request
+            .put(&format!("/api/deploys/runners/github/hosts/{}", agent.id))
+            .json(&json!({ "maxRunners": 33 }))
+            .await;
+        assert_eq!(too_high.status_code(), 422, "{}", too_high.text());
+
+        let bad_memory = request
+            .put(&format!("/api/deploys/runners/github/hosts/{}", agent.id))
+            .json(&json!({ "maxRunners": 4, "memory": "quatro" }))
+            .await;
+        assert_eq!(bad_memory.status_code(), 422, "{}", bad_memory.text());
+
+        // Admin grava novos limites (inclusive acima do antigo teto de 10).
+        let updated = request
+            .put(&format!("/api/deploys/runners/github/hosts/{}", agent.id))
+            .json(&json!({ "maxRunners": 12, "cpus": 2.5, "memory": "6G" }))
+            .await;
+        assert_eq!(updated.status_code(), 200, "{}", updated.text());
+        let updated = body(&updated.text());
+        assert_eq!(updated["agentId"], agent.id);
+        assert_eq!(updated["maxRunners"], 12);
+        assert_eq!(updated["cpus"], 2.5);
+        assert_eq!(updated["memory"], "6g");
+        assert!(updated["updatedBy"].is_string());
+
+        // GET /api/deploys/runners devolve o valor persistido.
+        let listed = body(&request.get("/api/deploys/runners").await.text());
+        let listed_host = listed["hosts"]
+            .as_array()
+            .expect("hosts")
+            .iter()
+            .find(|item| item["agentId"] == agent.id)
+            .expect("host salvo");
+        assert_eq!(listed_host["maxRunners"], 12);
+        assert_eq!(listed_host["cpus"], 2.5);
+        assert_eq!(listed_host["memory"], "6g");
+
+        // Pool criado respeita o teto do servidor (12 aceito, 13 recusado).
+        let input: RunnerPoolInput =
+            serde_json::from_value(pool_input(agent.id, row.id)).expect("entrada");
+        let draft = Draft::validate(&input).expect("rascunho");
+        let pool = pools::create(&ctx.db, &draft, false, None, Some("Max"))
+            .await
+            .expect("pool");
+
+        let ok_scale = request
+            .patch(&format!("/api/deploys/runners/github/pools/{}", pool.id))
+            .json(&json!({ "desiredRunners": 12 }))
+            .await;
+        assert_eq!(ok_scale.status_code(), 200, "{}", ok_scale.text());
+
+        let over_limit = request
+            .patch(&format!("/api/deploys/runners/github/pools/{}", pool.id))
+            .json(&json!({ "desiredRunners": 13 }))
+            .await;
+        assert_eq!(over_limit.status_code(), 422, "{}", over_limit.text());
+        assert!(
+            over_limit.text().contains("Limites por servidor"),
+            "{}",
+            over_limit.text()
+        );
+
+        let over_cpu = request
+            .patch(&format!("/api/deploys/runners/github/pools/{}", pool.id))
+            .json(&json!({ "cpus": 4.0 }))
+            .await;
+        assert_eq!(over_cpu.status_code(), 422, "{}", over_cpu.text());
     })
     .await;
 }
