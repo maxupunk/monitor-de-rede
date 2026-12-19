@@ -48,7 +48,7 @@ pub async fn hello(policy: &Policy, host_docker: &dyn HostDocker) -> Hello {
     );
     Hello {
         protocol: PROTOCOL_VERSION,
-        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        agent_version: netmonitor_core::build::app_version(),
         hostname,
         os: os_release
             .as_deref()

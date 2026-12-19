@@ -147,9 +147,10 @@
      local (`AGENT_ALLOW`) é soberana — a central não a amplia — e comandos
      Docker novos entram no enum fechado de `crates/agent-protocol/src/protocol.rs`, cada
      um com a sua permissão. Proxy genérico para a Engine é proibido.
-   - **Autoatualização do agente** (ADR 031): o agente só se atualiza ao ser
+   - **Autoatualização do agente** (ADR 031/033): o agente só se atualiza ao ser
      recusado por versão (quadro `Close` 4426, fora do envelope — não suba o
-     protocolo para isso), só a partir da **própria central** (`/api/agents/release`
+     protocolo para isso) ou a pedido do operador pela central (quadro `Close`
+     4427, ADR 033), só a partir da **própria central** (`/api/agents/release`
      + `/download/{arch}`, SHA-256 conferido), **nunca rebaixa** e roda o binário
      novo do diretório de estado, com o mesmo sandbox — sem serviço root nem
      escrita em `/usr/local/bin`. A recusa fica em `probes.refused_protocol` e a

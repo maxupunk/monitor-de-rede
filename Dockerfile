@@ -88,6 +88,13 @@ COPY backend/ .
 # problema explícito antes que uma imagem incompleta chegue ao servidor.
 RUN test -f config/production.yaml
 
+# Identidade de build da central e do agente (ADR 033): ambos os estágios
+# (`builder` e `agent-builder`) partem daqui e leem via `option_env!`.
+ARG BUILD_VERSION=
+ARG BUILD_SHA=
+ENV BUILD_VERSION=${BUILD_VERSION} \
+    BUILD_SHA=${BUILD_SHA}
+
 # --------------------------------------------------------------- builder ----
 FROM rust-base AS builder
 

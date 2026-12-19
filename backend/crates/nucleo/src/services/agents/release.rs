@@ -95,6 +95,7 @@ pub fn describe() -> AgentRelease {
         .collect();
     AgentRelease {
         protocol: PROTOCOL_VERSION,
+        build: Some(netmonitor_core::build::app_version()),
         binaries,
     }
 }

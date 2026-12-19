@@ -5,6 +5,7 @@ import 'package:netmonitor_app/areas/area_contribution.dart';
 import 'package:netmonitor_app/areas/composition_registries.dart';
 import 'package:netmonitor_app/core/areas/areas_provider.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/agent_models.dart';
 import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
@@ -164,6 +165,71 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
     }
   }
 
+  Future<void> _updateSingleAgent(AgentView agent) async {
+    try {
+      await ref.read(agentsProvider.notifier).updateAgentBinary(agent.id);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Atualização de ${agent.name} iniciada.')),
+      );
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            describeError(
+              err,
+              fallback: 'Erro ao iniciar a atualização de ${agent.name}',
+            ),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _confirmAndUpdateAll(int outdatedCount) async {
+    if (outdatedCount <= 0) return;
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Atualizar $outdatedCount agente(s)?',
+      message:
+          'A atualização ocorre um servidor por vez (remotos primeiro, agente local por último). '
+          'O próximo só inicia quando o anterior voltar 100% na versão nova, '
+          'e o lote para automaticamente na primeira falha.',
+      confirmLabel: 'Atualizar todos',
+      tone: SemanticTone.warning,
+      icon: Icons.system_update_alt,
+    );
+    if (!confirmed || !mounted) return;
+    try {
+      await ref.read(agentsProvider.notifier).updateAllAgents();
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            describeError(err, fallback: 'Erro ao iniciar atualização em lote'),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _cancelUpdateBatch() async {
+    try {
+      await ref.read(agentsProvider.notifier).cancelAgentUpdates();
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            describeError(err, fallback: 'Erro ao cancelar a atualização'),
+          ),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final agentsState = ref.watch(agentsProvider);
@@ -189,6 +255,11 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
     final pendingCount = agentsState.agents
         .where((a) => a.status == 'pending')
         .length;
+    final outdatedCount = agentsState.agents
+        .where((a) => a.updateAvailable)
+        .length;
+    final updateBatch = agentsState.updateBatch;
+    final batchRunning = updateBatch?.running ?? false;
     final isCompact = MediaQuery.sizeOf(context).width < 680;
 
     return RefreshIndicator(
@@ -261,6 +332,19 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
                 ),
               ],
             ),
+            if (isAdmin && outdatedCount > 0) ...<Widget>[
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: FilledButton.tonalIcon(
+                  onPressed: batchRunning
+                      ? null
+                      : () => _confirmAndUpdateAll(outdatedCount),
+                  icon: const Icon(Icons.system_update_alt, size: 18),
+                  label: Text('Atualizar todos ($outdatedCount)'),
+                ),
+              ),
+            ],
             const SizedBox(height: 14),
           ] else ...<Widget>[
             SearchFilterHeader(
@@ -278,6 +362,14 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
                   icon: const Icon(Icons.refresh, size: 18),
                   label: const Text('Atualizar'),
                 ),
+                if (isAdmin && outdatedCount > 0)
+                  FilledButton.tonalIcon(
+                    onPressed: batchRunning
+                        ? null
+                        : () => _confirmAndUpdateAll(outdatedCount),
+                    icon: const Icon(Icons.system_update_alt, size: 18),
+                    label: Text('Atualizar todos ($outdatedCount)'),
+                  ),
                 if (isAdmin)
                   FilledButton.icon(
                     onPressed: _openCreateWizard,
@@ -317,6 +409,17 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
               ],
             ),
             const SizedBox(height: 16),
+          ],
+
+          if (updateBatch != null) ...<Widget>[
+            _AgentUpdateBatchPanel(
+              batch: updateBatch,
+              isAdmin: isAdmin,
+              onCancel: _cancelUpdateBatch,
+              onDismiss: () =>
+                  ref.read(agentsProvider.notifier).clearUpdateBatch(),
+            ),
+            const SizedBox(height: 12),
           ],
 
           if (agentsState.error != null) ...<Widget>[
@@ -363,11 +466,14 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
                           (s) => s.pendingCountFor(agent.hostKey),
                         ),
                       ),
+                      batchItem: updateBatch?.itemFor(agent.id),
+                      batchRunning: batchRunning,
                       movePaths: movePaths,
                       onEdit: () => _openEditAgent(agent),
                       onReissue: () => _reissueEnrollment(agent),
                       onRevoke: () => _revokeAgent(agent),
                       onRemove: () => _removeAgent(agent),
+                      onUpdateBinary: () => _updateSingleAgent(agent),
                       onMove: (path) => _openMovePath(agent, path),
                     ),
                   )
@@ -555,32 +661,174 @@ class _EditRemoteServerFormState extends ConsumerState<_EditRemoteServerForm> {
   }
 }
 
+class _AgentUpdateBatchPanel extends StatelessWidget {
+  const _AgentUpdateBatchPanel({
+    required this.batch,
+    required this.isAdmin,
+    required this.onCancel,
+    required this.onDismiss,
+  });
+
+  final AgentUpdateBatchView batch;
+  final bool isAdmin;
+  final VoidCallback onCancel;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final tone = batch.running
+        ? SemanticTone.info
+        : (batch.failedCount > 0 ? SemanticTone.error : SemanticTone.success);
+    final title = batch.running
+        ? (batch.cancelRequested
+              ? 'Cancelamento solicitado — aguardando servidor atual…'
+              : 'Atualização de agentes em andamento')
+        : (batch.failedCount > 0
+              ? 'Atualização de agentes interrompida com falha'
+              : 'Atualização de agentes concluída');
+
+    return NestedPanel(
+      tone: tone,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                batch.running
+                    ? Icons.sync
+                    : (batch.failedCount > 0
+                          ? Icons.error_outline
+                          : Icons.check_circle_outline),
+                size: 20,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  title,
+                  style: context.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              if (isAdmin && batch.running && !batch.cancelRequested)
+                OutlinedButton.icon(
+                  onPressed: onCancel,
+                  icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                  label: const Text('Cancelar restantes'),
+                )
+              else if (!batch.running)
+                IconButton(
+                  tooltip: 'Fechar',
+                  onPressed: onDismiss,
+                  icon: const Icon(Icons.close, size: 18),
+                ),
+            ],
+          ),
+          if (batch.items.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 10),
+            for (final item in batch.items) ...<Widget>[
+              _AgentUpdateBatchItemRow(item: item),
+              if (item != batch.items.last) const SizedBox(height: 8),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _AgentUpdateBatchItemRow extends StatelessWidget {
+  const _AgentUpdateBatchItemRow({required this.item});
+
+  final AgentUpdateItemView item;
+
+  @override
+  Widget build(BuildContext context) {
+    final visual = agentUpdateItemStatusVisual(item.status);
+    final fromLabel = item.fromVersion.trim().isEmpty
+        ? '—'
+        : formatAgentVersion(item.fromVersion);
+    final toLabel = item.toVersion.trim().isEmpty
+        ? '—'
+        : formatAgentVersion(item.toVersion);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                '${item.name} · $fromLabel → $toLabel',
+                style: context.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            SemanticChip(
+              label: visual.label,
+              tone: visual.tone,
+              icon: visual.icon,
+              compact: true,
+            ),
+          ],
+        ),
+        if (item.message != null &&
+            item.message!.trim().isNotEmpty) ...<Widget>[
+          const SizedBox(height: 2),
+          Text(
+            item.message!,
+            style: context.textTheme.bodySmall?.copyWith(
+              color: item.isFailed
+                  ? context.colorScheme.error
+                  : context.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
 class _AgentCard extends StatelessWidget {
   const _AgentCard({
     required this.agent,
     required this.isAdmin,
     this.pendingImageUpdates = 0,
+    this.batchItem,
+    this.batchRunning = false,
     required this.movePaths,
     required this.onEdit,
     required this.onReissue,
     required this.onRevoke,
     required this.onRemove,
+    required this.onUpdateBinary,
     required this.onMove,
   });
 
   final AgentView agent;
   final bool isAdmin;
   final int pendingImageUpdates;
+  final AgentUpdateItemView? batchItem;
+  final bool batchRunning;
   final List<ServerConnectPathContribution> movePaths;
   final VoidCallback onEdit;
   final VoidCallback onReissue;
   final VoidCallback onRevoke;
   final VoidCallback onRemove;
+  final VoidCallback onUpdateBinary;
   final ValueChanged<ServerConnectPathContribution> onMove;
 
   @override
   Widget build(BuildContext context) {
     final statusVisual = agentStatusVisual(agent);
+    final isInBatchProgress = batchItem != null && batchItem!.isActive;
+    final showUpdateAvailable = agent.updateAvailable && !isInBatchProgress;
+    final batchVisual = batchItem != null
+        ? agentUpdateItemStatusVisual(batchItem!.status)
+        : null;
     final hostSubtitle = <String>[
       if (agent.host.hostname != null && agent.host.hostname!.isNotEmpty)
         agent.host.hostname!,
@@ -605,6 +853,12 @@ class _AgentCard extends StatelessWidget {
         icon: const Icon(Icons.show_chart, size: 18),
         label: const Text('Histórico'),
       ),
+      if (isAdmin && showUpdateAvailable)
+        FilledButton.icon(
+          onPressed: batchRunning ? null : onUpdateBinary,
+          icon: const Icon(Icons.system_update_alt, size: 18),
+          label: const Text('Atualizar agente'),
+        ),
       if (isAdmin &&
           !agent.local &&
           agent.status != 'revoked' &&
@@ -650,6 +904,8 @@ class _AgentCard extends StatelessWidget {
                 switch (action) {
                   case 'edit':
                     onEdit();
+                  case 'update':
+                    onUpdateBinary();
                   case 'reissue':
                     onReissue();
                   case 'revoke':
@@ -659,6 +915,16 @@ class _AgentCard extends StatelessWidget {
                 }
               },
               itemBuilder: (_) => <PopupMenuEntry<String>>[
+                if (showUpdateAvailable)
+                  PopupMenuItem<String>(
+                    value: 'update',
+                    enabled: !batchRunning,
+                    child: const ListTile(
+                      dense: true,
+                      leading: Icon(Icons.system_update_alt),
+                      title: Text('Atualizar agente'),
+                    ),
+                  ),
                 const PopupMenuItem<String>(
                   value: 'edit',
                   child: ListTile(
@@ -724,7 +990,10 @@ class _AgentCard extends StatelessWidget {
             ),
             const SizedBox(height: 10),
           ],
-          if (agent.local || pendingImageUpdates > 0) ...<Widget>[
+          if (agent.local ||
+              pendingImageUpdates > 0 ||
+              showUpdateAvailable ||
+              batchVisual != null) ...<Widget>[
             Wrap(
               spacing: 8,
               runSpacing: 6,
@@ -740,6 +1009,32 @@ class _AgentCard extends StatelessWidget {
                       compact: true,
                     ),
                   ),
+                if (showUpdateAvailable)
+                  const SemanticChip(
+                    label: 'Atualização disponível',
+                    tone: SemanticTone.warning,
+                    icon: Icons.system_update_alt,
+                    compact: true,
+                  ),
+                if (batchVisual != null)
+                  if (batchItem!.message != null &&
+                      batchItem!.message!.trim().isNotEmpty)
+                    Tooltip(
+                      message: batchItem!.message!,
+                      child: SemanticChip(
+                        label: batchVisual.label,
+                        tone: batchVisual.tone,
+                        icon: batchVisual.icon,
+                        compact: true,
+                      ),
+                    )
+                  else
+                    SemanticChip(
+                      label: batchVisual.label,
+                      tone: batchVisual.tone,
+                      icon: batchVisual.icon,
+                      compact: true,
+                    ),
                 if (pendingImageUpdates > 0)
                   InkWell(
                     borderRadius: BorderRadius.circular(10),
@@ -780,7 +1075,8 @@ class _AgentCard extends StatelessWidget {
           KeyValueRow(
             label: 'Última atividade',
             value:
-                '${formatRelativeTime(agent.lastSeenAt)}${agent.version != null ? ' · v${agent.version}' : ''}',
+                '${formatRelativeTime(agent.lastSeenAt)}'
+                '${agent.version != null && agent.version!.trim().isNotEmpty ? ' · ${formatAgentVersion(agent.version!)}' : ''}',
           ),
           if (agent.host.policy.isNotEmpty) ...<Widget>[
             const SizedBox(height: 10),

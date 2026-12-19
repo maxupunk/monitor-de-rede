@@ -11,6 +11,7 @@ class AgentsState {
   const AgentsState({
     this.agents = const <AgentView>[],
     this.addresses = const <ServerAddressOption>[],
+    this.updateBatch,
     this.loading = false,
     this.saving = false,
     this.loaded = false,
@@ -19,6 +20,7 @@ class AgentsState {
 
   final List<AgentView> agents;
   final List<ServerAddressOption> addresses;
+  final AgentUpdateBatchView? updateBatch;
   final bool loading;
   final bool saving;
   final bool loaded;
@@ -34,6 +36,8 @@ class AgentsState {
   AgentsState copyWith({
     List<AgentView>? agents,
     List<ServerAddressOption>? addresses,
+    AgentUpdateBatchView? updateBatch,
+    bool clearUpdateBatch = false,
     bool? loading,
     bool? saving,
     bool? loaded,
@@ -43,6 +47,7 @@ class AgentsState {
     return AgentsState(
       agents: agents ?? this.agents,
       addresses: addresses ?? this.addresses,
+      updateBatch: clearUpdateBatch ? null : (updateBatch ?? this.updateBatch),
       loading: loading ?? this.loading,
       saving: saving ?? this.saving,
       loaded: loaded ?? this.loaded,
@@ -274,6 +279,80 @@ class AgentsNotifier extends Notifier<AgentsState> {
     }
   }
 
+  Future<AgentUpdateBatchView> updateAgentBinary(int agentId) async {
+    state = state.copyWith(saving: true, clearError: true);
+    try {
+      final raw = await _api.post<Map<String, dynamic>>(
+        '/agents/$agentId/update',
+      );
+      final batch = AgentUpdateBatchView.fromJson(raw);
+      state = state.copyWith(updateBatch: batch, saving: false);
+      return batch;
+    } catch (err) {
+      state = state.copyWith(
+        saving: false,
+        error: describeError(
+          err,
+          fallback: 'Erro ao iniciar a atualização do agente',
+        ),
+      );
+      rethrow;
+    }
+  }
+
+  Future<AgentUpdateBatchView> updateAllAgents() async {
+    state = state.copyWith(saving: true, clearError: true);
+    try {
+      final raw = await _api.post<Map<String, dynamic>>('/agents/update-all');
+      final batch = AgentUpdateBatchView.fromJson(raw);
+      state = state.copyWith(updateBatch: batch, saving: false);
+      return batch;
+    } catch (err) {
+      state = state.copyWith(
+        saving: false,
+        error: describeError(
+          err,
+          fallback: 'Erro ao iniciar a atualização dos agentes',
+        ),
+      );
+      rethrow;
+    }
+  }
+
+  Future<void> cancelAgentUpdates() async {
+    state = state.copyWith(saving: true, clearError: true);
+    try {
+      final raw = await _api.post<dynamic>('/agents/update/cancel');
+      if (raw is Map && raw.isNotEmpty) {
+        final batch = AgentUpdateBatchView.fromJson(asJsonMap(raw));
+        state = state.copyWith(updateBatch: batch, saving: false);
+      } else {
+        state = state.copyWith(saving: false);
+      }
+    } catch (err) {
+      state = state.copyWith(
+        saving: false,
+        error: describeError(
+          err,
+          fallback: 'Erro ao cancelar a atualização dos agentes',
+        ),
+      );
+      rethrow;
+    }
+  }
+
+  /// Aplica `agents:update` via SSE em memória sem chamar HTTP.
+  void applyUpdateBatchPayload(Map<String, dynamic> payload) {
+    if (payload.isEmpty) return;
+    final batch = AgentUpdateBatchView.fromJson(payload);
+    if (batch.id.isEmpty && batch.items.isEmpty) return;
+    state = state.copyWith(updateBatch: batch);
+  }
+
+  void clearUpdateBatch() {
+    state = state.copyWith(clearUpdateBatch: true);
+  }
+
   /// Aplica `probe:status` via SSE sem polling.
   void applyRealtimeStatus(Map<String, dynamic> data) {
     final id = parseIntOrNull(data['id'] ?? data['probeId']);
@@ -296,6 +375,15 @@ class AgentsNotifier extends Notifier<AgentsState> {
       version: data['version'] is String
           ? data['version'] as String
           : current.version,
+      centralVersion: data['centralVersion'] is String
+          ? data['centralVersion'] as String
+          : current.centralVersion,
+      updateAvailable: data.containsKey('updateAvailable')
+          ? parseBool(
+              data['updateAvailable'],
+              fallback: current.updateAvailable,
+            )
+          : current.updateAvailable,
       lastSeenAt: data['lastSeenAt'] is String
           ? data['lastSeenAt'] as String
           : current.lastSeenAt,

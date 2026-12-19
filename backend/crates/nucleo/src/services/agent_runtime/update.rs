@@ -20,13 +20,18 @@
 //! binário fica no diretório de estado do agente e roda com o mesmo
 //! sandbox da unit (ou do container). `AGENT_AUTO_UPDATE=false` desliga.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cmp::Ordering,
+    path::{Path, PathBuf},
+};
 
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 
+use netmonitor_core::build::{app_version, compare_release};
+
 use crate::{
-    services::agents::protocol::PROTOCOL_VERSION,
+    services::agents::{protocol::PROTOCOL_VERSION, release::sha256_file},
     views::agents::{AgentBinary, AgentRelease},
 };
 
@@ -39,6 +44,7 @@ const AUTO_UPDATE_ENV: &str = "AGENT_AUTO_UPDATE";
 const UPDATE_DIR: &str = "update";
 const BINARY_NAME: &str = "netmonitor-agent";
 const PROTOCOL_FILE: &str = "protocol";
+const REQUESTED_BUILD_FILE: &str = "requested_build";
 /// O download pode levar minutos por uma VPN lenta; o resto é rápido.
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -47,8 +53,10 @@ const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600
 pub enum Plan<'a> {
     /// Baixar este binário.
     Download(&'a AgentBinary),
-    /// A central é mais antiga ou igual: quem precisa de atualização é ela.
+    /// A central é mais antiga (ou igual, na recusa por protocolo): nunca rebaixa.
     CentralNotNewer { central: u16 },
+    /// O binário em execução já tem o mesmo SHA-256 anunciado pela central.
+    AlreadyUpToDate,
     /// A central não publica binário para esta arquitetura.
     NoBinary { arch: String },
 }
@@ -73,12 +81,73 @@ pub fn plan<'a>(release: &'a AgentRelease, arch: &str, own: u16) -> Plan<'a> {
         )
 }
 
+/// Decide, sem E/S, o que fazer numa atualização sob demanda (`Close` 4427,
+/// ADR 033): aceita o mesmo protocolo quando o SHA-256 do executável difere,
+/// mas nunca rebaixa protocolo nem release semver.
+#[must_use]
+pub fn plan_requested<'a>(
+    release: &'a AgentRelease,
+    arch: &str,
+    own_protocol: u16,
+    own_build: &str,
+    own_sha256: Option<&str>,
+) -> Plan<'a> {
+    if release.protocol < own_protocol {
+        return Plan::CentralNotNewer {
+            central: release.protocol,
+        };
+    }
+    let Some(binary) = release.binaries.iter().find(|binary| binary.arch == arch) else {
+        return Plan::NoBinary {
+            arch: arch.to_string(),
+        };
+    };
+    if own_sha256.is_some_and(|sha| sha.eq_ignore_ascii_case(&binary.sha256)) {
+        return Plan::AlreadyUpToDate;
+    }
+    if release
+        .build
+        .as_deref()
+        .and_then(|central_build| compare_release(central_build, own_build))
+        == Some(Ordering::Less)
+    {
+        return Plan::CentralNotNewer {
+            central: release.protocol,
+        };
+    }
+    Plan::Download(binary)
+}
+
 /// O binário preparado deve substituir este processo?
 #[must_use]
 pub const fn should_run_staged(staged: Option<u16>, own: u16, already_staged: bool) -> bool {
     match staged {
         Some(protocol) => !already_staged && protocol > own,
         None => false,
+    }
+}
+
+/// Versão completa da decisão de partida (ADR 031 + ADR 033): além de protocolo
+/// mais novo, aceita staged de mesmo protocolo vindo de pedido explícito com
+/// build diferente do instalado.
+#[must_use]
+pub fn should_run_staged_with_build(
+    staged_protocol: Option<u16>,
+    staged_requested_build: Option<&str>,
+    own_protocol: u16,
+    own_build: &str,
+    already_staged: bool,
+) -> bool {
+    if already_staged {
+        return false;
+    }
+    match staged_protocol {
+        Some(protocol) if protocol > own_protocol => true,
+        Some(protocol) if protocol == own_protocol => staged_requested_build
+            .map(str::trim)
+            .filter(|build| !build.is_empty())
+            .is_some_and(|build| build != own_build),
+        _ => false,
     }
 }
 
@@ -105,14 +174,30 @@ fn staged_protocol(dir: &Path) -> Option<u16> {
         .ok()
 }
 
+fn staged_requested_build(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(REQUESTED_BUILD_FILE))
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// Na partida: troca este processo pelo binário preparado, se ele for mais
-/// novo; se não for (o instalado já o alcançou), apaga o que sobrou. Só
-/// retorna quando não houve troca.
+/// novo (ou de build diferente vindo de atualização sob demanda); se não for
+/// (o instalado já o alcançou), apaga o que sobrou. Só retorna quando não houve
+/// troca.
 pub fn exec_staged_if_newer(state_dir: &Path) {
     let dir = update_dir(state_dir);
     let staged = staged_protocol(&dir);
+    let requested_build = staged_requested_build(&dir);
     let already = std::env::var_os(STAGED_ENV).is_some();
-    if should_run_staged(staged, PROTOCOL_VERSION, already) {
+    let own_build = app_version();
+    if should_run_staged_with_build(
+        staged,
+        requested_build.as_deref(),
+        PROTOCOL_VERSION,
+        &own_build,
+        already,
+    ) {
         let error = exec(&dir.join(BINARY_NAME));
         tracing::error!(%error, "não foi possível executar o agente atualizado; seguindo com o instalado");
         return;
@@ -182,6 +267,11 @@ pub async fn prepare(config: &AgentConfig) -> Result<Prepared, String> {
                  quem precisa de atualização é a central"
             )))
         }
+        Plan::AlreadyUpToDate => {
+            return Ok(Prepared::Skipped(
+                "este agente já roda o mesmo binário anunciado pela central".into(),
+            ))
+        }
         Plan::NoBinary { arch } => {
             return Err(format!(
                 "a central não publica o agente para {arch} (AGENT_DIST_DIR)"
@@ -190,6 +280,87 @@ pub async fn prepare(config: &AgentConfig) -> Result<Prepared, String> {
     };
     let dir = update_dir(&config.state_dir);
     download(&http, config, binary, &dir).await?;
+    tokio::fs::write(dir.join(PROTOCOL_FILE), release.protocol.to_string())
+        .await
+        .map_err(|error| format!("não foi possível gravar a versão preparada: {error}"))?;
+    Ok(Prepared::Ready {
+        protocol: release.protocol,
+    })
+}
+
+/// Baixa e confere o binário da central quando o operador pediu atualização sob
+/// demanda (`Close` 4427, ADR 033). Respeita `AGENT_AUTO_UPDATE=false`, evita
+/// rebaixamento e pula o download quando o SHA-256 do executável atual já bate.
+///
+/// # Errors
+///
+/// Central inacessível, binário ausente, tamanho ou hash diferente, disco.
+pub async fn prepare_requested(config: &AgentConfig) -> Result<Prepared, String> {
+    if !enabled() {
+        return Ok(Prepared::Skipped(format!(
+            "{AUTO_UPDATE_ENV}=false: atualização sob demanda ignorada"
+        )));
+    }
+    let http = reqwest::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let release: AgentRelease = http
+        .get(format!("{}/api/agents/release", config.server_url))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| format!("central não descreveu a versão: {error}"))?
+        .json()
+        .await
+        .map_err(|error| format!("descrição de versão inválida: {error}"))?;
+
+    let own_sha256 = tokio::task::spawn_blocking(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| sha256_file(&path).ok())
+    })
+    .await
+    .ok()
+    .flatten();
+    let own_build = app_version();
+
+    let binary = match plan_requested(
+        &release,
+        std::env::consts::ARCH,
+        PROTOCOL_VERSION,
+        &own_build,
+        own_sha256.as_deref(),
+    ) {
+        Plan::Download(binary) => binary,
+        Plan::AlreadyUpToDate => {
+            return Ok(Prepared::Skipped(
+                "este agente já roda o mesmo binário anunciado pela central".into(),
+            ))
+        }
+        Plan::CentralNotNewer { central } => {
+            return Ok(Prepared::Skipped(format!(
+                "a central (protocolo {central}) não é mais nova que este agente ({own_build}): \
+                 rebaixamento recusado"
+            )))
+        }
+        Plan::NoBinary { arch } => {
+            return Err(format!(
+                "a central não publica o agente para {arch} (AGENT_DIST_DIR)"
+            ))
+        }
+    };
+
+    let dir = update_dir(&config.state_dir);
+    download(&http, config, binary, &dir).await?;
+    let marker = release
+        .build
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("requested");
+    tokio::fs::write(dir.join(REQUESTED_BUILD_FILE), marker)
+        .await
+        .map_err(|error| format!("não foi possível gravar o marcador de atualização: {error}"))?;
     tokio::fs::write(dir.join(PROTOCOL_FILE), release.protocol.to_string())
         .await
         .map_err(|error| format!("não foi possível gravar a versão preparada: {error}"))?;
@@ -210,6 +381,7 @@ async fn download(
         .map_err(|error| format!("não foi possível criar {}: {error}", dir.display()))?;
     // Um preparado antigo não pode valer enquanto o novo é baixado.
     let _ = tokio::fs::remove_file(dir.join(PROTOCOL_FILE)).await;
+    let _ = tokio::fs::remove_file(dir.join(REQUESTED_BUILD_FILE)).await;
     let partial = dir.join(format!("{BINARY_NAME}.part"));
     let mut response = http
         .get(format!(
@@ -290,6 +462,7 @@ mod tests {
     fn release(protocol: u16) -> AgentRelease {
         AgentRelease {
             protocol,
+            build: Some("v1.0.17 (a1b2c3d)".into()),
             binaries: vec![AgentBinary {
                 arch: "x86_64".into(),
                 sha256: "ab".repeat(32),
@@ -356,6 +529,7 @@ mod tests {
         let payload = b"agente-novo".to_vec();
         let described = AgentRelease {
             protocol: PROTOCOL_VERSION + 1,
+            build: Some("v1.0.17 (a1b2c3d)".into()),
             binaries: vec![AgentBinary {
                 arch: std::env::consts::ARCH.into(),
                 sha256: hex::encode(Sha256::digest(&payload)),
@@ -410,5 +584,85 @@ mod tests {
         let dir = update_dir(state.path());
         assert_eq!(std::fs::read(dir.join(BINARY_NAME)).expect("bin"), payload);
         assert_eq!(staged_protocol(&dir), Some(PROTOCOL_VERSION + 1));
+    }
+
+    #[test]
+    fn plan_requested_aceita_mesmo_protocolo_confere_sha_e_nao_rebaixa() {
+        let same = release(12);
+        let sha = "ab".repeat(32);
+        // Mesmo protocolo, SHA diferente e release mais nova -> baixa.
+        assert_eq!(
+            plan_requested(
+                &same,
+                "x86_64",
+                12,
+                "v1.0.16 (0000000)",
+                Some(&"cd".repeat(32))
+            ),
+            Plan::Download(&same.binaries[0])
+        );
+        // Mesmo SHA -> já atualizado.
+        assert_eq!(
+            plan_requested(&same, "x86_64", 12, "v1.0.16 (0000000)", Some(&sha)),
+            Plan::AlreadyUpToDate
+        );
+        // Central em release semver menor -> nunca rebaixa.
+        assert_eq!(
+            plan_requested(
+                &same,
+                "x86_64",
+                12,
+                "v1.0.18 (1111111)",
+                Some(&"cd".repeat(32))
+            ),
+            Plan::CentralNotNewer { central: 12 }
+        );
+        // Protocolo da central menor -> nunca rebaixa.
+        assert_eq!(
+            plan_requested(&release(11), "x86_64", 12, "v1.0.16 (0000000)", None),
+            Plan::CentralNotNewer { central: 11 }
+        );
+        // Arquitetura ausente -> NoBinary.
+        assert_eq!(
+            plan_requested(&same, "aarch64", 12, "v1.0.16 (0000000)", None),
+            Plan::NoBinary {
+                arch: "aarch64".into()
+            }
+        );
+    }
+
+    #[test]
+    fn staged_com_build_diferente_roda_uma_vez_e_descarta_quando_instalado_alcanca() {
+        assert!(should_run_staged_with_build(
+            Some(12),
+            Some("v1.0.17 (a1b2c3d)"),
+            12,
+            "v1.0.16 (0000000)",
+            false,
+        ));
+        // Já rodando o staged -> não entra em laço.
+        assert!(!should_run_staged_with_build(
+            Some(12),
+            Some("v1.0.17 (a1b2c3d)"),
+            12,
+            "v1.0.16 (0000000)",
+            true,
+        ));
+        // Binário instalado já alcançou o build -> descarta staged.
+        assert!(!should_run_staged_with_build(
+            Some(12),
+            Some("v1.0.17 (a1b2c3d)"),
+            12,
+            "v1.0.17 (a1b2c3d)",
+            false,
+        ));
+        // Sem marcador de pedido explícito -> só protocolo estritamente maior.
+        assert!(!should_run_staged_with_build(
+            Some(12),
+            None,
+            12,
+            "v1.0.16 (0000000)",
+            false,
+        ));
     }
 }

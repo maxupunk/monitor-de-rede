@@ -157,18 +157,77 @@ List<NavSection> buildNavSections(NavContext ctx, List<NavEntry> entries) {
   return _applyMenu(buildBaseSections(ctx, entries), ctx.menu);
 }
 
-/// O título do grupo expansível que contém a rota `path` (para auto-abrir).
-String? groupOfPath(List<NavSection> sections, String path) {
+/// Resolve qual alvo de navegação (`to`) do menu deve ficar ativo para `location`.
+///
+/// Escolhe o item candidato mais específico: maior `toUri.path.length` e, em
+/// empate, maior quantidade de `queryParameters`. Retorna `null` se nenhum casar.
+String? resolveActiveNavTarget(List<NavSection> sections, Uri location) {
+  String? bestTarget;
+  var bestPathLength = -1;
+  var bestQueryCount = -1;
+
+  void consider(String? to) {
+    if (to == null || to.isEmpty) return;
+    final toUri = Uri.tryParse(to);
+    if (toUri == null) return;
+
+    final pathMatches = toUri.path == '/'
+        ? location.path == '/'
+        : location.path == toUri.path ||
+              location.path.startsWith('${toUri.path}/');
+    if (!pathMatches) return;
+
+    final queryMatches = toUri.queryParameters.entries.every(
+      (entry) => location.queryParameters[entry.key] == entry.value,
+    );
+    if (!queryMatches) return;
+
+    final pathLength = toUri.path.length;
+    final queryCount = toUri.queryParameters.length;
+    if (pathLength > bestPathLength ||
+        (pathLength == bestPathLength && queryCount > bestQueryCount)) {
+      bestTarget = to;
+      bestPathLength = pathLength;
+      bestQueryCount = queryCount;
+    }
+  }
+
+  for (final section in sections) {
+    for (final item in section.items) {
+      consider(item.to);
+      final children = item.children;
+      if (children != null) {
+        for (final child in children) {
+          consider(child.to);
+        }
+      }
+    }
+  }
+  return bestTarget;
+}
+
+/// O título do grupo expansível que contém a rota `location` (`Uri` ou `String`),
+/// para auto-abrir o grupo do item ativo.
+String? groupOfPath(List<NavSection> sections, Object location) {
+  final Uri uri;
+  if (location is Uri) {
+    uri = location;
+  } else if (location is String) {
+    uri = Uri.tryParse(location) ?? Uri(path: location);
+  } else {
+    return null;
+  }
+
+  final activeTarget = resolveActiveNavTarget(sections, uri);
+  if (activeTarget == null) return null;
+
   for (final section in sections) {
     for (final item in section.items) {
       final children = item.children;
       if (children == null) continue;
-      final found = children.any(
-        (child) =>
-            child.to != null &&
-            (path == child.to || path.startsWith('${child.to}/')),
-      );
-      if (found) return item.title;
+      if (children.any((child) => child.to == activeTarget)) {
+        return item.title;
+      }
     }
   }
   return null;

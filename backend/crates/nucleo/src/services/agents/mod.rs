@@ -11,7 +11,9 @@
 //! * o agente como origem de teste de vazão (ADR 015 §6) é da área Rede
 //!   (`netmonitor_network::throughput::agent`);
 //! * [`inbound`] / [`background`] — eventos recebidos, modo ao vivo e pump
-//!   de tarefas.
+//!   de tarefas;
+//! * [`updates`] — atualização sob demanda individual ou em lote sequencial
+//!   (ADR 033).
 //!
 //! O lado do agente mora em [`crate::services::agent_runtime`].
 
@@ -23,6 +25,7 @@ pub mod install_address;
 pub mod local;
 pub mod release;
 pub mod service;
+pub mod updates;
 
 /// O contrato de fio é o crate `agent-protocol`; o transporte do lado da
 /// central (sessões, hub, pontes, rotas) é do núcleo. Os caminhos antigos

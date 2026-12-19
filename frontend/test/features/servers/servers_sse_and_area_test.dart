@@ -283,6 +283,7 @@ void main() {
 
         // 7. registry:changed increments revision counter (debounced)
         expect(sse.hasRoute('registry:changed'), isTrue);
+        expect(sse.hasRoute('agents:update'), isTrue);
         expect(sse.hasRoute('storages:updated'), isTrue);
         expect(sse.hasRoute('database_connections:updated'), isTrue);
         expect(sse.hasRoute('backup:failed'), isTrue);

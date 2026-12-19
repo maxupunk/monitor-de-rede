@@ -39,14 +39,18 @@ use crate::{
     models::probes,
     services::{
         agents::{
-            connection,
+            connection::{self, ServeOutcome},
             hub::AgentHub,
             install, install_address,
-            protocol::{WireFrame, CLOSE_OUTDATED, MAX_FRAME_BYTES, PROTOCOL_VERSION},
+            protocol::{
+                WireFrame, CLOSE_OUTDATED, CLOSE_UPDATE_REQUESTED, MAX_FRAME_BYTES,
+                PROTOCOL_VERSION,
+            },
             release, send_bounded,
             service::{
                 disconnect_session, publish_status, to_view, AgentService, ENROLLMENT_TTL_SECONDS,
             },
+            updates,
         },
         audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
         shared::errors::{AppError, AppResult},
@@ -458,16 +462,25 @@ async fn bridge(ctx: AppContext, probe: probes::Model, socket: WebSocket) {
             let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, closing).await;
         })
     };
-    if let Err(error) = connection::serve(ctx, probe, incoming_rx, outgoing_tx).await {
-        tracing::warn!(%error, probe_id, "conexão de agente recusada no handshake");
-        if matches!(error, connection::HandshakeError::Protocol(_)) {
+    match connection::serve(ctx, probe, incoming_rx, outgoing_tx).await {
+        Ok(ServeOutcome::UpdateRequested) => {
             let _ = close_tx.send(CloseFrame {
-                code: CLOSE_OUTDATED,
-                reason: format!("protocolo {PROTOCOL_VERSION}").into(),
+                code: CLOSE_UPDATE_REQUESTED,
+                reason: "atualização pedida pela central".into(),
             });
         }
-    } else {
-        drop(close_tx);
+        Ok(ServeOutcome::Closed) => {
+            drop(close_tx);
+        }
+        Err(error) => {
+            tracing::warn!(%error, probe_id, "conexão de agente recusada no handshake");
+            if matches!(error, connection::HandshakeError::Protocol(_)) {
+                let _ = close_tx.send(CloseFrame {
+                    code: CLOSE_OUTDATED,
+                    reason: format!("protocolo {PROTOCOL_VERSION}").into(),
+                });
+            }
+        }
     }
     stop.cancel();
     reader.abort();
@@ -531,6 +544,37 @@ async fn download(Path(arch): Path<String>) -> AppResult<Response> {
         .into_response())
 }
 
+/// `POST /api/agents/{id}/update` — dispara atualização sob demanda de um agente.
+async fn update_one(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    let actor = AuditActor::from_headers(&headers, &ctx.db)
+        .await
+        .unwrap_or_default();
+    let batch = updates::start(&ctx, Some(vec![id]), actor).await?;
+    Ok((StatusCode::ACCEPTED, Json(batch)).into_response())
+}
+
+/// `POST /api/agents/update-all` — atualiza todos os agentes desatualizados
+/// conectados, um por vez (remotos primeiro, agente local por último).
+async fn update_all(State(ctx): State<AppContext>, headers: HeaderMap) -> AppResult<Response> {
+    let actor = AuditActor::from_headers(&headers, &ctx.db)
+        .await
+        .unwrap_or_default();
+    let batch = updates::start(&ctx, None, actor).await?;
+    Ok((StatusCode::ACCEPTED, Json(batch)).into_response())
+}
+
+/// `POST /api/agents/update/cancel` — cancela os agentes restantes do lote atual.
+async fn cancel_updates(State(ctx): State<AppContext>) -> AppResult<Response> {
+    match updates::cancel(&ctx) {
+        Some(batch) => Ok(format::json(batch)?),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
 /// Rotas administrativas — atrás do guarda JWT.
 pub fn routes() -> Routes {
     Routes::new()
@@ -538,9 +582,12 @@ pub fn routes() -> Routes {
         .add("/", get(index).post(store))
         .add("/install-commands", post(install_commands))
         .add("/install-policy", get(install_policy))
+        .add("/update-all", post(update_all))
+        .add("/update/cancel", post(cancel_updates))
         .add("/{id}", get(show).put(update).delete(destroy))
         .add("/{id}/enrollment", post(enrollment))
         .add("/{id}/revoke", post(revoke))
+        .add("/{id}/update", post(update_one))
 }
 
 /// Rotas do agente — **sem** JWT: autenticadas no handler pelo código de

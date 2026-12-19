@@ -47,3 +47,7 @@ Na partida, o binário instalado executa o preparado **só se ele for mais novo*
 - Agentes instalados antes deste ADR não entendem o 4426: precisam de **uma** reinstalação para ganhar a autoatualização. A tela diz isso.
 - O binário em `/usr/local/bin` (ou o da imagem) pode ficar para trás do que roda; a versão em uso é a do `Hello` (`probes.version`), como sempre.
 - A central passa a ser a fonte de verdade da versão do agente: publicar a central nova publica o agente novo, e os agentes acompanham sozinhos.
+
+## Adendo (2026-12-18) — Atualização sob demanda (ADR 033)
+
+Estendido pelo [ADR 033](033-atualizacao-do-agente-sob-demanda.md): além da recusa por protocolo (`Close` 4426), o operador pode solicitar a atualização de um agente específico ou de todos os desatualizados (um por vez, parando na primeira falha) pela tela **Servidores remotos** (`/remote-servers`). A central envia o quadro `Close` **4427** (`CLOSE_UPDATE_REQUESTED`), e o agente reaproveita o mesmo mecanismo de download conferido por SHA-256, sem rebaixar e respeitando `AGENT_AUTO_UPDATE=false`.

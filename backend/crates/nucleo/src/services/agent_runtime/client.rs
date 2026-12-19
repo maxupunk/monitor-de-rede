@@ -13,7 +13,7 @@ use std::{
 };
 
 use crate::services::agents::{
-    protocol::{WireFrame, CLOSE_OUTDATED, MAX_FRAME_BYTES},
+    protocol::{WireFrame, CLOSE_OUTDATED, CLOSE_UPDATE_REQUESTED, MAX_FRAME_BYTES},
     send_bounded,
 };
 use futures::{SinkExt, StreamExt};
@@ -313,6 +313,26 @@ pub async fn run_until_shutdown(
                     }
                 }
             }
+            Err(ConnectError::UpdateRequested) => {
+                tracing::warn!("a central solicitou atualização sob demanda deste agente (4427)");
+                match update::prepare_requested(&config).await {
+                    Ok(Prepared::Ready { protocol }) => {
+                        tracing::warn!(
+                            protocol,
+                            "agente atualizado baixado e conferido sob demanda; reiniciando"
+                        );
+                        exit = AgentExit::Upgrade;
+                        break;
+                    }
+                    Ok(Prepared::Skipped(why)) => {
+                        tracing::warn!(motivo = %why, "atualização sob demanda não aplicada");
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "atualização sob demanda falhou; reconectando");
+                    }
+                }
+                backoff = BACKOFF_MIN;
+            }
             Err(ConnectError::Other(error)) => {
                 tracing::warn!(%error, "falha ao conectar na central");
             }
@@ -343,6 +363,8 @@ enum ConnectError {
     Unauthorized,
     /// A central fechou com [`CLOSE_OUTDATED`]: fala outro protocolo.
     Outdated(String),
+    /// A central fechou com [`CLOSE_UPDATE_REQUESTED`]: atualização sob demanda.
+    UpdateRequested,
     Other(String),
 }
 
@@ -485,12 +507,16 @@ async fn connect_once(
     if tokio::time::timeout(CLOSE_TIMEOUT, writer).await.is_err() {
         tracing::debug!("encerramento do socket do agente excedeu o prazo");
     }
-    if close_code.load(Ordering::Relaxed) == CLOSE_OUTDATED {
+    let code = close_code.load(Ordering::Relaxed);
+    if code == CLOSE_OUTDATED {
         let reason = close_reason
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         return Err(ConnectError::Outdated(reason));
+    }
+    if code == CLOSE_UPDATE_REQUESTED {
+        return Err(ConnectError::UpdateRequested);
     }
     result
 }

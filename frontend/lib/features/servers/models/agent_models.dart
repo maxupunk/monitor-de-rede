@@ -115,6 +115,8 @@ class AgentView {
     required this.status,
     required this.connected,
     this.version,
+    this.centralVersion = '',
+    this.updateAvailable = false,
     this.lastSeenAt,
     this.registeredAt,
     this.enforceTunnelIp = false,
@@ -134,6 +136,8 @@ class AgentView {
   final String status;
   final bool connected;
   final String? version;
+  final String centralVersion;
+  final bool updateAvailable;
   final String? lastSeenAt;
   final String? registeredAt;
   final bool enforceTunnelIp;
@@ -151,6 +155,8 @@ class AgentView {
     String? status,
     bool? connected,
     String? version,
+    String? centralVersion,
+    bool? updateAvailable,
     String? lastSeenAt,
     String? registeredAt,
     bool? enforceTunnelIp,
@@ -170,6 +176,8 @@ class AgentView {
       status: status ?? this.status,
       connected: connected ?? this.connected,
       version: version ?? this.version,
+      centralVersion: centralVersion ?? this.centralVersion,
+      updateAvailable: updateAvailable ?? this.updateAvailable,
       lastSeenAt: lastSeenAt ?? this.lastSeenAt,
       registeredAt: registeredAt ?? this.registeredAt,
       enforceTunnelIp: enforceTunnelIp ?? this.enforceTunnelIp,
@@ -193,6 +201,8 @@ class AgentView {
       status: (json['status'] as String?) ?? 'offline',
       connected: parseBool(json['connected']),
       version: json['version'] as String?,
+      centralVersion: (json['centralVersion'] as String?) ?? '',
+      updateAvailable: parseBool(json['updateAvailable']),
       lastSeenAt: json['lastSeenAt'] as String?,
       registeredAt: json['registeredAt'] as String?,
       enforceTunnelIp: parseBool(json['enforceTunnelIp']),
@@ -202,6 +212,82 @@ class AgentView {
           : const AgentHostInfo(),
       refusal: AgentRefusalView.tryFromDynamic(json['refusal']),
       createdAt: json['createdAt'] as String?,
+    );
+  }
+}
+
+/// Estado individual de um servidor dentro de um lote de atualização de agentes.
+@immutable
+class AgentUpdateItemView {
+  const AgentUpdateItemView({
+    required this.agentId,
+    required this.name,
+    required this.fromVersion,
+    required this.toVersion,
+    required this.status,
+    this.message,
+  });
+
+  final int agentId;
+  final String name;
+  final String fromVersion;
+  final String toVersion;
+  final String status;
+  final String? message;
+
+  bool get isPending => status == 'pending';
+  bool get isUpdating => status == 'updating';
+  bool get isDone => status == 'done';
+  bool get isFailed => status == 'failed';
+  bool get isSkipped => status == 'skipped';
+  bool get isActive => isPending || isUpdating;
+
+  factory AgentUpdateItemView.fromJson(Map<String, dynamic> json) {
+    return AgentUpdateItemView(
+      agentId: parseIntOrNull(json['agentId']) ?? 0,
+      name: (json['name'] as String?) ?? '',
+      fromVersion: (json['fromVersion'] as String?) ?? '',
+      toVersion: (json['toVersion'] as String?) ?? '',
+      status: (json['status'] as String?) ?? 'pending',
+      message: json['message'] as String?,
+    );
+  }
+}
+
+/// Lote sequencial de atualização de binário de agentes (`POST /agents/.../update*` e SSE `agents:update`).
+@immutable
+class AgentUpdateBatchView {
+  const AgentUpdateBatchView({
+    required this.id,
+    required this.running,
+    this.cancelRequested = false,
+    this.items = const <AgentUpdateItemView>[],
+  });
+
+  final String id;
+  final bool running;
+  final bool cancelRequested;
+  final List<AgentUpdateItemView> items;
+
+  AgentUpdateItemView? itemFor(int agentId) {
+    for (final item in items) {
+      if (item.agentId == agentId) return item;
+    }
+    return null;
+  }
+
+  bool get hasPendingOrRunning => running || items.any((i) => i.isActive);
+  int get doneCount => items.where((i) => i.isDone).length;
+  int get failedCount => items.where((i) => i.isFailed).length;
+
+  factory AgentUpdateBatchView.fromJson(Map<String, dynamic> json) {
+    return AgentUpdateBatchView(
+      id: (json['id'] as String?) ?? '',
+      running: parseBool(json['running']),
+      cancelRequested: parseBool(json['cancelRequested']),
+      items: List<AgentUpdateItemView>.unmodifiable(
+        asJsonList(json['items'], AgentUpdateItemView.fromJson),
+      ),
     );
   }
 }

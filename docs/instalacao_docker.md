@@ -285,6 +285,22 @@ A central e o agente levam a label `com.netmonitor.protected=true`: a interface
 não os para, remove nem recria — derrubaria a própria tela. Por isso a
 atualização do NetMonitor é feita no host, pelo `docker compose pull`.
 
+### Atualizar agentes pela central
+
+Depois de atualizar a central, agentes conectados com versão diferente aparecem
+em **Servidores → Servidores remotos** (`/remote-servers`) com o selo
+**Atualização disponível** ([ADR 033](adr/033-atualizacao-do-agente-sob-demanda.md)):
+
+- **Individual:** clique em **Atualizar agente** no card (ou no menu do card).
+- **Em lote:** clique em **Atualizar todos (N)** no topo. A central atualiza
+  **um servidor por vez** (remotos primeiro, agente local por último) e só passa
+  para o próximo quando o anterior reconecta na versão nova; qualquer falha ou
+  timeout interrompe o restante automaticamente.
+- O agente baixa o binário da própria central, confere tamanho e SHA-256, nunca
+  rebaixa e respeita `AGENT_AUTO_UPDATE=false`. Agentes instalados antes do
+  ADR 033 precisam de **uma última reinstalação** pelo **Código de instalação**
+  para passar a aceitar o comando sob demanda.
+
 Dentro do container, `127.0.0.1` é o próprio container. Para fazer backup de um
 banco ou NAS que roda nesta máquina, cadastre-o como `host.docker.internal`.
 

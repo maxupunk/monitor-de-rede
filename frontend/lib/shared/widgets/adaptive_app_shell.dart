@@ -152,9 +152,12 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
     );
     final navSections = buildNavSections(navCtx, allNavEntries);
 
+    final currentUri =
+        Uri.tryParse(widget.location) ?? Uri(path: widget.location);
+
     if (_lastAutoExpandedLocation != widget.location) {
       _lastAutoExpandedLocation = widget.location;
-      final activeGroup = groupOfPath(navSections, widget.location);
+      final activeGroup = groupOfPath(navSections, currentUri);
       if (activeGroup != null) {
         _expandedGroups.add(activeGroup);
       }
@@ -168,7 +171,7 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
 
     final drawerWidget = ShellNavigationDrawer(
       sections: navSections,
-      currentPath: widget.location,
+      currentUri: currentUri,
       expandedGroups: _expandedGroups,
       onToggleGroup: (title) {
         setState(() {

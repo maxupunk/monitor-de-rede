@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/navigation/build_nav_sections.dart';
 import 'package:netmonitor_app/core/navigation/nav_models.dart';
 import 'package:netmonitor_app/core/utils/theme_preference.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -19,9 +20,10 @@ class ShellBottomBar extends StatelessWidget {
   final VoidCallback onOpenMore;
 
   int _selectedIndex() {
-    if (currentPath == '/') return 0;
-    if (currentPath.startsWith('/devices')) return 1;
-    if (currentPath.startsWith('/alerts')) return 2;
+    final path = Uri.tryParse(currentPath)?.path ?? currentPath;
+    if (path == '/') return 0;
+    if (path == '/devices' || path.startsWith('/devices/')) return 1;
+    if (path == '/alerts' || path.startsWith('/alerts/')) return 2;
     return 3;
   }
 
@@ -81,11 +83,12 @@ class ShellNavigationRail extends StatelessWidget {
   final VoidCallback onOpenMore;
 
   int? _selectedIndex() {
-    if (currentPath == '/') return 0;
-    if (currentPath.startsWith('/devices')) return 1;
-    if (currentPath.startsWith('/monitors')) return 2;
-    if (currentPath.startsWith('/alerts')) return 3;
-    if (currentPath.startsWith('/settings')) return 4;
+    final path = Uri.tryParse(currentPath)?.path ?? currentPath;
+    if (path == '/') return 0;
+    if (path == '/devices' || path.startsWith('/devices/')) return 1;
+    if (path == '/monitors' || path.startsWith('/monitors/')) return 2;
+    if (path == '/alerts' || path.startsWith('/alerts/')) return 3;
+    if (path == '/settings' || path.startsWith('/settings/')) return 4;
     return null;
   }
 
@@ -149,17 +152,22 @@ class ShellNavigationDrawer extends StatelessWidget {
   const ShellNavigationDrawer({
     super.key,
     required this.sections,
-    required this.currentPath,
+    this.currentUri,
+    this.currentPath,
     required this.expandedGroups,
     required this.onToggleGroup,
     required this.onNavigate,
     required this.onAction,
     required this.onCustomizeMenu,
     this.appVersionLabel,
-  });
+  }) : assert(
+         currentUri != null || currentPath != null,
+         'Informe currentUri ou currentPath para ShellNavigationDrawer.',
+       );
 
   final List<NavSection> sections;
-  final String currentPath;
+  final Uri? currentUri;
+  final String? currentPath;
   final Set<String> expandedGroups;
   final ValueChanged<String> onToggleGroup;
   final ValueChanged<String> onNavigate;
@@ -167,15 +175,14 @@ class ShellNavigationDrawer extends StatelessWidget {
   final VoidCallback onCustomizeMenu;
   final String? appVersionLabel;
 
-  bool _isActive(String? to) {
-    if (to == null) return false;
-    if (to == '/') return currentPath == '/';
-    return currentPath == to || currentPath.startsWith('$to/');
-  }
+  Uri get _effectiveUri =>
+      currentUri ?? Uri.tryParse(currentPath ?? '/') ?? Uri(path: '/');
 
   @override
   Widget build(BuildContext context) {
     final scheme = context.colorScheme;
+    final activeTarget = resolveActiveNavTarget(sections, _effectiveUri);
+    bool isActive(String? to) => to != null && to == activeTarget;
 
     return SafeArea(
       child: Column(
@@ -256,7 +263,7 @@ class ShellNavigationDrawer extends StatelessWidget {
                         _DrawerNavTile(
                           title: item.title,
                           icon: item.icon,
-                          selected: _isActive(item.to),
+                          selected: isActive(item.to),
                           onTap: () {
                             if (item.action != null) {
                               onAction(item.action!);
@@ -285,7 +292,7 @@ class ShellNavigationDrawer extends StatelessWidget {
                               child: _DrawerNavTile(
                                 title: child.title,
                                 icon: child.icon,
-                                selected: _isActive(child.to),
+                                selected: isActive(child.to),
                                 onTap: () {
                                   if (child.action != null) {
                                     onAction(child.action!);

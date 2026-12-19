@@ -150,6 +150,7 @@ pub struct AgentSession {
     /// Pedidos pendentes: `None` após [`Self::close`], impedindo inserções pós-fechamento.
     pending: Mutex<Option<HashMap<Uuid, Pending>>>,
     closed: AtomicBool,
+    update_requested: AtomicBool,
     close_token: CancellationToken,
 }
 
@@ -173,6 +174,7 @@ impl AgentSession {
             tunnels: Mutex::new(Some(HashMap::new())),
             pending: Mutex::new(Some(HashMap::new())),
             closed: AtomicBool::new(false),
+            update_requested: AtomicBool::new(false),
             close_token: CancellationToken::new(),
         }
     }
@@ -181,6 +183,20 @@ impl AgentSession {
     #[must_use]
     pub fn close_token(&self) -> CancellationToken {
         self.close_token.clone()
+    }
+
+    /// Sinaliza que o encerramento desta sessão é um pedido explícito de
+    /// atualização sob demanda (`CLOSE_UPDATE_REQUESTED`, ADR 033) e fecha o
+    /// canal para que o controller envie o quadro `Close` 4427.
+    pub fn request_update(&self) {
+        self.update_requested.store(true, Ordering::Release);
+        self.close();
+    }
+
+    /// Esta sessão foi encerrada por [`Self::request_update`]?
+    #[must_use]
+    pub fn update_requested(&self) -> bool {
+        self.update_requested.load(Ordering::Acquire)
     }
 
     /// Liga a fila de quadros binários (sem ela, a sessão não abre pontes).

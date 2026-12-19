@@ -158,7 +158,7 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       ),
       ShellRoute(
         builder: (context, state, child) {
-          return AdaptiveAppShell(location: state.uri.path, child: child);
+          return AdaptiveAppShell(location: state.uri.toString(), child: child);
         },
         routes: <RouteBase>[
           ...allAreaRoutes,

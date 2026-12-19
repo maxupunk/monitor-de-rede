@@ -82,3 +82,43 @@ StatusVisual agentStatusVisual(AgentView agent) {
     ),
   };
 }
+
+/// Formata a versão do agente sem duplicar o prefixo `v` quando já presente.
+String formatAgentVersion(String version) {
+  final trimmed = version.trim();
+  if (trimmed.isEmpty) return '';
+  return trimmed.startsWith('v') || trimmed.startsWith('V')
+      ? trimmed
+      : 'v$trimmed';
+}
+
+/// Visual semântico para o estado de um item no lote de atualização de agentes.
+StatusVisual agentUpdateItemStatusVisual(String status) {
+  return switch (status) {
+    'updating' => const StatusVisual(
+      label: 'Atualizando…',
+      tone: SemanticTone.info,
+      icon: Icons.sync,
+    ),
+    'done' => const StatusVisual(
+      label: 'Atualizado',
+      tone: SemanticTone.success,
+      icon: Icons.check_circle_outline,
+    ),
+    'failed' => const StatusVisual(
+      label: 'Falhou',
+      tone: SemanticTone.error,
+      icon: Icons.error_outline,
+    ),
+    'skipped' => const StatusVisual(
+      label: 'Ignorado',
+      tone: SemanticTone.secondary,
+      icon: Icons.skip_next_outlined,
+    ),
+    _ => const StatusVisual(
+      label: 'Pendente',
+      tone: SemanticTone.secondary,
+      icon: Icons.schedule,
+    ),
+  };
+}

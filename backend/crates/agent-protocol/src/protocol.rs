@@ -89,6 +89,11 @@ pub const PROTOCOL_VERSION: u16 = 12;
 /// central (`"protocolo 12"`).
 pub const CLOSE_OUTDATED: u16 = 4426;
 
+/// Código do quadro `Close` do WebSocket com que a central pede a um agente
+/// conectado que se atualize sob demanda (ADR 033). Também vive na camada do
+/// WebSocket, fora do envelope, sem subir [`PROTOCOL_VERSION`].
+pub const CLOSE_UPDATE_REQUESTED: u16 = 4427;
+
 /// Teto de um quadro. Logs e inventários grandes são quebrados em chunks.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 

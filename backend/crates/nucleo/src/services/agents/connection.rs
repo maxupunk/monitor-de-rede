@@ -41,6 +41,14 @@ const INBOUND_WORKER_BUFFER: usize = 128;
 /// já tirou esses eventos do buffer dele, então descartá-los é perda.
 const INBOUND_DRAIN_GRACE: Duration = Duration::from_secs(15);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServeOutcome {
+    /// Desconexão normal, queda ou encerramento administrativo.
+    Closed,
+    /// A central pediu atualização sob demanda (`Close` 4427, ADR 033).
+    UpdateRequested,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum HandshakeError {
     #[error("o agente não se apresentou a tempo")]
@@ -117,7 +125,7 @@ pub async fn serve(
     probe: probes::Model,
     mut incoming: mpsc::Receiver<WireFrame>,
     outgoing: mpsc::Sender<WireFrame>,
-) -> Result<(), HandshakeError> {
+) -> Result<ServeOutcome, HandshakeError> {
     let hello = match read_hello(&mut incoming).await {
         Ok(hello) => hello,
         Err(error) => {
@@ -128,7 +136,7 @@ pub async fn serve(
         }
     };
     let Ok(hub) = AgentHub::from_context(&ctx) else {
-        return Ok(());
+        return Ok(ServeOutcome::Closed);
     };
 
     let (envelopes, to_send) = mpsc::channel::<Envelope>(OUTBOUND_BUFFER);
@@ -155,7 +163,7 @@ pub async fn serve(
             Ok(probe) => probe,
             Err(error) => {
                 tracing::warn!(%error, probe_id, "falha ao registrar conexão do agente");
-                return Ok(());
+                return Ok(ServeOutcome::Closed);
             }
         };
         // Enfileira `Welcome` ANTES de `hub.register`: qualquer pedido disparado
@@ -236,8 +244,13 @@ pub async fn serve(
         }
     }
     writer.abort();
-    tracing::info!(probe_id, "agente desconectado");
-    Ok(())
+    let outcome = if session.update_requested() {
+        ServeOutcome::UpdateRequested
+    } else {
+        ServeOutcome::Closed
+    };
+    tracing::info!(probe_id, ?outcome, "agente desconectado");
+    Ok(outcome)
 }
 
 /// Snapshots Docker são só memória (SSE) e seguem na hora; eventos com banco

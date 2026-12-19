@@ -36,6 +36,10 @@ pub struct AgentView {
     pub host: AgentHostInfo,
     /// A última tentativa de conexão foi recusada por versão (ADR 031).
     pub refusal: Option<AgentRefusalView>,
+    /// Versão de build que esta central anuncia (ADR 033).
+    pub central_version: String,
+    /// Online com versão diferente da central (atualização disponível sob demanda).
+    pub update_available: bool,
     pub created_at: String,
 }
 
@@ -107,6 +111,9 @@ pub struct AgentWithEnrollment {
 #[ts(export, export_to = "../../frontend/src/bindings/")]
 pub struct AgentRelease {
     pub protocol: u16,
+    /// Versão de build desta central (ADR 033); ausente em centrais anteriores.
+    #[serde(default)]
+    pub build: Option<String>,
     pub binaries: Vec<AgentBinary>,
 }
 

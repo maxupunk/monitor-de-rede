@@ -159,6 +159,8 @@ pub fn to_view(
     connected: bool,
 ) -> AgentView {
     let host = identity::host_info(probe);
+    let central_version = netmonitor_core::build::app_version();
+    let update_available = connected && probe.version.as_deref() != Some(central_version.as_str());
     AgentView {
         id: probe.id,
         name: probe.name.clone(),
@@ -176,6 +178,8 @@ pub fn to_view(
         local: local::is_local(probe),
         host,
         refusal: refusal_of(probe),
+        central_version,
+        update_available,
         created_at: probe.created_at.to_rfc3339(),
     }
 }
@@ -618,6 +622,11 @@ pub async fn publish_status(ctx: &AppContext, probe: &probes::Model) {
     // Sempre presente (nulo quando não há): a tela limpa o aviso na
     // reconexão sem consultar a API.
     payload["refusal"] = serde_json::to_value(refusal_of(probe)).unwrap_or(Value::Null);
+    let central_version = netmonitor_core::build::app_version();
+    let online = probe.status == crate::services::probes::liveness::STATUS_ONLINE;
+    let update_available = online && probe.version.as_deref() != Some(central_version.as_str());
+    payload["centralVersion"] = Value::String(central_version);
+    payload["updateAvailable"] = Value::Bool(update_available);
     if let Ok(bus) = EventBus::from_context(ctx) {
         if let Err(error) = bus.publish(&ctx.db, "probe:status", payload).await {
             tracing::warn!(%error, probe_id = probe.id, "falha ao publicar probe:status");

@@ -882,6 +882,7 @@ async fn release_descreve_protocolo_e_binarios_publicados() {
         assert_eq!(response.status_code(), 200, "{}", response.text());
         let body = json_of(&response.text());
         assert_eq!(body["protocol"], PROTOCOL_VERSION);
+        assert!(body["build"].is_string(), "build ausente: {body}");
         let binaries = body["binaries"].as_array().unwrap();
         assert_eq!(binaries.len(), 1, "só o que existe na pasta: {body}");
         assert_eq!(binaries[0]["arch"], "x86_64");
@@ -893,4 +894,79 @@ async fn release_descreve_protocolo_e_binarios_publicados() {
     })
     .await;
     std::env::remove_var("AGENT_DIST_DIR");
+}
+
+#[tokio::test]
+#[serial]
+async fn atualizacao_sob_demanda_exige_admin_recusa_offline_e_evita_lote_duplicado() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (probe, _) = enrolled_agent(&ctx, "srv-remoto").await;
+
+        // Não-admin (operator) recebe 403.
+        let op = super::prepare_data::init_operator(&ctx).await;
+        let mut active: netmonitor_core::models::users::ActiveModel = op.user.into();
+        active.role = Set("operator".into());
+        active.area_roles = Set(Some(json!({ "servers": "operator" })));
+        let op_user = active.update(&ctx.db).await.expect("operator");
+        let (header, value) = super::prepare_data::auth_header(&op.token);
+        request.add_header(header.clone(), value);
+
+        let forbidden_one = request
+            .post(&format!("/api/agents/{}/update", probe.id))
+            .await;
+        assert_eq!(forbidden_one.status_code(), 403, "{}", forbidden_one.text());
+        let forbidden_all = request.post("/api/agents/update-all").await;
+        assert_eq!(forbidden_all.status_code(), 403, "{}", forbidden_all.text());
+        let forbidden_cancel = request.post("/api/agents/update/cancel").await;
+        assert_eq!(
+            forbidden_cancel.status_code(),
+            403,
+            "{}",
+            forbidden_cancel.text()
+        );
+
+        // Troca para admin.
+        let mut active: netmonitor_core::models::users::ActiveModel = op_user.into();
+        active.role = Set("admin".into());
+        active.update(&ctx.db).await.expect("admin");
+
+        // Agente offline -> 422.
+        let offline = request
+            .post(&format!("/api/agents/{}/update", probe.id))
+            .await;
+        assert_eq!(offline.status_code(), 422, "{}", offline.text());
+
+        // Conecta o agente no hub com versão antiga e inicia um lote -> 202.
+        let (tx, _rx) = mpsc::channel(4);
+        let session = std::sync::Arc::new(netmonitor_core::agents::session::AgentSession::new(
+            probe.id,
+            probe.name.clone(),
+            Hello {
+                agent_version: "0.1.0".into(),
+                ..hello()
+            },
+            tx,
+        ));
+        AgentHub::from_context(&ctx)
+            .expect("hub")
+            .register(session.clone());
+
+        let started = request
+            .post(&format!("/api/agents/{}/update", probe.id))
+            .await;
+        assert_eq!(started.status_code(), 202, "{}", started.text());
+        let batch = json_of(&started.text());
+        assert_eq!(batch["running"], true);
+        assert_eq!(batch["items"][0]["agentId"], probe.id);
+
+        // Segundo lote enquanto o primeiro ainda roda -> 409 Conflict.
+        let duplicate = request.post("/api/agents/update-all").await;
+        assert_eq!(duplicate.status_code(), 409, "{}", duplicate.text());
+
+        // Cancelar retorna 200 com cancelRequested = true.
+        let cancelled = request.post("/api/agents/update/cancel").await;
+        assert_eq!(cancelled.status_code(), 200, "{}", cancelled.text());
+        assert_eq!(json_of(&cancelled.text())["cancelRequested"], true);
+    })
+    .await;
 }

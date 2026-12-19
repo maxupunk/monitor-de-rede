@@ -511,13 +511,18 @@ final AreaContribution serversArea = AreaContribution(
       },
     ),
   },
-  // 5 rotas SSE de nível `core` (continuam ativas mesmo se a área `servers` for desligada — ADR 017).
+  // 6 rotas SSE de nível `core` (continuam ativas mesmo se a área `servers` for desligada — ADR 017).
   extraSseBuilders: <ProductArea, AreaSseRoutesBuilder>{
     ProductArea.core: (ref) => <String, SseRoute>{
       'probe:status': SseRoute(
         ephemeral: false,
         handle: (data, _, _) =>
             ref.read(agentsProvider.notifier).applyRealtimeStatus(data),
+      ),
+      'agents:update': SseRoute(
+        ephemeral: true,
+        handle: (data, _, _) =>
+            ref.read(agentsProvider.notifier).applyUpdateBatchPayload(data),
       ),
       'storages:updated': SseRoute(
         ephemeral: true,

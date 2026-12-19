@@ -101,6 +101,34 @@ impl AgentHub {
         }
     }
 
+    /// Espera até `within` por uma **nova** sessão de `probe_id` distinta de
+    /// `previous` (usado para confirmar reconexão após atualização sob demanda).
+    pub async fn wait_for_replacement(
+        &self,
+        probe_id: i64,
+        previous: &Arc<AgentSession>,
+        within: Duration,
+    ) -> Option<Arc<AgentSession>> {
+        let deadline = tokio::time::Instant::now().checked_add(within);
+        loop {
+            let arrival = self.arrivals.notified();
+            tokio::pin!(arrival);
+            arrival.as_mut().enable();
+            if let Some(session) = self
+                .get(probe_id)
+                .filter(|current| !Arc::ptr_eq(current, previous))
+            {
+                return Some(session);
+            }
+            match deadline {
+                Some(deadline) => {
+                    tokio::time::timeout_at(deadline, arrival).await.ok()?;
+                }
+                None => arrival.await,
+            }
+        }
+    }
+
     #[must_use]
     pub fn sessions(&self) -> Vec<Arc<AgentSession>> {
         self.read()
