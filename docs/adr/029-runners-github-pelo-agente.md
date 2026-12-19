@@ -112,7 +112,6 @@ Os workflows selecionam o runner pela variável de repositório `NETMONITOR_RUNN
 
 - **Escala a partir de zero e *fork guard* ativo**: assinar o evento `workflow_job` no webhook do GitHub App para subir runners sob demanda e interromper (`RunnerStop`) execuções originadas de fork.
 - **Runners de organização**: escopo `organization` usando `organization_self_hosted_runners: write` e `runner_group_id`.
-- **Fallback automático da variável**: alternar `NETMONITOR_RUNNER_LABELS` quando um pool ficar indisponível (`variables: write`).
 - **Imagem própria com Android SDK / Flutter**: pré-empacotar ferramentas pesadas e liberar via `AGENT_RUNNER_IMAGES`, reduzindo tempo de setup no `android-apk.yml`.
 - **Docker dentro dos jobs**: avaliar DinD rootless em sidecar isolado em ADR dedicado.
 
@@ -125,3 +124,12 @@ Os limites operacionais de runners (quantidade simultânea por servidor e tetos 
 - **Sem incremento de `PROTOCOL_VERSION`**: `RunnerReadiness` não muda de formato; agentes antigos continuam reportando 2 e a conferência emite aviso orientando atualizar o agente ou definir `AGENT_RUNNER_MAX`.
 - **Tempo real e usabilidade**: `GET /api/deploys/runners` retorna também `hosts`, `PUT /api/deploys/runners/github/hosts/{agent_id}` atualiza (somente administrador, auditado) e o SSE `deploys:runner-host` mantém o card **Limites por servidor** sincronizado tanto no topo de `/deploys/runners` quanto em **Configurações → Servidores**.
 - **Diagnóstico e operação via IA / MCP + retomada direta de erro**: `get_ci_runners` (`deploys:read`) consulta a prontidão ao vivo dos agentes e executa o diagnóstico puro (`ci_runners/diagnosis.rs`), distinguindo agente local de agente remoto (onde o `.env` da central não se aplica); `ci_runner_action` (`deploys:write`, `McpExposure::DeploysWrite`, admin-only) ajusta limites por servidor, edita/retoma pools e para runners. Pools em `error` podem ser retomados diretamente (`PATCH { enabled: true }` ou botão **Retomar** no card), sem precisar pausar antes.
+
+## Adendo (2026-12-19) — Diagnóstico 100% somente leitura de workflows e execuções
+
+Para explicar rapidamente por que um runner está ocioso sem exigir permissões de escrita no repositório (sem permissão `Variables`, sem migration extra e sem PR automático), a central expõe o diagnóstico somente leitura `GET /api/deploys/runners/pools/{id}/diagnostics` (`ci_runners/diagnostics.rs`), com a mesma permissão de leitura de `GET /api/deploys/runners`:
+
+- **Apenas `Scope::Read`**: reutiliza o token de instalação de leitura que o GitHub App já possui (`contents: read`, `metadata: read`, `actions: read`).
+- **Análise pura de workflows (`analyze_workflow`)**: lê `.github/workflows/*.yml`/`.yaml` na branch padrão e classifica cada job em `uses_runner`, `ready_to_migrate` (Linux sem Docker/`services:`, pronto para `runs-on: [self-hosted, netmonitor]`) ou `github_hosted_only` (Windows, macOS, Docker ou `services:`), com dicas opcionais (Flutter/Android, Rust, `gh`).
+- **Inspeção de execuções recentes (`inspect_recent_runs`)**: lê `GET /repos/{owner}/{repo}/actions/runs?per_page=5` e os jobs das execuções mais recentes, contabilizando `jobsOnSelfHosted`, `jobsOnGithubHosted` e `unmatchedLabels` (falhas de leitura do Actions preenchem `runsError` sem quebrar a análise de workflows).
+- **Diagnóstico consolidado (`summarize_diagnosis`)**: entrega severidade (`ok` | `warning` | `info`), título e detalhe em português claro, acompanhado do trecho mínimo recomendado (`runs-on: [self-hosted, netmonitor]` quando o pool só possui rótulos padrão).

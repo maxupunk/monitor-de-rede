@@ -6,6 +6,8 @@
 //!
 //! * [`ai_tools`] — diagnóstico e ações de runners para a IA e o servidor MCP;
 //! * [`diagnosis`] — regras puras de diagnóstico por servidor e pool;
+//! * [`diagnostics`] — diagnóstico 100% somente leitura dos workflows e das
+//!   execuções recentes do GitHub Actions (`Scope::Read`);
 //! * [`hosts`] — limites de runners por servidor (quantidade geral e tetos por
 //!   runner);
 //! * [`pools`] — cadastro e validação dos pools, e a hidratação da tela;
@@ -17,6 +19,7 @@
 
 pub mod ai_tools;
 pub mod diagnosis;
+pub mod diagnostics;
 pub mod events;
 pub mod github;
 pub mod hosts;

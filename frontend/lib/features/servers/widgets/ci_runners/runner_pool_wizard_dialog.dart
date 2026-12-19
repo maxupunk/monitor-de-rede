@@ -16,6 +16,7 @@ import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dar
 import 'package:netmonitor_app/features/servers/widgets/agent_allow_line.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_readiness_panel.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_diagnostics_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_workflow_snippet.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_repository_picker.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -99,6 +100,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   bool _checkingReadiness = false;
   String? _busyActionKey;
   bool _creating = false;
+  RunnerPoolView? _createdPool;
   String? _error;
 
   bool _isAgentEligible(AgentView agent, CiRunnersState runnersState) {
@@ -446,7 +448,10 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
           .read(ciRunnersProvider.notifier)
           .createPool(input);
       if (!mounted) return;
-      Navigator.of(context).pop(created);
+      setState(() {
+        _creating = false;
+        _createdPool = created;
+      });
     } catch (err) {
       if (!mounted) return;
       setState(() {
@@ -568,6 +573,48 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     final connections = deploys.githubConnections;
     final selectedConnection = _connectionById(connections, _connectionId);
     final currentHost = _currentHostLimits(runnersState, agentsState.agents);
+
+    final createdPool = _createdPool;
+    if (createdPool != null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          NestedPanel(
+            tone: SemanticTone.success,
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Icon(Icons.check_circle_outline, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Pool "${createdPool.name}" criado! Use '
+                    'runs-on: [self-hosted, netmonitor] nos seus workflows '
+                    'Linux e confira o diagnóstico abaixo (ou conclua para '
+                    'acompanhar depois pelo card do pool).',
+                    style: context.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          RunnerDiagnosticsPanel(pool: createdPool),
+          const SizedBox(height: 18),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.icon(
+              onPressed: () => Navigator.of(context).pop(createdPool),
+              icon: const Icon(Icons.check, size: 18),
+              label: const Text('Concluir'),
+            ),
+          ),
+        ],
+      );
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1093,9 +1140,8 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
         ],
         const SizedBox(height: 12),
         RunnerWorkflowSnippet(
-          title: 'Prévia · Usar no workflow',
-          workflowSnippet: buildPreviewWorkflowSnippet(_customLabels),
-          fallbackSnippet: kDefaultRunnerFallbackSnippet,
+          title: 'Prévia · Como usar no workflow',
+          recommendedRunsOn: kRecommendedRunnerRunsOn,
           labels: effectiveRunnerLabels(_customLabels),
         ),
       ],

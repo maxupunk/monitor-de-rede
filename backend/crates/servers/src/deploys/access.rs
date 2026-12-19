@@ -68,6 +68,19 @@ pub async fn runners_client(
     connections::installation_client(connection, Some(repository), Scope::Runners).await
 }
 
+/// Cliente somente leitura para diagnosticar workflows e execuções do Actions
+/// de `repository` (`dono/repo`), restrito a [`Scope::Read`].
+///
+/// # Errors
+///
+/// App não instalado ou sem o repositório; chave ilegível; GitHub.
+pub async fn runner_read_client(
+    connection: &deploy_github_connections::Model,
+    repository: &str,
+) -> AppResult<Client> {
+    connections::installation_client(connection, Some(repository), Scope::Read).await
+}
+
 /// Um cliente que lê `repository` (`dono/repo`).
 ///
 /// # Errors

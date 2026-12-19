@@ -18,7 +18,7 @@ use netmonitor_core::{
 };
 
 use crate::{
-    ci_runners::{events, hosts, pools, readiness},
+    ci_runners::{diagnostics, events, hosts, pools, readiness},
     controllers::deploys::audit,
     dtos::ci_runners::{
         RunnerForkApprovalInput, RunnerHistoryQuery, RunnerHostInput, RunnerPoolInput,
@@ -51,6 +51,15 @@ async fn history(
 ) -> AppResult<Response> {
     let (items, total) = pools::history(&ctx.db, id, query.page, query.per_page).await?;
     Ok(format::json(RunnerHistoryView { items, total })?)
+}
+
+async fn pool_diagnostics(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    Ok(format::json(
+        diagnostics::diagnose_pool(&ctx.db, id).await?,
+    )?)
 }
 
 async fn check(
@@ -207,6 +216,7 @@ pub fn routes() -> Routes {
         .prefix("/deploys/runners")
         .add("/", get(list))
         .add("/{id}/history", get(history))
+        .add("/pools/{id}/diagnostics", get(pool_diagnostics))
         .add("/github/readiness", post(check))
         .add("/github/hosts/{agent_id}", put(update_host))
         .add("/github/pools", post(create))

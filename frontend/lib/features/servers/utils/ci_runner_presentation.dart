@@ -6,12 +6,8 @@ import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
 import 'package:netmonitor_app/features/servers/utils/status_visual.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
-/// Expressão `runs-on` com fallback para `ubuntu-latest` e proteção contra forks (§3).
-const String kDefaultRunnerFallbackSnippet =
-    "runs-on: \${{ (github.event_name != 'pull_request' || "
-    'github.event.pull_request.head.repo.full_name == github.repository) && '
-    'vars.NETMONITOR_RUNNER_LABELS && '
-    "fromJSON(vars.NETMONITOR_RUNNER_LABELS) || 'ubuntu-latest' }}";
+/// Linha padrão recomendada de `runs-on` para rotear jobs para qualquer runner do NetMonitor.
+const String kRecommendedRunnerRunsOn = 'runs-on: [self-hosted, netmonitor]';
 
 final RegExp _validRunnerLabelPattern = RegExp(r'^[A-Za-z0-9._-]{1,50}$');
 
@@ -112,6 +108,116 @@ StatusVisual runnerInstanceStatusMeta(String status) {
   };
 }
 
+/// Mapeamento de severidade do diagnóstico consolidado do pool (`ok` | `warning` | `info`).
+StatusVisual runnerDiagnosisSeverityMeta(String severity) {
+  return switch (severity) {
+    'ok' => const StatusVisual(
+      label: 'Saudável',
+      tone: SemanticTone.success,
+      icon: Icons.check_circle_outline,
+    ),
+    'warning' => const StatusVisual(
+      label: 'Atenção',
+      tone: SemanticTone.warning,
+      icon: Icons.warning_amber_outlined,
+    ),
+    'info' => const StatusVisual(
+      label: 'Informativo',
+      tone: SemanticTone.info,
+      icon: Icons.info_outline,
+    ),
+    _ => const StatusVisual(
+      label: 'Informativo',
+      tone: SemanticTone.info,
+      icon: Icons.info_outline,
+    ),
+  };
+}
+
+/// Mapeamento da classificação somente leitura de um job em `.github/workflows/*.yml`.
+StatusVisual runnerWorkflowJobClassificationMeta(String classification) {
+  return switch (classification) {
+    'uses_runner' => const StatusVisual(
+      label: 'Usa o runner',
+      tone: SemanticTone.success,
+      icon: Icons.check_circle_outline,
+    ),
+    'ready_to_migrate' => const StatusVisual(
+      label: 'Pronto para migrar',
+      tone: SemanticTone.info,
+      icon: Icons.upgrade_outlined,
+    ),
+    'github_hosted_only' => const StatusVisual(
+      label: 'Fica no GitHub',
+      tone: SemanticTone.secondary,
+      icon: Icons.cloud_outlined,
+    ),
+    _ => StatusVisual(
+      label: classification,
+      tone: SemanticTone.secondary,
+      icon: Icons.help_outline,
+    ),
+  };
+}
+
+/// Mapeamento de status/conclusão de uma execução recente do GitHub Actions.
+StatusVisual runnerRecentRunStatusMeta(String status, String? conclusion) {
+  final normalizedConclusion = conclusion?.trim().toLowerCase();
+  if (normalizedConclusion != null && normalizedConclusion.isNotEmpty) {
+    return switch (normalizedConclusion) {
+      'success' => const StatusVisual(
+        label: 'Sucesso',
+        tone: SemanticTone.success,
+        icon: Icons.check_circle_outline,
+      ),
+      'failure' => const StatusVisual(
+        label: 'Falhou',
+        tone: SemanticTone.error,
+        icon: Icons.error_outline,
+      ),
+      'cancelled' => const StatusVisual(
+        label: 'Cancelado',
+        tone: SemanticTone.secondary,
+        icon: Icons.cancel_outlined,
+      ),
+      'skipped' => const StatusVisual(
+        label: 'Ignorado',
+        tone: SemanticTone.secondary,
+        icon: Icons.skip_next_outlined,
+      ),
+      _ => StatusVisual(
+        label: normalizedConclusion,
+        tone: SemanticTone.secondary,
+        icon: Icons.help_outline,
+      ),
+    };
+  }
+  return switch (status.trim().toLowerCase()) {
+    'in_progress' => const StatusVisual(
+      label: 'Em andamento',
+      tone: SemanticTone.primary,
+      icon: Icons.play_circle_outline,
+      live: true,
+    ),
+    'queued' || 'waiting' || 'pending' => const StatusVisual(
+      label: 'Na fila',
+      tone: SemanticTone.info,
+      icon: Icons.hourglass_top,
+      live: true,
+    ),
+    'completed' => const StatusVisual(
+      label: 'Concluído',
+      tone: SemanticTone.success,
+      icon: Icons.task_alt,
+    ),
+    _ => StatusVisual(
+      label: status.isNotEmpty ? status : 'Desconhecido',
+      tone: SemanticTone.secondary,
+      icon: Icons.help_outline,
+    ),
+  };
+}
+
 /// Resumo legível dos contadores do pool: ex. `"1 ocioso · 1 em job"`.
 String formatRunnerCountsSummary(RunnerCounts counts) {
   final parts = <String>[];
@@ -181,15 +287,6 @@ List<String> effectiveRunnerLabels(List<String> customLabels) {
 String buildPreviewWorkflowSnippet(List<String> customLabels) {
   final labels = effectiveRunnerLabels(customLabels);
   return 'runs-on: [${labels.join(', ')}]';
-}
-
-/// Prévia do valor JSON para a variável `NETMONITOR_RUNNER_LABELS`.
-String buildRunnerLabelsVariableValue(List<String> labels) {
-  final effective = labels.contains('self-hosted')
-      ? labels
-      : effectiveRunnerLabels(labels);
-  final escaped = effective.map((l) => '"$l"').join(',');
-  return '[$escaped]';
 }
 
 /// Resumo dos tetos de CPU e memória por runner em um servidor.

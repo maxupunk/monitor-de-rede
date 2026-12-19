@@ -183,7 +183,7 @@ async fn pool_mostra_runners_vivos_e_grava_a_intencao() {
         assert_eq!(view["runsOn"], "[self-hosted, netmonitor, linux-x64]");
         assert_eq!(
             view["workflowSnippet"],
-            "runs-on: [self-hosted, netmonitor, linux-x64]"
+            "runs-on: [self-hosted, netmonitor]"
         );
         assert_eq!(view["cpus"], 2.0);
         assert_eq!(view["memory"], "4g");
@@ -303,6 +303,66 @@ async fn operador_ve_os_pools_mas_nao_muda() {
             .json(&json!({ "maxRunners": 4 }))
             .await;
         assert_eq!(host_put.status_code(), 403, "{}", host_put.text());
+
+        // Diagnóstico somente leitura segue a mesma permissão de leitura de GET /api/deploys/runners.
+        let diag_missing = request
+            .get("/api/deploys/runners/pools/9999/diagnostics")
+            .await;
+        assert_eq!(diag_missing.status_code(), 404, "{}", diag_missing.text());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn diagnostico_somente_leitura_retorna_formato_esperado_e_404_para_pool_inexistente() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session(
+            &mut request,
+            &ctx,
+            "operator",
+            json!({ "servers": "operator" }),
+        )
+        .await;
+        let (agent, _) = enrolled_agent(&ctx, "debian-ci").await;
+        let row = connection(&ctx, true).await;
+        let input: RunnerPoolInput =
+            serde_json::from_value(pool_input(agent.id, row.id)).expect("entrada");
+        let draft = Draft::validate(&input).expect("rascunho");
+        let pool = pools::create(&ctx.db, &draft, false, None, Some("Max"))
+            .await
+            .expect("pool");
+
+        let response = request
+            .get(&format!(
+                "/api/deploys/runners/pools/{}/diagnostics",
+                pool.id
+            ))
+            .await;
+        assert_eq!(response.status_code(), 200, "{}", response.text());
+        let payload = body(&response.text());
+        assert_eq!(payload["repository"], "maxupunk/monitor-de-rede");
+        assert_eq!(payload["poolName"], "monitor-de-rede-central");
+        assert_eq!(
+            payload["poolLabels"],
+            json!(["self-hosted", "netmonitor", "linux-x64"])
+        );
+        assert_eq!(
+            payload["recommendedRunsOn"],
+            "runs-on: [self-hosted, netmonitor]"
+        );
+        assert_eq!(payload["diagnosisSeverity"], "warning");
+        assert!(payload["diagnosisTitle"].is_string());
+        assert!(payload["diagnosisDetail"].is_string());
+        assert!(payload["workflowsError"].is_string());
+        assert!(payload["runsError"].is_string());
+        assert_eq!(payload["recentRuns"], json!([]));
+        assert_eq!(payload["workflows"], json!([]));
+
+        let missing = request
+            .get("/api/deploys/runners/pools/9999/diagnostics")
+            .await;
+        assert_eq!(missing.status_code(), 404, "{}", missing.text());
     })
     .await;
 }

@@ -268,6 +268,15 @@ class CiRunnersNotifier extends Notifier<CiRunnersState> {
     );
     return RunnerHistoryPage.fromJson(raw);
   }
+
+  /// Consulta o diagnóstico somente leitura dos workflows e execuções recentes
+  /// no GitHub Actions para um pool (`GET /deploys/runners/pools/{id}/diagnostics`).
+  Future<RunnerPoolDiagnostics> fetchDiagnostics(int poolId) async {
+    final raw = await _api.get<Map<String, dynamic>>(
+      '/deploys/runners/pools/$poolId/diagnostics',
+    );
+    return RunnerPoolDiagnostics.fromJson(raw);
+  }
 }
 
 final ciRunnersProvider = NotifierProvider<CiRunnersNotifier, CiRunnersState>(

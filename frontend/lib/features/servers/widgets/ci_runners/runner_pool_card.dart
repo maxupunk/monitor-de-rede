@@ -9,7 +9,7 @@ import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
 import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
-import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_workflow_snippet.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_diagnostics_dialog.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -27,7 +27,6 @@ class RunnerPoolCard extends ConsumerStatefulWidget {
 class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
   bool _busy = false;
   final Set<int> _stoppingRunners = <int>{};
-  bool _snippetExpanded = false;
 
   void _showError(Object err, String fallback) {
     if (!mounted) return;
@@ -78,7 +77,8 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
       title: 'Remover o pool ${widget.pool.name}?',
       message:
           'Os runners em execução neste pool serão interrompidos e removidos do '
-          'GitHub. Workflows configurados com fallback voltarão para ubuntu-latest.',
+          'GitHub. Jobs que apontam para este pool ficarão aguardando outro '
+          'runner disponível com os mesmos rótulos.',
       confirmLabel: 'Remover pool',
       tone: SemanticTone.error,
     );
@@ -125,6 +125,10 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
       maxWidth: 680,
       builder: (_) => _RunnerHistoryBody(poolId: widget.pool.id),
     );
+  }
+
+  Future<void> _openDiagnosticsDialog() async {
+    await showRunnerDiagnosticsDialog(context, pool: widget.pool);
   }
 
   @override
@@ -351,12 +355,8 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
                   ),
                 ),
                 TextButton.icon(
-                  onPressed: () =>
-                      setState(() => _snippetExpanded = !_snippetExpanded),
-                  icon: Icon(
-                    _snippetExpanded ? Icons.expand_less : Icons.code,
-                    size: 18,
-                  ),
+                  onPressed: isRemoving ? null : _openDiagnosticsDialog,
+                  icon: const Icon(Icons.code, size: 18),
                   label: const Text('Usar no workflow'),
                 ),
               ],
@@ -366,12 +366,8 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
             Align(
               alignment: Alignment.centerLeft,
               child: TextButton.icon(
-                onPressed: () =>
-                    setState(() => _snippetExpanded = !_snippetExpanded),
-                icon: Icon(
-                  _snippetExpanded ? Icons.expand_less : Icons.code,
-                  size: 18,
-                ),
+                onPressed: isRemoving ? null : _openDiagnosticsDialog,
+                icon: const Icon(Icons.code, size: 18),
                 label: const Text('Usar no workflow'),
               ),
             ),
@@ -406,14 +402,6 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
               ),
               const SizedBox(height: 6),
             ],
-          if (_snippetExpanded) ...<Widget>[
-            const SizedBox(height: 8),
-            RunnerWorkflowSnippet(
-              workflowSnippet: pool.workflowSnippet,
-              fallbackSnippet: pool.fallbackSnippet,
-              labels: pool.labels,
-            ),
-          ],
         ],
       ),
     );

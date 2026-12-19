@@ -25,6 +25,7 @@ import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_l
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_wizard_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_diagnostics_dialog.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 Map<String, dynamic> _poolJson({
@@ -150,6 +151,7 @@ class _StubRunnersApiClient extends ApiClient {
       );
 
   final Map<String, dynamic> responseData;
+  final List<String> getPaths = <String>[];
 
   @override
   Future<T> get<T>(
@@ -158,6 +160,7 @@ class _StubRunnersApiClient extends ApiClient {
     Duration? timeout,
     CancelToken? cancelToken,
   }) async {
+    getPaths.add(path);
     return responseData as T;
   }
 }
@@ -235,15 +238,18 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
     this.initialPools = const <RunnerPoolView>[],
     this.initialHosts = const <RunnerHostView>[],
     this.readinessResult,
+    this.diagnosticsResult,
   });
 
   final List<RunnerPoolView> initialPools;
   final List<RunnerHostView> initialHosts;
   RunnerReadinessView? readinessResult;
+  RunnerPoolDiagnostics? diagnosticsResult;
   final List<RunnerPoolInput> createdInputs = <RunnerPoolInput>[];
   final List<(int, RunnerPoolPatch)> updatedPools = <(int, RunnerPoolPatch)>[];
   final List<(int, RunnerHostLimitsInput)> updatedHostLimits =
       <(int, RunnerHostLimitsInput)>[];
+  final List<int> fetchedDiagnosticsIds = <int>[];
   int readinessCalls = 0;
 
   @override
@@ -311,6 +317,22 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
     );
     state = state.copyWith(pools: <RunnerPoolView>[...state.pools, created]);
     return created;
+  }
+
+  @override
+  Future<RunnerPoolDiagnostics> fetchDiagnostics(int poolId) async {
+    fetchedDiagnosticsIds.add(poolId);
+    return diagnosticsResult ??
+        const RunnerPoolDiagnostics(
+          repository: 'maxupunk/monitor-de-rede',
+          poolName: 'monitor-de-rede-central',
+          poolLabels: <String>['self-hosted', 'netmonitor', 'linux-x64'],
+          recommendedRunsOn: 'runs-on: [self-hosted, netmonitor]',
+          diagnosisSeverity: 'ok',
+          diagnosisTitle: 'Tudo certo: jobs rodando neste runner',
+          diagnosisDetail:
+              'As execuções mais recentes já estão sendo atendidas pelo pool.',
+        );
   }
 }
 
@@ -767,7 +789,7 @@ void main() {
 
   group('RunnerPoolCard e RunnerWorkflowSnippet', () {
     testWidgets(
-      'renderiza sem overflow em 360px, exibe aviso público e copia ambos os snippets',
+      'renderiza sem overflow em 360px, exibe aviso público e copia runs-on recomendado no diálogo de diagnóstico',
       (tester) async {
         final copied = <String>[];
         tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -801,6 +823,52 @@ void main() {
               ciRunnersProvider.overrideWith(
                 () => _FakeCiRunnersNotifier(
                   initialPools: <RunnerPoolView>[pool],
+                  diagnosticsResult: const RunnerPoolDiagnostics(
+                    repository: 'maxupunk/monitor-de-rede',
+                    poolName: 'monitor-de-rede-central',
+                    poolLabels: <String>[
+                      'self-hosted',
+                      'netmonitor',
+                      'linux-x64',
+                    ],
+                    recommendedRunsOn: 'runs-on: [self-hosted, netmonitor]',
+                    diagnosisSeverity: 'warning',
+                    diagnosisTitle:
+                        'Último workflow rodou apenas no GitHub-hosted',
+                    diagnosisDetail:
+                        'Os jobs pediram ubuntu-latest. Troque para runs-on: [self-hosted, netmonitor].',
+                    recentRuns: <RunnerRecentRun>[
+                      RunnerRecentRun(
+                        id: 501,
+                        workflowName: 'CI',
+                        event: 'push',
+                        status: 'completed',
+                        conclusion: 'success',
+                        headSha: '49d1c4a9988',
+                        createdAt: '2026-12-19T10:00:00Z',
+                        htmlUrl:
+                            'https://github.com/maxupunk/monitor-de-rede/actions/runs/501',
+                        jobsTotal: 3,
+                        jobsOnSelfHosted: 0,
+                        jobsOnGithubHosted: 3,
+                        unmatchedLabels: <String>['ubuntu-latest'],
+                      ),
+                    ],
+                    workflows: <RunnerWorkflowFile>[
+                      RunnerWorkflowFile(
+                        path: '.github/workflows/ci.yml',
+                        jobs: <RunnerWorkflowJob>[
+                          RunnerWorkflowJob(
+                            jobId: 'flutter',
+                            name: 'Flutter',
+                            currentRunsOn: 'ubuntu-latest',
+                            classification: 'ready_to_migrate',
+                            reason: 'Job Linux pronto para o self-hosted.',
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -826,15 +894,17 @@ void main() {
         await tester.tap(find.text('Usar no workflow'));
         await tester.pumpAndSettle();
 
-        await tester.ensureVisible(find.text('Copiar direto'));
-        await tester.tap(find.text('Copiar direto'));
+        expect(
+          find.text('Último workflow rodou apenas no GitHub-hosted'),
+          findsOneWidget,
+        );
+        expect(find.text('runs-on: [self-hosted, netmonitor]'), findsOneWidget);
+
+        await tester.ensureVisible(find.text('Copiar'));
+        await tester.tap(find.text('Copiar'));
         await tester.pumpAndSettle();
 
-        await tester.ensureVisible(find.text('Copiar com fallback'));
-        await tester.tap(find.text('Copiar com fallback'));
-        await tester.pumpAndSettle();
-
-        expect(copied, <String>[pool.workflowSnippet, pool.fallbackSnippet]);
+        expect(copied, <String>['runs-on: [self-hosted, netmonitor]']);
         expect(tester.takeException(), isNull);
       },
     );
@@ -1175,6 +1245,365 @@ void main() {
           ),
         );
         expect(continueBtn.onPressed, isNull);
+      },
+    );
+  });
+
+  group('RunnerDiagnostics — modelos, provider e painel somente leitura', () {
+    test(
+      'faz parsing de RunnerPoolDiagnostics e chama GET /deploys/runners/pools/{id}/diagnostics',
+      () async {
+        final diagnosticsJson = <String, dynamic>{
+          'repository': 'maxupunk/PontoX-v3',
+          'poolName': 'pontox-central',
+          'poolLabels': <String>['self-hosted', 'netmonitor', 'linux-x64'],
+          'recommendedRunsOn': 'runs-on: [self-hosted, netmonitor]',
+          'diagnosisSeverity': 'warning',
+          'diagnosisTitle': 'Pool ocioso: último run rodou no GitHub',
+          'diagnosisDetail':
+              'Os 5 jobs do último workflow pediram ubuntu-latest em vez de self-hosted.',
+          'workflowsError': null,
+          'runsError': null,
+          'recentRuns': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': 123,
+              'workflowName': 'CI',
+              'event': 'push',
+              'status': 'completed',
+              'conclusion': 'success',
+              'headSha': '49d1c4a001122',
+              'createdAt': '2026-12-19T12:00:00Z',
+              'htmlUrl':
+                  'https://github.com/maxupunk/PontoX-v3/actions/runs/123',
+              'jobsTotal': 5,
+              'jobsOnSelfHosted': 0,
+              'jobsOnGithubHosted': 5,
+              'unmatchedLabels': <String>['ubuntu-latest'],
+            },
+          ],
+          'workflows': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'path': '.github/workflows/ci.yml',
+              'jobs': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'jobId': 'flutter',
+                  'name': 'Flutter tests',
+                  'currentRunsOn': 'ubuntu-latest',
+                  'classification': 'ready_to_migrate',
+                  'reason': 'Job Linux sem Docker pronto para migrar.',
+                  'hint': 'Garanta xz-utils e dependências Linux no step.',
+                },
+                <String, dynamic>{
+                  'jobId': 'lint',
+                  'name': 'Lint',
+                  'currentRunsOn': '[self-hosted, netmonitor]',
+                  'classification': 'uses_runner',
+                  'reason': 'Já usa os rótulos do pool.',
+                  'hint': null,
+                },
+                <String, dynamic>{
+                  'jobId': 'docker',
+                  'name': 'Docker build',
+                  'currentRunsOn': 'ubuntu-latest',
+                  'classification': 'github_hosted_only',
+                  'reason': 'Usa docker buildx (sem docker.sock no runner).',
+                  'hint': null,
+                },
+              ],
+            },
+          ],
+        };
+
+        final parsed = RunnerPoolDiagnostics.fromJson(diagnosticsJson);
+        expect(parsed.repository, 'maxupunk/PontoX-v3');
+        expect(parsed.poolName, 'pontox-central');
+        expect(parsed.poolLabels, <String>[
+          'self-hosted',
+          'netmonitor',
+          'linux-x64',
+        ]);
+        expect(parsed.recommendedRunsOn, 'runs-on: [self-hosted, netmonitor]');
+        expect(parsed.diagnosisSeverity, 'warning');
+        expect(parsed.recentRuns, hasLength(1));
+        expect(parsed.recentRuns.first.jobsTotal, 5);
+        expect(parsed.recentRuns.first.jobsOnSelfHosted, 0);
+        expect(parsed.recentRuns.first.jobsOnGithubHosted, 5);
+        expect(parsed.recentRuns.first.unmatchedLabels, <String>[
+          'ubuntu-latest',
+        ]);
+        expect(parsed.workflows, hasLength(1));
+        expect(parsed.workflows.first.jobs, hasLength(3));
+        expect(parsed.workflows.first.jobs[0].isReadyToMigrate, isTrue);
+        expect(parsed.workflows.first.jobs[1].usesRunner, isTrue);
+        expect(parsed.workflows.first.jobs[2].isGithubHostedOnly, isTrue);
+
+        expect(runnerDiagnosisSeverityMeta('ok').tone, SemanticTone.success);
+        expect(
+          runnerDiagnosisSeverityMeta('warning').tone,
+          SemanticTone.warning,
+        );
+        expect(runnerDiagnosisSeverityMeta('info').tone, SemanticTone.info);
+        expect(
+          runnerWorkflowJobClassificationMeta('uses_runner').label,
+          'Usa o runner',
+        );
+        expect(
+          runnerWorkflowJobClassificationMeta('ready_to_migrate').label,
+          'Pronto para migrar',
+        );
+        expect(
+          runnerWorkflowJobClassificationMeta('github_hosted_only').label,
+          'Fica no GitHub',
+        );
+        expect(
+          runnerRecentRunStatusMeta('completed', 'success').tone,
+          SemanticTone.success,
+        );
+        expect(
+          runnerRecentRunStatusMeta('completed', 'failure').tone,
+          SemanticTone.error,
+        );
+        expect(
+          runnerRecentRunStatusMeta('in_progress', null).label,
+          'Em andamento',
+        );
+
+        final stubApi = _StubRunnersApiClient(diagnosticsJson);
+        final container = ProviderContainer(
+          overrides: <Override>[apiClientProvider.overrideWithValue(stubApi)],
+        );
+        addTearDown(container.dispose);
+
+        final notifier = container.read(ciRunnersProvider.notifier);
+        final diagnostics = await notifier.fetchDiagnostics(7);
+        expect(diagnostics.repository, 'maxupunk/PontoX-v3');
+        expect(stubApi.getPaths, <String>[
+          '/deploys/runners/pools/7/diagnostics',
+        ]);
+      },
+    );
+
+    testWidgets(
+      'renderiza banner, snippet copiável, execuções recentes e workflows somente leitura sem checkboxes nem PR',
+      (tester) async {
+        final copied = <String>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async {
+            if (call.method == 'Clipboard.setData') {
+              final text = (call.arguments as Map)['text'] as String?;
+              if (text != null) copied.add(text);
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          ),
+        );
+
+        tester.view.physicalSize = const Size(900, 1200);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final pool = RunnerPoolView.fromJson(_poolJson(id: 10));
+        final notifier = _FakeCiRunnersNotifier(
+          initialPools: <RunnerPoolView>[pool],
+          diagnosticsResult: const RunnerPoolDiagnostics(
+            repository: 'maxupunk/monitor-de-rede',
+            poolName: 'monitor-de-rede-central',
+            poolLabels: <String>['self-hosted', 'netmonitor', 'linux-x64'],
+            recommendedRunsOn: 'runs-on: [self-hosted, netmonitor]',
+            diagnosisSeverity: 'warning',
+            diagnosisTitle: 'Jobs recentes ainda pedem ubuntu-latest',
+            diagnosisDetail:
+                'Atualize os jobs Linux compatíveis para runs-on: [self-hosted, netmonitor].',
+            recentRuns: <RunnerRecentRun>[
+              RunnerRecentRun(
+                id: 901,
+                workflowName: 'CI Pipeline',
+                event: 'push',
+                status: 'completed',
+                conclusion: 'success',
+                headSha: '49d1c4aff001',
+                createdAt: '2026-12-19T12:00:00Z',
+                htmlUrl:
+                    'https://github.com/maxupunk/monitor-de-rede/actions/runs/901',
+                jobsTotal: 4,
+                jobsOnSelfHosted: 1,
+                jobsOnGithubHosted: 3,
+                unmatchedLabels: <String>['ubuntu-latest'],
+              ),
+            ],
+            workflows: <RunnerWorkflowFile>[
+              RunnerWorkflowFile(
+                path: '.github/workflows/ci.yml',
+                jobs: <RunnerWorkflowJob>[
+                  RunnerWorkflowJob(
+                    jobId: 'lint',
+                    name: 'Lint',
+                    currentRunsOn: '[self-hosted, netmonitor]',
+                    classification: 'uses_runner',
+                    reason: 'Já usa o runner do NetMonitor.',
+                  ),
+                  RunnerWorkflowJob(
+                    jobId: 'flutter',
+                    name: 'Flutter checks',
+                    currentRunsOn: 'ubuntu-latest',
+                    classification: 'ready_to_migrate',
+                    reason: 'Compatível com runner Linux.',
+                    hint:
+                        'Adicione xz-utils se usar Flutter no container minimal.',
+                  ),
+                  RunnerWorkflowJob(
+                    jobId: 'docker',
+                    name: 'Docker build',
+                    currentRunsOn: 'ubuntu-latest',
+                    classification: 'github_hosted_only',
+                    reason: 'Usa Docker buildx; mantido no GitHub.',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              ciRunnersProvider.overrideWith(() => notifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: SingleChildScrollView(
+                  padding: const EdgeInsets.all(16),
+                  child: RunnerDiagnosticsPanel(pool: pool),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Banner de diagnóstico
+        expect(
+          find.text('Jobs recentes ainda pedem ubuntu-latest'),
+          findsOneWidget,
+        );
+        expect(
+          find.text(
+            'Atualize os jobs Linux compatíveis para runs-on: [self-hosted, netmonitor].',
+          ),
+          findsOneWidget,
+        );
+
+        // 2. Snippet copiável em 1 clique + rótulos completos do pool
+        expect(
+          find.widgetWithText(
+            SelectableText,
+            'runs-on: [self-hosted, netmonitor]',
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('linux-x64'), findsOneWidget);
+        await tester.tap(find.text('Copiar'));
+        await tester.pumpAndSettle();
+        expect(copied, <String>['runs-on: [self-hosted, netmonitor]']);
+
+        // 3. Execuções recentes no GitHub Actions
+        expect(find.text('CI Pipeline'), findsOneWidget);
+        expect(find.text('1/4 no runner'), findsOneWidget);
+        expect(find.text('3 GitHub-hosted'), findsOneWidget);
+        expect(find.text('ubuntu-latest'), findsOneWidget);
+        expect(find.text('Abrir no GitHub'), findsOneWidget);
+
+        // 4. Workflows somente leitura: classificações + dica, sem checkboxes nem botão de PR
+        expect(find.text('.github/workflows/ci.yml'), findsOneWidget);
+        expect(find.text('Usa o runner'), findsOneWidget);
+        expect(find.text('Pronto para migrar'), findsOneWidget);
+        expect(find.text('Fica no GitHub'), findsOneWidget);
+        expect(
+          find.text('Adicione xz-utils se usar Flutter no container minimal.'),
+          findsOneWidget,
+        );
+        expect(find.byType(Checkbox), findsNothing);
+        expect(find.textContaining('Abrir PR'), findsNothing);
+        expect(find.textContaining('NETMONITOR_RUNNER_LABELS'), findsNothing);
+
+        // Recarregamento manual (sem polling)
+        await tester.ensureVisible(find.text('Atualizar diagnóstico'));
+        await tester.tap(find.text('Atualizar diagnóstico'));
+        await tester.pumpAndSettle();
+        expect(notifier.fetchedDiagnosticsIds, <int>[10, 10]);
+      },
+    );
+
+    testWidgets(
+      'renderiza sem overflow em 360px e exibe runsError sem quebrar workflows',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 900);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final pool = RunnerPoolView.fromJson(_poolJson(id: 11));
+        final notifier = _FakeCiRunnersNotifier(
+          initialPools: <RunnerPoolView>[pool],
+          diagnosticsResult: const RunnerPoolDiagnostics(
+            repository: 'maxupunk/monitor-de-rede',
+            poolName: 'monitor-de-rede-central',
+            poolLabels: <String>['self-hosted', 'netmonitor'],
+            recommendedRunsOn: 'runs-on: [self-hosted, netmonitor]',
+            diagnosisSeverity: 'info',
+            diagnosisTitle: 'Diagnóstico parcial disponível',
+            diagnosisDetail:
+                'Os workflows foram lidos, mas o histórico de execuções retornou 403.',
+            runsError: 'Sem permissão actions: read para listar execuções.',
+            workflows: <RunnerWorkflowFile>[
+              RunnerWorkflowFile(
+                path: '.github/workflows/ci.yml',
+                jobs: <RunnerWorkflowJob>[
+                  RunnerWorkflowJob(
+                    jobId: 'tests',
+                    name: 'Tests',
+                    currentRunsOn: 'ubuntu-latest',
+                    classification: 'ready_to_migrate',
+                    reason: 'Job Linux pronto para migrar.',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              ciRunnersProvider.overrideWith(() => notifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: SingleChildScrollView(
+                  padding: const EdgeInsets.all(12),
+                  child: RunnerDiagnosticsPanel(pool: pool),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Diagnóstico parcial disponível'), findsOneWidget);
+        expect(
+          find.text('Sem permissão actions: read para listar execuções.'),
+          findsOneWidget,
+        );
+        expect(find.text('.github/workflows/ci.yml'), findsOneWidget);
+        expect(find.text('Pronto para migrar'), findsOneWidget);
+        expect(tester.takeException(), isNull);
       },
     );
   });

@@ -507,3 +507,180 @@ class RunnerPoolPatch {
     if (memory != null && memory!.trim().isNotEmpty) 'memory': memory!.trim(),
   };
 }
+
+/// Um job inspecionado em `.github/workflows/*.yml` no diagnóstico somente leitura.
+@immutable
+class RunnerWorkflowJob {
+  const RunnerWorkflowJob({
+    required this.jobId,
+    required this.name,
+    this.currentRunsOn,
+    required this.classification,
+    required this.reason,
+    this.hint,
+  });
+
+  final String jobId;
+  final String name;
+  final String? currentRunsOn;
+
+  /// `uses_runner` | `ready_to_migrate` | `github_hosted_only`
+  final String classification;
+  final String reason;
+  final String? hint;
+
+  bool get usesRunner => classification == 'uses_runner';
+  bool get isReadyToMigrate => classification == 'ready_to_migrate';
+  bool get isGithubHostedOnly => classification == 'github_hosted_only';
+
+  factory RunnerWorkflowJob.fromJson(Map<String, dynamic> json) {
+    final jobId = (json['jobId'] as String?) ?? '';
+    final rawName = (json['name'] as String?)?.trim();
+    final rawRunsOn = (json['currentRunsOn'] as String?)?.trim();
+    final rawHint = (json['hint'] as String?)?.trim();
+    return RunnerWorkflowJob(
+      jobId: jobId,
+      name: (rawName != null && rawName.isNotEmpty) ? rawName : jobId,
+      currentRunsOn: (rawRunsOn != null && rawRunsOn.isNotEmpty)
+          ? rawRunsOn
+          : null,
+      classification:
+          (json['classification'] as String?) ?? 'github_hosted_only',
+      reason: (json['reason'] as String?) ?? '',
+      hint: (rawHint != null && rawHint.isNotEmpty) ? rawHint : null,
+    );
+  }
+}
+
+/// Um arquivo de workflow em `.github/workflows/` com os jobs classificados.
+@immutable
+class RunnerWorkflowFile {
+  const RunnerWorkflowFile({required this.path, required this.jobs});
+
+  final String path;
+  final List<RunnerWorkflowJob> jobs;
+
+  factory RunnerWorkflowFile.fromJson(Map<String, dynamic> json) {
+    return RunnerWorkflowFile(
+      path: (json['path'] as String?) ?? '',
+      jobs: List<RunnerWorkflowJob>.unmodifiable(
+        asJsonList(json['jobs'], RunnerWorkflowJob.fromJson),
+      ),
+    );
+  }
+}
+
+/// Uma execução recente no GitHub Actions inspecionada no diagnóstico do pool.
+@immutable
+class RunnerRecentRun {
+  const RunnerRecentRun({
+    required this.id,
+    required this.workflowName,
+    required this.event,
+    required this.status,
+    this.conclusion,
+    required this.headSha,
+    required this.createdAt,
+    required this.htmlUrl,
+    this.jobsTotal = 0,
+    this.jobsOnSelfHosted = 0,
+    this.jobsOnGithubHosted = 0,
+    this.unmatchedLabels = const <String>[],
+  });
+
+  final int id;
+  final String workflowName;
+  final String event;
+  final String status;
+  final String? conclusion;
+  final String headSha;
+  final String createdAt;
+  final String htmlUrl;
+  final int jobsTotal;
+  final int jobsOnSelfHosted;
+  final int jobsOnGithubHosted;
+  final List<String> unmatchedLabels;
+
+  factory RunnerRecentRun.fromJson(Map<String, dynamic> json) {
+    final rawConclusion = (json['conclusion'] as String?)?.trim();
+    return RunnerRecentRun(
+      id: parseIntOrNull(json['id']) ?? 0,
+      workflowName: (json['workflowName'] as String?) ?? '',
+      event: (json['event'] as String?) ?? '',
+      status: (json['status'] as String?) ?? '',
+      conclusion: (rawConclusion != null && rawConclusion.isNotEmpty)
+          ? rawConclusion
+          : null,
+      headSha: (json['headSha'] as String?) ?? '',
+      createdAt: (json['createdAt'] as String?) ?? '',
+      htmlUrl: (json['htmlUrl'] as String?) ?? '',
+      jobsTotal: parseIntOrNull(json['jobsTotal']) ?? 0,
+      jobsOnSelfHosted: parseIntOrNull(json['jobsOnSelfHosted']) ?? 0,
+      jobsOnGithubHosted: parseIntOrNull(json['jobsOnGithubHosted']) ?? 0,
+      unmatchedLabels: List<String>.unmodifiable(
+        asStringList(json['unmatchedLabels']),
+      ),
+    );
+  }
+}
+
+/// Diagnóstico somente leitura de um pool (`GET /api/deploys/runners/pools/{id}/diagnostics`).
+@immutable
+class RunnerPoolDiagnostics {
+  const RunnerPoolDiagnostics({
+    required this.repository,
+    required this.poolName,
+    this.poolLabels = const <String>[],
+    this.recommendedRunsOn = 'runs-on: [self-hosted, netmonitor]',
+    required this.diagnosisSeverity,
+    required this.diagnosisTitle,
+    required this.diagnosisDetail,
+    this.workflowsError,
+    this.runsError,
+    this.recentRuns = const <RunnerRecentRun>[],
+    this.workflows = const <RunnerWorkflowFile>[],
+  });
+
+  final String repository;
+  final String poolName;
+  final List<String> poolLabels;
+  final String recommendedRunsOn;
+
+  /// `ok` | `warning` | `info`
+  final String diagnosisSeverity;
+  final String diagnosisTitle;
+  final String diagnosisDetail;
+  final String? workflowsError;
+  final String? runsError;
+  final List<RunnerRecentRun> recentRuns;
+  final List<RunnerWorkflowFile> workflows;
+
+  factory RunnerPoolDiagnostics.fromJson(Map<String, dynamic> json) {
+    final rawRecommended = (json['recommendedRunsOn'] as String?)?.trim();
+    final rawWfError = (json['workflowsError'] as String?)?.trim();
+    final rawRunsError = (json['runsError'] as String?)?.trim();
+    return RunnerPoolDiagnostics(
+      repository: (json['repository'] as String?) ?? '',
+      poolName: (json['poolName'] as String?) ?? '',
+      poolLabels: List<String>.unmodifiable(asStringList(json['poolLabels'])),
+      recommendedRunsOn: (rawRecommended != null && rawRecommended.isNotEmpty)
+          ? rawRecommended
+          : 'runs-on: [self-hosted, netmonitor]',
+      diagnosisSeverity: (json['diagnosisSeverity'] as String?) ?? 'info',
+      diagnosisTitle: (json['diagnosisTitle'] as String?) ?? '',
+      diagnosisDetail: (json['diagnosisDetail'] as String?) ?? '',
+      workflowsError: (rawWfError != null && rawWfError.isNotEmpty)
+          ? rawWfError
+          : null,
+      runsError: (rawRunsError != null && rawRunsError.isNotEmpty)
+          ? rawRunsError
+          : null,
+      recentRuns: List<RunnerRecentRun>.unmodifiable(
+        asJsonList(json['recentRuns'], RunnerRecentRun.fromJson),
+      ),
+      workflows: List<RunnerWorkflowFile>.unmodifiable(
+        asJsonList(json['workflows'], RunnerWorkflowFile.fromJson),
+      ),
+    );
+  }
+}

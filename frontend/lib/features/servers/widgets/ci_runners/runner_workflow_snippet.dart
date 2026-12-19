@@ -4,174 +4,132 @@ import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dar
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
-/// Painel reutilizável "Usar no workflow" com as duas variantes de `runs-on`
-/// (direto no self-hosted e com fallback via variável `NETMONITOR_RUNNER_LABELS`).
+/// Painel reutilizável "Como usar no workflow" com destaque em 1 linha limpa
+/// (`runs-on: [self-hosted, netmonitor]`) copiável em 1 clique e nota discreta
+/// dos rótulos completos do pool.
 class RunnerWorkflowSnippet extends StatelessWidget {
   const RunnerWorkflowSnippet({
     super.key,
-    required this.workflowSnippet,
-    required this.fallbackSnippet,
     required this.labels,
-    this.title = 'Usar no workflow',
+    this.recommendedRunsOn = kRecommendedRunnerRunsOn,
+    this.title = 'Como usar no workflow',
+    this.subtitle =
+        'Substitua ubuntu-latest pela linha abaixo nos jobs Linux do seu workflow:',
   });
 
-  final String workflowSnippet;
-  final String fallbackSnippet;
   final List<String> labels;
+  final String recommendedRunsOn;
   final String title;
+  final String? subtitle;
 
   @override
   Widget build(BuildContext context) {
     final scheme = context.colorScheme;
-    final effectiveFallback = fallbackSnippet.trim().isNotEmpty
-        ? fallbackSnippet.trim()
-        : kDefaultRunnerFallbackSnippet;
-    final varValue = buildRunnerLabelsVariableValue(labels);
+    final effectiveRunsOn = recommendedRunsOn.trim().isNotEmpty
+        ? recommendedRunsOn.trim()
+        : kRecommendedRunnerRunsOn;
+    final effectiveLabels = labels.contains('self-hosted')
+        ? labels
+        : effectiveRunnerLabels(labels);
 
     return NestedPanel(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Row(
             children: <Widget>[
-              Icon(Icons.code, size: 17, color: scheme.primary),
+              Icon(Icons.code, size: 18, color: scheme.primary),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
                   title,
                   style: context.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
+                    fontWeight: FontWeight.w800,
                   ),
                 ),
               ),
             ],
           ),
+          if (subtitle != null && subtitle!.trim().isNotEmpty) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(
+              subtitle!,
+              style: context.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
           const SizedBox(height: 10),
-          _SnippetBlock(
-            label: 'Direto neste pool',
-            code: workflowSnippet,
-            copyLabel: 'Copiar direto',
-            copiedMessage: 'Snippet direto copiado.',
-          ),
-          const SizedBox(height: 10),
-          _SnippetBlock(
-            label: 'Com fallback para ubuntu-latest (recomendado)',
-            code: effectiveFallback,
-            copyLabel: 'Copiar com fallback',
-            copiedMessage: 'Snippet com fallback copiado.',
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: <Widget>[
-              Text(
-                'Variável NETMONITOR_RUNNER_LABELS no repositório:',
-                style: context.textTheme.bodySmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
+          Container(
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerLowest,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: scheme.primary.withValues(alpha: 0.45)),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 6,
+                children: <Widget>[
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: SelectableText(
+                      effectiveRunsOn,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => copyToClipboardWithFeedback(
+                      context,
+                      effectiveRunsOn,
+                      message: 'Linha runs-on copiada.',
+                    ),
+                    icon: const Icon(Icons.copy, size: 15),
+                    label: const Text('Copiar'),
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              SelectableText(
-                varValue,
-                style: context.textTheme.bodySmall?.copyWith(
-                  fontFamily: 'monospace',
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              TextButton.icon(
-                onPressed: () => copyToClipboardWithFeedback(
-                  context,
-                  varValue,
-                  message: 'Valor de NETMONITOR_RUNNER_LABELS copiado.',
-                ),
-                icon: const Icon(Icons.copy, size: 14),
-                label: const Text('Copiar variável'),
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                ),
-              ),
-            ],
+            ),
           ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SnippetBlock extends StatelessWidget {
-  const _SnippetBlock({
-    required this.label,
-    required this.code,
-    required this.copyLabel,
-    required this.copiedMessage,
-  });
-
-  final String label;
-  final String code;
-  final String copyLabel;
-  final String copiedMessage;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = context.colorScheme;
-    return Container(
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: scheme.outlineVariant),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 6, 6, 4),
-            child: Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
+          if (effectiveLabels.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            Wrap(
               spacing: 6,
               runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: <Widget>[
                 Text(
-                  label,
-                  style: context.textTheme.labelMedium?.copyWith(
+                  'Rótulos completos deste pool:',
+                  style: context.textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
-                    fontWeight: FontWeight.w700,
                   ),
                 ),
-                TextButton.icon(
-                  onPressed: () => copyToClipboardWithFeedback(
-                    context,
-                    code,
-                    message: copiedMessage,
+                for (final label in effectiveLabels)
+                  SemanticChip(
+                    compact: true,
+                    tone: SemanticTone.secondary,
+                    label: label,
                   ),
-                  icon: const Icon(Icons.copy, size: 14),
-                  label: Text(copyLabel),
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                  ),
-                ),
               ],
             ),
-          ),
-          const Divider(height: 1),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            child: SelectableText(
-              code,
-              style: TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 12.5,
-                color: scheme.onSurface,
-              ),
-            ),
-          ),
+          ],
         ],
       ),
     );

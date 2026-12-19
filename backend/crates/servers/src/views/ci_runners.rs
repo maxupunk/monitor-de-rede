@@ -93,10 +93,39 @@ pub struct PoolAgent {
     pub online: bool,
 }
 
+/// Rótulos de arquitetura padrão que não precisam aparecer no `runs-on`
+/// mínimo quando o pool não possui rótulos personalizados extras.
+const DEFAULT_ARCH_LABELS: [&str; 2] = ["linux-x64", "linux-arm64"];
+
 /// `[self-hosted, netmonitor, linux-x64]`.
 #[must_use]
 pub fn runs_on(labels: &[String]) -> String {
     format!("[{}]", labels.join(", "))
+}
+
+/// Trecho `runs-on` recomendado para colar no workflow: usa o mínimo
+/// `runs-on: [self-hosted, netmonitor]` quando o pool só possui os rótulos
+/// padrão (`self-hosted`, `netmonitor`, `linux-x64`/`linux-arm64`), incluindo
+/// rótulos personalizados extras quando existirem.
+#[must_use]
+pub fn recommended_runs_on(labels: &[String]) -> String {
+    let custom: Vec<&str> = labels
+        .iter()
+        .map(String::as_str)
+        .filter(|label| {
+            !pools::BASE_LABELS
+                .iter()
+                .chain(DEFAULT_ARCH_LABELS.iter())
+                .any(|default| default.eq_ignore_ascii_case(label))
+        })
+        .collect();
+    if custom.is_empty() {
+        "runs-on: [self-hosted, netmonitor]".to_string()
+    } else {
+        let mut minimal = vec!["self-hosted", "netmonitor"];
+        minimal.extend(custom);
+        format!("runs-on: [{}]", minimal.join(", "))
+    }
 }
 
 /// Um pool com os runners vivos.
@@ -152,6 +181,7 @@ impl RunnerPoolView {
             .cloned()
             .collect();
         let labels = pools::full_labels(&pools::stored_labels(pool));
+        let workflow_snippet = recommended_runs_on(&labels);
         let runs_on = runs_on(&labels);
         Self {
             id: pool.id,
@@ -162,7 +192,7 @@ impl RunnerPoolView {
             connection_id: pool.github_connection_id,
             scope: pool.scope.clone(),
             repository: pool.repository.clone(),
-            workflow_snippet: format!("runs-on: {runs_on}"),
+            workflow_snippet,
             fallback_snippet: FALLBACK_SNIPPET.to_string(),
             runs_on,
             labels,
@@ -304,6 +334,68 @@ pub struct RunnerReadinessView {
     pub checks: Vec<RunnerReadinessCheck>,
 }
 
+/// Análise somente leitura de um job dentro de `.github/workflows/*.yml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct RunnerWorkflowJobView {
+    pub job_id: String,
+    pub name: String,
+    pub current_runs_on: Option<String>,
+    /// `uses_runner` | `ready_to_migrate` | `github_hosted_only`
+    pub classification: String,
+    pub reason: String,
+    pub hint: Option<String>,
+}
+
+/// Análise somente leitura de um arquivo `.github/workflows/*.yml`/`.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct RunnerWorkflowFileView {
+    pub path: String,
+    pub jobs: Vec<RunnerWorkflowJobView>,
+}
+
+/// Resumo de uma execução recente do GitHub Actions e onde seus jobs rodaram.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct RunnerRecentRunView {
+    #[ts(type = "number")]
+    pub id: u64,
+    pub workflow_name: String,
+    pub event: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub head_sha: String,
+    pub created_at: String,
+    pub html_url: String,
+    pub jobs_total: usize,
+    pub jobs_on_self_hosted: usize,
+    pub jobs_on_github_hosted: usize,
+    pub unmatched_labels: Vec<String>,
+}
+
+/// `GET /api/deploys/runners/pools/{id}/diagnostics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct RunnerPoolDiagnosticsView {
+    pub repository: String,
+    pub pool_name: String,
+    pub pool_labels: Vec<String>,
+    pub recommended_runs_on: String,
+    /// `ok` | `warning` | `info`
+    pub diagnosis_severity: String,
+    pub diagnosis_title: String,
+    pub diagnosis_detail: String,
+    pub workflows_error: Option<String>,
+    pub runs_error: Option<String>,
+    pub recent_runs: Vec<RunnerRecentRunView>,
+    pub workflows: Vec<RunnerWorkflowFileView>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +408,30 @@ mod tests {
             "linux-x64".to_string(),
         ];
         assert_eq!(runs_on(&labels), "[self-hosted, netmonitor, linux-x64]");
+    }
+
+    #[test]
+    fn recommended_runs_on_usa_rotulos_minimos_para_padrao() {
+        let default_labels = vec![
+            "self-hosted".to_string(),
+            "netmonitor".to_string(),
+            "linux-x64".to_string(),
+        ];
+        assert_eq!(
+            recommended_runs_on(&default_labels),
+            "runs-on: [self-hosted, netmonitor]"
+        );
+
+        let custom_labels = vec![
+            "self-hosted".to_string(),
+            "netmonitor".to_string(),
+            "linux-x64".to_string(),
+            "rust".to_string(),
+        ];
+        assert_eq!(
+            recommended_runs_on(&custom_labels),
+            "runs-on: [self-hosted, netmonitor, rust]"
+        );
     }
 
     #[test]
