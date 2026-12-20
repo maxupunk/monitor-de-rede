@@ -233,44 +233,91 @@ pub async fn run(ctx: AppContext) {
         if let Err(error) = reconcile(&ctx, &supervisor, scope, Utc::now(), &run_cancel).await {
             tracing::warn!(%error, "ciclo do supervisor de runners do GitHub falhou");
         }
-        wait_for_trigger(&supervisor, &mut bus_rx).await;
+        if let Some(online_probe_id) = wait_for_trigger(&supervisor, &mut bus_rx).await {
+            if let Err(error) = pools::recover_pools_for_probe(&ctx, online_probe_id).await {
+                tracing::warn!(
+                    probe_id = online_probe_id,
+                    %error,
+                    "falha ao liberar pools após reconexão do agente"
+                );
+            }
+        }
     }
 }
 
 async fn wait_for_trigger(
     supervisor: &RunnerSupervisor,
     bus_rx: &mut Option<broadcast::Receiver<DomainEvent>>,
-) {
+) -> Option<i64> {
     let sleep = tokio::time::sleep(SAFETY_TICK);
     tokio::pin!(sleep);
     loop {
         tokio::select! {
-            () = supervisor.inner.wake.notified() => return,
+            () = supervisor.inner.wake.notified() => return None,
             () = &mut sleep => {
                 supervisor.nudge_all();
-                return;
+                return None;
             }
-            should_wake = wait_probe_status(bus_rx) => {
-                if should_wake {
-                    supervisor.nudge_all();
-                    return;
+            probe_wake = wait_probe_status(bus_rx) => {
+                match probe_wake {
+                    ProbeWake::Ignore => {}
+                    ProbeWake::ReconcileAll => {
+                        supervisor.nudge_all();
+                        return None;
+                    }
+                    ProbeWake::AgentOnline(probe_id) => {
+                        supervisor.nudge_all();
+                        return Some(probe_id);
+                    }
                 }
             }
         }
     }
 }
 
-async fn wait_probe_status(bus_rx: &mut Option<broadcast::Receiver<DomainEvent>>) -> bool {
+enum ProbeWake {
+    Ignore,
+    ReconcileAll,
+    AgentOnline(i64),
+}
+
+fn classify_probe_event(event: &DomainEvent) -> ProbeWake {
+    if event.event_type != PROBE_STATUS_EVENT {
+        return ProbeWake::Ignore;
+    }
+    let online = event
+        .payload
+        .get("connected")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| {
+            event
+                .payload
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                == Some("online")
+        });
+    let probe_id = event
+        .payload
+        .get("id")
+        .or_else(|| event.payload.get("probeId"))
+        .and_then(serde_json::Value::as_i64);
+    match (online, probe_id) {
+        (true, Some(id)) => ProbeWake::AgentOnline(id),
+        _ => ProbeWake::ReconcileAll,
+    }
+}
+
+async fn wait_probe_status(bus_rx: &mut Option<broadcast::Receiver<DomainEvent>>) -> ProbeWake {
     let Some(rx) = bus_rx.as_mut() else {
         std::future::pending::<()>().await;
-        return false;
+        return ProbeWake::Ignore;
     };
     match rx.recv().await {
-        Ok(event) => event.event_type == PROBE_STATUS_EVENT,
-        Err(broadcast::error::RecvError::Lagged(_)) => true,
+        Ok(event) => classify_probe_event(&event),
+        Err(broadcast::error::RecvError::Lagged(_)) => ProbeWake::ReconcileAll,
         Err(broadcast::error::RecvError::Closed) => {
             *bus_rx = None;
-            false
+            ProbeWake::Ignore
         }
     }
 }
@@ -693,21 +740,78 @@ async fn reconcile_pool(
         events::publish_deleted(ctx, pool_id);
         return Ok(());
     };
-    let next_status = plan::pool_status(&current_pool, &fresh_runners, agent_online, now);
-    let crash_error = if next_status == PoolStatus::Error
+    // Se o pool já atingiu toda a capacidade desejada com runners saudáveis
+    // (ex.: o operador reduziu a quantidade ou os runners subiram) e nenhuma
+    // política bloqueia, sai de `error` e limpa o erro antigo automaticamente.
+    let desired = usize::try_from(current_pool.desired_runners.max(0)).unwrap_or(0);
+    let ready_count = fresh_runners
+        .iter()
+        .filter(|runner| runner.pool_id == pool_id)
+        .filter(|runner| {
+            matches!(
+                RunnerStatus::parse(&runner.status),
+                Ok(RunnerStatus::Idle | RunnerStatus::Busy)
+            )
+        })
+        .count();
+    let mut effective_pool = current_pool.clone();
+    if agent_online
+        && !permission_missing
+        && fork_verified
+        && current_pool.enabled
+        && current_pool.status == PoolStatus::Error.as_str()
+        && ready_count >= desired
+    {
+        effective_pool.status = PoolStatus::Healthy.as_str().to_string();
+        effective_pool.failures = 0;
+        effective_pool.backoff_until = None;
+    }
+
+    let next_status = plan::pool_status(&effective_pool, &fresh_runners, agent_online, now);
+    let (next_error, next_failures, next_backoff) = if next_status == PoolStatus::Healthy {
+        let clear_err = current_pool.last_error.is_some().then_some(None);
+        let clear_fail = (current_pool.failures != 0).then_some(0);
+        let clear_backoff = current_pool.backoff_until.is_some().then_some(None);
+        (clear_err, clear_fail, clear_backoff)
+    } else if next_status == PoolStatus::Error
         && current_pool.last_error.is_none()
         && plan::is_crash_looping(&current_pool, &fresh_runners, now)
     {
-        Some(Some(
-            "Pool contido em erro após 5 falhas em 10 minutos. Corrija a causa e retome o pool."
-                .to_string(),
-        ))
+        (
+            Some(Some(
+                "Pool em contenção após 5 falhas em 10 minutos. Uma nova tentativa automática \
+                 acontecerá ao fim do intervalo."
+                    .to_string(),
+            )),
+            None,
+            current_pool
+                .backoff_until
+                .is_none()
+                .then(|| Some(plan::next_error_retry_at(now))),
+        )
+    } else if next_status == PoolStatus::Error
+        && current_pool.backoff_until.is_none()
+        && plan::is_crash_looping(&current_pool, &fresh_runners, now)
+    {
+        (None, None, Some(Some(plan::next_error_retry_at(now))))
     } else {
-        None
+        (None, None, None)
     };
 
-    if current_pool.status != next_status.as_str() || crash_error.is_some() {
-        update_pool_state(ctx, &current_pool, next_status, crash_error, None, None).await?;
+    if current_pool.status != next_status.as_str()
+        || next_error.is_some()
+        || next_failures.is_some()
+        || next_backoff.is_some()
+    {
+        update_pool_state(
+            ctx,
+            &current_pool,
+            next_status,
+            next_error,
+            next_failures,
+            next_backoff,
+        )
+        .await?;
         changed = true;
     }
 
@@ -1165,7 +1269,7 @@ async fn record_pool_failure(ctx: &AppContext, pool_id: i64, message: &str, now:
         .is_some_and(|hub| hub.get(pool.probe_id).is_some());
     let next_status = plan::pool_status(&preview, &runners, agent_online, now);
     let backoff = if next_status == PoolStatus::Error {
-        None
+        Some(plan::next_error_retry_at(now))
     } else {
         Some(plan::next_backoff_until(next_failures, now))
     };
@@ -1189,12 +1293,16 @@ async fn reset_pool_health(ctx: &AppContext, pool_id: i64, now: DateTime<Utc>) {
     };
     if matches!(
         PoolStatus::parse(&pool.status).ok(),
-        Some(PoolStatus::Removing | PoolStatus::Disabled | PoolStatus::Error)
-    ) {
+        Some(PoolStatus::Removing | PoolStatus::Disabled)
+    ) || !pool.enabled
+    {
         return;
     }
     let runners = load_pool_runners(ctx, pool_id).await.unwrap_or_default();
     let mut preview = pool.clone();
+    if preview.status == PoolStatus::Error.as_str() {
+        preview.status = PoolStatus::Starting.as_str().to_string();
+    }
     preview.failures = 0;
     preview.backoff_until = None;
     let agent_online = AgentHub::from_context(ctx)
@@ -1555,5 +1663,32 @@ mod tests {
         assert!(!can_auto_recover_error(&pool, true, false, false));
         pool.failures = 5;
         assert!(!can_auto_recover_error(&pool, true, false, true));
+    }
+
+    #[test]
+    fn evento_probe_status_online_dispara_recuperacao_daquele_servidor() {
+        let make = |event_type: &str, payload: serde_json::Value| DomainEvent {
+            event_type: event_type.into(),
+            payload,
+            occurred_at: Utc::now().to_rfc3339(),
+        };
+        let online = make(
+            PROBE_STATUS_EVENT,
+            serde_json::json!({ "id": 7, "connected": true, "status": "online" }),
+        );
+        assert!(matches!(
+            classify_probe_event(&online),
+            ProbeWake::AgentOnline(7)
+        ));
+        let offline = make(
+            PROBE_STATUS_EVENT,
+            serde_json::json!({ "id": 7, "connected": false, "status": "offline" }),
+        );
+        assert!(matches!(
+            classify_probe_event(&offline),
+            ProbeWake::ReconcileAll
+        ));
+        let other = make("alerts:updated", serde_json::json!({}));
+        assert!(matches!(classify_probe_event(&other), ProbeWake::Ignore));
     }
 }

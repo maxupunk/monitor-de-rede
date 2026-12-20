@@ -910,11 +910,16 @@ void main() {
     );
 
     testWidgets(
-      'pool em status error exibe botão Retomar e envia enabled: true',
+      'pool em status error exibe aviso de autorrecuperação, botão Tentar agora e mantém Pausar',
       (tester) async {
-        final pool = RunnerPoolView.fromJson(
-          _poolJson(id: 5, status: 'error', idle: 0, busy: 0),
-        );
+        final futureIso = DateTime.now()
+            .toUtc()
+            .add(const Duration(minutes: 8))
+            .toIso8601String();
+        final json = _poolJson(id: 5, status: 'error', idle: 0, busy: 0)
+          ..['lastError'] = 'Falha transitória ao iniciar runner'
+          ..['backoffUntil'] = futureIso;
+        final pool = RunnerPoolView.fromJson(json);
         final notifier = _FakeCiRunnersNotifier(
           initialPools: <RunnerPoolView>[pool],
         );
@@ -937,14 +942,25 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.text('Retomar'), findsOneWidget);
-        expect(find.byIcon(Icons.play_arrow), findsOneWidget);
-        await tester.tap(find.text('Retomar'));
+        expect(find.text('Pausar'), findsOneWidget);
+        expect(find.text('Retomar'), findsNothing);
+        expect(
+          find.textContaining('Nova tentativa automática prevista às'),
+          findsOneWidget,
+        );
+        expect(find.text('Tentar agora'), findsOneWidget);
+        await tester.tap(find.text('Tentar agora'));
         await tester.pumpAndSettle();
 
         expect(notifier.updatedPools, hasLength(1));
         expect(notifier.updatedPools.single.$1, 5);
         expect(notifier.updatedPools.single.$2.enabled, isTrue);
+
+        // Helper puro: sem backoff futuro informa recuperação automática genérica.
+        expect(
+          formatRunnerAutoRetryHint(null),
+          contains('recuperar o pool automaticamente'),
+        );
       },
     );
   });

@@ -58,14 +58,28 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
 
   Future<void> _toggleEnabled() async {
     if (_busy) return;
-    final shouldResume = !widget.pool.enabled || widget.pool.status == 'error';
+    final nextEnabled = !widget.pool.enabled;
     setState(() => _busy = true);
     try {
       await ref
           .read(ciRunnersProvider.notifier)
-          .updatePool(widget.pool.id, RunnerPoolPatch(enabled: shouldResume));
+          .updatePool(widget.pool.id, RunnerPoolPatch(enabled: nextEnabled));
     } catch (err) {
       _showError(err, 'Erro ao pausar ou retomar o pool.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _retryNow() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await ref
+          .read(ciRunnersProvider.notifier)
+          .updatePool(widget.pool.id, const RunnerPoolPatch(enabled: true));
+    } catch (err) {
+      _showError(err, 'Erro ao solicitar nova tentativa do pool.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -279,10 +293,48 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
               ),
             ),
           ],
-          if (pool.lastError != null &&
-              pool.lastError!.trim().isNotEmpty) ...<Widget>[
+          if (pool.status != 'healthy' &&
+              ((pool.lastError != null && pool.lastError!.trim().isNotEmpty) ||
+                  pool.status == 'error')) ...<Widget>[
             const SizedBox(height: 10),
-            NestedPanel(tone: SemanticTone.error, child: Text(pool.lastError!)),
+            NestedPanel(
+              tone: SemanticTone.error,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(
+                    pool.lastError != null && pool.lastError!.trim().isNotEmpty
+                        ? pool.lastError!
+                        : 'O pool entrou em erro.',
+                  ),
+                  if (pool.enabled &&
+                      (pool.status == 'error' ||
+                          pool.status == 'degraded')) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      alignment: WrapAlignment.spaceBetween,
+                      children: <Widget>[
+                        Text(
+                          formatRunnerAutoRetryHint(pool.backoffUntil),
+                          style: context.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        if (widget.canAdmin)
+                          OutlinedButton.icon(
+                            onPressed: _busy || isRemoving ? null : _retryNow,
+                            icon: const Icon(Icons.refresh, size: 16),
+                            label: const Text('Tentar agora'),
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ],
           if (widget.canAdmin) ...<Widget>[
             const SizedBox(height: 12),
@@ -343,16 +395,12 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
                 OutlinedButton.icon(
                   onPressed: _busy || isRemoving ? null : _toggleEnabled,
                   icon: Icon(
-                    pool.enabled && pool.status != 'error'
+                    pool.enabled
                         ? Icons.pause_circle_outline
                         : Icons.play_arrow,
                     size: 18,
                   ),
-                  label: Text(
-                    pool.enabled && pool.status != 'error'
-                        ? 'Pausar'
-                        : 'Retomar',
-                  ),
+                  label: Text(pool.enabled ? 'Pausar' : 'Retomar'),
                 ),
                 TextButton.icon(
                   onPressed: isRemoving ? null : _openDiagnosticsDialog,

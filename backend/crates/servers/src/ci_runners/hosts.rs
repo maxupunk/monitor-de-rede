@@ -207,6 +207,9 @@ pub async fn apply(
     by: &str,
 ) -> AppResult<RunnerHostView> {
     save(&ctx.db, agent_id, limits, by).await?;
+    if let Err(error) = pools::recover_pools_for_probe(ctx, agent_id).await {
+        tracing::warn!(agent_id, %error, "falha ao liberar pools em erro após ajuste de limites");
+    }
     let view = view(ctx, agent_id)
         .await?
         .ok_or_else(|| AppError::not_found("Servidor (agente) não encontrado"))?;

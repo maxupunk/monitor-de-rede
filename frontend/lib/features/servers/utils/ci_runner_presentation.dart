@@ -9,6 +9,19 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 /// Linha padrão recomendada de `runs-on` para rotear jobs para qualquer runner do NetMonitor.
 const String kRecommendedRunnerRunsOn = 'runs-on: [self-hosted, netmonitor]';
 
+/// Texto discreto informando quando o supervisor fará a próxima tentativa
+/// automática de recuperação de um pool em erro/degradado.
+String formatRunnerAutoRetryHint(String? backoffUntil, {DateTime? now}) {
+  final target = parseDateOrNull(backoffUntil);
+  final refNow = (now ?? DateTime.now()).toLocal();
+  if (target != null && target.isAfter(refNow)) {
+    final hh = target.hour.toString().padLeft(2, '0');
+    final mm = target.minute.toString().padLeft(2, '0');
+    return 'Nova tentativa automática prevista às $hh:$mm.';
+  }
+  return 'O NetMonitor tenta recuperar o pool automaticamente assim que a causa for resolvida.';
+}
+
 final RegExp _validRunnerLabelPattern = RegExp(r'^[A-Za-z0-9._-]{1,50}$');
 
 /// Mapeamento de status do pool de runners para rótulo, cor semântica e ícone.

@@ -327,8 +327,63 @@ pub async fn create<C: ConnectionTrait + TransactionTrait>(
     Ok(row)
 }
 
-/// Aplica a edição. Pausar põe o pool em `disabled`; retomar zera a
-/// contenção de quebra (é o operador pedindo outra tentativa).
+/// Limpa estado de erro/backoff de um pool para disparar nova tentativa imediata.
+pub fn reset_recovery_fields(active: &mut ci_runner_pools::ActiveModel) {
+    active.status = Set(PoolStatus::Starting.as_str().to_string());
+    active.failures = Set(0);
+    active.backoff_until = Set(None);
+    active.last_error = Set(None);
+}
+
+/// Zera contenção de erro e backoff de todos os pools ativos de um servidor
+/// (por exemplo quando o operador aumenta os limites do servidor ou quando o
+/// agente reconecta após atualização), publicando cada alteração via SSE.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn recover_pools_for_probe(
+    ctx: &loco_rs::app::AppContext,
+    probe_id: i64,
+) -> AppResult<usize> {
+    let candidates = ci_runner_pools::Entity::find()
+        .filter(ci_runner_pools::Column::ProbeId.eq(probe_id))
+        .filter(ci_runner_pools::Column::Enabled.eq(true))
+        .all(&ctx.db)
+        .await?;
+    let mut recovered_ids = Vec::new();
+    for pool in candidates {
+        if pool.status == PoolStatus::Removing.as_str() {
+            continue;
+        }
+        let needs_recovery = pool.status == PoolStatus::Error.as_str()
+            || pool.failures > 0
+            || pool.backoff_until.is_some();
+        if !needs_recovery {
+            continue;
+        }
+        let txn = begin_write(&ctx.db).await?;
+        if let Some(current) = ci_runner_pools::Entity::find_by_id(pool.id)
+            .one(&txn)
+            .await?
+        {
+            if current.enabled && current.status != PoolStatus::Removing.as_str() {
+                let mut active: ci_runner_pools::ActiveModel = current.into();
+                reset_recovery_fields(&mut active);
+                active.update(&txn).await?;
+                recovered_ids.push(pool.id);
+            }
+        }
+        txn.commit().await?;
+    }
+    for pool_id in &recovered_ids {
+        super::events::publish_pool(ctx, *pool_id).await;
+    }
+    Ok(recovered_ids.len())
+}
+
+/// Aplica a edição. Pausar põe o pool em `disabled`; retomar ou ajustar
+/// capacidade/limites/rótulos limpa erro e backoff para tentar na hora.
 ///
 /// # Errors
 ///
@@ -369,20 +424,38 @@ pub async fn update<C: ConnectionTrait + TransactionTrait>(
         let host = hosts::find(&txn, row.probe_id).await?;
         hosts::check_pool(&host, next_desired, &next_limits)?;
     }
+    let mut next_enabled = row.enabled;
+    let config_adjusted = patch.desired_runners.is_some()
+        || patch.cpus.is_some()
+        || patch.memory.is_some()
+        || patch.labels.is_some();
+    let mut recovery_reset = false;
     if let Some(enabled) = patch.enabled {
-        // Retomar um pool em erro é o operador pedindo outra tentativa.
-        let resuming_error = enabled && row.status == PoolStatus::Error.as_str();
-        if enabled != row.enabled || resuming_error {
+        next_enabled = enabled;
+        let retrying = enabled
+            && (row.status == PoolStatus::Error.as_str()
+                || row.failures > 0
+                || row.backoff_until.is_some()
+                || row.last_error.is_some());
+        if enabled != row.enabled || retrying {
             active.enabled = Set(enabled);
             if enabled {
-                active.status = Set(PoolStatus::Starting.as_str().to_string());
-                active.failures = Set(0);
-                active.backoff_until = Set(None);
-                active.last_error = Set(None);
+                reset_recovery_fields(&mut active);
+                recovery_reset = true;
             } else {
                 active.status = Set(PoolStatus::Disabled.as_str().to_string());
+                active.backoff_until = Set(None);
             }
         }
+    }
+    if next_enabled
+        && config_adjusted
+        && !recovery_reset
+        && (row.status == PoolStatus::Error.as_str()
+            || row.failures > 0
+            || row.backoff_until.is_some())
+    {
+        reset_recovery_fields(&mut active);
     }
     let row = active.update(&txn).await?;
     txn.commit().await?;

@@ -159,6 +159,7 @@ pub struct RunnerPoolView {
     pub public_acknowledged_at: Option<String>,
     pub status: String,
     pub last_error: Option<String>,
+    pub backoff_until: Option<String>,
     pub counts: RunnerCounts,
     /// Só os vivos (`starting`, `idle`, `busy`); o resto é histórico.
     pub runners: Vec<RunnerView>,
@@ -206,6 +207,7 @@ impl RunnerPoolView {
             public_acknowledged_at: optional_timestamp(pool.public_ack_at.as_ref()),
             status: pool.status.clone(),
             last_error: pool.last_error.clone(),
+            backoff_until: optional_timestamp(pool.backoff_until.as_ref()),
             counts: RunnerCounts::of(&live),
             runners: live.iter().map(RunnerView::from).collect(),
             created_at: timestamp(&pool.created_at),

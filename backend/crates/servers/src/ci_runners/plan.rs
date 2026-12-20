@@ -21,6 +21,9 @@ pub const MAX_BACKOFF_SECS: i64 = 10 * 60;
 pub const CRASH_LOOP_LIMIT: usize = 5;
 /// Janela da contenção de laço de quebra: 10 minutos.
 pub const CRASH_LOOP_WINDOW_SECS: i64 = 10 * 60;
+/// Intervalo de espera antes de uma nova tentativa automática de sondagem
+/// quando o pool entrou em `error` por laço de quebra (10 minutos).
+pub const ERROR_COOLDOWN_SECS: i64 = 10 * 60;
 /// Tolerância para um runner em `starting` ainda sem `container` gravado
 /// (por exemplo durante o `docker pull` da imagem).
 pub const STARTING_LOST_GRACE_SECS: i64 = 10 * 60;
@@ -72,6 +75,34 @@ pub fn backoff_delay(failures: i32) -> Duration {
 #[must_use]
 pub fn next_backoff_until(failures: i32, now: DateTime<Utc>) -> DateTime<Utc> {
     now + backoff_delay(failures)
+}
+
+/// Próximo instante liberado para tentar subir um runner novamente após entrar
+/// em `error` por laço de quebra.
+#[must_use]
+pub fn next_error_retry_at(now: DateTime<Utc>) -> DateTime<Utc> {
+    now + Duration::seconds(ERROR_COOLDOWN_SECS)
+}
+
+/// Indica se um pool em `error` por laço de quebra (`failures >= CRASH_LOOP_LIMIT`)
+/// já cumpriu o intervalo de espera e pode abrir 1 runner de sondagem.
+///
+/// Pools em `error` por política (permissão ou fork PR, com `failures < CRASH_LOOP_LIMIT`)
+/// retornam `false` — sua recuperação é decidida diretamente pela conferência da política.
+#[must_use]
+pub fn error_retry_due(
+    pool: &ci_runner_pools::Model,
+    runners: &[ci_runners::Model],
+    now: DateTime<Utc>,
+) -> bool {
+    let limit_i32 = i32::try_from(CRASH_LOOP_LIMIT).unwrap_or(i32::MAX);
+    if pool.status != PoolStatus::Error.as_str() || pool.failures < limit_i32 {
+        return false;
+    }
+    match pool.backoff_until {
+        Some(until) => until.with_timezone(&Utc) <= now,
+        None => !is_crash_looping(pool, runners, now),
+    }
 }
 
 /// Conta falhas consecutivas recentes do pool dentro da janela de 10 minutos.
@@ -399,8 +430,12 @@ pub fn plan(
         return actions;
     }
 
-    // 6. Pool em erro ou contido por laço de quebra: para de abrir runners.
-    if status == PoolStatus::Error || is_crash_looping(pool, runners, now) {
+    // 6. Pool em erro ou contido por laço de quebra: aguarda cooldown antes de
+    //    tentar 1 runner de sondagem (nunca trava para sempre esperando clique manual).
+    let crash_loop_retry = status == PoolStatus::Error && error_retry_due(pool, runners, now);
+    if (status == PoolStatus::Error && !crash_loop_retry)
+        || (!crash_loop_retry && is_crash_looping(pool, runners, now))
+    {
         return actions;
     }
 
@@ -439,7 +474,11 @@ pub fn plan(
         return actions;
     }
 
-    // 8. Backoff exponencial após falhas (teto de 10 min).
+    // 8. Backoff exponencial após falhas (teto de 10 min) ou sondagem após cooldown de erro.
+    if crash_loop_retry {
+        actions.push(Action::Start);
+        return actions;
+    }
     if pool.failures > 0 {
         match pool.backoff_until {
             None => {
@@ -727,6 +766,22 @@ mod tests {
         assert_eq!(
             pool_status(&p, &old_failed, true, now),
             PoolStatus::Degraded
+        );
+
+        // Pool gravado em `error` por laço de quebra aguarda cooldown e depois
+        // abre 1 runner de sondagem automaticamente (sem exigir clique manual).
+        p.status = PoolStatus::Error.as_str().into();
+        p.backoff_until = Some(next_error_retry_at(now).into());
+        assert!(!error_retry_due(
+            &p,
+            &failed,
+            at(500 + ERROR_COOLDOWN_SECS - 1)
+        ));
+        assert!(plan(&p, &[], Some(&[]), true, at(500 + ERROR_COOLDOWN_SECS - 1)).is_empty());
+        assert!(error_retry_due(&p, &failed, at(500 + ERROR_COOLDOWN_SECS)));
+        assert_eq!(
+            plan(&p, &[], Some(&[]), true, at(500 + ERROR_COOLDOWN_SECS)),
+            vec![Action::Start]
         );
     }
 

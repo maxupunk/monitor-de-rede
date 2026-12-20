@@ -205,6 +205,7 @@ class RunnerPoolView {
     this.publicAcknowledgedAt,
     required this.status,
     this.lastError,
+    this.backoffUntil,
     this.counts = const RunnerCounts(),
     this.runners = const <RunnerView>[],
     this.createdAt = '',
@@ -234,6 +235,7 @@ class RunnerPoolView {
   final String? publicAcknowledgedAt;
   final String status;
   final String? lastError;
+  final String? backoffUntil;
   final RunnerCounts counts;
   final List<RunnerView> runners;
   final String createdAt;
@@ -275,6 +277,7 @@ class RunnerPoolView {
       publicAcknowledgedAt: publicAcknowledgedAt,
       status: status ?? this.status,
       lastError: lastError,
+      backoffUntil: backoffUntil,
       counts: counts,
       runners: runners,
       createdAt: createdAt,
@@ -320,6 +323,7 @@ class RunnerPoolView {
       publicAcknowledgedAt: json['publicAcknowledgedAt'] as String?,
       status: (json['status'] as String?) ?? 'starting',
       lastError: json['lastError'] as String?,
+      backoffUntil: json['backoffUntil'] as String?,
       counts: json['counts'] is Map
           ? RunnerCounts.fromJson(asJsonMap(json['counts']))
           : const RunnerCounts(),
