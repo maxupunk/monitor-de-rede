@@ -282,8 +282,18 @@ pub async fn run_backup(
 ) {
     let db = &ctx.db;
     let started = Utc::now();
-    let (target, followed) = follow::follow(ctx, connection, job).await;
-    let outcome = backup_all(ctx, connection, target, destination, job, trigger).await;
+    let (target, mut followed) = follow::follow(ctx, connection, job).await;
+    let mut outcome = backup_all(ctx, connection, target, destination, job, trigger).await;
+    if matches!(followed, Followed::Unchanged) && outcome.as_ref().is_err_and(is_unreachable_error)
+    {
+        if let Some((recovered_target, recovered)) =
+            follow::recover_after_unreachable(ctx, connection, job).await
+        {
+            followed = recovered;
+            outcome =
+                backup_all(ctx, connection, recovered_target, destination, job, trigger).await;
+        }
+    }
 
     let (ok, message) = match &outcome {
         Ok(summary) if summary.failures.is_empty() => (
@@ -325,6 +335,24 @@ pub async fn run_backup(
         .await;
     }
     job.finish(ok, message);
+}
+
+/// Erro de rede/ponte em que reencontrar o endereço do contêiner pode salvar a execução.
+fn is_unreachable_error(error: &AppError) -> bool {
+    let lower = error.to_string().to_lowercase();
+    [
+        "inalcançável",
+        "connection refused",
+        "recusou a conexão",
+        "não conectou",
+        "no route to host",
+        "host is unreachable",
+        "timed out",
+        "tempo esgotado",
+        "failed to lookup address",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
 }
 
 /// O resumo com o que o acompanhamento do contêiner fez, quando fez algo.

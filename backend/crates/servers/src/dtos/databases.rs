@@ -6,9 +6,21 @@ use ts_rs::TS;
 use crate::databases::{
     backups::RestoreRequest,
     follow::ContainerLink,
-    service::{ConnectionInput, ProbeInput},
+    service::{ConnectionInput, ContainerLinkUpdate, ProbeInput},
     DatabaseEngine, RestoreMode, SslMode,
 };
+
+/// Desserializa o campo `container` distinguindo ausência (preservar vínculo
+/// existente) de `null` explícito (desvincular) e objeto (vincular/atualizar).
+#[allow(clippy::option_option)]
+fn deserialize_optional_nullable_container<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<ContainerLink>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<ContainerLink>::deserialize(deserializer).map(Some)
+}
 
 /// Senha vazia é "não mexer": a tela nunca recebe a gravada para reenviar.
 fn filled(password: Option<String>) -> Option<String> {
@@ -52,15 +64,22 @@ pub struct DatabaseConnectionInput {
     pub backup_enabled: bool,
     pub backup_interval_hours: i32,
     pub backup_retention: i32,
-    /// O contêiner que o endereço acompanha (quando a conexão veio de um
-    /// contêiner descoberto); ausente ou nulo fixa o endereço digitado.
-    #[serde(default)]
-    #[ts(optional)]
-    pub container: Option<ContainerLink>,
+    /// O contêiner que o endereço acompanha:
+    /// * ausente (`None`) → preserva o vínculo atual na edição;
+    /// * `null` (`Some(None)`) → desvincula e fixa o endereço digitado;
+    /// * objeto (`Some(Some(link))`) → vincula/atualiza.
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_container")]
+    #[ts(optional, type = "ContainerLink | null")]
+    pub container: Option<Option<ContainerLink>>,
 }
 
 impl From<DatabaseConnectionInput> for ConnectionInput {
     fn from(input: DatabaseConnectionInput) -> Self {
+        let container = match input.container {
+            None => ContainerLinkUpdate::Preserve,
+            Some(None) => ContainerLinkUpdate::Clear,
+            Some(Some(link)) => ContainerLinkUpdate::Set(link),
+        };
         Self {
             name: input.name,
             engine: input.engine,
@@ -75,7 +94,7 @@ impl From<DatabaseConnectionInput> for ConnectionInput {
             backup_enabled: input.backup_enabled,
             backup_interval_hours: input.backup_interval_hours,
             backup_retention: input.backup_retention,
-            container: input.container,
+            container,
         }
     }
 }
@@ -163,5 +182,64 @@ impl DatabaseRestoreInput {
             database: self.database,
             mode: self.mode,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn base_payload() -> serde_json::Map<String, serde_json::Value> {
+        json!({
+            "name": "ERP",
+            "engine": "postgres",
+            "host": "172.19.0.2",
+            "port": 5432,
+            "username": "postgres",
+            "sslMode": "prefer",
+            "storageDestinationId": null,
+            "backupEnabled": false,
+            "backupIntervalHours": 24,
+            "backupRetention": 7
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn container_ausente_preserva_nulo_limpa_e_objeto_define() {
+        // Campo ausente -> Preserve (não desvincula por acidente).
+        let absent: DatabaseConnectionInput =
+            serde_json::from_value(serde_json::Value::Object(base_payload())).unwrap();
+        assert_eq!(
+            ConnectionInput::from(absent).container,
+            ContainerLinkUpdate::Preserve
+        );
+
+        // Campo null explícito -> Clear.
+        let mut with_null = base_payload();
+        with_null.insert("container".into(), serde_json::Value::Null);
+        let cleared: DatabaseConnectionInput =
+            serde_json::from_value(serde_json::Value::Object(with_null)).unwrap();
+        assert_eq!(
+            ConnectionInput::from(cleared).container,
+            ContainerLinkUpdate::Clear
+        );
+
+        // Objeto -> Set.
+        let mut with_link = base_payload();
+        with_link.insert(
+            "container".into(),
+            json!({ "hostKey": "agent-2", "name": "sgc-v4-prod-postgres" }),
+        );
+        let linked: DatabaseConnectionInput =
+            serde_json::from_value(serde_json::Value::Object(with_link)).unwrap();
+        assert!(matches!(
+            ConnectionInput::from(linked).container,
+            ContainerLinkUpdate::Set(link) if link.name == "sgc-v4-prod-postgres"
+        ));
     }
 }

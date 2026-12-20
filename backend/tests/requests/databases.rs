@@ -124,13 +124,35 @@ async fn o_vinculo_com_o_conteiner_entra_sai_e_pode_ser_desfeito() {
         let shown = body(&request.get(&format!("/api/databases/{id}")).await.text());
         assert_eq!(shown["host"], json!("127.0.0.1"));
 
-        // Editar mandando o vínculo mantém; desvincular fixa o endereço.
+        // Editar omitindo `container` preserva o vínculo (não desvincula por acidente).
+        let edit_without_container = connection("ERP", 5432, "", None);
+        let preserved = request
+            .put(&format!("/api/databases/{id}"))
+            .json(&edit_without_container)
+            .await;
+        assert_eq!(preserved.status_code(), 200, "{}", preserved.text());
+        assert_eq!(
+            body(&preserved.text())["container"]["name"],
+            json!("erp-db-1")
+        );
+
+        // Editar mandando `container: null` explícito desvincula; reenviar vincula de novo.
+        let mut edit_clear = connection("ERP", 5432, "", None);
+        edit_clear["container"] = Value::Null;
+        let cleared = request
+            .put(&format!("/api/databases/{id}"))
+            .json(&edit_clear)
+            .await;
+        assert_eq!(cleared.status_code(), 200, "{}", cleared.text());
+        assert_eq!(body(&cleared.text())["container"], Value::Null);
+
         let mut edit = connection("ERP", 5432, "", None);
         edit["container"] = link;
         let kept = request
             .put(&format!("/api/databases/{id}"))
             .json(&edit)
             .await;
+        assert_eq!(kept.status_code(), 200, "{}", kept.text());
         assert_eq!(body(&kept.text())["container"]["name"], json!("erp-db-1"));
         let unlinked = request
             .delete(&format!("/api/databases/{id}/container"))

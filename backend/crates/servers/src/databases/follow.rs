@@ -24,8 +24,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::{
+    backups::STATUS_FAILED,
     discovery::{self, AddressAttempt, CandidateAddress, DatabaseContainer, Inspected},
-    jobs::Job,
+    jobs::{self, DatabaseJobKind, Job},
     service::{self, Connection},
     DatabaseEngine, DatabaseTarget,
 };
@@ -132,6 +133,39 @@ pub fn still_points_to(host: &str, port: i32, addresses: &[CandidateAddress]) ->
         .any(|address| address.host.eq_ignore_ascii_case(host) && i32::from(address.port) == port)
 }
 
+/// Ordena os candidatos colocando o endereço salvo primeiro (quando pertence ao
+/// contêiner), evitando trocar de endereço à toa se o atual responde.
+#[must_use]
+pub fn prioritize_current(
+    host: &str,
+    port: i32,
+    addresses: &[CandidateAddress],
+) -> Vec<CandidateAddress> {
+    let host = host.trim();
+    let mut ordered = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        if address.host.eq_ignore_ascii_case(host) && i32::from(address.port) == port {
+            ordered.push(address.clone());
+        }
+    }
+    for address in addresses {
+        if !(address.host.eq_ignore_ascii_case(host) && i32::from(address.port) == port) {
+            ordered.push(address.clone());
+        }
+    }
+    ordered
+}
+
+/// Como [`locate`] trata o endereço já gravado quando ele ainda pertence ao contêiner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocateMode {
+    /// Caminho rápido antes do backup: confia no inspect se o endereço ainda é do contêiner.
+    FastCheck,
+    /// Verificação ativa ("Reencontrar endereço" ou recuperação após falha de rede):
+    /// testa TCP no endereço atual e, se não responder, tenta os demais candidatos.
+    VerifyReachable,
+}
+
 /// Por que nenhum endereço serviu, para a tela e o histórico.
 fn none_reachable(name: &str, attempts: &[AddressAttempt]) -> AppError {
     let tried = attempts
@@ -193,34 +227,46 @@ async fn locate(
     ctx: &AppContext,
     row: &database_connections::Model,
     link: &ContainerLink,
+    mode: LocateMode,
 ) -> AppResult<Located> {
     let inspected = discovery::locate(ctx, link).await?;
-    if still_points_to(&row.host, row.port, &inspected.addresses) {
+    let current_belongs = still_points_to(&row.host, row.port, &inspected.addresses);
+    if mode == LocateMode::FastCheck && current_belongs {
         return Ok(Located {
             inspected,
             moved_to: None,
         });
     }
-    let (chosen, attempts) =
-        discovery::reachable(ctx, row.via_probe_id, &inspected.addresses).await;
+    let ordered = if current_belongs {
+        prioritize_current(&row.host, row.port, &inspected.addresses)
+    } else {
+        inspected.addresses.clone()
+    };
+    let (chosen, attempts) = discovery::reachable(ctx, row.via_probe_id, &ordered).await;
     let address =
         chosen.ok_or_else(|| none_reachable(&inspected.container.container_name, &attempts))?;
+    let same_as_saved =
+        address.host.eq_ignore_ascii_case(row.host.trim()) && i32::from(address.port) == row.port;
     Ok(Located {
         inspected,
-        moved_to: Some(address),
+        moved_to: (!same_as_saved).then_some(address),
     })
 }
 
 /// Grava o endereço novo e o nome atual do contêiner (o compose pode tê-lo
-/// recriado com outro), quando algo mudou.
+/// recriado com outro), quando algo mudou — ou atualiza `updated_at` ao
+/// confirmar conectividade após uma falha anterior (`touch_if_failed`).
 async fn persist<C: ConnectionTrait>(
     db: &C,
     row: &database_connections::Model,
     located: &Located,
+    touch_if_failed: bool,
 ) -> AppResult<database_connections::Model> {
     let name = &located.inspected.container.container_name;
     let renamed = row.container_name.as_deref() != Some(name.as_str());
-    if located.moved_to.is_none() && !renamed {
+    let confirmed_after_failure =
+        touch_if_failed && row.last_backup_status.as_deref() == Some(STATUS_FAILED);
+    if located.moved_to.is_none() && !renamed && !confirmed_after_failure {
         return Ok(row.clone());
     }
     let mut active: database_connections::ActiveModel = row.clone().into();
@@ -256,7 +302,7 @@ pub async fn follow(
         return (target, Followed::NotLinked);
     };
     job.milestone(&format!("Conferindo o endereço do contêiner {}", link.name));
-    let located = match locate(ctx, &connection.row, &link).await {
+    let located = match locate(ctx, &connection.row, &link, LocateMode::FastCheck).await {
         Ok(located) => located,
         Err(error) => {
             tracing::warn!(%error, conexao = connection.row.id, "vínculo com o contêiner não conferido");
@@ -264,7 +310,7 @@ pub async fn follow(
         }
     };
     let outcome = moved(&connection.row, &located);
-    match persist(&ctx.db, &connection.row, &located).await {
+    match persist(&ctx.db, &connection.row, &located, false).await {
         Ok(row) => {
             target.host = row.host;
             target.port = u16::try_from(row.port).unwrap_or(target.port);
@@ -284,8 +330,51 @@ pub async fn follow(
     (target, outcome)
 }
 
-/// "Reencontrar endereço agora": o mesmo que o backup faz, mas a falha volta
-/// para a tela.
+/// Recuperação automática quando o caminho rápido ([`LocateMode::FastCheck`])
+/// manteve o endereço salvo, mas a conexão recusou (ex.: contêiner recriado no
+/// instante da conexão ou endereço salvo numa rede inacessível ao agente).
+pub async fn recover_after_unreachable(
+    ctx: &AppContext,
+    connection: &Connection,
+    job: &Job,
+) -> Option<(DatabaseTarget, Followed)> {
+    let link = ContainerLink::of(&connection.row)?;
+    job.milestone(&format!(
+        "Conexão recusada; reencontrando o contêiner {}",
+        link.name
+    ));
+    let located = locate(ctx, &connection.row, &link, LocateMode::VerifyReachable)
+        .await
+        .ok()?;
+    let address = located.moved_to.as_ref()?;
+    let outcome = moved(&connection.row, &located);
+    let mut target = connection.target();
+    match persist(&ctx.db, &connection.row, &located, false).await {
+        Ok(row) => {
+            target.host = row.host;
+            target.port = u16::try_from(row.port).unwrap_or(target.port);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "não foi possível gravar o endereço novo do contêiner após recuperação");
+            target.host.clone_from(&address.host);
+            target.port = address.port;
+        }
+    }
+    if let Followed::Moved { from, to } = &outcome {
+        tracing::info!(
+            conexao = connection.row.id,
+            %from,
+            %to,
+            "contêiner reencontrado após falha de conexão"
+        );
+        job.milestone(&format!("Contêiner reencontrado: {from} → {to}"));
+    }
+    Some((target, outcome))
+}
+
+/// "Reencontrar endereço agora": confere no host e testa conectividade TCP
+/// real; se o endereço atual não responder, troca para o primeiro candidato
+/// alcançável do contêiner.
 ///
 /// # Errors
 ///
@@ -298,9 +387,11 @@ pub async fn relocate(
     let row = service::find(&ctx.db, id).await?;
     let link = ContainerLink::of(&row)
         .ok_or_else(|| AppError::validation("Esta conexão não está vinculada a um contêiner"))?;
-    let located = locate(ctx, &row, &link).await?;
+    let located = locate(ctx, &row, &link, LocateMode::VerifyReachable).await?;
     let outcome = moved(&row, &located);
-    Ok((persist(&ctx.db, &row, &located).await?, outcome))
+    let updated = persist(&ctx.db, &row, &located, true).await?;
+    jobs::forget_idle_snapshot(ctx, DatabaseJobKind::Backup, updated.id);
+    Ok((updated, outcome))
 }
 
 /// Vincula uma conexão existente a um contêiner: grava o vínculo, a rota e o
@@ -336,7 +427,9 @@ pub async fn link(
     active.via_probe_id = Set(container.via_probe_id);
     ContainerLink::apply(Some(&ContainerLink::from_container(container)), &mut active);
     active.updated_at = Set(Utc::now().into());
-    Ok(active.update(&ctx.db).await?)
+    let updated = active.update(&ctx.db).await?;
+    jobs::forget_idle_snapshot(ctx, DatabaseJobKind::Backup, updated.id);
+    Ok(updated)
 }
 
 /// Desfaz o vínculo: o endereço salvo fica fixo, como digitado.
@@ -466,5 +559,25 @@ mod tests {
         assert!(none_reachable("erp-db-1", &[])
             .to_string()
             .contains("não tem endereço"));
+    }
+
+    #[test]
+    fn prioriza_endereco_salvo_antes_dos_demais_candidatos() {
+        let addresses = [
+            address(AddressKind::Dns, "erp-db-1", 5432),
+            address(AddressKind::ContainerIp, "172.19.0.2", 5432),
+            address(AddressKind::PublishedPort, "172.19.0.1", 15432),
+        ];
+        let ordered = prioritize_current("172.19.0.2", 5432, &addresses);
+        let hosts: Vec<&str> = ordered.iter().map(|a| a.host.as_str()).collect();
+        assert_eq!(hosts, vec!["172.19.0.2", "erp-db-1", "172.19.0.1"]);
+
+        // Quando o salvo não está na lista, mantém a ordem original.
+        let unchanged = prioritize_current("172.19.0.7", 5432, &addresses);
+        let hosts_unchanged: Vec<&str> = unchanged.iter().map(|a| a.host.as_str()).collect();
+        assert_eq!(
+            hosts_unchanged,
+            vec!["erp-db-1", "172.19.0.2", "172.19.0.1"]
+        );
     }
 }

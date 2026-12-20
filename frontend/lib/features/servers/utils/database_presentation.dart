@@ -8,6 +8,7 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 class DatabaseBackupCardPresentation {
   const DatabaseBackupCardPresentation({
     required this.effectiveStatus,
+    required this.effectiveError,
     required this.iconTone,
     required this.badgeLabel,
     required this.badgeTone,
@@ -17,6 +18,9 @@ class DatabaseBackupCardPresentation {
 
   /// `'running' | 'success' | 'failed'` ou `null` quando nunca executou.
   final String? effectiveStatus;
+
+  /// Mensagem efetiva da última falha (job ao vivo atual ou `lastBackupError`).
+  final String? effectiveError;
   final SemanticTone iconTone;
   final String badgeLabel;
   final SemanticTone badgeTone;
@@ -53,6 +57,12 @@ bool _isBackupJobCurrent(
   final lastAt = DateTime.tryParse(conn.lastBackupAt ?? '');
   final finishedAt = DateTime.tryParse(job.finishedAt ?? '');
   final jobAt = finishedAt ?? DateTime.tryParse(job.startedAt);
+  if (job.status == 'failed' && jobAt != null) {
+    final updatedAt = DateTime.tryParse(conn.updatedAt ?? '');
+    if (updatedAt != null && updatedAt.isAfter(jobAt)) {
+      return false;
+    }
+  }
   if (lastAt == null || jobAt == null) return true;
   if (finishedAt != null) {
     return !lastAt.isAfter(finishedAt);
@@ -101,12 +111,16 @@ DatabaseBackupCardPresentation resolveDatabaseBackupCardPresentation(
       jobIsCurrent &&
       activeBackupJob.status == 'failed' &&
       (activeBackupJob.message?.trim().isNotEmpty ?? false);
+  final effectiveError = bannerCoversError
+      ? activeBackupJob.message
+      : conn.lastBackupError;
 
   final showLastBackupError =
       hasPersistedError && effectiveStatus == 'failed' && !bannerCoversError;
 
   return DatabaseBackupCardPresentation(
     effectiveStatus: effectiveStatus,
+    effectiveError: effectiveError,
     iconTone: iconTone,
     badgeLabel: badgeLabel,
     badgeTone: badgeTone,
@@ -125,6 +139,36 @@ enum DatabaseAddressAdvice {
 
   /// Com vínculo: reencontrar o endereço agora, sem esperar o próximo backup.
   followContainer,
+
+  /// O último backup falhou por rede, mas o endereço do contêiner já foi
+  /// vinculado, atualizado ou confirmado acessível depois da falha.
+  addressResolved,
+}
+
+final RegExp _ipv4PortPattern = RegExp(
+  r'\b(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})\b',
+);
+
+/// Indica se o vínculo/endereço do contêiner já foi atualizado ou confirmado
+/// após a última falha de rede (seja por `updatedAt > lastBackupAt`, seja por
+/// o erro citar explicitamente outro `IP:porta` diferente do atual).
+bool isDatabaseAddressResolvedAfterFailure(
+  DatabaseConnectionResponse conn,
+  String? error,
+) {
+  if (conn.container == null) return false;
+  final updatedAt = DateTime.tryParse(conn.updatedAt ?? '');
+  final lastBackupAt = DateTime.tryParse(conn.lastBackupAt ?? '');
+  if (updatedAt != null &&
+      lastBackupAt != null &&
+      updatedAt.isAfter(lastBackupAt)) {
+    return true;
+  }
+  final text = error ?? '';
+  final matches = _ipv4PortPattern.allMatches(text).toList(growable: false);
+  if (matches.isEmpty) return false;
+  final current = '${conn.host.trim()}:${conn.port}';
+  return matches.every((m) => '${m.group(1)}:${m.group(2)}' != current);
 }
 
 /// Sugestão do card para uma falha de conexão. Só aparece quando a falha é de
@@ -136,12 +180,14 @@ DatabaseAddressAdvice resolveDatabaseAddressAdvice(
   DatabaseBackupCardPresentation presentation,
 ) {
   if (!presentation.isFailed) return DatabaseAddressAdvice.none;
-  final error = (conn.lastBackupError ?? '').toLowerCase();
+  final rawError = presentation.effectiveError ?? '';
+  final error = rawError.toLowerCase();
   // As frases de rede cobrem também as falhas gravadas antes da distinção.
   const networkHints = <String>[
     'inalcançável',
     'endereço do contêiner',
     'não tem endereço',
+    'não conectou',
     'tempo esgotado',
     'connection refused',
     'recusou a conexão',
@@ -152,9 +198,11 @@ DatabaseAddressAdvice resolveDatabaseAddressAdvice(
   ];
   final unreachable = networkHints.any(error.contains);
   if (!unreachable) return DatabaseAddressAdvice.none;
-  return conn.container == null
-      ? DatabaseAddressAdvice.linkContainer
-      : DatabaseAddressAdvice.followContainer;
+  if (conn.container == null) return DatabaseAddressAdvice.linkContainer;
+  if (isDatabaseAddressResolvedAfterFailure(conn, rawError)) {
+    return DatabaseAddressAdvice.addressResolved;
+  }
+  return DatabaseAddressAdvice.followContainer;
 }
 
 /// Contêineres que podem ser o banco de [conn], do mais provável ao menos:

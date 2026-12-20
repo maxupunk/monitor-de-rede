@@ -26,7 +26,9 @@ use crate::{
         backups::{self, Trigger},
         discovery,
         follow::{self, Followed},
-        import, service, DatabaseEngine,
+        import,
+        jobs::{self, DatabaseJobKind},
+        service, DatabaseEngine,
     },
     dtos::databases::{
         DatabaseConnectionInput, DatabaseContainerLinkInput, DatabaseContainerResolveInput,
@@ -173,7 +175,14 @@ async fn update(
     Path(id): Path<i64>,
     Json(input): Json<DatabaseConnectionInput>,
 ) -> AppResult<Response> {
+    let previous = service::find(&ctx.db, id).await?;
     let row = service::update(&ctx.db, id, input.into()).await?;
+    if previous.host != row.host
+        || previous.port != row.port
+        || previous.via_probe_id != row.via_probe_id
+    {
+        jobs::forget_idle_snapshot(&ctx, DatabaseJobKind::Backup, row.id);
+    }
     service::publish_updated(&ctx).await;
     audit(
         &ctx,
@@ -307,9 +316,13 @@ async fn follow_container(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
+    let previous = service::find(&ctx.db, id).await?;
     let (row, outcome) = follow::relocate(&ctx, id).await?;
-    if let Followed::Moved { from, to } = &outcome {
+    let touched = row.updated_at != previous.updated_at;
+    if matches!(outcome, Followed::Moved { .. }) || touched {
         service::publish_updated(&ctx).await;
+    }
+    if let Followed::Moved { from, to } = &outcome {
         audit(
             &ctx,
             &headers,

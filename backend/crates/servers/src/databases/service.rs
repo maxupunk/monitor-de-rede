@@ -19,6 +19,17 @@ use netmonitor_core::{
     },
 };
 
+/// Mudança no vínculo com contêiner num `PUT /api/databases/{id}`:
+/// campo ausente preserva o vínculo gravado (evita desvincular por acidente);
+/// `null` explícito desvincula; objeto vincula/atualiza.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ContainerLinkUpdate {
+    #[default]
+    Preserve,
+    Clear,
+    Set(ContainerLink),
+}
+
 /// O formulário de criação e edição.
 #[derive(Clone)]
 pub struct ConnectionInput {
@@ -38,8 +49,8 @@ pub struct ConnectionInput {
     pub backup_enabled: bool,
     pub backup_interval_hours: i32,
     pub backup_retention: i32,
-    /// O contêiner que o endereço acompanha; `None` fixa o endereço digitado.
-    pub container: Option<ContainerLink>,
+    /// O contêiner que o endereço acompanha.
+    pub container: ContainerLinkUpdate,
 }
 
 /// Uma conexão com a senha já em claro.
@@ -157,11 +168,16 @@ pub async fn create<C: ConnectionTrait>(
         backup_retention: Set(input.backup_retention),
         ..Default::default()
     };
-    ContainerLink::apply(input.container.as_ref(), &mut row);
+    let link = match &input.container {
+        ContainerLinkUpdate::Set(link) => Some(link),
+        ContainerLinkUpdate::Preserve | ContainerLinkUpdate::Clear => None,
+    };
+    ContainerLink::apply(link, &mut row);
     Ok(row.insert(db).await?)
 }
 
-/// Edita uma conexão. Senha ausente mantém a gravada.
+/// Edita uma conexão. Senha ausente mantém a gravada; vínculo de contêiner
+/// ausente (`Preserve`) mantém o vínculo atual.
 ///
 /// # Errors
 ///
@@ -189,7 +205,12 @@ pub async fn update<C: ConnectionTrait>(
     row.backup_enabled = Set(input.backup_enabled);
     row.backup_interval_hours = Set(input.backup_interval_hours);
     row.backup_retention = Set(input.backup_retention);
-    ContainerLink::apply(input.container.as_ref(), &mut row);
+    match &input.container {
+        ContainerLinkUpdate::Preserve => {}
+        ContainerLinkUpdate::Clear => ContainerLink::apply(None, &mut row),
+        ContainerLinkUpdate::Set(link) => ContainerLink::apply(Some(link), &mut row),
+    }
+    row.updated_at = Set(chrono::Utc::now().into());
     Ok(row.update(db).await?)
 }
 
@@ -283,7 +304,11 @@ async fn normalize<C: ConnectionTrait>(
         return Err(AppError::validation("Informe o usuário do banco"));
     }
     input.databases = normalize_databases(input.databases)?;
-    input.container = input.container.map(ContainerLink::normalized).transpose()?;
+    input.container = match input.container {
+        ContainerLinkUpdate::Preserve => ContainerLinkUpdate::Preserve,
+        ContainerLinkUpdate::Clear => ContainerLinkUpdate::Clear,
+        ContainerLinkUpdate::Set(link) => ContainerLinkUpdate::Set(link.normalized()?),
+    };
     validate_policy(input.backup_interval_hours, input.backup_retention)?;
     if input.backup_enabled && input.storage_destination_id.is_none() {
         return Err(AppError::validation(

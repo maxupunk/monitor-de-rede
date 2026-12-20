@@ -180,12 +180,28 @@ class DatabasesNotifier extends Notifier<DatabasesState> {
             '/databases/$id',
             data: input.toJson(),
           );
-    return _upsert(raw);
+    return _upsert(raw, clearFailedBackupJob: id != null);
   }
 
-  /// Troca a conexão gravada pela que o servidor devolveu.
-  DatabaseConnectionResponse _upsert(Map<String, dynamic> raw) {
+  /// Troca a conexão gravada pela que o servidor devolveu e, opcionalmente,
+  /// limpa o snapshot local de falha antiga de backup (sem tocar em jobs ativos).
+  DatabaseConnectionResponse _upsert(
+    Map<String, dynamic> raw, {
+    bool clearFailedBackupJob = false,
+  }) {
     final saved = DatabaseConnectionResponse.fromJson(raw);
+    Map<String, DatabaseJobSnapshot>? nextJobs;
+    if (clearFailedBackupJob) {
+      final key = databaseJobKey('backup', saved.id);
+      final currentJob = state.jobs[key];
+      if (currentJob != null &&
+          !currentJob.isRunning &&
+          currentJob.status == 'failed') {
+        nextJobs = Map<String, DatabaseJobSnapshot>.unmodifiable(
+          Map<String, DatabaseJobSnapshot>.from(state.jobs)..remove(key),
+        );
+      }
+    }
     state = state.copyWith(
       connections: upsertSortedByName<DatabaseConnectionResponse>(
         state.connections,
@@ -193,6 +209,7 @@ class DatabasesNotifier extends Notifier<DatabasesState> {
         idOf: (c) => c.id,
         nameOf: (c) => c.name,
       ),
+      jobs: nextJobs,
     );
     return saved;
   }
@@ -209,7 +226,7 @@ class DatabasesNotifier extends Notifier<DatabasesState> {
         'containerId': container.containerId,
       },
     );
-    return _upsert(raw);
+    return _upsert(raw, clearFailedBackupJob: true);
   }
 
   /// Desfaz o vínculo: o endereço salvo fica fixo.
@@ -225,7 +242,7 @@ class DatabasesNotifier extends Notifier<DatabasesState> {
     final raw = await _api.post<Map<String, dynamic>>(
       '/databases/$id/container/follow',
     );
-    return _upsert(raw);
+    return _upsert(raw, clearFailedBackupJob: true);
   }
 
   Future<bool> remove(int id) async {

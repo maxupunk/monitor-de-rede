@@ -140,7 +140,7 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
       _notify(
         moved
             ? 'Endereço atualizado: ${conn.host}:${conn.port} → ${saved.host}:${saved.port}.'
-            : 'O endereço ${saved.host}:${saved.port} ainda é o do contêiner.',
+            : 'Endereço ${saved.host}:${saved.port} confirmado e respondendo.',
       );
     } catch (err) {
       if (!mounted) return;
@@ -649,8 +649,13 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
             const SizedBox(height: 8),
             _AddressAdvicePanel(
               advice: advice,
+              addressLabel: '${conn.host}:${conn.port}',
+              canRunBackup:
+                  conn.storageDestinationId != null &&
+                  activeBackupJob?.isRunning != true,
               onLink: () => _linkContainer(conn),
               onFollow: () => _followContainer(conn),
+              onRunBackup: () => _runBackupNow(conn),
             ),
           ],
           if (presentation.showBackupJobBanner &&
@@ -669,43 +674,79 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
 }
 
 /// Sugestão do card quando o backup não alcançou o banco: vincular ao
-/// contêiner (o endereço passa a acompanhá-lo) ou reencontrá-lo agora.
+/// contêiner, reencontrá-lo agora ou confirmar que o endereço já foi resolvido.
 class _AddressAdvicePanel extends StatelessWidget {
   const _AddressAdvicePanel({
     required this.advice,
+    required this.addressLabel,
+    required this.canRunBackup,
     required this.onLink,
     required this.onFollow,
+    required this.onRunBackup,
   });
 
   final DatabaseAddressAdvice advice;
+  final String addressLabel;
+  final bool canRunBackup;
   final VoidCallback onLink;
   final VoidCallback onFollow;
+  final VoidCallback onRunBackup;
 
   @override
   Widget build(BuildContext context) {
-    final linking = advice == DatabaseAddressAdvice.linkContainer;
+    final (
+      SemanticTone tone,
+      String message,
+      IconData icon,
+      String actionLabel,
+      VoidCallback? onPressed,
+    ) = switch (advice) {
+      DatabaseAddressAdvice.linkContainer => (
+        SemanticTone.info,
+        'O banco roda num contêiner? Ao reiniciar, ele pode ter voltado com outro IP. '
+            'Vincule a conexão ao contêiner e o endereço passa a acompanhá-lo.',
+        Icons.link,
+        'Vincular a um contêiner',
+        onLink,
+      ),
+      DatabaseAddressAdvice.followContainer => (
+        SemanticTone.info,
+        'O contêiner não respondeu no último backup. '
+            'Reencontre o endereço agora para não esperar o próximo.',
+        Icons.travel_explore,
+        'Reencontrar endereço',
+        onFollow,
+      ),
+      DatabaseAddressAdvice.addressResolved => (
+        SemanticTone.success,
+        'Endereço do contêiner confirmado ($addressLabel). '
+            'Pronto para executar um novo backup.',
+        Icons.backup_outlined,
+        'Executar backup agora',
+        canRunBackup ? onRunBackup : null,
+      ),
+      DatabaseAddressAdvice.none => (
+        SemanticTone.info,
+        '',
+        Icons.info_outline,
+        '',
+        null,
+      ),
+    };
+
     return NestedPanel(
-      tone: SemanticTone.info,
+      tone: tone,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Text(
-            linking
-                ? 'O banco roda num contêiner? Ao reiniciar, ele pode ter voltado com outro IP. '
-                      'Vincule a conexão ao contêiner e o endereço passa a acompanhá-lo.'
-                : 'O contêiner não respondeu no último backup. '
-                      'Reencontre o endereço agora para não esperar o próximo.',
-            style: context.textTheme.bodySmall,
-          ),
+          Text(message, style: context.textTheme.bodySmall),
           const SizedBox(height: 8),
           Align(
             alignment: Alignment.centerLeft,
             child: FilledButton.tonalIcon(
-              onPressed: linking ? onLink : onFollow,
-              icon: Icon(linking ? Icons.link : Icons.travel_explore, size: 16),
-              label: Text(
-                linking ? 'Vincular a um contêiner' : 'Reencontrar endereço',
-              ),
+              onPressed: onPressed,
+              icon: Icon(icon, size: 16),
+              label: Text(actionLabel),
             ),
           ),
         ],

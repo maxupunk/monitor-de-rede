@@ -16,9 +16,40 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use super::Progress;
-use netmonitor_core::events::EventBus;
+use netmonitor_core::{events::EventBus, shared::run_guard::RunGuard};
 
 pub const EVENT: &str = "database_jobs:updated";
+
+/// Chave única de snapshot SSE para uma conexão e tipo de job.
+#[must_use]
+pub fn snapshot_key(kind: DatabaseJobKind, connection_id: i64) -> String {
+    format!(
+        "{}:{connection_id}",
+        match kind {
+            DatabaseJobKind::Backup => "backup",
+            DatabaseJobKind::Restore => "restore",
+        }
+    )
+}
+
+/// Remove do barramento SSE um snapshot finalizado (ex.: falha antiga de rede)
+/// quando não há execução em andamento para aquela conexão.
+pub fn forget_idle_snapshot(
+    ctx: &loco_rs::app::AppContext,
+    kind: DatabaseJobKind,
+    connection_id: i64,
+) {
+    let scope = match kind {
+        DatabaseJobKind::Backup => super::backups::BACKUP_SCOPE,
+        DatabaseJobKind::Restore => super::backups::RESTORE_SCOPE,
+    };
+    if RunGuard::is_running(scope, connection_id) {
+        return;
+    }
+    if let Ok(bus) = EventBus::from_context(ctx) {
+        bus.forget_snapshots(&snapshot_key(kind, connection_id));
+    }
+}
 
 const PUBLISH_EVERY: Duration = Duration::from_millis(750);
 
@@ -212,14 +243,7 @@ impl Job {
         let Some(bus) = &self.inner.bus else {
             return;
         };
-        let key = format!(
-            "{}:{}",
-            match snapshot.kind {
-                DatabaseJobKind::Backup => "backup",
-                DatabaseJobKind::Restore => "restore",
-            },
-            snapshot.connection_id
-        );
+        let key = snapshot_key(snapshot.kind, snapshot.connection_id);
         bus.publish_snapshot(EVENT, key, serde_json::json!(snapshot));
     }
 }
