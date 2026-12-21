@@ -578,3 +578,197 @@ async fn backup_e_restauracao_pela_api() {
     .await;
     std::env::remove_var("STORAGE_LOCAL_ROOT");
 }
+
+/// "Reencontrar endereço" confirma conectividade mesmo sem mudar host/porta,
+/// persiste `addressVerifiedAt`, muda `addressAdvice` para `"verified"` e
+/// publica `database_connections:updated` no SSE.
+#[tokio::test]
+#[serial]
+async fn reencontrar_mesmo_endereco_persiste_verificacao_e_publica_sse() {
+    use std::sync::Arc;
+
+    use agent_protocol::{
+        policy::{Permission, Policy},
+        protocol::{Capability, Command, DockerCall, ErrorCode, RemoteError},
+    };
+    use async_trait::async_trait;
+    use netmonitor_core::models::{_entities::event_outbox, database_connections};
+    use netmonitor_nucleo::services::agent_runtime::{
+        executor::CommandExecutor,
+        tunnel::{parse_targets, LocalTunnelOpener},
+    };
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    struct InspectPostgres {
+        port: u16,
+    }
+
+    #[async_trait]
+    impl CommandExecutor for InspectPostgres {
+        async fn execute(
+            &self,
+            command: Command,
+            _chunks: mpsc::UnboundedSender<Value>,
+            _cancel: CancellationToken,
+        ) -> Result<Value, RemoteError> {
+            match command {
+                Command::Docker {
+                    call: DockerCall::InspectContainer { .. },
+                } => Ok(json!({
+                    "Id": "a1b2c3d4e5f6a7b8c9d0",
+                    "Name": "/erp-db-1",
+                    "Image": "sha256:pg16",
+                    "Created": "2026-12-21T00:00:00Z",
+                    "State": {
+                        "Status": "running",
+                        "Running": true,
+                        "Paused": false,
+                        "Restarting": false,
+                        "Pid": 123,
+                        "StartedAt": "2026-12-21T00:00:00Z",
+                        "FinishedAt": "",
+                        "ExitCode": 0
+                    },
+                    "Config": {
+                        "Image": "postgres:16",
+                        "Hostname": "erp-db-1",
+                        "Env": ["POSTGRES_USER=postgres"],
+                        "Labels": {
+                            "com.docker.compose.project": "erp",
+                            "com.docker.compose.service": "db"
+                        }
+                    },
+                    "HostConfig": {
+                        "NetworkMode": "bridge",
+                        "RestartPolicy": { "Name": "unless-stopped", "MaximumRetryCount": 0 }
+                    },
+                    "NetworkSettings": {
+                        "Ports": {
+                            "5432/tcp": [
+                                { "HostIp": "127.0.0.1", "HostPort": self.port.to_string() }
+                            ]
+                        },
+                        "Networks": {
+                            "bridge": {
+                                "NetworkID": "net-bridge",
+                                "IPAddress": "172.17.0.9",
+                                "Gateway": "172.17.0.1",
+                                "Aliases": []
+                            }
+                        }
+                    },
+                    "Mounts": []
+                })),
+                _ => Err(RemoteError::new(
+                    ErrorCode::Unsupported,
+                    "comando não suportado no teste",
+                )),
+            }
+        }
+    }
+
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let open_port = listener.local_addr().expect("addr").port();
+
+        let (probe, _) = super::agent_harness::enrolled_agent(&ctx, "central-local").await;
+        // Marca o agente como local para que o teste de conectividade use TCP direto em 127.0.0.1.
+        let mut probe_active = probe.clone().into_active_model();
+        probe_active.configuration = Set(Some(json!({ "role": "agent", "local": true })));
+        let probe = probe_active.update(&ctx.db).await.expect("local agent");
+
+        let mut hello = super::agent_harness::agent_hello(vec![Permission::Read]);
+        hello.docker = Capability {
+            available: true,
+            version: Some("27.0.0".into()),
+            reason: None,
+        };
+        let _agent_handle = super::agent_harness::connect_agent_with(
+            &ctx,
+            probe.clone(),
+            hello,
+            Arc::new(InspectPostgres { port: open_port }),
+            Arc::new(LocalTunnelOpener::new(
+                Policy::from_permissions([]),
+                parse_targets("").expect("targets"),
+            )),
+        )
+        .await;
+
+        let host_key = format!("agent-{}", probe.id);
+        let mut input = connection("ERP", i32::from(open_port), "x", None);
+        input["container"] = json!({
+            "hostKey": host_key,
+            "name": "erp-db-1",
+            "project": "erp",
+            "service": "db"
+        });
+        let created = request.post("/api/databases").json(&input).await;
+        assert_eq!(created.status_code(), 201, "{}", created.text());
+        let id = body(&created.text())["id"].as_i64().unwrap();
+
+        // Simula falha anterior de rede no banco.
+        let row = database_connections::Entity::find_by_id(id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let failed_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let mut active = row.into_active_model();
+        active.last_backup_at = Set(Some(failed_at.into()));
+        active.last_backup_status = Set(Some("failed".into()));
+        active.last_backup_error = Set(Some("Servidor inalcançável — connection refused".into()));
+        active.update(&ctx.db).await.unwrap();
+
+        let before = body(&request.get(&format!("/api/databases/{id}")).await.text());
+        assert_eq!(before["addressVerifiedAt"], Value::Null);
+        assert_eq!(before["addressAdvice"], json!("follow_container"));
+
+        // Conta eventos SSE antes do follow.
+        let before_events = event_outbox::Entity::find()
+            .filter(event_outbox::Column::Type.eq("database_connections:updated"))
+            .all(&ctx.db)
+            .await
+            .unwrap()
+            .len();
+
+        let followed = request
+            .post(&format!("/api/databases/{id}/container/follow"))
+            .await;
+        assert_eq!(followed.status_code(), 200, "{}", followed.text());
+        let followed = body(&followed.text());
+        assert_eq!(followed["host"], json!("127.0.0.1"));
+        assert_eq!(followed["port"], json!(open_port));
+        assert!(
+            followed["addressVerifiedAt"].as_str().is_some(),
+            "addressVerifiedAt deve ser persistido mesmo sem mudar host/porta: {followed}"
+        );
+        assert_eq!(followed["addressAdvice"], json!("verified"));
+
+        let after_events = event_outbox::Entity::find()
+            .filter(event_outbox::Column::Type.eq("database_connections:updated"))
+            .all(&ctx.db)
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(
+            after_events,
+            before_events + 1,
+            "deve publicar database_connections:updated no SSE mesmo sem mudar endereço"
+        );
+
+        // Recarrega da API para provar persistência real no banco.
+        let reloaded = body(&request.get(&format!("/api/databases/{id}")).await.text());
+        assert_eq!(reloaded["addressVerifiedAt"], followed["addressVerifiedAt"]);
+        assert_eq!(reloaded["addressAdvice"], json!("verified"));
+
+        drop(listener);
+    })
+    .await;
+}

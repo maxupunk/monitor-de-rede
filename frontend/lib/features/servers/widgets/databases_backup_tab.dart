@@ -26,6 +26,7 @@ class DatabasesBackupTab extends ConsumerStatefulWidget {
 
 class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
   final TextEditingController _searchController = TextEditingController();
+  final Set<int> _followingIds = <int>{};
   String _search = '';
   String _originFilter = 'all';
   String _healthFilter = 'all'; // 'all' | 'failed' | 'no_storage'
@@ -131,6 +132,8 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
   }
 
   Future<void> _followContainer(DatabaseConnectionResponse conn) async {
+    if (_followingIds.contains(conn.id)) return;
+    setState(() => _followingIds.add(conn.id));
     try {
       final saved = await ref
           .read(databasesProvider.notifier)
@@ -140,13 +143,20 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
       _notify(
         moved
             ? 'Endereço atualizado: ${conn.host}:${conn.port} → ${saved.host}:${saved.port}.'
-            : 'Endereço ${saved.host}:${saved.port} confirmado e respondendo.',
+            : 'Endereço ${saved.host}:${saved.port} já confirmado e acessível.',
       );
     } catch (err) {
       if (!mounted) return;
       _notify(
-        'Não foi possível reencontrar o contêiner: ${describeError(err)}',
+        describeActionError(
+          err,
+          fallback: 'Não foi possível reencontrar o contêiner.',
+        ),
       );
+    } finally {
+      if (mounted) {
+        setState(() => _followingIds.remove(conn.id));
+      }
     }
   }
 
@@ -478,7 +488,13 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
       conn,
       activeBackupJob,
     );
-    final advice = resolveDatabaseAddressAdvice(conn, presentation);
+    final advice = resolveDatabaseAddressAdvice(conn);
+    final showAdvice =
+        advice != DatabaseAddressAdvice.none &&
+        presentation.effectiveStatus != 'success';
+    final isAddressResolved =
+        showAdvice && advice == DatabaseAddressAdvice.addressResolved;
+    final isFollowing = _followingIds.contains(conn.id);
     final link = conn.container;
 
     return SectionCard(
@@ -580,12 +596,17 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
                   ),
                 )
               else ...<PopupMenuEntry<String>>[
-                const PopupMenuItem<String>(
+                PopupMenuItem<String>(
                   value: 'follow',
+                  enabled: !isFollowing,
                   child: ListTile(
                     dense: true,
-                    leading: Icon(Icons.travel_explore),
-                    title: Text('Reencontrar endereço agora'),
+                    leading: const Icon(Icons.travel_explore),
+                    title: Text(
+                      isFollowing
+                          ? 'Reencontrando endereço...'
+                          : 'Reencontrar endereço agora',
+                    ),
                   ),
                 ),
                 const PopupMenuItem<String>(
@@ -635,7 +656,8 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
             value:
                 '${countNoun(conn.backupRetention, 'cópia')} · Último: ${formatRelativeTime(conn.lastBackupAt)}',
           ),
-          if (presentation.showLastBackupError) ...<Widget>[
+          if (presentation.showLastBackupError &&
+              !isAddressResolved) ...<Widget>[
             const SizedBox(height: 8),
             NestedPanel(
               tone: SemanticTone.error,
@@ -645,11 +667,12 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
               ),
             ),
           ],
-          if (advice != DatabaseAddressAdvice.none) ...<Widget>[
+          if (showAdvice) ...<Widget>[
             const SizedBox(height: 8),
             _AddressAdvicePanel(
               advice: advice,
-              addressLabel: '${conn.host}:${conn.port}',
+              verifiedMessage: formatDatabaseAddressVerifiedMessage(conn),
+              isFollowing: isFollowing,
               canRunBackup:
                   conn.storageDestinationId != null &&
                   activeBackupJob?.isRunning != true,
@@ -657,6 +680,11 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
               onFollow: () => _followContainer(conn),
               onRunBackup: () => _runBackupNow(conn),
             ),
+          ],
+          if (presentation.showLastBackupError &&
+              isAddressResolved) ...<Widget>[
+            const SizedBox(height: 8),
+            _PreviousFailurePanel(errorMessage: conn.lastBackupError!),
           ],
           if (presentation.showBackupJobBanner &&
               activeBackupJob != null) ...<Widget>[
@@ -678,7 +706,8 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
 class _AddressAdvicePanel extends StatelessWidget {
   const _AddressAdvicePanel({
     required this.advice,
-    required this.addressLabel,
+    required this.verifiedMessage,
+    required this.isFollowing,
     required this.canRunBackup,
     required this.onLink,
     required this.onFollow,
@@ -686,7 +715,8 @@ class _AddressAdvicePanel extends StatelessWidget {
   });
 
   final DatabaseAddressAdvice advice;
-  final String addressLabel;
+  final String verifiedMessage;
+  final bool isFollowing;
   final bool canRunBackup;
   final VoidCallback onLink;
   final VoidCallback onFollow;
@@ -697,7 +727,7 @@ class _AddressAdvicePanel extends StatelessWidget {
     final (
       SemanticTone tone,
       String message,
-      IconData icon,
+      Widget icon,
       String actionLabel,
       VoidCallback? onPressed,
     ) = switch (advice) {
@@ -705,7 +735,7 @@ class _AddressAdvicePanel extends StatelessWidget {
         SemanticTone.info,
         'O banco roda num contêiner? Ao reiniciar, ele pode ter voltado com outro IP. '
             'Vincule a conexão ao contêiner e o endereço passa a acompanhá-lo.',
-        Icons.link,
+        const Icon(Icons.link, size: 16),
         'Vincular a um contêiner',
         onLink,
       ),
@@ -713,22 +743,27 @@ class _AddressAdvicePanel extends StatelessWidget {
         SemanticTone.info,
         'O contêiner não respondeu no último backup. '
             'Reencontre o endereço agora para não esperar o próximo.',
-        Icons.travel_explore,
-        'Reencontrar endereço',
-        onFollow,
+        isFollowing
+            ? const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.travel_explore, size: 16),
+        isFollowing ? 'Reencontrando endereço...' : 'Reencontrar endereço',
+        isFollowing ? null : onFollow,
       ),
       DatabaseAddressAdvice.addressResolved => (
         SemanticTone.success,
-        'Endereço do contêiner confirmado ($addressLabel). '
-            'Pronto para executar um novo backup.',
-        Icons.backup_outlined,
-        'Executar backup agora',
+        verifiedMessage,
+        const Icon(Icons.backup_outlined, size: 16),
+        'Backup agora',
         canRunBackup ? onRunBackup : null,
       ),
       DatabaseAddressAdvice.none => (
         SemanticTone.info,
         '',
-        Icons.info_outline,
+        const Icon(Icons.info_outline, size: 16),
         '',
         null,
       ),
@@ -745,11 +780,59 @@ class _AddressAdvicePanel extends StatelessWidget {
             alignment: Alignment.centerLeft,
             child: FilledButton.tonalIcon(
               onPressed: onPressed,
-              icon: Icon(icon, size: 16),
+              icon: icon,
               label: Text(actionLabel),
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Erro anterior recolhido e atenuado quando o endereço já foi verificado após
+/// a falha.
+class _PreviousFailurePanel extends StatelessWidget {
+  const _PreviousFailurePanel({required this.errorMessage});
+
+  final String errorMessage;
+
+  @override
+  Widget build(BuildContext context) {
+    final mutedColor = context.colorScheme.onSurfaceVariant;
+    return NestedPanel(
+      tone: SemanticTone.secondary,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Theme(
+          data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+          child: ExpansionTile(
+            initiallyExpanded: false,
+            tilePadding: EdgeInsets.zero,
+            childrenPadding: const EdgeInsets.only(bottom: 8),
+            visualDensity: VisualDensity.compact,
+            leading: Icon(Icons.history, size: 16, color: mutedColor),
+            title: Text(
+              'Última falha (antes da verificação)',
+              style: context.textTheme.bodySmall?.copyWith(
+                color: mutedColor,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            children: <Widget>[
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  errorMessage,
+                  style: context.textTheme.bodySmall?.copyWith(
+                    color: mutedColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

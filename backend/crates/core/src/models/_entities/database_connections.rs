@@ -36,6 +36,8 @@ pub struct Model {
     pub container_name: Option<String>,
     pub container_project: Option<String>,
     pub container_service: Option<String>,
+    /// Último instante em que o endereço foi confirmado como alcançável.
+    pub address_verified_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

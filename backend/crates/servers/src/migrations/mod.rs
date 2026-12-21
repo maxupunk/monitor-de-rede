@@ -10,6 +10,7 @@ mod m20261130_000001_docker_transfers;
 mod m20261206_000001_ci_runners;
 mod m20261207_000001_image_updates;
 mod m20261218_000001_ci_runner_hosts;
+mod m20261221_000001_database_address_check;
 
 /// As migrations da área, na ordem de criação.
 #[must_use]
@@ -22,6 +23,7 @@ pub fn migrations() -> Vec<Box<dyn MigrationTrait>> {
         Box::new(m20261206_000001_ci_runners::Migration),
         Box::new(m20261207_000001_image_updates::Migration),
         Box::new(m20261218_000001_ci_runner_hosts::Migration),
+        Box::new(m20261221_000001_database_address_check::Migration),
     ]
 }
 

@@ -14,6 +14,8 @@ class DockerAggregateSample {
     required this.cpuByContainer,
     required this.memoryByContainer,
     required this.containerNames,
+    this.networkRxByContainer = const <String, int>{},
+    this.networkTxByContainer = const <String, int>{},
   });
 
   final String recordedAt;
@@ -25,6 +27,8 @@ class DockerAggregateSample {
   final Map<String, double> cpuByContainer;
   final Map<String, int> memoryByContainer;
   final Map<String, String> containerNames;
+  final Map<String, int> networkRxByContainer;
+  final Map<String, int> networkTxByContainer;
 }
 
 @immutable

@@ -355,6 +355,7 @@ mod tests {
             container_name: None,
             container_project: None,
             container_service: None,
+            address_verified_at: None,
         };
         let at = Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap();
         assert_eq!(

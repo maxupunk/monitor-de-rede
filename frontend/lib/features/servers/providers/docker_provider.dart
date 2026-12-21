@@ -467,6 +467,8 @@ class DockerNotifier extends Notifier<DockerState> {
     var txTotal = 0;
     final cpuByContainer = <String, double>{};
     final memByContainer = <String, int>{};
+    final rxByContainer = <String, int>{};
+    final txByContainer = <String, int>{};
     final names = <String, String>{};
 
     for (final c in metrics.containers) {
@@ -476,6 +478,8 @@ class DockerNotifier extends Notifier<DockerState> {
       txTotal += c.network.transmittedBytes;
       cpuByContainer[c.containerId] = c.cpu.usagePercent;
       memByContainer[c.containerId] = c.memory.usageBytes;
+      rxByContainer[c.containerId] = c.network.receivedBytes;
+      txByContainer[c.containerId] = c.network.transmittedBytes;
       names[c.containerId] = c.containerName;
     }
 
@@ -494,6 +498,8 @@ class DockerNotifier extends Notifier<DockerState> {
       cpuByContainer: Map<String, double>.unmodifiable(cpuByContainer),
       memoryByContainer: Map<String, int>.unmodifiable(memByContainer),
       containerNames: Map<String, String>.unmodifiable(names),
+      networkRxByContainer: Map<String, int>.unmodifiable(rxByContainer),
+      networkTxByContainer: Map<String, int>.unmodifiable(txByContainer),
     );
 
     return hostState.copyWith(

@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/database_models.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -58,6 +59,10 @@ bool _isBackupJobCurrent(
   final finishedAt = DateTime.tryParse(job.finishedAt ?? '');
   final jobAt = finishedAt ?? DateTime.tryParse(job.startedAt);
   if (job.status == 'failed' && jobAt != null) {
+    final verifiedAt = DateTime.tryParse(conn.addressVerifiedAt ?? '');
+    if (verifiedAt != null && verifiedAt.isAfter(jobAt)) {
+      return false;
+    }
     final updatedAt = DateTime.tryParse(conn.updatedAt ?? '');
     if (updatedAt != null && updatedAt.isAfter(jobAt)) {
       return false;
@@ -145,64 +150,37 @@ enum DatabaseAddressAdvice {
   addressResolved,
 }
 
-final RegExp _ipv4PortPattern = RegExp(
-  r'\b(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})\b',
-);
-
-/// Indica se o vínculo/endereço do contêiner já foi atualizado ou confirmado
-/// após a última falha de rede (seja por `updatedAt > lastBackupAt`, seja por
-/// o erro citar explicitamente outro `IP:porta` diferente do atual).
-bool isDatabaseAddressResolvedAfterFailure(
-  DatabaseConnectionResponse conn,
-  String? error,
-) {
-  if (conn.container == null) return false;
-  final updatedAt = DateTime.tryParse(conn.updatedAt ?? '');
-  final lastBackupAt = DateTime.tryParse(conn.lastBackupAt ?? '');
-  if (updatedAt != null &&
-      lastBackupAt != null &&
-      updatedAt.isAfter(lastBackupAt)) {
-    return true;
-  }
-  final text = error ?? '';
-  final matches = _ipv4PortPattern.allMatches(text).toList(growable: false);
-  if (matches.isEmpty) return false;
-  final current = '${conn.host.trim()}:${conn.port}';
-  return matches.every((m) => '${m.group(1)}:${m.group(2)}' != current);
-}
-
-/// Sugestão do card para uma falha de conexão. Só aparece quando a falha é de
-/// rede — "Servidor inalcançável…" (`DatabaseError::Unreachable`) ou o
-/// contêiner sem endereço que responda (`databases::follow`): senha errada ou
-/// disco cheio não se resolvem trocando o endereço.
+/// Mapeia diretamente `conn.addressAdvice` calculado pelo backend (fonte única
+/// de verdade para sugestões de vínculo/verificação de endereço).
 DatabaseAddressAdvice resolveDatabaseAddressAdvice(
   DatabaseConnectionResponse conn,
-  DatabaseBackupCardPresentation presentation,
 ) {
-  if (!presentation.isFailed) return DatabaseAddressAdvice.none;
-  final rawError = presentation.effectiveError ?? '';
-  final error = rawError.toLowerCase();
-  // As frases de rede cobrem também as falhas gravadas antes da distinção.
-  const networkHints = <String>[
-    'inalcançável',
-    'endereço do contêiner',
-    'não tem endereço',
-    'não conectou',
-    'tempo esgotado',
-    'connection refused',
-    'recusou a conexão',
-    'no route to host',
-    'host is unreachable',
-    'timed out',
-    'failed to lookup address',
-  ];
-  final unreachable = networkHints.any(error.contains);
-  if (!unreachable) return DatabaseAddressAdvice.none;
-  if (conn.container == null) return DatabaseAddressAdvice.linkContainer;
-  if (isDatabaseAddressResolvedAfterFailure(conn, rawError)) {
-    return DatabaseAddressAdvice.addressResolved;
+  return switch (conn.addressAdvice) {
+    'link_container' => DatabaseAddressAdvice.linkContainer,
+    'follow_container' => DatabaseAddressAdvice.followContainer,
+    'verified' => DatabaseAddressAdvice.addressResolved,
+    _ => DatabaseAddressAdvice.none,
+  };
+}
+
+/// Formata `addressVerifiedAt` (ISO 8601 / RFC 3339) no horário local `HH:MM`,
+/// retornando `null` quando ausente ou inválido.
+String? formatDatabaseVerifiedTime(String? isoTimestamp) {
+  final local = parseDateOrNull(isoTimestamp);
+  if (local == null) return null;
+  final hh = local.hour.toString().padLeft(2, '0');
+  final mm = local.minute.toString().padLeft(2, '0');
+  return '$hh:$mm';
+}
+
+/// Mensagem do painel verde de confirmação quando o endereço foi verificado.
+String formatDatabaseAddressVerifiedMessage(DatabaseConnectionResponse conn) {
+  final addr = '${conn.host}:${conn.port}';
+  final verifiedTime = formatDatabaseVerifiedTime(conn.addressVerifiedAt);
+  if (verifiedTime == null) {
+    return 'Endereço confirmado ($addr). Faça um backup para confirmar.';
   }
-  return DatabaseAddressAdvice.followContainer;
+  return 'Endereço confirmado ($addr) às $verifiedTime. Faça um backup para confirmar.';
 }
 
 /// Contêineres que podem ser o banco de [conn], do mais provável ao menos:

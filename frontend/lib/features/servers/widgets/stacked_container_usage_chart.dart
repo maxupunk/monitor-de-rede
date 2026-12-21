@@ -15,6 +15,8 @@ class StackedContainerUsageChart extends StatefulWidget {
     required this.valueFormatter,
     required this.totalLabel,
     this.axisFormatter,
+    this.timeFormatter,
+    this.tooltipTimeFormatter,
     this.scaleBase = 10,
     this.minCeiling = 1,
     this.height = 200,
@@ -26,6 +28,8 @@ class StackedContainerUsageChart extends StatefulWidget {
   final Map<String, String> labels;
   final String Function(double value) valueFormatter;
   final String Function(double value, double interval)? axisFormatter;
+  final String Function(String time)? timeFormatter;
+  final String Function(String time)? tooltipTimeFormatter;
   final String totalLabel;
   final int scaleBase;
   final double minCeiling;
@@ -204,7 +208,7 @@ class _StackedContainerUsageChartState
                       if (singlePoint) {
                         if (idx != 0) return const SizedBox.shrink();
                         return _buildTimeTick(
-                          formatClockTime(stack.times.first),
+                          _formatTime(stack.times.first),
                           scheme.onSurfaceVariant,
                         );
                       }
@@ -216,7 +220,7 @@ class _StackedContainerUsageChartState
                         return const SizedBox.shrink();
                       }
                       return _buildTimeTick(
-                        formatClockTime(stack.times[idx]),
+                        _formatTime(stack.times[idx]),
                         scheme.onSurfaceVariant,
                       );
                     },
@@ -311,6 +315,19 @@ class _StackedContainerUsageChartState
     );
   }
 
+  String _formatTime(String rawTime) {
+    return widget.timeFormatter != null
+        ? widget.timeFormatter!(rawTime)
+        : formatClockTime(rawTime);
+  }
+
+  String _formatTooltipTime(String rawTime) {
+    if (widget.tooltipTimeFormatter != null) {
+      return widget.tooltipTimeFormatter!(rawTime);
+    }
+    return _formatTime(rawTime);
+  }
+
   Widget _buildTimeTick(String label, Color color) {
     return Padding(
       padding: const EdgeInsets.only(top: 5),
@@ -330,7 +347,7 @@ class _StackedContainerUsageChartState
     if (touchedSpots.isEmpty) return const <LineTooltipItem?>[];
     final rawIndex = touchedSpots.first.x.round();
     final idx = rawIndex.clamp(0, stack.times.length - 1);
-    final clock = formatClockTime(stack.times[idx]);
+    final clock = _formatTooltipTime(stack.times[idx]);
     final total = stack.totals[idx];
 
     // Ordena os containers presentes nesse instante do maior para o menor.

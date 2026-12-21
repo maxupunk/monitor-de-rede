@@ -316,12 +316,8 @@ async fn follow_container(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
-    let previous = service::find(&ctx.db, id).await?;
     let (row, outcome) = follow::relocate(&ctx, id).await?;
-    let touched = row.updated_at != previous.updated_at;
-    if matches!(outcome, Followed::Moved { .. }) || touched {
-        service::publish_updated(&ctx).await;
-    }
+    service::publish_updated(&ctx).await;
     if let Followed::Moved { from, to } = &outcome {
         audit(
             &ctx,

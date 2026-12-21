@@ -77,6 +77,8 @@ class DatabaseConnectionResponse {
     this.nextBackupAt,
     this.container,
     this.containerHostName,
+    this.addressVerifiedAt,
+    this.addressAdvice = 'none',
     this.createdAt,
     this.updatedAt,
   });
@@ -105,6 +107,12 @@ class DatabaseConnectionResponse {
   /// O contêiner que o endereço acompanha; nulo é endereço fixo.
   final DatabaseContainerLink? container;
   final String? containerHostName;
+
+  /// Instante (ISO 8601 / RFC 3339) em que o endereço foi confirmado acessível.
+  final String? addressVerifiedAt;
+
+  /// Conselho calculado pelo backend: `'none' | 'link_container' | 'follow_container' | 'verified'`.
+  final String addressAdvice;
   final String? createdAt;
   final String? updatedAt;
 
@@ -141,6 +149,8 @@ class DatabaseConnectionResponse {
       nextBackupAt: json['nextBackupAt'] as String?,
       container: DatabaseContainerLink.tryFromJson(json['container']),
       containerHostName: json['containerHostName'] as String?,
+      addressVerifiedAt: json['addressVerifiedAt'] as String?,
+      addressAdvice: (json['addressAdvice'] as String?) ?? 'none',
       createdAt: json['createdAt'] as String?,
       updatedAt: json['updatedAt'] as String?,
     );

@@ -8,6 +8,7 @@ export 'collection_helpers.dart';
 export 'database_presentation.dart';
 export 'deploy_presentation.dart';
 export 'docker_presentation.dart';
+export 'docker_project_usage.dart';
 export 'env_file_parser.dart';
 export 'registry_presentation.dart';
 export 'status_visual.dart';

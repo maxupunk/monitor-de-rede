@@ -62,6 +62,11 @@ const BRIDGE_TIMEOUT: Duration = Duration::from_secs(15);
 /// e N candidatos mudos não podem prender a tela por N × [`BRIDGE_TIMEOUT`].
 const BRIDGE_BUDGET: Duration = Duration::from_secs(40);
 
+/// Quanto [`connected_host`] espera um agente offline reconectar antes de
+/// falhar: tolera flaps breves de WebSocket em ações sob demanda como
+/// "Reencontrar endereço" e vinculação de contêiner.
+const RECONNECT_WAIT: Duration = Duration::from_secs(10);
+
 /// Por onde um endereço chega ao contêiner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -695,15 +700,64 @@ pub struct Inspected {
     environment: Vec<String>,
 }
 
-/// O host conectado, pela chave.
+/// O host conectado, pela chave. Quando o agente existe mas aparece offline no
+/// instante da consulta, aguarda até [`RECONNECT_WAIT`] por reconexão antes de
+/// devolver `503`.
 async fn connected_host(ctx: &AppContext, key: &HostKey) -> AppResult<DockerHostView> {
-    docker_hosts(ctx)
+    connected_host_within(ctx, key, RECONNECT_WAIT).await
+}
+
+async fn connected_host_within(
+    ctx: &AppContext,
+    key: &HostKey,
+    wait: Duration,
+) -> AppResult<DockerHostView> {
+    let key_str = key.to_string();
+    let Some(host) = hosts::list(ctx)
         .await?
         .into_iter()
-        .find(|host| host.key == key.to_string())
-        .ok_or_else(|| {
-            AppError::service_unavailable("O agente deste host não está conectado à central")
-        })
+        .find(|host| host.key == key_str)
+    else {
+        return Err(AppError::service_unavailable(
+            "O agente deste host não está conectado à central",
+        ));
+    };
+    if host.online {
+        return if host.docker_available {
+            Ok(host)
+        } else {
+            Err(AppError::service_unavailable(format!(
+                "O Docker não está disponível no agente {}",
+                host.name
+            )))
+        };
+    }
+
+    let name = host.name;
+    if let Ok(hub) = AgentHub::from_context(ctx) {
+        if hub.wait_for(key.probe_id(), wait).await.is_some() {
+            if let Some(reconnected) = hosts::list(ctx)
+                .await?
+                .into_iter()
+                .find(|candidate| candidate.key == key_str)
+            {
+                if reconnected.online {
+                    return if reconnected.docker_available {
+                        Ok(reconnected)
+                    } else {
+                        Err(AppError::service_unavailable(format!(
+                            "O Docker não está disponível no agente {}",
+                            reconnected.name
+                        )))
+                    };
+                }
+            }
+        }
+    }
+
+    Err(AppError::service_unavailable(format!(
+        "O agente {name} está reconectando — tente de novo em instantes"
+    )))
 }
 
 /// Inspeciona um contêiner (pelo id **ou pelo nome** — a Engine aceita os
@@ -1298,6 +1352,7 @@ mod tests {
                 container_name: None,
                 container_project: None,
                 container_service: None,
+                address_verified_at: None,
             };
 
         // Pelo IP do contêiner naquele agente: casa mesmo com outro nome de conexão.
@@ -1343,5 +1398,85 @@ mod tests {
         assert!(ports
             .iter()
             .any(|p| p.private_port == 8080 && p.public_port.is_none()));
+    }
+
+    #[tokio::test]
+    async fn connected_host_espera_reconexao_e_devolve_503_amigavel_no_timeout() {
+        use std::sync::Arc;
+
+        use agent_protocol::protocol::Capability;
+        use axum::http::StatusCode;
+        use netmonitor_core::{
+            agents::session::{testing::hello, AgentSession},
+            models::probes,
+        };
+        use sea_orm::{ActiveModelTrait, ConnectOptions, Database, Set};
+        use tokio::sync::mpsc;
+
+        use crate::migrations::{MigratorTrait, TestMigrator};
+
+        let db = Database::connect(
+            ConnectOptions::new("sqlite::memory:")
+                .max_connections(1)
+                .min_connections(1)
+                .to_owned(),
+        )
+        .await
+        .expect("sqlite");
+        TestMigrator::up(&db, None).await.expect("migrations");
+
+        let mut ctx = loco_rs::tests_cfg::app::get_app_context().await;
+        ctx.db = db;
+        AgentHub::install(&ctx);
+
+        let probe = probes::ActiveModel {
+            name: Set("srv-filial".into()),
+            token_hash: Set("hash-srv-filial".into()),
+            status: Set("offline".into()),
+            configuration: Set(Some(serde_json::json!({ "role": "agent" }))),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("probe");
+        let key = HostKey::agent(probe.id);
+
+        // Sem reconectar dentro da janela: 503 com mensagem amigável citando o nome.
+        let err = connected_host_within(&ctx, &key, Duration::from_millis(40))
+            .await
+            .expect_err("agente offline");
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            err.to_string(),
+            "O agente srv-filial está reconectando — tente de novo em instantes"
+        );
+
+        // Quando o agente reconecta durante a espera, a chamada retorna sucesso.
+        let hub = AgentHub::from_context(&ctx).expect("hub");
+        let probe_id = probe.id;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let (tx, _rx) = mpsc::channel(1);
+            let mut agent_hello = hello(vec![Permission::Read, Permission::Database]);
+            agent_hello.docker = Capability {
+                available: true,
+                version: Some("27.0.0".into()),
+                reason: None,
+            };
+            hub.register(Arc::new(AgentSession::new(
+                probe_id,
+                "srv-filial",
+                agent_hello,
+                tx,
+            )));
+        });
+
+        let host = connected_host_within(&ctx, &key, Duration::from_secs(2))
+            .await
+            .expect("reconectou dentro da janela");
+        assert_eq!(host.key, key.to_string());
+        assert_eq!(host.name, "srv-filial");
+        assert!(host.online);
+        assert!(host.docker_available);
     }
 }

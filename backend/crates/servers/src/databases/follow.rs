@@ -36,6 +36,76 @@ use netmonitor_core::{
     shared::errors::{AppError, AppResult},
 };
 
+/// Pistas canônicas de falha de rede/alcance em que conferir ou reencontrar o
+/// endereço do contêiner pode resolver o problema (nunca senha errada, SQL
+/// recusado ou disco cheio). Fonte única compartilhada com `backups`.
+pub const UNREACHABLE_ERROR_HINTS: &[&str] = &[
+    "inalcançável",
+    "endereço do contêiner",
+    "não tem endereço",
+    "não conectou",
+    "tempo esgotado",
+    "connection refused",
+    "recusou a conexão",
+    "no route to host",
+    "host is unreachable",
+    "timed out",
+    "failed to lookup address",
+];
+
+/// A mensagem descreve uma falha de rede/alcance?
+#[must_use]
+pub fn is_unreachable_message(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    UNREACHABLE_ERROR_HINTS
+        .iter()
+        .any(|hint| lower.contains(hint))
+}
+
+/// Orientação calculada no servidor para uma conexão cujo último backup
+/// falhou por erro de rede/alcance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub enum AddressAdvice {
+    /// Sem sugestão: último backup não falhou ou não foi erro de rede.
+    None,
+    /// Falhou por rede sem contêiner vinculado: sugerir vincular.
+    LinkContainer,
+    /// Falhou por rede com contêiner vinculado e sem verificação posterior:
+    /// sugerir reencontrar endereço.
+    FollowContainer,
+    /// Falhou por rede com contêiner vinculado e o endereço já foi confirmado
+    /// como acessível após a última falha.
+    Verified,
+}
+
+/// Orientação sobre o endereço da conexão a partir do estado persistido.
+#[must_use]
+pub fn address_advice(row: &database_connections::Model) -> AddressAdvice {
+    if row.last_backup_status.as_deref() != Some(STATUS_FAILED) {
+        return AddressAdvice::None;
+    }
+    let Some(error) = row.last_backup_error.as_deref() else {
+        return AddressAdvice::None;
+    };
+    if !is_unreachable_message(error) {
+        return AddressAdvice::None;
+    }
+    if ContainerLink::of(row).is_none() {
+        return AddressAdvice::LinkContainer;
+    }
+    if let Some(verified_at) = row.address_verified_at {
+        if row
+            .last_backup_at
+            .is_none_or(|failed_at| verified_at > failed_at)
+        {
+            return AddressAdvice::Verified;
+        }
+    }
+    AddressAdvice::FollowContainer
+}
+
 /// De qual contêiner a conexão veio.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -254,28 +324,31 @@ async fn locate(
 }
 
 /// Grava o endereço novo e o nome atual do contêiner (o compose pode tê-lo
-/// recriado com outro), quando algo mudou — ou atualiza `updated_at` ao
-/// confirmar conectividade após uma falha anterior (`touch_if_failed`).
+/// recriado com outro), quando algo mudou — e persiste `address_verified_at`
+/// sempre que a conectividade foi confirmada (`mark_verified`), mesmo quando
+/// host e porta não mudaram.
 async fn persist<C: ConnectionTrait>(
     db: &C,
     row: &database_connections::Model,
-    located: &Located,
-    touch_if_failed: bool,
+    container_name: &str,
+    moved_to: Option<&CandidateAddress>,
+    mark_verified: bool,
 ) -> AppResult<database_connections::Model> {
-    let name = &located.inspected.container.container_name;
-    let renamed = row.container_name.as_deref() != Some(name.as_str());
-    let confirmed_after_failure =
-        touch_if_failed && row.last_backup_status.as_deref() == Some(STATUS_FAILED);
-    if located.moved_to.is_none() && !renamed && !confirmed_after_failure {
+    let renamed = row.container_name.as_deref() != Some(container_name);
+    if moved_to.is_none() && !renamed && !mark_verified {
         return Ok(row.clone());
     }
+    let now: chrono::DateTime<chrono::FixedOffset> = Utc::now().into();
     let mut active: database_connections::ActiveModel = row.clone().into();
-    if let Some(address) = &located.moved_to {
+    if let Some(address) = moved_to {
         active.host = Set(address.host.clone());
         active.port = Set(i32::from(address.port));
     }
-    active.container_name = Set(Some(name.clone()));
-    active.updated_at = Set(Utc::now().into());
+    active.container_name = Set(Some(container_name.to_string()));
+    if mark_verified {
+        active.address_verified_at = Set(Some(now));
+    }
+    active.updated_at = Set(now);
     Ok(active.update(db).await?)
 }
 
@@ -310,7 +383,15 @@ pub async fn follow(
         }
     };
     let outcome = moved(&connection.row, &located);
-    match persist(&ctx.db, &connection.row, &located, false).await {
+    match persist(
+        &ctx.db,
+        &connection.row,
+        &located.inspected.container.container_name,
+        located.moved_to.as_ref(),
+        false,
+    )
+    .await
+    {
         Ok(row) => {
             target.host = row.host;
             target.port = u16::try_from(row.port).unwrap_or(target.port);
@@ -349,7 +430,15 @@ pub async fn recover_after_unreachable(
     let address = located.moved_to.as_ref()?;
     let outcome = moved(&connection.row, &located);
     let mut target = connection.target();
-    match persist(&ctx.db, &connection.row, &located, false).await {
+    match persist(
+        &ctx.db,
+        &connection.row,
+        &located.inspected.container.container_name,
+        located.moved_to.as_ref(),
+        false,
+    )
+    .await
+    {
         Ok(row) => {
             target.host = row.host;
             target.port = u16::try_from(row.port).unwrap_or(target.port);
@@ -389,7 +478,14 @@ pub async fn relocate(
         .ok_or_else(|| AppError::validation("Esta conexão não está vinculada a um contêiner"))?;
     let located = locate(ctx, &row, &link, LocateMode::VerifyReachable).await?;
     let outcome = moved(&row, &located);
-    let updated = persist(&ctx.db, &row, &located, true).await?;
+    let updated = persist(
+        &ctx.db,
+        &row,
+        &located.inspected.container.container_name,
+        located.moved_to.as_ref(),
+        true,
+    )
+    .await?;
     jobs::forget_idle_snapshot(ctx, DatabaseJobKind::Backup, updated.id);
     Ok((updated, outcome))
 }
@@ -421,12 +517,14 @@ pub async fn link(
     let (chosen, attempts) =
         discovery::reachable(ctx, container.via_probe_id, &inspected.addresses).await;
     let address = chosen.ok_or_else(|| none_reachable(&container.container_name, &attempts))?;
+    let now: chrono::DateTime<chrono::FixedOffset> = Utc::now().into();
     let mut active: database_connections::ActiveModel = row.into();
     active.host = Set(address.host);
     active.port = Set(i32::from(address.port));
     active.via_probe_id = Set(container.via_probe_id);
     ContainerLink::apply(Some(&ContainerLink::from_container(container)), &mut active);
-    active.updated_at = Set(Utc::now().into());
+    active.address_verified_at = Set(Some(now));
+    active.updated_at = Set(now);
     let updated = active.update(&ctx.db).await?;
     jobs::forget_idle_snapshot(ctx, DatabaseJobKind::Backup, updated.id);
     Ok(updated)
@@ -579,5 +677,209 @@ mod tests {
             hosts_unchanged,
             vec!["erp-db-1", "172.19.0.2", "172.19.0.1"]
         );
+    }
+
+    fn model_for_advice(
+        status: Option<&str>,
+        error: Option<&str>,
+        linked: bool,
+        last_backup_at: Option<chrono::DateTime<Utc>>,
+        address_verified_at: Option<chrono::DateTime<Utc>>,
+    ) -> database_connections::Model {
+        let now = Utc::now().into();
+        database_connections::Model {
+            id: 1,
+            name: "ERP".into(),
+            engine: "postgres".into(),
+            host: "172.18.0.7".into(),
+            port: 5432,
+            username: "postgres".into(),
+            password_encrypted: String::new(),
+            ssl_mode: "prefer".into(),
+            databases: serde_json::json!([]),
+            storage_destination_id: Some(1),
+            via_probe_id: None,
+            backup_enabled: true,
+            backup_interval_hours: 24,
+            backup_retention: 7,
+            last_backup_at: last_backup_at.map(Into::into),
+            last_backup_status: status.map(str::to_string),
+            last_backup_error: error.map(str::to_string),
+            created_at: now,
+            updated_at: now,
+            container_host_key: linked.then(|| "agent-1".into()),
+            container_name: linked.then(|| "erp-db-1".into()),
+            container_project: linked.then(|| "erp".into()),
+            container_service: linked.then(|| "db".into()),
+            address_verified_at: address_verified_at.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn address_advice_cobre_todos_os_estados_e_comparacao_estrita() {
+        let t0 = Utc::now() - chrono::Duration::minutes(10);
+        let t1 = t0 + chrono::Duration::seconds(30);
+        let net_err = Some("Servidor inalcançável — connection refused");
+
+        // Status ok/ausente ou erro que não é de rede → None.
+        assert_eq!(
+            address_advice(&model_for_advice(
+                Some("success"),
+                net_err,
+                true,
+                Some(t0),
+                None
+            )),
+            AddressAdvice::None
+        );
+        assert_eq!(
+            address_advice(&model_for_advice(None, net_err, true, Some(t0), None)),
+            AddressAdvice::None
+        );
+        assert_eq!(
+            address_advice(&model_for_advice(
+                Some(STATUS_FAILED),
+                Some("password authentication failed for user postgres"),
+                true,
+                Some(t0),
+                None
+            )),
+            AddressAdvice::None
+        );
+        assert_eq!(
+            address_advice(&model_for_advice(
+                Some(STATUS_FAILED),
+                None,
+                true,
+                Some(t0),
+                None
+            )),
+            AddressAdvice::None
+        );
+
+        // Falha de rede sem vínculo → LinkContainer.
+        assert_eq!(
+            address_advice(&model_for_advice(
+                Some(STATUS_FAILED),
+                net_err,
+                false,
+                Some(t0),
+                Some(t1)
+            )),
+            AddressAdvice::LinkContainer
+        );
+
+        // Falha de rede com vínculo sem verificação ou com verificação <= falha → FollowContainer.
+        assert_eq!(
+            address_advice(&model_for_advice(
+                Some(STATUS_FAILED),
+                net_err,
+                true,
+                Some(t0),
+                None
+            )),
+            AddressAdvice::FollowContainer
+        );
+        assert_eq!(
+            address_advice(&model_for_advice(
+                Some(STATUS_FAILED),
+                net_err,
+                true,
+                Some(t0),
+                Some(t0)
+            )),
+            AddressAdvice::FollowContainer,
+            "igualdade não conta: precisa ser estritamente posterior"
+        );
+        assert_eq!(
+            address_advice(&model_for_advice(
+                Some(STATUS_FAILED),
+                net_err,
+                true,
+                Some(t1),
+                Some(t0)
+            )),
+            AddressAdvice::FollowContainer
+        );
+
+        // Verificado estritamente depois da falha (ou com last_backup_at ausente) → Verified.
+        assert_eq!(
+            address_advice(&model_for_advice(
+                Some(STATUS_FAILED),
+                net_err,
+                true,
+                Some(t0),
+                Some(t1)
+            )),
+            AddressAdvice::Verified
+        );
+        assert_eq!(
+            address_advice(&model_for_advice(
+                Some(STATUS_FAILED),
+                net_err,
+                true,
+                None,
+                Some(t0)
+            )),
+            AddressAdvice::Verified
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_grava_address_verified_at_mesmo_sem_trocar_host_ou_porta() {
+        use crate::migrations::{MigratorTrait, TestMigrator};
+        use netmonitor_core::shared::transaction::begin_write;
+        use sea_orm::{Database, EntityTrait};
+
+        let db = Database::connect("sqlite::memory:").await.expect("sqlite");
+        TestMigrator::up(&db, None).await.expect("migrations");
+
+        let failed_at = Utc::now() - chrono::Duration::minutes(5);
+        let inserted = database_connections::ActiveModel {
+            name: Set("ERP".into()),
+            engine: Set("postgres".into()),
+            host: Set("172.18.0.7".into()),
+            port: Set(5432),
+            username: Set("postgres".into()),
+            password_encrypted: Set("enc".into()),
+            ssl_mode: Set("prefer".into()),
+            databases: Set(serde_json::json!([])),
+            backup_enabled: Set(false),
+            backup_interval_hours: Set(24),
+            backup_retention: Set(7),
+            last_backup_at: Set(Some(failed_at.into())),
+            last_backup_status: Set(Some(STATUS_FAILED.into())),
+            last_backup_error: Set(Some("Servidor inalcançável — connection refused".into())),
+            container_host_key: Set(Some("agent-1".into())),
+            container_name: Set(Some("erp-db-1".into())),
+            container_project: Set(Some("erp".into())),
+            container_service: Set(Some("db".into())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("insert");
+        assert_eq!(inserted.address_verified_at, None);
+        assert_eq!(address_advice(&inserted), AddressAdvice::FollowContainer);
+
+        let tx = begin_write(&db).await.expect("begin_write");
+        let updated = persist(&tx, &inserted, "erp-db-1", None, true)
+            .await
+            .expect("persist");
+        tx.commit().await.expect("commit");
+
+        let reloaded = database_connections::Entity::find_by_id(inserted.id)
+            .one(&db)
+            .await
+            .expect("select")
+            .expect("row");
+        assert_eq!(reloaded.host, "172.18.0.7");
+        assert_eq!(reloaded.port, 5432);
+        assert!(
+            reloaded.address_verified_at.is_some(),
+            "deve persistir address_verified_at mesmo sem mudar endereço"
+        );
+        assert_eq!(reloaded.address_verified_at, updated.address_verified_at);
+        assert_eq!(address_advice(&reloaded), AddressAdvice::Verified);
     }
 }

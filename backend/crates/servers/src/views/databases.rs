@@ -9,8 +9,11 @@ use ts_rs::TS;
 use netmonitor_core::models::{database_backups, database_connections};
 
 use crate::databases::{
-    follow::ContainerLink, import::Imported, schedule, service::databases_of, DatabaseEngine,
-    Probe, SslMode,
+    follow::{address_advice, AddressAdvice, ContainerLink},
+    import::Imported,
+    schedule,
+    service::databases_of,
+    DatabaseEngine, Probe, SslMode,
 };
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -42,6 +45,11 @@ pub struct DatabaseConnectionResponse {
     /// `success` | `failed`.
     pub last_backup_status: Option<String>,
     pub last_backup_error: Option<String>,
+    /// Último instante em que a conectividade do endereço foi verificada.
+    pub address_verified_at: Option<String>,
+    /// Orientação calculada no servidor para falhas de rede:
+    /// `none` | `link_container` | `follow_container` | `verified`.
+    pub address_advice: AddressAdvice,
     pub next_backup_at: Option<String>,
     /// O contêiner que o endereço acompanha; nulo é endereço fixo.
     pub container: Option<ContainerLink>,
@@ -81,6 +89,8 @@ impl DatabaseConnectionResponse {
             last_backup_at: row.last_backup_at.map(|at| at.to_rfc3339()),
             last_backup_status: row.last_backup_status.clone(),
             last_backup_error: row.last_backup_error.clone(),
+            address_verified_at: row.address_verified_at.map(|at| at.to_rfc3339()),
+            address_advice: address_advice(row),
             next_backup_at: schedule::policy(row)
                 .next_run(Utc::now())
                 .map(|at| at.to_rfc3339()),
@@ -188,5 +198,81 @@ impl From<database_backups::Model> for DatabaseBackupResponse {
             started_at: row.started_at.to_rfc3339(),
             finished_at: row.finished_at.map(|at| at.to_rfc3339()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, Utc};
+    use serde_json::json;
+
+    use super::*;
+
+    fn sample_row() -> database_connections::Model {
+        let now = Utc::now().into();
+        database_connections::Model {
+            id: 42,
+            name: "ERP".into(),
+            engine: "postgres".into(),
+            host: "172.18.0.7".into(),
+            port: 5432,
+            username: "postgres".into(),
+            password_encrypted: "secret".into(),
+            ssl_mode: "prefer".into(),
+            databases: json!(["erp"]),
+            storage_destination_id: Some(1),
+            via_probe_id: None,
+            backup_enabled: true,
+            backup_interval_hours: 24,
+            backup_retention: 7,
+            last_backup_at: None,
+            last_backup_status: None,
+            last_backup_error: None,
+            created_at: now,
+            updated_at: now,
+            container_host_key: Some("agent-1".into()),
+            container_name: Some("erp-db-1".into()),
+            container_project: Some("erp".into()),
+            container_service: Some("db".into()),
+            address_verified_at: None,
+        }
+    }
+
+    #[test]
+    fn serializa_address_verified_at_e_address_advice_no_contrato_json() {
+        let failed_at = Utc::now() - Duration::minutes(5);
+        let verified_at = failed_at + Duration::minutes(1);
+
+        let mut row = sample_row();
+        let ok_json = serde_json::to_value(DatabaseConnectionResponse::new(&row, None, None, None))
+            .expect("json");
+        assert_eq!(ok_json["addressVerifiedAt"], json!(null));
+        assert_eq!(ok_json["addressAdvice"], json!("none"));
+
+        row.last_backup_at = Some(failed_at.into());
+        row.last_backup_status = Some("failed".into());
+        row.last_backup_error = Some("Servidor inalcançável — connection refused".into());
+        let follow_json =
+            serde_json::to_value(DatabaseConnectionResponse::new(&row, None, None, None))
+                .expect("json");
+        assert_eq!(follow_json["addressVerifiedAt"], json!(null));
+        assert_eq!(follow_json["addressAdvice"], json!("follow_container"));
+
+        row.address_verified_at = Some(verified_at.into());
+        let verified_json =
+            serde_json::to_value(DatabaseConnectionResponse::new(&row, None, None, None))
+                .expect("json");
+        assert_eq!(
+            verified_json["addressVerifiedAt"],
+            json!(verified_at.to_rfc3339())
+        );
+        assert_eq!(verified_json["addressAdvice"], json!("verified"));
+
+        row.container_host_key = None;
+        row.container_name = None;
+        let link_json =
+            serde_json::to_value(DatabaseConnectionResponse::new(&row, None, None, None))
+                .expect("json");
+        assert_eq!(link_json["addressAdvice"], json!("link_container"));
     }
 }

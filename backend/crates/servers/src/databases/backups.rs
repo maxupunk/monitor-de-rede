@@ -281,7 +281,6 @@ pub async fn run_backup(
     trigger: Trigger,
 ) {
     let db = &ctx.db;
-    let started = Utc::now();
     let (target, mut followed) = follow::follow(ctx, connection, job).await;
     let mut outcome = backup_all(ctx, connection, target, destination, job, trigger).await;
     if matches!(followed, Followed::Unchanged) && outcome.as_ref().is_err_and(is_unreachable_error)
@@ -314,7 +313,7 @@ pub async fn run_backup(
     };
     let message = with_note(message, &followed);
     let mut row: database_connections::ActiveModel = connection.row.clone().into();
-    row.last_backup_at = Set(Some(started.into()));
+    row.last_backup_at = Set(Some(Utc::now().into()));
     row.last_backup_status = Set(Some(
         if ok { STATUS_SUCCESS } else { STATUS_FAILED }.to_string(),
     ));
@@ -339,20 +338,7 @@ pub async fn run_backup(
 
 /// Erro de rede/ponte em que reencontrar o endereço do contêiner pode salvar a execução.
 fn is_unreachable_error(error: &AppError) -> bool {
-    let lower = error.to_string().to_lowercase();
-    [
-        "inalcançável",
-        "connection refused",
-        "recusou a conexão",
-        "não conectou",
-        "no route to host",
-        "host is unreachable",
-        "timed out",
-        "tempo esgotado",
-        "failed to lookup address",
-    ]
-    .iter()
-    .any(|hint| lower.contains(hint))
+    follow::is_unreachable_message(&error.to_string())
 }
 
 /// O resumo com o que o acompanhamento do contêiner fez, quando fez algo.
@@ -941,6 +927,7 @@ mod tests {
             container_name: None,
             container_project: None,
             container_service: None,
+            address_verified_at: None,
         };
         let at = Utc.with_ymd_and_hms(2026, 10, 7, 3, 0, 9).unwrap();
         assert_eq!(
