@@ -27,6 +27,13 @@ pub const ERROR_COOLDOWN_SECS: i64 = 10 * 60;
 /// Tolerância para um runner em `starting` ainda sem `container` gravado
 /// (por exemplo durante o `docker pull` da imagem).
 pub const STARTING_LOST_GRACE_SECS: i64 = 10 * 60;
+/// Quanto um container sumido da lista espera o relato do `RunnerWait` dele:
+/// é ele que sabe o código de saída e o resultado do job, e o Docker demora a
+/// apagar um container grande.
+pub const EXIT_REPORT_GRACE_SECS: i64 = 5 * 60;
+/// Quanto a remoção de um pool insiste em tirar os runners do GitHub antes de
+/// apagar o pool e registrar o que sobrou lá.
+pub const REMOVAL_CLEANUP_SECS: i64 = 15 * 60;
 
 /// Máximo de caracteres do nome completo do runner (coluna `ci_runners.name`
 /// tem 64, e o protocolo aceita `netmonitor-` + até 55).
@@ -37,8 +44,12 @@ const MAX_RUNNER_NAME_LEN: usize = 60;
 pub enum Action {
     /// Gera JIT, grava o runner e inicia o container no agente.
     Start,
-    /// Para e remove o container deste runner.
+    /// Para e remove o container deste runner, mesmo com um job em curso
+    /// (pedido do operador ou pool em remoção).
     Stop { runner_id: i64 },
+    /// Dispensa um runner sem job (pool pausado ou capacidade sobrando): só
+    /// para se ele continuar sem job na hora.
+    Retire { runner_id: i64 },
     /// Re-adota um container listado no agente que não está vivo no banco.
     Adopt { name: String },
     /// O container sumiu do agente sem a central ver a saída.
@@ -226,6 +237,70 @@ pub fn exit_outcome(
     (RunnerStatus::Failed, Some(message))
 }
 
+/// Classifica um runner cujo container sumiu sem relatar a saída.
+///
+/// O que subiu e sumiu antes de se conectar ao GitHub é falha: o `AutoRemove`
+/// pode apagar o container antes de o `RunnerWait` chegar, e sem contar a
+/// falha o pool subiria outro na hora, para sempre.
+#[must_use]
+pub fn missing_outcome(runner: &ci_runners::Model) -> (RunnerStatus, Option<String>) {
+    if runner.stop_requested {
+        return (RunnerStatus::Stopped, None);
+    }
+    let never_connected = runner.status == RunnerStatus::Starting.as_str()
+        && runner.container.is_some()
+        && runner.job_name.is_none();
+    if never_connected {
+        return (
+            RunnerStatus::Failed,
+            Some(
+                "O container do runner sumiu antes de se conectar ao GitHub. Confira a imagem \
+                 do runner e os eventos do Docker no servidor"
+                    .to_string(),
+            ),
+        );
+    }
+    (RunnerStatus::Lost, None)
+}
+
+/// O runner ainda pode ser dispensado (vivo e sem job)?
+#[must_use]
+pub fn may_retire(runner: &ci_runners::Model) -> bool {
+    matches!(
+        RunnerStatus::parse(&runner.status),
+        Ok(RunnerStatus::Starting | RunnerStatus::Idle)
+    ) && runner.job_name.is_none()
+}
+
+/// A subida de `runner` continua valendo? Pausar, remover o pool ou parar o
+/// runner no meio do caminho a cancela.
+#[must_use]
+pub fn start_still_wanted(
+    pool: Option<&ci_runner_pools::Model>,
+    runner: Option<&ci_runners::Model>,
+) -> bool {
+    pool.is_some_and(|pool| pool.enabled && pool.status != PoolStatus::Removing.as_str())
+        && runner.is_some_and(|runner| is_live_runner(runner) && !runner.stop_requested)
+}
+
+/// `current` ainda é o pool sobre o qual se decidiu? Quando não é, o operador
+/// (ou outra tarefa) mudou o estado no meio e a decisão não pode ser gravada.
+#[must_use]
+pub fn same_basis(decided_on: &ci_runner_pools::Model, current: &ci_runner_pools::Model) -> bool {
+    decided_on.status == current.status
+        && decided_on.enabled == current.enabled
+        && decided_on.failures == current.failures
+        && decided_on.backoff_until == current.backoff_until
+}
+
+/// Passou o prazo de tirar do GitHub os runners de um pool em remoção?
+///
+/// `updated_at` é o instante do pedido: nada mais grava num pool em remoção.
+#[must_use]
+pub fn removal_cleanup_expired(pool: &ci_runner_pools::Model, now: DateTime<Utc>) -> bool {
+    now - pool.updated_at.with_timezone(&Utc) >= Duration::seconds(REMOVAL_CLEANUP_SECS)
+}
+
 /// Monta um nome válido de runner/container (`^netmonitor-[a-z0-9-]{1,55}$`,
 /// no máximo 60 caracteres para caber na coluna de 64).
 #[must_use]
@@ -284,12 +359,16 @@ fn starting_grace_expired(runner: &ci_runners::Model, now: DateTime<Utc>) -> boo
 ///
 /// `runners` traz os runners vivos e recentes do pool; `listed` traz os
 /// containers devolvidos por `RunnerList` quando o agente está online (`None`
-/// quando offline ou quando a listagem não pôde ser obtida).
+/// quando offline ou quando a listagem não pôde ser obtida). `runners` tem de
+/// ser lido **antes** de `listed`: ao contrário, um runner que subiu no meio
+/// pareceria perdido. `accounted` são os runners cuja ausência na lista já tem
+/// explicação (subida em curso ou saída a caminho): não viram perdidos.
 #[must_use]
 pub fn plan(
     pool: &ci_runner_pools::Model,
     runners: &[ci_runners::Model],
     listed: Option<&[RunnerContainer]>,
+    accounted: &HashSet<i64>,
     agent_online: bool,
     now: DateTime<Utc>,
 ) -> Vec<Action> {
@@ -339,7 +418,7 @@ pub fn plan(
             let live_names: HashSet<&str> = live.iter().map(|r| r.name.as_str()).collect();
 
             for runner in &live {
-                if alive_names.contains(runner.name.as_str()) {
+                if alive_names.contains(runner.name.as_str()) || accounted.contains(&runner.id) {
                     continue;
                 }
                 let still_pulling = runner.status == RunnerStatus::Starting.as_str()
@@ -422,7 +501,7 @@ pub fn plan(
             if matches!(parsed, Some(RunnerStatus::Starting | RunnerStatus::Idle))
                 && stopping_ids.insert(runner.id)
             {
-                actions.push(Action::Stop {
+                actions.push(Action::Retire {
                     runner_id: runner.id,
                 });
             }
@@ -459,7 +538,7 @@ pub fn plan(
                 if RunnerStatus::parse(&runner.status).ok() == Some(target_status)
                     && stopping_ids.insert(runner.id)
                 {
-                    actions.push(Action::Stop {
+                    actions.push(Action::Retire {
                         runner_id: runner.id,
                     });
                     excess -= 1;
@@ -474,9 +553,16 @@ pub fn plan(
         return actions;
     }
 
-    // 8. Backoff exponencial após falhas (teto de 10 min) ou sondagem após cooldown de erro.
+    // 8. Backoff exponencial após falhas (teto de 10 min) ou sondagem após
+    //    cooldown de erro. Uma sondagem por vez: a próxima espera o resultado.
+    let probing = adopted_count > 0
+        || active_unstopped
+            .iter()
+            .any(|runner| runner.status == RunnerStatus::Starting.as_str());
     if crash_loop_retry {
-        actions.push(Action::Start);
+        if !probing {
+            actions.push(Action::Start);
+        }
         return actions;
     }
     if pool.failures > 0 {
@@ -492,7 +578,9 @@ pub fn plan(
             }
             Some(_) => {
                 // Backoff venceu: tenta 1 runner de sondagem antes de abrir todos.
-                actions.push(Action::Start);
+                if !probing {
+                    actions.push(Action::Start);
+                }
                 return actions;
             }
         }
@@ -630,7 +718,7 @@ mod tests {
         p.desired_runners = 2;
         let now = at(10);
         assert_eq!(
-            plan(&p, &[], Some(&[]), true, now),
+            plan(&p, &[], Some(&[]), &HashSet::new(), true, now),
             vec![Action::Start, Action::Start]
         );
         assert_eq!(pool_status(&p, &[], true, now), PoolStatus::Starting);
@@ -641,7 +729,15 @@ mod tests {
             container(&r1.name, "running"),
             container(&r2.name, "running"),
         ];
-        assert!(plan(&p, &[r1.clone(), r2.clone()], Some(&listed), true, now).is_empty());
+        assert!(plan(
+            &p,
+            &[r1.clone(), r2.clone()],
+            Some(&listed),
+            &HashSet::new(),
+            true,
+            now
+        )
+        .is_empty());
         assert_eq!(pool_status(&p, &[r1, r2], true, now), PoolStatus::Healthy);
     }
 
@@ -650,7 +746,7 @@ mod tests {
         let p = pool();
         let listed = [container("netmonitor-monitor-central-1-abc123", "running")];
         assert_eq!(
-            plan(&p, &[], Some(&listed), true, at(10)),
+            plan(&p, &[], Some(&listed), &HashSet::new(), true, at(10)),
             vec![Action::Adopt {
                 name: "netmonitor-monitor-central-1-abc123".into(),
             }]
@@ -661,7 +757,7 @@ mod tests {
     fn marca_lost_desregistra_runner_sem_job_e_reabre_vaga() {
         let p = pool();
         let r = runner(7, RunnerStatus::Idle, at(0));
-        let actions = plan(&p, &[r], Some(&[]), true, at(30));
+        let actions = plan(&p, &[r], Some(&[]), &HashSet::new(), true, at(30));
         assert_eq!(
             actions,
             vec![
@@ -679,7 +775,7 @@ mod tests {
         let p = pool();
         let mut r = runner(7, RunnerStatus::Busy, at(0));
         r.job_name = Some("clippy".into());
-        let actions = plan(&p, &[r], Some(&[]), true, at(30));
+        let actions = plan(&p, &[r], Some(&[]), &HashSet::new(), true, at(30));
         assert_eq!(
             actions,
             vec![Action::MarkLost { runner_id: 7 }, Action::Start]
@@ -691,9 +787,16 @@ mod tests {
         let p = pool();
         let mut r = runner(3, RunnerStatus::Starting, at(0));
         r.container = None;
-        assert!(plan(&p, &[r.clone()], Some(&[]), true, at(30)).is_empty());
+        assert!(plan(&p, &[r.clone()], Some(&[]), &HashSet::new(), true, at(30)).is_empty());
         // Passada a tolerância de 10 min, vira lost e desregistra.
-        let actions = plan(&p, &[r], Some(&[]), true, at(STARTING_LOST_GRACE_SECS));
+        let actions = plan(
+            &p,
+            &[r],
+            Some(&[]),
+            &HashSet::new(),
+            true,
+            at(STARTING_LOST_GRACE_SECS),
+        );
         assert_eq!(
             actions,
             vec![
@@ -724,15 +827,18 @@ mod tests {
         let now = at(100);
         // Sem backoff gravado: agenda para now + 20 s.
         assert_eq!(
-            plan(&p, &[], Some(&[]), true, now),
+            plan(&p, &[], Some(&[]), &HashSet::new(), true, now),
             vec![Action::Backoff { until: at(120) }]
         );
         // Antes de vencer: não inicia.
         p.backoff_until = Some(at(120).into());
-        assert!(plan(&p, &[], Some(&[]), true, at(119)).is_empty());
+        assert!(plan(&p, &[], Some(&[]), &HashSet::new(), true, at(119)).is_empty());
         assert_eq!(pool_status(&p, &[], true, at(119)), PoolStatus::Degraded);
         // Ao vencer: abre 1 runner de sondagem.
-        assert_eq!(plan(&p, &[], Some(&[]), true, at(120)), vec![Action::Start]);
+        assert_eq!(
+            plan(&p, &[], Some(&[]), &HashSet::new(), true, at(120)),
+            vec![Action::Start]
+        );
     }
 
     #[test]
@@ -746,7 +852,7 @@ mod tests {
         assert!(is_crash_looping(&p, &failed, now));
         assert_eq!(pool_status(&p, &failed, true, now), PoolStatus::Error);
         // Não abre novos runners nem reprograma backoff; só desregistra pendentes sem job.
-        let actions = plan(&p, &failed, Some(&[]), true, now);
+        let actions = plan(&p, &failed, Some(&[]), &HashSet::new(), true, now);
         assert!(!actions.contains(&Action::Start));
         assert!(!actions
             .iter()
@@ -777,10 +883,25 @@ mod tests {
             &failed,
             at(500 + ERROR_COOLDOWN_SECS - 1)
         ));
-        assert!(plan(&p, &[], Some(&[]), true, at(500 + ERROR_COOLDOWN_SECS - 1)).is_empty());
+        assert!(plan(
+            &p,
+            &[],
+            Some(&[]),
+            &HashSet::new(),
+            true,
+            at(500 + ERROR_COOLDOWN_SECS - 1)
+        )
+        .is_empty());
         assert!(error_retry_due(&p, &failed, at(500 + ERROR_COOLDOWN_SECS)));
         assert_eq!(
-            plan(&p, &[], Some(&[]), true, at(500 + ERROR_COOLDOWN_SECS)),
+            plan(
+                &p,
+                &[],
+                Some(&[]),
+                &HashSet::new(),
+                true,
+                at(500 + ERROR_COOLDOWN_SECS)
+            ),
             vec![Action::Start]
         );
     }
@@ -797,8 +918,15 @@ mod tests {
             container(&busy.name, "running"),
         ];
         assert_eq!(
-            plan(&p, &[idle, busy.clone()], Some(&listed), true, at(10)),
-            vec![Action::Stop { runner_id: 1 }]
+            plan(
+                &p,
+                &[idle, busy.clone()],
+                Some(&listed),
+                &HashSet::new(),
+                true,
+                at(10)
+            ),
+            vec![Action::Retire { runner_id: 1 }]
         );
         assert_eq!(pool_status(&p, &[busy], true, at(10)), PoolStatus::Disabled);
     }
@@ -810,16 +938,19 @@ mod tests {
         let busy = runner(4, RunnerStatus::Busy, at(0));
         let listed = [container(&busy.name, "running")];
         assert_eq!(
-            plan(&p, &[busy], Some(&listed), true, at(10)),
+            plan(&p, &[busy], Some(&listed), &HashSet::new(), true, at(10)),
             vec![Action::Stop { runner_id: 4 }]
         );
         // Sem vivos e sem containers no agente -> DeletePool.
         assert_eq!(
-            plan(&p, &[], Some(&[]), true, at(20)),
+            plan(&p, &[], Some(&[]), &HashSet::new(), true, at(20)),
             vec![Action::DeletePool]
         );
         // Mesmo offline, se já não há vivos, pode apagar.
-        assert_eq!(plan(&p, &[], None, false, at(20)), vec![Action::DeletePool]);
+        assert_eq!(
+            plan(&p, &[], None, &HashSet::new(), false, at(20)),
+            vec![Action::DeletePool]
+        );
         assert_eq!(pool_status(&p, &[], false, at(20)), PoolStatus::Removing);
     }
 
@@ -836,14 +967,22 @@ mod tests {
         p.status = PoolStatus::Error.as_str().into();
         p.last_error = Some(err);
         assert_eq!(pool_status(&p, &[], true, at(10)), PoolStatus::Error);
-        assert!(plan(&p, &[], Some(&[]), true, at(10)).is_empty());
+        assert!(plan(&p, &[], Some(&[]), &HashSet::new(), true, at(10)).is_empty());
     }
 
     #[test]
     fn agente_offline_marca_offline_e_nao_age() {
         let p = pool();
         let r = runner(1, RunnerStatus::Idle, at(0));
-        assert!(plan(&p, std::slice::from_ref(&r), None, false, at(10)).is_empty());
+        assert!(plan(
+            &p,
+            std::slice::from_ref(&r),
+            None,
+            &HashSet::new(),
+            false,
+            at(10)
+        )
+        .is_empty());
         assert_eq!(pool_status(&p, &[r], false, at(10)), PoolStatus::Offline);
     }
 
@@ -858,8 +997,15 @@ mod tests {
             container(&busy.name, "running"),
         ];
         assert_eq!(
-            plan(&p, &[idle, busy], Some(&listed), true, at(10)),
-            vec![Action::Stop { runner_id: 1 }]
+            plan(
+                &p,
+                &[idle, busy],
+                Some(&listed),
+                &HashSet::new(),
+                true,
+                at(10)
+            ),
+            vec![Action::Retire { runner_id: 1 }]
         );
     }
 
@@ -892,6 +1038,98 @@ mod tests {
         assert_eq!(
             exit_outcome(true, false, &crash),
             (RunnerStatus::Stopped, None)
+        );
+    }
+
+    #[test]
+    fn runner_com_ausencia_explicada_nao_vira_perdido_nem_abre_duplicado() {
+        let p = pool();
+        let mut starting = runner(3, RunnerStatus::Starting, at(0));
+        starting.container = None;
+        let late = at(STARTING_LOST_GRACE_SECS * 3);
+        let accounted = HashSet::from([3]);
+        assert!(plan(&p, &[starting], Some(&[]), &accounted, true, late).is_empty());
+        // O container saiu, mas o Docker ainda o está apagando.
+        let leaving = runner(3, RunnerStatus::Busy, at(0));
+        let listed = [container(&leaving.name, "removing")];
+        assert!(plan(&p, &[leaving], Some(&listed), &accounted, true, late).is_empty());
+    }
+
+    #[test]
+    fn container_que_some_antes_de_conectar_e_falha() {
+        let mut r = runner(1, RunnerStatus::Starting, at(0));
+        let (status, error) = missing_outcome(&r);
+        assert_eq!(status, RunnerStatus::Failed);
+        assert!(error.expect("motivo").contains("imagem"));
+
+        r.stop_requested = true;
+        assert_eq!(missing_outcome(&r), (RunnerStatus::Stopped, None));
+
+        let mut pulling = runner(2, RunnerStatus::Starting, at(0));
+        pulling.container = None;
+        assert_eq!(missing_outcome(&pulling), (RunnerStatus::Lost, None));
+        let busy = runner(3, RunnerStatus::Busy, at(0));
+        assert_eq!(missing_outcome(&busy), (RunnerStatus::Lost, None));
+    }
+
+    #[test]
+    fn so_dispensa_runner_vivo_e_sem_job() {
+        assert!(may_retire(&runner(1, RunnerStatus::Idle, at(0))));
+        assert!(may_retire(&runner(1, RunnerStatus::Starting, at(0))));
+        assert!(!may_retire(&runner(1, RunnerStatus::Busy, at(0))));
+        assert!(!may_retire(&runner(1, RunnerStatus::Finished, at(0))));
+        let mut picked = runner(1, RunnerStatus::Idle, at(0));
+        picked.job_name = Some("clippy".into());
+        assert!(!may_retire(&picked));
+    }
+
+    #[test]
+    fn subida_e_cancelada_ao_pausar_remover_ou_parar() {
+        let p = pool();
+        let r = runner(1, RunnerStatus::Starting, at(0));
+        assert!(start_still_wanted(Some(&p), Some(&r)));
+        assert!(!start_still_wanted(None, Some(&r)));
+        assert!(!start_still_wanted(Some(&p), None));
+
+        let mut paused = p.clone();
+        paused.enabled = false;
+        assert!(!start_still_wanted(Some(&paused), Some(&r)));
+        let mut removing = p.clone();
+        removing.status = PoolStatus::Removing.as_str().into();
+        assert!(!start_still_wanted(Some(&removing), Some(&r)));
+        let mut stopping = r.clone();
+        stopping.stop_requested = true;
+        assert!(!start_still_wanted(Some(&p), Some(&stopping)));
+        let stopped = runner(1, RunnerStatus::Stopped, at(0));
+        assert!(!start_still_wanted(Some(&p), Some(&stopped)));
+    }
+
+    #[test]
+    fn remocao_insiste_no_github_por_prazo_finito() {
+        let mut p = pool();
+        p.status = PoolStatus::Removing.as_str().into();
+        assert!(!removal_cleanup_expired(&p, at(REMOVAL_CLEANUP_SECS - 1)));
+        assert!(removal_cleanup_expired(&p, at(REMOVAL_CLEANUP_SECS)));
+    }
+
+    #[test]
+    fn sondagem_espera_o_resultado_da_anterior() {
+        let mut p = pool();
+        p.desired_runners = 3;
+        p.failures = 2;
+        p.backoff_until = Some(at(10).into());
+        let probe = runner(9, RunnerStatus::Starting, at(20));
+        let listed = [container(&probe.name, "running")];
+        let runners = [probe];
+        let none = HashSet::new();
+        assert!(plan(&p, &runners, Some(&listed), &none, true, at(40)).is_empty());
+
+        p.status = PoolStatus::Error.as_str().into();
+        p.failures = 5;
+        assert!(plan(&p, &runners, Some(&listed), &none, true, at(40)).is_empty());
+        assert_eq!(
+            plan(&p, &[], Some(&[]), &none, true, at(40)),
+            vec![Action::Start]
         );
     }
 

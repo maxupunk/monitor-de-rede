@@ -119,7 +119,7 @@ class _RunnerDiagnosticsPanelState
         if (_loading && diagnostics == null) ...<Widget>[
           RunnerWorkflowSnippet(
             labels: pool.labels,
-            recommendedRunsOn: kRecommendedRunnerRunsOn,
+            recommendedRunsOn: pool.workflowSnippet,
           ),
           const SizedBox(height: 12),
           const LoadingStateView(
@@ -148,7 +148,7 @@ class _RunnerDiagnosticsPanelState
           const SizedBox(height: 12),
           RunnerWorkflowSnippet(
             labels: pool.labels,
-            recommendedRunsOn: kRecommendedRunnerRunsOn,
+            recommendedRunsOn: pool.workflowSnippet,
           ),
         ] else if (diagnostics != null) ...<Widget>[
           if (_loadError != null) ...<Widget>[

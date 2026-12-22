@@ -148,12 +148,35 @@ pub fn build_failed(build: &BuildView) -> NotificationMessage {
     }
 }
 
+/// Compilou, mas os deploys não foram abertos: o motivo vem gravado na
+/// compilação.
+#[must_use]
+pub fn deploys_not_opened(build: &BuildView) -> NotificationMessage {
+    NotificationMessage {
+        title: format!("Versão compilada, mas não publicada: {}", build.application),
+        body: format!(
+            "Commit {}: {}",
+            build.short_sha,
+            build.error.as_deref().unwrap_or("erro desconhecido")
+        ),
+        ..build_failed(build)
+    }
+}
+
 /// Avisa a falha de uma compilação pelos canais e pelo Web Push.
 pub async fn send_build_failed(ctx: &AppContext, build: &BuildView) {
+    send_build(ctx, build, build_failed(build)).await;
+}
+
+/// Avisa que os deploys de uma compilação pronta não foram abertos.
+pub async fn send_deploys_not_opened(ctx: &AppContext, build: &BuildView) {
+    send_build(ctx, build, deploys_not_opened(build)).await;
+}
+
+async fn send_build(ctx: &AppContext, build: &BuildView, message: NotificationMessage) {
     let Ok(central) = Central::from_context(ctx) else {
         return;
     };
-    let message = build_failed(build);
     central.notify(ctx, &message).await;
     let url = format!("/deploys?build={}", build.id);
     let payload = json!({

@@ -26,7 +26,6 @@ use sea_orm::{
 };
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use agent_protocol::{
     docker::{
@@ -36,7 +35,8 @@ use agent_protocol::{
     policy::Permission,
 };
 use netmonitor_core::{
-    agents::{hub::AgentHub, HostKey},
+    agents::{hub::AgentHub, HostKey, PROBE_DELETED_EVENT},
+    audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
     events::{DomainEvent, EventBus},
     models::{ci_runner_pools, ci_runners},
     shared::{
@@ -46,10 +46,13 @@ use netmonitor_core::{
 };
 
 use super::{
-    events, github,
+    events,
+    github::{self, Removal},
     hosts::{self as runner_hosts, HostLimits},
     plan::{self, Action},
-    pools, PoolStatus, RunnerStatus,
+    pools,
+    store::{self, load_pool_runners, update_pool_state, PoolChange},
+    PoolStatus, RunnerStatus,
 };
 use crate::{
     deploys::{access, connections},
@@ -59,16 +62,14 @@ use crate::{
 /// Relógio de segurança no backend (controle interno, não alimenta a tela).
 pub const SAFETY_TICK: Duration = Duration::from_secs(30);
 
-/// Quantos runners recentes do pool são carregados para a janela de contenção
-/// de falhas e limpeza de registros sem job.
-const RECENT_RUNNERS_LIMIT: u64 = 50;
-
 /// Tópico publicado quando um agente conecta ou desconecta.
 const PROBE_STATUS_EVENT: &str = "probe:status";
 
 struct ActiveWait {
     pool_id: i64,
     cancel: CancellationToken,
+    /// Desde quando o container não aparece mais de pé no agente.
+    missing_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -77,6 +78,7 @@ struct Inner {
     pending_pools: Mutex<HashSet<i64>>,
     reconcile_all: AtomicBool,
     active_waits: Mutex<HashMap<i64, ActiveWait>>,
+    active_starts: Mutex<HashSet<i64>>,
 }
 
 /// Estado compartilhado do supervisor neste processo (ADR 028).
@@ -152,6 +154,7 @@ impl RunnerSupervisor {
             ActiveWait {
                 pool_id,
                 cancel: cancel.clone(),
+                missing_since: None,
             },
         );
         Some(cancel)
@@ -181,6 +184,54 @@ impl RunnerSupervisor {
         }
     }
 
+    /// Marca a subida de `runner_id` como em curso até a guarda cair.
+    fn track_start(&self, runner_id: i64) -> StartGuard {
+        self.lock_starts().insert(runner_id);
+        StartGuard {
+            supervisor: self.clone(),
+            runner_id,
+        }
+    }
+
+    fn active_starts(&self) -> HashSet<i64> {
+        self.lock_starts().clone()
+    }
+
+    /// Dos runners vivos, os que não estão de pé em `listed` mas têm
+    /// explicação: a subida corre neste processo (`starting`), ou há um
+    /// `RunnerWait` prestes a relatar a saída.
+    fn accounted_absences(
+        &self,
+        runners: &[ci_runners::Model],
+        listed: &[RunnerContainer],
+        starting: &HashSet<i64>,
+        now: DateTime<Utc>,
+    ) -> HashSet<i64> {
+        let alive: HashSet<&str> = listed
+            .iter()
+            .filter(|container| plan::is_container_alive(&container.state))
+            .map(|container| container.name.as_str())
+            .collect();
+        let grace = chrono::Duration::seconds(plan::EXIT_REPORT_GRACE_SECS);
+        let mut waits = self.lock_waits();
+        let mut accounted = HashSet::new();
+        for runner in runners {
+            let wait = waits.get_mut(&runner.id);
+            if alive.contains(runner.name.as_str()) {
+                if let Some(wait) = wait {
+                    wait.missing_since = None;
+                }
+                continue;
+            }
+            let exiting =
+                wait.is_some_and(|wait| now - *wait.missing_since.get_or_insert(now) < grace);
+            if exiting || starting.contains(&runner.id) {
+                accounted.insert(runner.id);
+            }
+        }
+        accounted
+    }
+
     #[cfg(test)]
     fn active_wait_count(&self) -> usize {
         self.lock_waits().len()
@@ -189,6 +240,13 @@ impl RunnerSupervisor {
     fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashSet<i64>> {
         self.inner
             .pending_pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_starts(&self) -> std::sync::MutexGuard<'_, HashSet<i64>> {
+        self.inner
+            .active_starts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -212,6 +270,17 @@ impl Drop for WaitGuard {
     }
 }
 
+struct StartGuard {
+    supervisor: RunnerSupervisor,
+    runner_id: i64,
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        self.supervisor.lock_starts().remove(&self.runner_id);
+    }
+}
+
 /// O laço do supervisor no processo líder da função `Background` (ADR 025).
 ///
 /// Ao perder a liderança o futuro é descartado e o `DropGuard` cancela todos
@@ -221,7 +290,7 @@ pub async fn run(ctx: AppContext) {
     let run_cancel = CancellationToken::new();
     let _drop_guard = run_cancel.clone().drop_guard();
 
-    if let Err(error) = recover_interrupted_starts(&ctx, Utc::now()).await {
+    if let Err(error) = recover_interrupted_starts(&ctx, &supervisor, Utc::now()).await {
         tracing::warn!(%error, "falha ao recuperar subidas interrompidas de runners");
     }
 
@@ -233,14 +302,17 @@ pub async fn run(ctx: AppContext) {
         if let Err(error) = reconcile(&ctx, &supervisor, scope, Utc::now(), &run_cancel).await {
             tracing::warn!(%error, "ciclo do supervisor de runners do GitHub falhou");
         }
-        if let Some(online_probe_id) = wait_for_trigger(&supervisor, &mut bus_rx).await {
-            if let Err(error) = pools::recover_pools_for_probe(&ctx, online_probe_id).await {
-                tracing::warn!(
-                    probe_id = online_probe_id,
-                    %error,
-                    "falha ao liberar pools após reconexão do agente"
-                );
+        if let Some(change) = wait_for_trigger(&supervisor, &mut bus_rx).await {
+            if change.online {
+                if let Err(error) = pools::recover_pools_for_probe(&ctx, change.probe_id).await {
+                    tracing::warn!(
+                        probe_id = change.probe_id,
+                        %error,
+                        "falha ao liberar pools após reconexão do agente"
+                    );
+                }
             }
+            events::publish_agent(&ctx, change.probe_id).await;
         }
     }
 }
@@ -248,7 +320,7 @@ pub async fn run(ctx: AppContext) {
 async fn wait_for_trigger(
     supervisor: &RunnerSupervisor,
     bus_rx: &mut Option<broadcast::Receiver<DomainEvent>>,
-) -> Option<i64> {
+) -> Option<AgentChange> {
     let sleep = tokio::time::sleep(SAFETY_TICK);
     tokio::pin!(sleep);
     loop {
@@ -265,9 +337,9 @@ async fn wait_for_trigger(
                         supervisor.nudge_all();
                         return None;
                     }
-                    ProbeWake::AgentOnline(probe_id) => {
+                    ProbeWake::Agent(change) => {
                         supervisor.nudge_all();
-                        return Some(probe_id);
+                        return Some(change);
                     }
                 }
             }
@@ -275,13 +347,24 @@ async fn wait_for_trigger(
     }
 }
 
+/// Um agente conectou ou caiu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AgentChange {
+    probe_id: i64,
+    online: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeWake {
     Ignore,
     ReconcileAll,
-    AgentOnline(i64),
+    Agent(AgentChange),
 }
 
 fn classify_probe_event(event: &DomainEvent) -> ProbeWake {
+    if event.event_type == PROBE_DELETED_EVENT {
+        return ProbeWake::ReconcileAll;
+    }
     if event.event_type != PROBE_STATUS_EVENT {
         return ProbeWake::Ignore;
     }
@@ -301,10 +384,9 @@ fn classify_probe_event(event: &DomainEvent) -> ProbeWake {
         .get("id")
         .or_else(|| event.payload.get("probeId"))
         .and_then(serde_json::Value::as_i64);
-    match (online, probe_id) {
-        (true, Some(id)) => ProbeWake::AgentOnline(id),
-        _ => ProbeWake::ReconcileAll,
-    }
+    probe_id.map_or(ProbeWake::ReconcileAll, |probe_id| {
+        ProbeWake::Agent(AgentChange { probe_id, online })
+    })
 }
 
 async fn wait_probe_status(bus_rx: &mut Option<broadcast::Receiver<DomainEvent>>) -> ProbeWake {
@@ -324,24 +406,31 @@ async fn wait_probe_status(bus_rx: &mut Option<broadcast::Receiver<DomainEvent>>
 
 /// Runners que estavam em `starting` sem `container` gravado quando a central
 /// reiniciou não têm mais a tarefa de `RunnerStart`: viram `lost` para liberar
-/// a vaga e limpar o registro no GitHub.
-async fn recover_interrupted_starts(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<()> {
+/// a vaga e limpar o registro no GitHub. Num processo que só voltou a liderar,
+/// a tarefa pode seguir viva: essas ficam.
+async fn recover_interrupted_starts(
+    ctx: &AppContext,
+    supervisor: &RunnerSupervisor,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
     let stale = ci_runners::Entity::find()
         .filter(ci_runners::Column::Status.eq(RunnerStatus::Starting.as_str()))
         .filter(ci_runners::Column::Container.is_null())
         .all(&ctx.db)
         .await?;
+    let starting = supervisor.active_starts();
     let mut touched_pools = HashSet::new();
     for runner in stale {
-        let txn = begin_write(&ctx.db).await?;
-        let mut active: ci_runners::ActiveModel = runner.clone().into();
-        active.status = Set(RunnerStatus::Lost.as_str().to_string());
-        active.error = Set(Some(
-            "A central reiniciou enquanto o runner estava subindo".to_string(),
-        ));
-        active.finished_at = Set(Some(now.into()));
-        active.update(&txn).await?;
-        txn.commit().await?;
+        if starting.contains(&runner.id) {
+            continue;
+        }
+        store::close_runner(ctx, runner.id, now, |_, _| {
+            (
+                RunnerStatus::Lost,
+                Some("A central reiniciou enquanto o runner estava subindo".to_string()),
+            )
+        })
+        .await?;
         touched_pools.insert(runner.pool_id);
     }
     for pool_id in touched_pools {
@@ -365,28 +454,6 @@ async fn load_pools(
         }
     };
     Ok(rows)
-}
-
-async fn load_pool_runners(ctx: &AppContext, pool_id: i64) -> AppResult<Vec<ci_runners::Model>> {
-    let mut live = ci_runners::Entity::find()
-        .filter(ci_runners::Column::PoolId.eq(pool_id))
-        .filter(ci_runners::Column::Status.is_in(RunnerStatus::LIVE.map(RunnerStatus::as_str)))
-        .order_by_asc(ci_runners::Column::Id)
-        .all(&ctx.db)
-        .await?;
-    let live_ids: HashSet<i64> = live.iter().map(|r| r.id).collect();
-    let recent = ci_runners::Entity::find()
-        .filter(ci_runners::Column::PoolId.eq(pool_id))
-        .order_by_desc(ci_runners::Column::Id)
-        .limit(RECENT_RUNNERS_LIMIT)
-        .all(&ctx.db)
-        .await?;
-    for runner in recent {
-        if !live_ids.contains(&runner.id) {
-            live.push(runner);
-        }
-    }
-    Ok(live)
 }
 
 enum AgentProbeState {
@@ -460,9 +527,22 @@ async fn reconcile(
     now: DateTime<Utc>,
     run_cancel: &CancellationToken,
 ) -> AppResult<()> {
+    if scope == ReconcileScope::All {
+        if let Err(error) = events::forget_missing(ctx).await {
+            tracing::warn!(%error, "falha ao descartar snapshots de pools excluídos");
+        }
+    }
     let pools = load_pools(ctx, scope).await?;
     if pools.is_empty() {
         return Ok(());
+    }
+
+    // O banco antes do agente: um runner que sobe entre as duas leituras tem de
+    // aparecer na lista, não faltar nela.
+    let starting = supervisor.active_starts();
+    let mut runners_by_pool: HashMap<i64, Vec<ci_runners::Model>> = HashMap::new();
+    for pool in &pools {
+        runners_by_pool.insert(pool.id, load_pool_runners(ctx, pool.id).await?);
     }
 
     // Consulta cada agente uma vez por ciclo (mesmo com vários pools no mesmo host).
@@ -501,10 +581,13 @@ async fn reconcile(
             .get(&probe_id)
             .unwrap_or(&default_host_limits);
         let host_budget = budgets.entry(probe_id).or_default();
+        let runners = runners_by_pool.remove(&pool.id).unwrap_or_default();
         if let Err(error) = reconcile_pool(
             ctx,
             supervisor,
             pool,
+            runners,
+            &starting,
             state,
             host_limit,
             host_budget,
@@ -524,6 +607,8 @@ async fn reconcile_pool(
     ctx: &AppContext,
     supervisor: &RunnerSupervisor,
     mut pool: ci_runner_pools::Model,
+    runners: Vec<ci_runners::Model>,
+    starting: &HashSet<i64>,
     agent_state: &AgentProbeState,
     host_limit: &HostLimits,
     host_budget: &mut usize,
@@ -551,45 +636,47 @@ async fn reconcile_pool(
         if pool.last_error.as_deref() != Some(message.as_str())
             || pool.status != PoolStatus::Error.as_str()
         {
-            pool = update_pool_state(
-                ctx,
-                &pool,
-                PoolStatus::Error,
-                Some(Some(message)),
-                None,
-                None,
-            )
-            .await?;
+            pool = update_pool_state(ctx, &pool, PoolStatus::Error, PoolChange::error(message))
+                .await?;
             changed = true;
         }
     }
 
     // Re-conferência de política de PR de fork em repositório público (ADR 029 §2.8).
     let mut fork_verified = !pool.public_repository;
+    let mut unverified_reason = None;
     if pool.public_repository && pool.enabled && pool.status != PoolStatus::Removing.as_str() {
         match recheck_public_fork_policy(ctx, &pool).await {
             ForkCheck::Allowed => {
                 fork_verified = true;
+                // Sem falha contada, a mensagem só pode ser a da conferência
+                // que não respondeu — e agora respondeu.
+                if pool.status != PoolStatus::Error.as_str()
+                    && pool.failures == 0
+                    && pool.last_error.is_some()
+                {
+                    let status = PoolStatus::parse(&pool.status)?;
+                    let change = PoolChange {
+                        last_error: Some(None),
+                        ..PoolChange::default()
+                    };
+                    pool = update_pool_state(ctx, &pool, status, change).await?;
+                    changed = true;
+                }
             }
             ForkCheck::Refused(reason) => {
                 if pool.status != PoolStatus::Error.as_str()
                     || pool.last_error.as_deref() != Some(reason.as_str())
                 {
-                    pool = update_pool_state(
-                        ctx,
-                        &pool,
-                        PoolStatus::Error,
-                        Some(Some(reason)),
-                        None,
-                        None,
-                    )
-                    .await?;
+                    pool =
+                        update_pool_state(ctx, &pool, PoolStatus::Error, PoolChange::error(reason))
+                            .await?;
                     changed = true;
                 }
             }
-            ForkCheck::Indeterminate => {
+            ForkCheck::Indeterminate(reason) => {
                 // Falha transitória ao consultar o GitHub: não abre runner novo neste ciclo.
-                fork_verified = false;
+                unverified_reason = Some(reason);
             }
         }
     }
@@ -598,15 +685,32 @@ async fn reconcile_pool(
     // política de fork (nunca por laço de quebra) assim que o agente volta
     // pronto e a política é confirmada.
     if can_auto_recover_error(&pool, agent_online, permission_missing, fork_verified) {
-        pool = update_pool_state(ctx, &pool, PoolStatus::Starting, Some(None), None, None).await?;
+        let change = PoolChange {
+            last_error: Some(None),
+            ..PoolChange::default()
+        };
+        update_pool_state(ctx, &pool, PoolStatus::Starting, change).await?;
         changed = true;
     }
 
-    let runners = load_pool_runners(ctx, pool_id).await?;
+    // As conferências acima falam com o agente e o GitHub: o operador pode ter
+    // pausado ou removido o pool nesse meio.
+    let Some(current) = ci_runner_pools::Entity::find_by_id(pool_id)
+        .one(&ctx.db)
+        .await?
+    else {
+        events::publish_deleted(ctx, pool_id);
+        return Ok(());
+    };
+    pool = current;
+    let accounted = listed
+        .map(|listed| supervisor.accounted_absences(&runners, listed, starting, now))
+        .unwrap_or_default();
     let actions = plan::plan(
         &pool,
         &runners,
         listed,
+        &accounted,
         agent_online && !permission_missing,
         now,
     );
@@ -620,16 +724,20 @@ async fn reconcile_pool(
         .map(|container| (container.name.as_str(), container))
         .collect();
 
+    let mut failed_now = false;
     for action in actions {
         match action {
             Action::MarkLost { runner_id } => {
                 supervisor.cancel_wait(runner_id);
-                mark_runner_lost(ctx, runner_id, now).await?;
+                let closed = close_missing_runner(ctx, pool_id, runner_id, now).await?;
+                failed_now |= closed.is_some_and(|row| row.status == RunnerStatus::Failed.as_str());
                 changed = true;
             }
             Action::Deregister { github_runner_id } => {
-                if deregister_github_runner(ctx, &pool, github_runner_id).await {
-                    clear_github_runner_id(ctx, pool_id, github_runner_id).await?;
+                if release_from_github(ctx, &pool, github_runner_id)
+                    .await
+                    .is_done()
+                {
                     changed = true;
                 }
             }
@@ -637,7 +745,7 @@ async fn reconcile_pool(
                 let container_id = listed_by_name
                     .get(name.as_str())
                     .map(|container| container.container.clone());
-                let adopted = adopt_runner(ctx, pool_id, &name, container_id, now).await?;
+                let adopted = store::adopt_runner(ctx, pool_id, &name, container_id, now).await?;
                 ensure_wait(
                     ctx,
                     supervisor,
@@ -651,9 +759,14 @@ async fn reconcile_pool(
             }
             Action::Stop { runner_id } => {
                 if let Some(runner) = runners_by_id.get(&runner_id) {
-                    if stop_runner_container(ctx, supervisor, &pool, runner, now).await {
+                    if stop_runner_container(ctx, supervisor, &pool, runner, false, now).await {
                         changed = true;
                     }
+                }
+            }
+            Action::Retire { runner_id } => {
+                if retire_runner(ctx, supervisor, &pool, runner_id, now).await? {
+                    changed = true;
                 }
             }
             Action::Backoff { until } => {
@@ -661,15 +774,28 @@ async fn reconcile_pool(
                     ctx,
                     &pool,
                     PoolStatus::parse(&pool.status).unwrap_or(PoolStatus::Degraded),
-                    None,
-                    None,
-                    Some(Some(until)),
+                    PoolChange {
+                        backoff_until: Some(Some(until)),
+                        ..PoolChange::default()
+                    },
                 )
                 .await?;
                 changed = true;
             }
             Action::Start => {
+                // A falha apurada neste ciclo ainda vai agendar o backoff.
+                if failed_now {
+                    continue;
+                }
                 if !fork_verified {
+                    if let Some(reason) = unverified_reason.take() {
+                        if pool.last_error.as_deref() != Some(reason.as_str()) {
+                            let status = PoolStatus::parse(&pool.status)?;
+                            let change = PoolChange::error(reason);
+                            update_pool_state(ctx, &pool, status, change).await?;
+                            changed = true;
+                        }
+                    }
                     continue;
                 }
                 if *host_budget == 0 {
@@ -681,7 +807,7 @@ async fn reconcile_pool(
                     continue;
                 }
                 *host_budget -= 1;
-                let created = insert_starting_runner(ctx, &pool).await?;
+                let created = store::insert_starting_runner(ctx, &pool).await?;
                 spawn_start_runner(
                     ctx.clone(),
                     supervisor.clone(),
@@ -693,8 +819,20 @@ async fn reconcile_pool(
                 changed = true;
             }
             Action::DeletePool => {
+                let left = store::left_on_github(ctx, pool_id).await?;
+                if !left.is_empty() {
+                    if !plan::removal_cleanup_expired(&pool, now) {
+                        tracing::warn!(
+                            pool_id,
+                            left = left.len(),
+                            "runners ainda no GitHub: a remoção do pool tenta de novo"
+                        );
+                        continue;
+                    }
+                    audit_left_on_github(ctx, &pool, &left).await;
+                }
                 supervisor.cancel_pool_waits(pool_id);
-                delete_pool_row(ctx, pool_id).await?;
+                store::delete_pool(ctx, pool_id).await?;
                 events::publish_deleted(ctx, pool_id);
                 events::publish_host(ctx, pool.probe_id).await;
                 return Ok(());
@@ -768,50 +906,35 @@ async fn reconcile_pool(
     }
 
     let next_status = plan::pool_status(&effective_pool, &fresh_runners, agent_online, now);
-    let (next_error, next_failures, next_backoff) = if next_status == PoolStatus::Healthy {
-        let clear_err = current_pool.last_error.is_some().then_some(None);
-        let clear_fail = (current_pool.failures != 0).then_some(0);
-        let clear_backoff = current_pool.backoff_until.is_some().then_some(None);
-        (clear_err, clear_fail, clear_backoff)
-    } else if next_status == PoolStatus::Error
-        && current_pool.last_error.is_none()
-        && plan::is_crash_looping(&current_pool, &fresh_runners, now)
-    {
-        (
-            Some(Some(
-                "Pool em contenção após 5 falhas em 10 minutos. Uma nova tentativa automática \
-                 acontecerá ao fim do intervalo."
-                    .to_string(),
-            )),
-            None,
-            current_pool
+    let crash_looping = next_status == PoolStatus::Error
+        && plan::is_crash_looping(&current_pool, &fresh_runners, now);
+    let change = if next_status == PoolStatus::Healthy {
+        PoolChange {
+            last_error: current_pool.last_error.is_some().then_some(None),
+            failures: (current_pool.failures != 0).then_some(0),
+            backoff_until: current_pool.backoff_until.is_some().then_some(None),
+        }
+    } else if crash_looping {
+        PoolChange {
+            last_error: current_pool.last_error.is_none().then(|| {
+                Some(
+                    "Pool em contenção após 5 falhas em 10 minutos. Uma nova tentativa automática \
+                     acontecerá ao fim do intervalo."
+                        .to_string(),
+                )
+            }),
+            failures: None,
+            backoff_until: current_pool
                 .backoff_until
                 .is_none()
                 .then(|| Some(plan::next_error_retry_at(now))),
-        )
-    } else if next_status == PoolStatus::Error
-        && current_pool.backoff_until.is_none()
-        && plan::is_crash_looping(&current_pool, &fresh_runners, now)
-    {
-        (None, None, Some(Some(plan::next_error_retry_at(now))))
+        }
     } else {
-        (None, None, None)
+        PoolChange::default()
     };
 
-    if current_pool.status != next_status.as_str()
-        || next_error.is_some()
-        || next_failures.is_some()
-        || next_backoff.is_some()
-    {
-        update_pool_state(
-            ctx,
-            &current_pool,
-            next_status,
-            next_error,
-            next_failures,
-            next_backoff,
-        )
-        .await?;
+    if current_pool.status != next_status.as_str() || !change.is_empty() {
+        update_pool_state(ctx, &current_pool, next_status, change).await?;
         changed = true;
     }
 
@@ -839,201 +962,150 @@ fn can_auto_recover_error(
 enum ForkCheck {
     Allowed,
     Refused(String),
-    Indeterminate,
+    /// O GitHub não respondeu: o motivo, para a tela.
+    Indeterminate(String),
 }
 
+impl ForkCheck {
+    /// Uma recusa do GitHub precisa do operador; indisponibilidade, só de tempo.
+    fn from_error(error: &AppError) -> Self {
+        if error.status().is_server_error() {
+            Self::Indeterminate(format!(
+                "Não deu para conferir o repositório público no GitHub ({error}). A central tenta \
+                 de novo sozinha."
+            ))
+        } else {
+            Self::Refused(format!(
+                "O GitHub recusou a conferência do repositório público: {error}. Confira em \
+                 Deploys → Conexões se o GitHub App segue instalado e com acesso ao repositório."
+            ))
+        }
+    }
+}
+
+const PUBLIC_WITHOUT_TERMS: &str =
+    "O repositório ficou público no GitHub, e este pool foi criado com ele privado. Para usar \
+     runners nele, remova o pool e crie outro: a criação confere a aprovação de PR de fork e pede \
+     o termo de repositório público.";
+
 async fn recheck_public_fork_policy(ctx: &AppContext, pool: &ci_runner_pools::Model) -> ForkCheck {
+    if pool.public_ack_by.is_none() {
+        return ForkCheck::Refused(PUBLIC_WITHOUT_TERMS.into());
+    }
     let Some(repository) = pool.repository.as_deref() else {
         return ForkCheck::Refused("Pool de repositório público sem repositório definido".into());
     };
-    let connection = match connections::find(&ctx.db, pool.github_connection_id).await {
-        Ok(connection) => connection,
+    match fork_policy(ctx, pool, repository).await {
+        Ok(Ok(())) => ForkCheck::Allowed,
+        Ok(Err(reason)) => ForkCheck::Refused(reason),
         Err(error) => {
-            tracing::warn!(pool_id = pool.id, %error, "conexão GitHub indisponível na conferência de fork");
-            return ForkCheck::Indeterminate;
+            tracing::warn!(pool_id = pool.id, %error, "falha ao conferir a política de fork do repositório público");
+            ForkCheck::from_error(&error)
         }
-    };
+    }
+}
+
+async fn fork_policy(
+    ctx: &AppContext,
+    pool: &ci_runner_pools::Model,
+    repository: &str,
+) -> AppResult<Result<(), String>> {
+    let connection = connections::find(&ctx.db, pool.github_connection_id).await?;
     if !connection.can_manage_runners {
-        return ForkCheck::Refused(
+        return Ok(Err(
             "O GitHub App perdeu a permissão Administration (Read & write): conceda novamente \
              para retomar os runners."
                 .into(),
-        );
+        ));
     }
-    let client = match access::runners_client(&connection, repository).await {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(pool_id = pool.id, %error, "falha ao autenticar no GitHub para conferir política de fork");
-            return ForkCheck::Indeterminate;
-        }
-    };
-    match github::fork_approval(&client, repository).await {
-        Ok(approval) => match plan::evaluate_fork_policy(true, Some(&approval.approval_policy)) {
-            Ok(()) => ForkCheck::Allowed,
-            Err(reason) => ForkCheck::Refused(reason),
-        },
-        Err(error) => {
-            tracing::warn!(pool_id = pool.id, %error, "falha ao ler política de fork do repositório público");
-            ForkCheck::Indeterminate
-        }
-    }
+    let client = access::runners_client(&connection, repository).await?;
+    let approval = github::fork_approval(&client, repository).await?;
+    Ok(plan::evaluate_fork_policy(
+        true,
+        Some(&approval.approval_policy),
+    ))
 }
 
-async fn update_pool_state(
+/// Registra os runners que ficaram no GitHub de um pool já apagado aqui.
+async fn audit_left_on_github(
     ctx: &AppContext,
     pool: &ci_runner_pools::Model,
-    status: PoolStatus,
-    last_error: Option<Option<String>>,
-    failures: Option<i32>,
-    backoff_until: Option<Option<DateTime<Utc>>>,
-) -> AppResult<ci_runner_pools::Model> {
-    let txn = begin_write(&ctx.db).await?;
-    let mut active: ci_runner_pools::ActiveModel = pool.clone().into();
-    active.status = Set(status.as_str().to_string());
-    if let Some(error) = last_error {
-        active.last_error = Set(error);
+    left: &[ci_runners::Model],
+) {
+    let names: Vec<&str> = left.iter().map(|runner| runner.name.as_str()).collect();
+    let description = format!(
+        "Pool de runners '{}' removido, mas o GitHub não confirmou a remoção de: {}. Remova-os em \
+         {} → Settings → Actions → Runners",
+        pool.name,
+        names.join(", "),
+        pool.repository.as_deref().unwrap_or("repositório")
+    );
+    tracing::warn!(pool_id = pool.id, "{description}");
+    let logged = AuditService::new(&ctx.db)
+        .log(
+            AuditActor::default(),
+            AuditEntryInput {
+                action: AuditAction::Delete,
+                resource_type: ResourceType::Deploy,
+                resource_id: Some(pool.id),
+                resource_label: Some(pool.name.clone()),
+                description: Some(description),
+                changes: None,
+            },
+        )
+        .await;
+    if let Err(error) = logged {
+        tracing::warn!(pool_id = pool.id, %error, "falha ao auditar runners que ficaram no GitHub");
     }
-    if let Some(count) = failures {
-        active.failures = Set(count);
-    }
-    if let Some(until) = backoff_until {
-        active.backoff_until = Set(until.map(Into::into));
-    }
-    let updated = active.update(&txn).await?;
-    txn.commit().await?;
-    Ok(updated)
 }
 
-async fn delete_pool_row(ctx: &AppContext, pool_id: i64) -> AppResult<()> {
-    let txn = begin_write(&ctx.db).await?;
-    ci_runner_pools::Entity::delete_by_id(pool_id)
-        .exec(&txn)
-        .await?;
-    txn.commit().await?;
-    Ok(())
+/// O resultado de tirar um runner do GitHub.
+enum Release {
+    Done,
+    /// O GitHub recusou: há um job rodando nele.
+    Busy,
+    Failed(AppError),
 }
 
-async fn mark_runner_lost(ctx: &AppContext, runner_id: i64, now: DateTime<Utc>) -> AppResult<()> {
-    let txn = begin_write(&ctx.db).await?;
-    if let Some(runner) = ci_runners::Entity::find_by_id(runner_id).one(&txn).await? {
-        if RunnerStatus::parse(&runner.status).is_ok_and(RunnerStatus::is_live) {
-            let mut active: ci_runners::ActiveModel = runner.into();
-            active.status = Set(RunnerStatus::Lost.as_str().to_string());
-            active.finished_at = Set(Some(now.into()));
-            active.update(&txn).await?;
-        }
+impl Release {
+    const fn is_done(&self) -> bool {
+        matches!(self, Self::Done)
     }
-    txn.commit().await?;
-    Ok(())
 }
 
-async fn adopt_runner(
-    ctx: &AppContext,
-    pool_id: i64,
-    name: &str,
-    container: Option<String>,
-    now: DateTime<Utc>,
-) -> AppResult<ci_runners::Model> {
-    let txn = begin_write(&ctx.db).await?;
-    let existing = ci_runners::Entity::find()
-        .filter(ci_runners::Column::PoolId.eq(pool_id))
-        .filter(ci_runners::Column::Name.eq(name))
-        .order_by_desc(ci_runners::Column::Id)
-        .one(&txn)
-        .await?;
-    let row = if let Some(runner) = existing {
-        let mut active: ci_runners::ActiveModel = runner.into();
-        active.status = Set(RunnerStatus::Starting.as_str().to_string());
-        if container.is_some() {
-            active.container = Set(container);
-        }
-        active.finished_at = Set(None);
-        active.update(&txn).await?
-    } else {
-        ci_runners::ActiveModel {
-            pool_id: Set(pool_id),
-            github_runner_id: Set(None),
-            name: Set(name.to_string()),
-            container: Set(container),
-            status: Set(RunnerStatus::Starting.as_str().to_string()),
-            stop_requested: Set(false),
-            job_name: Set(None),
-            job_result: Set(None),
-            error: Set(None),
-            started_at: Set(Some(now.into())),
-            job_started_at: Set(None),
-            finished_at: Set(None),
-            ..Default::default()
-        }
-        .insert(&txn)
-        .await?
-    };
-    txn.commit().await?;
-    Ok(row)
-}
-
-async fn insert_starting_runner(
-    ctx: &AppContext,
-    pool: &ci_runner_pools::Model,
-) -> AppResult<ci_runners::Model> {
-    let suffix = &Uuid::new_v4().simple().to_string()[..6];
-    let name = plan::runner_name(&pool.name, pool.id, suffix);
-    let txn = begin_write(&ctx.db).await?;
-    let row = ci_runners::ActiveModel {
-        pool_id: Set(pool.id),
-        github_runner_id: Set(None),
-        name: Set(name),
-        container: Set(None),
-        status: Set(RunnerStatus::Starting.as_str().to_string()),
-        stop_requested: Set(false),
-        job_name: Set(None),
-        job_result: Set(None),
-        error: Set(None),
-        started_at: Set(None),
-        job_started_at: Set(None),
-        finished_at: Set(None),
-        ..Default::default()
-    }
-    .insert(&txn)
-    .await?;
-    txn.commit().await?;
-    Ok(row)
-}
-
-async fn deregister_github_runner(
+async fn remove_on_github(
     ctx: &AppContext,
     pool: &ci_runner_pools::Model,
     github_runner_id: i64,
-) -> bool {
+) -> AppResult<Removal> {
     let Some(repository) = pool.repository.as_deref() else {
-        return true;
+        return Ok(Removal::Removed);
     };
-    let connection = match connections::find(&ctx.db, pool.github_connection_id).await {
-        Ok(connection) => connection,
-        Err(error) => {
-            tracing::warn!(
+    let connection = connections::find(&ctx.db, pool.github_connection_id).await?;
+    let client = access::runners_client(&connection, repository).await?;
+    github::delete_runner(&client, repository, github_runner_id).await
+}
+
+/// Tira o runner do GitHub e esquece o id dele.
+async fn release_from_github(
+    ctx: &AppContext,
+    pool: &ci_runner_pools::Model,
+    github_runner_id: i64,
+) -> Release {
+    let removed = match remove_on_github(ctx, pool, github_runner_id).await {
+        Ok(Removal::Removed) => store::clear_github_runner_id(ctx, pool.id, github_runner_id).await,
+        Ok(Removal::Busy) => {
+            tracing::debug!(
                 pool_id = pool.id,
                 github_runner_id,
-                %error,
-                "conexão GitHub ausente ao remover runner"
+                "o GitHub recusou remover o runner"
             );
-            return false;
+            return Release::Busy;
         }
+        Err(error) => Err(error),
     };
-    let client = match access::runners_client(&connection, repository).await {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(
-                pool_id = pool.id,
-                github_runner_id,
-                %error,
-                "falha ao autenticar no GitHub para remover runner"
-            );
-            return false;
-        }
-    };
-    match github::delete_runner(&client, repository, github_runner_id).await {
-        Ok(()) => true,
+    match removed {
+        Ok(()) => Release::Done,
         Err(error) => {
             tracing::warn!(
                 pool_id = pool.id,
@@ -1041,29 +1113,60 @@ async fn deregister_github_runner(
                 %error,
                 "falha ao remover runner no GitHub"
             );
-            false
+            Release::Failed(error)
         }
     }
 }
 
-async fn clear_github_runner_id(
-    ctx: &AppContext,
-    pool_id: i64,
-    github_runner_id: i64,
-) -> AppResult<()> {
-    let txn = begin_write(&ctx.db).await?;
-    let rows = ci_runners::Entity::find()
-        .filter(ci_runners::Column::PoolId.eq(pool_id))
-        .filter(ci_runners::Column::GithubRunnerId.eq(github_runner_id))
-        .all(&txn)
-        .await?;
-    for row in rows {
-        let mut active: ci_runners::ActiveModel = row.into();
-        active.github_runner_id = Set(None);
-        active.update(&txn).await?;
+/// Tira do GitHub um runner encerrado que nunca pegou job.
+async fn release_if_unused(ctx: &AppContext, runner: &ci_runners::Model) {
+    let Some(github_id) =
+        plan::should_deregister_on_exit(runner.github_runner_id, runner.job_name.as_deref(), None)
+    else {
+        return;
+    };
+    match pools::find(&ctx.db, runner.pool_id).await {
+        Ok(pool) => {
+            release_from_github(ctx, &pool, github_id).await;
+        }
+        Err(error) => {
+            tracing::warn!(runner = %runner.name, %error, "runner encerrado sem pool para o GitHub");
+        }
     }
-    txn.commit().await?;
-    Ok(())
+}
+
+/// Dispensa um runner sem job. O GitHub decide primeiro: ele recusa remover
+/// quem está com um job, e quem saiu de lá não recebe mais nenhum.
+async fn retire_runner(
+    ctx: &AppContext,
+    supervisor: &RunnerSupervisor,
+    pool: &ci_runner_pools::Model,
+    runner_id: i64,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    let Some(mut runner) = ci_runners::Entity::find_by_id(runner_id)
+        .one(&ctx.db)
+        .await?
+        .filter(plan::may_retire)
+    else {
+        return Ok(false);
+    };
+    let mut released = false;
+    if let Some(github_id) = runner.github_runner_id {
+        match release_from_github(ctx, pool, github_id).await {
+            Release::Done => {
+                released = true;
+                runner.github_runner_id = None;
+            }
+            Release::Busy => return Ok(false),
+            // Fora do ar: o próximo ciclo tenta de novo.
+            Release::Failed(error) if error.status().is_server_error() => return Ok(false),
+            // Sem acesso ao GitHub, esperar por ele deixaria o pool pausado com
+            // runners de pé para sempre: vale o que o log do runner diz.
+            Release::Failed(_) => {}
+        }
+    }
+    Ok(stop_runner_container(ctx, supervisor, pool, &runner, !released, now).await)
 }
 
 async fn stop_runner_container(
@@ -1071,11 +1174,20 @@ async fn stop_runner_container(
     supervisor: &RunnerSupervisor,
     pool: &ci_runner_pools::Model,
     runner: &ci_runners::Model,
+    only_without_job: bool,
     now: DateTime<Utc>,
 ) -> bool {
     let Ok(host) = hosts::resolve(ctx, HostKey::agent(pool.probe_id)) else {
         return false;
     };
+    match store::mark_stopping(ctx, runner.id, only_without_job).await {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(error) => {
+            tracing::warn!(pool_id = pool.id, runner = %runner.name, %error, "falha ao marcar a parada do runner");
+            return false;
+        }
+    }
     if let Err(error) = host.runners.stop_runner(&runner.name).await {
         tracing::warn!(
             pool_id = pool.id,
@@ -1086,22 +1198,11 @@ async fn stop_runner_container(
         return false;
     }
     supervisor.cancel_wait(runner.id);
-    if let Ok(txn) = begin_write(&ctx.db).await {
-        if let Ok(Some(current)) = ci_runners::Entity::find_by_id(runner.id).one(&txn).await {
-            if RunnerStatus::parse(&current.status).is_ok_and(RunnerStatus::is_live) {
-                let mut active: ci_runners::ActiveModel = current.into();
-                active.status = Set(RunnerStatus::Stopped.as_str().to_string());
-                active.finished_at = Set(Some(now.into()));
-                let _ = active.update(&txn).await;
-            }
-        }
-        let _ = txn.commit().await;
-    }
-    if let Some(gh_id) =
-        plan::should_deregister_on_exit(runner.github_runner_id, runner.job_name.as_deref(), None)
-    {
-        if deregister_github_runner(ctx, pool, gh_id).await {
-            let _ = clear_github_runner_id(ctx, pool.id, gh_id).await;
+    match store::close_runner(ctx, runner.id, now, |_, _| (RunnerStatus::Stopped, None)).await {
+        Ok(Some(closed)) => release_if_unused(ctx, &closed).await,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(pool_id = pool.id, runner = %runner.name, %error, "falha ao gravar a parada do runner");
         }
     }
     true
@@ -1115,7 +1216,9 @@ fn spawn_start_runner(
     host_limits: RunnerLimits,
     run_cancel: CancellationToken,
 ) {
+    let guard = supervisor.track_start(runner.id);
     tokio::spawn(async move {
+        let _guard = guard;
         if let Err(error) =
             start_runner_once(&ctx, &supervisor, &pool, &runner, &host_limits, &run_cancel).await
         {
@@ -1126,7 +1229,7 @@ fn spawn_start_runner(
                 %error,
                 "não foi possível subir o runner"
             );
-            fail_starting_runner(&ctx, &pool, runner.id, &message, Utc::now()).await;
+            fail_starting_runner(&ctx, runner.id, &message, Utc::now()).await;
             supervisor.nudge(pool.id);
         }
     });
@@ -1152,34 +1255,37 @@ async fn start_runner_once(
     }
     let client = access::runners_client(&connection, repository).await?;
 
-    // Última defesa antes de pedir o JIT em repositório público.
+    // Última defesa antes de pedir o JIT: a visibilidade e a política valem
+    // como estão agora no GitHub, não como na criação do pool.
+    if !pool.public_repository && !github::visibility(&client, repository).await?.private {
+        store::block_pool(ctx, pool.id, PUBLIC_WITHOUT_TERMS, true).await?;
+        return Err(AppError::validation(PUBLIC_WITHOUT_TERMS));
+    }
     if pool.public_repository {
         let approval = github::fork_approval(&client, repository).await?;
         if let Err(reason) = plan::evaluate_fork_policy(true, Some(&approval.approval_policy)) {
-            let _ = update_pool_state(
-                ctx,
-                pool,
-                PoolStatus::Error,
-                Some(Some(reason.clone())),
-                None,
-                None,
-            )
-            .await;
+            store::block_pool(ctx, pool.id, &reason, false).await?;
             return Err(AppError::validation(reason));
         }
     }
 
+    if !store::advance_start(ctx, pool.id, runner.id, |_| {}).await? {
+        abandon_start(ctx, pool, runner, None, None).await;
+        return Ok(());
+    }
     let labels = pools::full_labels(&pools::stored_labels(pool));
     let jit = github::generate_jit(&client, repository, &runner.name, &labels).await?;
 
     // Salva o `github_runner_id` antes do `RunnerStart` (nunca grava `jit.config`).
-    let txn = begin_write(&ctx.db).await?;
-    if let Some(row) = ci_runners::Entity::find_by_id(runner.id).one(&txn).await? {
-        let mut active: ci_runners::ActiveModel = row.into();
-        active.github_runner_id = Set(Some(jit.runner_id));
-        active.update(&txn).await?;
+    let github_id = jit.runner_id;
+    let saved = store::advance_start(ctx, pool.id, runner.id, |active| {
+        active.github_runner_id = Set(Some(github_id));
+    })
+    .await?;
+    if !saved {
+        abandon_start(ctx, pool, runner, Some(github_id), None).await;
+        return Ok(());
     }
-    txn.commit().await?;
 
     let request = RunnerStartRequest {
         pool_id: pool.id,
@@ -1198,14 +1304,16 @@ async fn start_runner_once(
     let _ = drain.await;
     let started = started?;
 
-    let txn = begin_write(&ctx.db).await?;
-    if let Some(row) = ci_runners::Entity::find_by_id(runner.id).one(&txn).await? {
-        let mut active: ci_runners::ActiveModel = row.into();
+    let started_at = Utc::now();
+    let saved = store::advance_start(ctx, pool.id, runner.id, |active| {
         active.container = Set(Some(started.container));
-        active.started_at = Set(Some(Utc::now().into()));
-        active.update(&txn).await?;
+        active.started_at = Set(Some(started_at.into()));
+    })
+    .await?;
+    if !saved {
+        abandon_start(ctx, pool, runner, Some(github_id), Some(&host)).await;
+        return Ok(());
     }
-    txn.commit().await?;
 
     events::publish_pool(ctx, pool.id).await;
     ensure_wait(
@@ -1220,101 +1328,136 @@ async fn start_runner_once(
     Ok(())
 }
 
-async fn fail_starting_runner(
+/// Desfaz uma subida que deixou de valer no meio (pool pausado ou removido,
+/// parada pedida). `started_on` é o host onde o container já subiu.
+async fn abandon_start(
     ctx: &AppContext,
     pool: &ci_runner_pools::Model,
-    runner_id: i64,
-    message: &str,
-    now: DateTime<Utc>,
+    runner: &ci_runners::Model,
+    github_id: Option<i64>,
+    started_on: Option<&hosts::DockerHost>,
 ) {
-    let mut github_runner_id = None;
-    if let Ok(txn) = begin_write(&ctx.db).await {
-        if let Ok(Some(row)) = ci_runners::Entity::find_by_id(runner_id).one(&txn).await {
-            github_runner_id = row.github_runner_id;
-            if RunnerStatus::parse(&row.status).is_ok_and(RunnerStatus::is_live) {
-                let mut active: ci_runners::ActiveModel = row.into();
-                active.status = Set(RunnerStatus::Failed.as_str().to_string());
-                active.error = Set(Some(message.to_string()));
-                active.finished_at = Set(Some(now.into()));
-                let _ = active.update(&txn).await;
+    if let Some(host) = started_on {
+        if let Err(error) = host.runners.stop_runner(&runner.name).await {
+            tracing::warn!(
+                pool_id = pool.id,
+                runner = %runner.name,
+                %error,
+                "falha ao parar o container de uma subida cancelada"
+            );
+        }
+    }
+    if let Some(github_id) = github_id {
+        if !release_from_github(ctx, pool, github_id).await.is_done() {
+            // O id volta à linha, se ela existir, para o ciclo insistir.
+            let kept = store::modify_runner(ctx, runner.id, |_, active| {
+                active.github_runner_id = Set(Some(github_id));
+                true
+            })
+            .await;
+            if !matches!(kept, Ok(Some(_))) {
+                tracing::warn!(
+                    pool_id = pool.id,
+                    runner = %runner.name,
+                    github_id,
+                    "runner de um pool removido ficou registrado no GitHub"
+                );
             }
         }
-        let _ = txn.commit().await;
     }
-    if let Some(gh_id) = github_runner_id {
-        if deregister_github_runner(ctx, pool, gh_id).await {
-            let _ = clear_github_runner_id(ctx, pool.id, gh_id).await;
-        }
+    let closed = store::close_runner(ctx, runner.id, Utc::now(), |_, _| {
+        (RunnerStatus::Stopped, None)
+    })
+    .await;
+    if let Err(error) = closed {
+        tracing::warn!(pool_id = pool.id, runner = %runner.name, %error, "falha ao gravar a subida cancelada");
     }
-    record_pool_failure(ctx, pool.id, message, now).await;
     events::publish_pool(ctx, pool.id).await;
 }
 
-async fn record_pool_failure(ctx: &AppContext, pool_id: i64, message: &str, now: DateTime<Utc>) {
-    let Ok(Some(pool)) = ci_runner_pools::Entity::find_by_id(pool_id)
-        .one(&ctx.db)
-        .await
-    else {
-        return;
-    };
-    if pool.status == PoolStatus::Removing.as_str() {
-        return;
-    }
-    let next_failures = pool.failures.saturating_add(1);
-    let runners = load_pool_runners(ctx, pool_id).await.unwrap_or_default();
-    let mut preview = pool.clone();
-    preview.failures = next_failures;
-    let agent_online = AgentHub::from_context(ctx)
-        .ok()
-        .is_some_and(|hub| hub.get(pool.probe_id).is_some());
-    let next_status = plan::pool_status(&preview, &runners, agent_online, now);
-    let backoff = if next_status == PoolStatus::Error {
-        Some(plan::next_error_retry_at(now))
-    } else {
-        Some(plan::next_backoff_until(next_failures, now))
-    };
-    let _ = update_pool_state(
-        ctx,
-        &pool,
-        next_status,
-        Some(Some(message.to_string())),
-        Some(next_failures),
-        Some(backoff),
-    )
+async fn fail_starting_runner(ctx: &AppContext, runner_id: i64, message: &str, now: DateTime<Utc>) {
+    let closed = store::close_runner(ctx, runner_id, now, |_, _| {
+        (RunnerStatus::Failed, Some(message.to_string()))
+    })
     .await;
+    match closed {
+        Ok(Some(runner)) => {
+            release_if_unused(ctx, &runner).await;
+            record_pool_failure(ctx, runner.pool_id, message, now).await;
+            events::publish_pool(ctx, runner.pool_id).await;
+        }
+        // Parado enquanto subia: a falha não é do pool.
+        Ok(None) => {}
+        Err(error) => tracing::warn!(runner_id, %error, "falha ao gravar o erro da subida"),
+    }
+}
+
+fn agent_connected(ctx: &AppContext, probe_id: i64) -> bool {
+    AgentHub::from_context(ctx)
+        .ok()
+        .is_some_and(|hub| hub.get(probe_id).is_some())
+}
+
+async fn record_pool_failure(ctx: &AppContext, pool_id: i64, message: &str, now: DateTime<Utc>) {
+    let runners = load_pool_runners(ctx, pool_id).await.unwrap_or_default();
+    let recorded = store::modify_pool(ctx, pool_id, |current, active| {
+        let mut preview = current.clone();
+        preview.failures = current.failures.saturating_add(1);
+        let online = agent_connected(ctx, current.probe_id);
+        let status = plan::pool_status(&preview, &runners, online, now);
+        let retry_at = if status == PoolStatus::Error {
+            plan::next_error_retry_at(now)
+        } else {
+            plan::next_backoff_until(preview.failures, now)
+        };
+        active.status = Set(status.as_str().to_string());
+        PoolChange {
+            last_error: Some(Some(message.to_string())),
+            failures: Some(preview.failures),
+            backoff_until: Some(Some(retry_at)),
+        }
+        .apply(active);
+        true
+    })
+    .await;
+    if let Err(error) = recorded {
+        tracing::warn!(pool_id, %error, "falha ao contar a falha do pool de runners");
+    }
 }
 
 async fn reset_pool_health(ctx: &AppContext, pool_id: i64, now: DateTime<Utc>) {
-    let Ok(Some(pool)) = ci_runner_pools::Entity::find_by_id(pool_id)
-        .one(&ctx.db)
-        .await
-    else {
-        return;
-    };
-    if matches!(
-        PoolStatus::parse(&pool.status).ok(),
-        Some(PoolStatus::Removing | PoolStatus::Disabled)
-    ) || !pool.enabled
-    {
-        return;
-    }
     let runners = load_pool_runners(ctx, pool_id).await.unwrap_or_default();
-    let mut preview = pool.clone();
-    if preview.status == PoolStatus::Error.as_str() {
-        preview.status = PoolStatus::Starting.as_str().to_string();
-    }
-    preview.failures = 0;
-    preview.backoff_until = None;
-    let agent_online = AgentHub::from_context(ctx)
-        .ok()
-        .is_some_and(|hub| hub.get(pool.probe_id).is_some());
-    let next_status = plan::pool_status(&preview, &runners, agent_online, now);
-    if pool.failures != 0
-        || pool.backoff_until.is_some()
-        || pool.last_error.is_some()
-        || pool.status != next_status.as_str()
-    {
-        let _ = update_pool_state(ctx, &pool, next_status, Some(None), Some(0), Some(None)).await;
+    let reset = store::modify_pool(ctx, pool_id, |current, active| {
+        if !current.enabled || current.status == PoolStatus::Disabled.as_str() {
+            return false;
+        }
+        let mut preview = current.clone();
+        if preview.status == PoolStatus::Error.as_str() {
+            preview.status = PoolStatus::Starting.as_str().to_string();
+        }
+        preview.failures = 0;
+        preview.backoff_until = None;
+        let online = agent_connected(ctx, current.probe_id);
+        let status = plan::pool_status(&preview, &runners, online, now);
+        if current.failures == 0
+            && current.backoff_until.is_none()
+            && current.last_error.is_none()
+            && current.status == status.as_str()
+        {
+            return false;
+        }
+        active.status = Set(status.as_str().to_string());
+        PoolChange {
+            last_error: Some(None),
+            failures: Some(0),
+            backoff_until: Some(None),
+        }
+        .apply(active);
+        true
+    })
+    .await;
+    if let Err(error) = reset {
+        tracing::warn!(pool_id, %error, "falha ao limpar as falhas do pool de runners");
     }
 }
 
@@ -1386,7 +1529,16 @@ async fn wait_runner_loop(
             supervisor.nudge(pool_id);
         }
         Err(DockerError::NotFound) => {
-            handle_runner_missing(&ctx, pool_id, runner_id, Utc::now()).await;
+            match close_missing_runner(&ctx, pool_id, runner_id, Utc::now()).await {
+                Ok(Some(runner)) => {
+                    release_if_unused(&ctx, &runner).await;
+                    events::publish_pool(&ctx, pool_id).await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(pool_id, runner = %runner_name, %error, "falha ao encerrar runner que sumiu");
+                }
+            }
             supervisor.nudge(pool_id);
         }
         Err(error) => {
@@ -1413,7 +1565,11 @@ async fn apply_runner_chunk(
     let mut publish = false;
     let mut became_healthy = false;
     if let Ok(txn) = begin_write(&ctx.db).await {
-        if let Ok(Some(row)) = ci_runners::Entity::find_by_id(runner_id).one(&txn).await {
+        let row = ci_runners::Entity::find_by_id(runner_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await;
+        if let Ok(Some(row)) = row {
             let current = RunnerStatus::parse(&row.status).ok();
             match chunk {
                 RunnerChunk::Pulling { .. } => {}
@@ -1481,109 +1637,467 @@ async fn handle_runner_exit(
     exit: &RunnerExit,
     now: DateTime<Utc>,
 ) {
-    let Ok(Some(row)) = ci_runners::Entity::find_by_id(runner_id).one(&ctx.db).await else {
-        return;
+    let closed = store::close_runner(ctx, runner_id, now, |current, active| {
+        active.job_name = Set(current.job_name.clone().or_else(|| exit.job.clone()));
+        active.job_result = Set(current.job_result.clone().or_else(|| exit.result.clone()));
+        plan::exit_outcome(current.stop_requested, current.job_name.is_some(), exit)
+    })
+    .await;
+    let runner = match closed {
+        Ok(Some(runner)) => runner,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(pool_id, runner_id, %error, "falha ao gravar a saída do runner");
+            return;
+        }
     };
-    if !RunnerStatus::parse(&row.status).is_ok_and(RunnerStatus::is_live) {
-        return;
-    }
-
-    let (final_status, error_msg) =
-        plan::exit_outcome(row.stop_requested, row.job_name.is_some(), exit);
-    let deregister_id = plan::should_deregister_on_exit(
-        row.github_runner_id,
-        row.job_name.as_deref(),
-        exit.job.as_deref(),
-    );
-
-    if let Ok(txn) = begin_write(&ctx.db).await {
-        if let Ok(Some(current)) = ci_runners::Entity::find_by_id(runner_id).one(&txn).await {
-            if RunnerStatus::parse(&current.status).is_ok_and(RunnerStatus::is_live) {
-                let job_name = current.job_name.clone().or_else(|| exit.job.clone());
-                let job_result = current.job_result.clone().or_else(|| exit.result.clone());
-                let mut active: ci_runners::ActiveModel = current.into();
-                active.status = Set(final_status.as_str().to_string());
-                active.job_name = Set(job_name);
-                active.job_result = Set(job_result);
-                active.error = Set(error_msg.clone());
-                active.finished_at = Set(Some(now.into()));
-                let _ = active.update(&txn).await;
-            }
-        }
-        let _ = txn.commit().await;
-    }
-
-    if let Some(gh_id) = deregister_id {
-        if let Ok(Some(pool)) = ci_runner_pools::Entity::find_by_id(pool_id)
-            .one(&ctx.db)
-            .await
-        {
-            if deregister_github_runner(ctx, &pool, gh_id).await {
-                let _ = clear_github_runner_id(ctx, pool_id, gh_id).await;
-            }
-        }
-    }
-
-    match final_status {
-        RunnerStatus::Failed => {
-            let reason = error_msg
+    release_if_unused(ctx, &runner).await;
+    match RunnerStatus::parse(&runner.status) {
+        Ok(RunnerStatus::Failed) => {
+            let reason = runner
+                .error
                 .as_deref()
                 .unwrap_or("Runner encerrou inesperadamente");
             record_pool_failure(ctx, pool_id, reason, now).await;
         }
-        RunnerStatus::Finished => {
-            reset_pool_health(ctx, pool_id, now).await;
-        }
+        Ok(RunnerStatus::Finished) => reset_pool_health(ctx, pool_id, now).await,
         _ => {}
     }
-
     events::publish_pool(ctx, pool_id).await;
 }
 
-async fn handle_runner_missing(ctx: &AppContext, pool_id: i64, runner_id: i64, now: DateTime<Utc>) {
-    let Ok(Some(row)) = ci_runners::Entity::find_by_id(runner_id).one(&ctx.db).await else {
-        return;
-    };
-    if !RunnerStatus::parse(&row.status).is_ok_and(RunnerStatus::is_live) {
-        return;
-    }
-    let final_status = if row.stop_requested {
-        RunnerStatus::Stopped
-    } else {
-        RunnerStatus::Lost
-    };
-    let deregister_id =
-        plan::should_deregister_on_exit(row.github_runner_id, row.job_name.as_deref(), None);
-
-    if let Ok(txn) = begin_write(&ctx.db).await {
-        if let Ok(Some(current)) = ci_runners::Entity::find_by_id(runner_id).one(&txn).await {
-            if RunnerStatus::parse(&current.status).is_ok_and(RunnerStatus::is_live) {
-                let mut active: ci_runners::ActiveModel = current.into();
-                active.status = Set(final_status.as_str().to_string());
-                active.finished_at = Set(Some(now.into()));
-                let _ = active.update(&txn).await;
-            }
-        }
-        let _ = txn.commit().await;
-    }
-
-    if let Some(gh_id) = deregister_id {
-        if let Ok(Some(pool)) = ci_runner_pools::Entity::find_by_id(pool_id)
-            .one(&ctx.db)
-            .await
-        {
-            if deregister_github_runner(ctx, &pool, gh_id).await {
-                let _ = clear_github_runner_id(ctx, pool_id, gh_id).await;
-            }
+/// Encerra um runner cujo container sumiu sem relatar a saída, contando a
+/// falha no pool quando for o caso ([`plan::missing_outcome`]).
+async fn close_missing_runner(
+    ctx: &AppContext,
+    pool_id: i64,
+    runner_id: i64,
+    now: DateTime<Utc>,
+) -> AppResult<Option<ci_runners::Model>> {
+    let closed = store::close_runner(ctx, runner_id, now, |current, _| {
+        plan::missing_outcome(current)
+    })
+    .await?;
+    if let Some(runner) = &closed {
+        if let (true, Some(reason)) = (
+            runner.status == RunnerStatus::Failed.as_str(),
+            runner.error.as_deref(),
+        ) {
+            record_pool_failure(ctx, pool_id, reason, now).await;
         }
     }
-
-    events::publish_pool(ctx, pool_id).await;
+    Ok(closed)
 }
 
 #[cfg(test)]
 mod tests {
+    use agent_protocol::{Body, Command, DockerCall, Envelope, Outcome};
+    use netmonitor_core::{
+        agents::session::{testing::hello, AgentSession},
+        models::{audit_logs, deploy_github_connections, probes},
+    };
+    use sea_orm::{ConnectOptions, Database};
+    use serde_json::json;
+
     use super::*;
+    use crate::migrations::{MigratorTrait, TestMigrator};
+
+    async fn test_ctx() -> AppContext {
+        let options = ConnectOptions::new("sqlite::memory:")
+            .max_connections(1)
+            .min_connections(1)
+            .to_owned();
+        let db = Database::connect(options).await.expect("sqlite");
+        TestMigrator::up(&db, None).await.expect("migrations");
+        let mut ctx = loco_rs::tests_cfg::app::get_app_context().await;
+        ctx.db = db;
+        ctx.shared_store.insert(EventBus::create());
+        AgentHub::install(&ctx);
+        ctx
+    }
+
+    /// Pool privado num agente, com uma conexão cuja chave não abre: nenhum
+    /// teste chega à rede do GitHub.
+    async fn insert_pool(ctx: &AppContext) -> ci_runner_pools::Model {
+        let agent = probes::ActiveModel {
+            name: Set("srv".into()),
+            token_hash: Set("hash".into()),
+            status: Set("online".into()),
+            configuration: Set(Some(json!({ "role": "agent" }))),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("agente");
+        let connection = deploy_github_connections::ActiveModel {
+            account_login: Set("dono".into()),
+            account_type: Set("User".into()),
+            app_id: Set(1),
+            app_slug: Set("app".into()),
+            client_id: Set("Iv1".into()),
+            private_key_encrypted: Set("ilegível".into()),
+            installation_id: Set(Some(7)),
+            can_write: Set(false),
+            can_manage_runners: Set(true),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("conexão");
+        ci_runner_pools::ActiveModel {
+            name: Set("ci".into()),
+            probe_id: Set(agent.id),
+            github_connection_id: Set(connection.id),
+            scope: Set("repository".into()),
+            repository: Set(Some("dono/repo".into())),
+            labels: Set("[]".into()),
+            desired_runners: Set(1),
+            image: Set("ghcr.io/actions/actions-runner:2.338.2".into()),
+            tool_cache: Set(false),
+            public_repository: Set(false),
+            enabled: Set(true),
+            status: Set(PoolStatus::Starting.as_str().into()),
+            failures: Set(0),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("pool")
+    }
+
+    async fn insert_runner(
+        ctx: &AppContext,
+        pool_id: i64,
+        name: &str,
+        status: RunnerStatus,
+        github_id: Option<i64>,
+    ) -> ci_runners::Model {
+        ci_runners::ActiveModel {
+            pool_id: Set(pool_id),
+            github_runner_id: Set(github_id),
+            name: Set(format!("netmonitor-{name}")),
+            container: Set(Some(format!("cid-{name}"))),
+            status: Set(status.as_str().into()),
+            stop_requested: Set(false),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("runner")
+    }
+
+    async fn stored_pool(ctx: &AppContext, id: i64) -> Option<ci_runner_pools::Model> {
+        ci_runner_pools::Entity::find_by_id(id)
+            .one(&ctx.db)
+            .await
+            .expect("pool")
+    }
+
+    async fn stored_runner(ctx: &AppContext, id: i64) -> ci_runners::Model {
+        ci_runners::Entity::find_by_id(id)
+            .one(&ctx.db)
+            .await
+            .expect("runner")
+            .expect("existe")
+    }
+
+    /// Um agente conectado que responde `RunnerList` com `listed` e anota os
+    /// containers que mandaram parar.
+    fn connect_agent(
+        ctx: &AppContext,
+        probe_id: i64,
+        listed: Vec<RunnerContainer>,
+    ) -> Arc<Mutex<Vec<String>>> {
+        let (tx, mut requests) = mpsc::channel::<Envelope>(32);
+        let session = Arc::new(AgentSession::new(
+            probe_id,
+            "srv",
+            hello(vec![Permission::Read, Permission::Runner]),
+            tx,
+        ));
+        AgentHub::from_context(ctx)
+            .expect("hub")
+            .register(session.clone());
+        let stopped: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = stopped.clone();
+        tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                let Body::Request {
+                    command: Command::Docker { call },
+                    ..
+                } = request.body
+                else {
+                    continue;
+                };
+                let value = match call {
+                    DockerCall::RunnerList => json!(listed),
+                    DockerCall::RunnerStop { name } => {
+                        log.lock().expect("lista").push(name);
+                        json!(null)
+                    }
+                    // `RunnerWait` fica em aberto, como num runner de pé.
+                    _ => continue,
+                };
+                session.handle(Envelope::reply(
+                    request.id,
+                    Body::Response {
+                        outcome: Outcome::Ok { value },
+                    },
+                ));
+            }
+        });
+        stopped
+    }
+
+    fn running(runner: &ci_runners::Model) -> RunnerContainer {
+        RunnerContainer {
+            name: runner.name.clone(),
+            pool_id: runner.pool_id,
+            container: runner.container.clone().unwrap_or_default(),
+            state: "running".into(),
+            created_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn decisao_com_foto_antiga_nao_desfaz_a_remocao_nem_a_pausa() {
+        let ctx = test_ctx().await;
+        let decided_on = insert_pool(&ctx).await;
+        pools::update(
+            &ctx.db,
+            decided_on.id,
+            &crate::dtos::ci_runners::RunnerPoolPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pausa");
+        let change = PoolChange::error("antigo");
+        let kept = update_pool_state(&ctx, &decided_on, PoolStatus::Error, change)
+            .await
+            .expect("pausado");
+        assert_eq!(kept.status, PoolStatus::Disabled.as_str());
+        assert!(kept.last_error.is_none());
+
+        pools::request_removal(&ctx.db, decided_on.id)
+            .await
+            .expect("remoção");
+        record_pool_failure(&ctx, decided_on.id, "falhou", Utc::now()).await;
+        reset_pool_health(&ctx, decided_on.id, Utc::now()).await;
+        let stored = stored_pool(&ctx, decided_on.id).await.expect("existe");
+        assert_eq!(stored.status, PoolStatus::Removing.as_str());
+        assert_eq!(stored.failures, 0);
+    }
+
+    #[tokio::test]
+    async fn subida_e_barrada_depois_de_pausar_ou_apagar_o_pool() {
+        let ctx = test_ctx().await;
+        let pool = insert_pool(&ctx).await;
+        let runner = insert_runner(&ctx, pool.id, "a", RunnerStatus::Starting, None).await;
+        let save = |active: &mut ci_runners::ActiveModel| active.github_runner_id = Set(Some(9));
+        assert!(store::advance_start(&ctx, pool.id, runner.id, save)
+            .await
+            .expect("vale"));
+
+        store::mark_stopping(&ctx, runner.id, false)
+            .await
+            .expect("parada");
+        assert!(!store::advance_start(&ctx, pool.id, runner.id, save)
+            .await
+            .expect("parado"));
+        store::delete_pool(&ctx, pool.id).await.expect("apaga");
+        assert!(!store::advance_start(&ctx, pool.id, runner.id, save)
+            .await
+            .expect("apagado"));
+    }
+
+    #[tokio::test]
+    async fn subida_cancelada_para_o_container_que_ja_subiu() {
+        let ctx = test_ctx().await;
+        let pool = insert_pool(&ctx).await;
+        let runner = insert_runner(&ctx, pool.id, "a", RunnerStatus::Starting, None).await;
+        let stopped = connect_agent(&ctx, pool.probe_id, Vec::new());
+        let host = hosts::resolve(&ctx, HostKey::agent(pool.probe_id)).expect("host");
+
+        abandon_start(&ctx, &pool, &runner, Some(9), Some(&host)).await;
+
+        assert_eq!(*stopped.lock().expect("lista"), vec![runner.name.clone()]);
+        let stored = stored_runner(&ctx, runner.id).await;
+        assert_eq!(stored.status, RunnerStatus::Stopped.as_str());
+        assert_eq!(
+            stored.github_runner_id,
+            Some(9),
+            "o GitHub não confirmou: o id fica para o ciclo insistir"
+        );
+    }
+
+    #[tokio::test]
+    async fn container_que_some_ao_subir_conta_falha_e_agenda_backoff() {
+        let ctx = test_ctx().await;
+        let pool = insert_pool(&ctx).await;
+        let runner = insert_runner(&ctx, pool.id, "a", RunnerStatus::Starting, None).await;
+        let now = Utc::now();
+        close_missing_runner(&ctx, pool.id, runner.id, now)
+            .await
+            .expect("encerra");
+        let stored = stored_pool(&ctx, pool.id).await.expect("existe");
+        assert_eq!(stored.failures, 1);
+        assert!(stored.last_error.expect("motivo").contains("sumiu"));
+        assert!(stored.backoff_until.expect("backoff") > now);
+        // O segundo aviso do mesmo sumiço não conta de novo.
+        close_missing_runner(&ctx, pool.id, runner.id, now)
+            .await
+            .expect("já encerrado");
+        assert_eq!(
+            stored_pool(&ctx, pool.id).await.expect("existe").failures,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_pausado_dispensa_o_ocioso_e_poupa_quem_pegou_job() {
+        let ctx = test_ctx().await;
+        let pool = insert_pool(&ctx).await;
+        let idle = insert_runner(&ctx, pool.id, "idle", RunnerStatus::Idle, Some(1)).await;
+        let late = insert_runner(&ctx, pool.id, "late", RunnerStatus::Busy, Some(2)).await;
+        let stopped = connect_agent(&ctx, pool.probe_id, vec![running(&idle), running(&late)]);
+        let supervisor = RunnerSupervisor::default();
+
+        for runner in [&idle, &late] {
+            retire_runner(&ctx, &supervisor, &pool, runner.id, Utc::now())
+                .await
+                .expect("dispensa");
+        }
+
+        assert_eq!(*stopped.lock().expect("lista"), vec![idle.name.clone()]);
+        let stored = stored_runner(&ctx, idle.id).await;
+        assert_eq!(stored.status, RunnerStatus::Stopped.as_str());
+        let stored = stored_runner(&ctx, late.id).await;
+        assert_eq!(stored.status, RunnerStatus::Busy.as_str());
+        assert!(!stored.stop_requested);
+    }
+
+    #[tokio::test]
+    async fn remocao_espera_o_github_por_prazo_e_audita_o_que_sobrou() {
+        let ctx = test_ctx().await;
+        let pool = insert_pool(&ctx).await;
+        insert_runner(&ctx, pool.id, "a", RunnerStatus::Stopped, Some(5)).await;
+        pools::request_removal(&ctx.db, pool.id)
+            .await
+            .expect("remoção");
+        let supervisor = RunnerSupervisor::default();
+        let cancel = CancellationToken::new();
+        let now = Utc::now();
+
+        reconcile(&ctx, &supervisor, ReconcileScope::All, now, &cancel)
+            .await
+            .expect("ciclo");
+        assert!(stored_pool(&ctx, pool.id).await.is_some());
+
+        let late = now + chrono::Duration::seconds(plan::REMOVAL_CLEANUP_SECS + 1);
+        reconcile(&ctx, &supervisor, ReconcileScope::All, late, &cancel)
+            .await
+            .expect("ciclo");
+        assert!(stored_pool(&ctx, pool.id).await.is_none());
+        let audited = audit_logs::Entity::find()
+            .all(&ctx.db)
+            .await
+            .expect("auditoria");
+        assert!(audited
+            .iter()
+            .filter_map(|row| row.description.as_deref())
+            .any(|text| text.contains("netmonitor-a")));
+    }
+
+    #[tokio::test]
+    async fn runner_fora_da_lista_so_e_perdido_sem_explicacao() {
+        let ctx = test_ctx().await;
+        let pool = insert_pool(&ctx).await;
+        let runner = insert_runner(&ctx, pool.id, "a", RunnerStatus::Busy, None).await;
+        let runners = [runner.clone()];
+        let supervisor = RunnerSupervisor::default();
+        let now = Utc::now();
+        let none = HashSet::new();
+        assert!(supervisor
+            .accounted_absences(&runners, &[], &none, now)
+            .is_empty());
+
+        let guard = supervisor.track_start(runner.id);
+        let starting = supervisor.active_starts();
+        assert!(supervisor
+            .accounted_absences(&runners, &[], &starting, now)
+            .contains(&runner.id));
+        drop(guard);
+        assert!(supervisor.active_starts().is_empty());
+
+        // Com o acompanhamento aberto, espera o relato dele, mas não para sempre.
+        let root = CancellationToken::new();
+        supervisor.try_register_wait(pool.id, runner.id, &root);
+        let grace = chrono::Duration::seconds(plan::EXIT_REPORT_GRACE_SECS);
+        let absent = |at| {
+            !supervisor
+                .accounted_absences(&runners, &[], &none, at)
+                .is_empty()
+        };
+        assert!(absent(now));
+        assert!(!absent(now + grace));
+        // Visto de pé, o prazo recomeça.
+        supervisor.accounted_absences(&runners, &[running(&runner)], &none, now + grace);
+        assert!(absent(now + grace));
+    }
+
+    #[tokio::test]
+    async fn repositorio_que_ficou_publico_sem_termo_bloqueia_o_pool() {
+        let ctx = test_ctx().await;
+        let pool = insert_pool(&ctx).await;
+        store::block_pool(&ctx, pool.id, PUBLIC_WITHOUT_TERMS, true)
+            .await
+            .expect("bloqueia");
+        let blocked = stored_pool(&ctx, pool.id).await.expect("existe");
+        assert!(blocked.public_repository);
+        assert_eq!(blocked.status, PoolStatus::Error.as_str());
+        assert!(matches!(
+            recheck_public_fork_policy(&ctx, &blocked).await,
+            ForkCheck::Refused(reason) if reason == PUBLIC_WITHOUT_TERMS
+        ));
+    }
+
+    #[test]
+    fn recusa_do_github_pede_acao_e_queda_so_espera() {
+        assert!(matches!(
+            ForkCheck::from_error(&AppError::not_found("sem acesso")),
+            ForkCheck::Refused(reason) if reason.contains("Conexões")
+        ));
+        assert!(matches!(
+            ForkCheck::from_error(&AppError::service_unavailable("fora")),
+            ForkCheck::Indeterminate(reason) if reason.contains("fora")
+        ));
+    }
+
+    #[tokio::test]
+    async fn excluir_o_agente_descarta_os_snapshots_dele() {
+        let ctx = test_ctx().await;
+        let pool = insert_pool(&ctx).await;
+        events::publish_agent(&ctx, pool.probe_id).await;
+        let bus = EventBus::from_context(&ctx).expect("bus");
+        assert_eq!(bus.current_snapshots().len(), 2);
+        events::forget_missing(&ctx)
+            .await
+            .expect("nada a descartar");
+        assert_eq!(bus.current_snapshots().len(), 2);
+
+        store::delete_pool(&ctx, pool.id).await.expect("pool");
+        probes::Entity::delete_by_id(pool.probe_id)
+            .exec(&ctx.db)
+            .await
+            .expect("agente");
+        let mut rx = bus.subscribe();
+        events::forget_missing(&ctx).await.expect("descarta");
+        assert!(bus.current_snapshots().is_empty());
+        let notice = rx.try_recv().expect("aviso às abas");
+        assert_eq!(notice.payload, json!({ "id": pool.id, "deleted": true }));
+    }
 
     #[test]
     fn nudge_agrupa_pools_e_nudge_all_promove_para_todos() {
@@ -1678,7 +2192,10 @@ mod tests {
         );
         assert!(matches!(
             classify_probe_event(&online),
-            ProbeWake::AgentOnline(7)
+            ProbeWake::Agent(AgentChange {
+                probe_id: 7,
+                online: true
+            })
         ));
         let offline = make(
             PROBE_STATUS_EVENT,
@@ -1686,8 +2203,13 @@ mod tests {
         );
         assert!(matches!(
             classify_probe_event(&offline),
-            ProbeWake::ReconcileAll
+            ProbeWake::Agent(AgentChange {
+                probe_id: 7,
+                online: false
+            })
         ));
+        let deleted = make(PROBE_DELETED_EVENT, serde_json::json!({ "id": 7 }));
+        assert_eq!(classify_probe_event(&deleted), ProbeWake::ReconcileAll);
         let other = make("alerts:updated", serde_json::json!({}));
         assert!(matches!(classify_probe_event(&other), ProbeWake::Ignore));
     }

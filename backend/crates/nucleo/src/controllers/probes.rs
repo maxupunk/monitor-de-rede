@@ -22,6 +22,7 @@ use crate::{
     dtos::{optional_body, resources::ProbeInput},
     models::probes,
     services::{
+        agents::service::publish_deleted,
         audit::{
             AuditAction, AuditActor, AuditChanges, AuditEntryInput, AuditService, ResourceType,
         },
@@ -287,6 +288,7 @@ async fn destroy(
         .await?
         .ok_or_else(|| AppError::not_found("Probe não encontrado"))?;
     ResourceCleanupService::delete_probe(&ctx.db, id).await?;
+    publish_deleted(&ctx, id).await;
 
     let _ = AuditService::new(&ctx.db)
         .log(

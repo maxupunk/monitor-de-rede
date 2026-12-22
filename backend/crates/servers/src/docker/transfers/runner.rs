@@ -8,8 +8,11 @@
 //! * **Conferir** ([`plan`]) é só leitura e roda de novo no começo: o que o
 //!   operador viu pode ter mudado.
 //! * Uma falha em qualquer etapa **devolve a origem** (política de reinício e
-//!   containers que rodavam) e tira do destino o que a migração criou: a
-//!   migração falha com a origem como estava.
+//!   containers que rodavam) e tira do destino o que a migração criou. Se a
+//!   origem não responde, a migração segue `running`, sem sinal de vida e com
+//!   o motivo no `error`: a rotina tenta devolvê-la de novo.
+//! * Nada sai do destino antes de a origem ser conferida: ele pode ser a única
+//!   cópia que sobrou.
 //! * Depois do destino no ar, nada é derrubado sem o operador. Derrubar a
 //!   origem a deixa **guardada** (parada, sem reiniciar sozinha, com os
 //!   volumes) até o prazo ou até o operador limpar; remover de vez é outro
@@ -48,9 +51,9 @@ use super::{
     repository::{Change, NewTransfer},
     rsync_image,
     synthesis::{self, compose_name},
-    CopyMethod, TransferKind, TransferMode, TransferSpec, TransferStage, TransferStatus,
-    VolumeCopy, COMPOSE_FILE, DEFAULT_RETAIN_DAYS, MAX_RETAIN_DAYS, MAX_SCHEDULE_DAYS,
-    SCHEDULE_TOLERANCE_MINUTES,
+    CopyMethod, SourceContainer, TransferKind, TransferMode, TransferSpec, TransferStage,
+    TransferStatus, VolumeCopy, COMPOSE_FILE, DEFAULT_RETAIN_DAYS, MAX_RETAIN_DAYS,
+    MAX_SCHEDULE_DAYS, SCHEDULE_TOLERANCE_MINUTES,
 };
 use crate::{
     deploys::console::{human_bytes, Console},
@@ -58,7 +61,10 @@ use crate::{
         compose::PROJECT_LABEL,
         engine,
         hosts::{self, DockerHost, HostKey},
+        lifecycle_guard::refuse_auto_remove,
+        DockerError,
     },
+    heartbeat::Heartbeat,
     views::docker_transfers::{DockerTransferPlanView, DockerTransferView},
 };
 
@@ -73,6 +79,10 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 /// Sem sinal de vida por este tempo, a migração em andamento é dada como
 /// interrompida (seis sinais perdidos).
 const STALE_AFTER: Duration = Duration::from_secs(3 * 60);
+/// Por quanto tempo, depois da falha, a rotina ainda tenta devolver a origem.
+const GIVE_UP_RETURN_AFTER: chrono::Duration = chrono::Duration::hours(24);
+/// Separa, no `error`, o motivo da falha do aviso de que a origem não voltou.
+const RETURN_PENDING: &str = " — a origem ainda não voltou";
 /// No máximo quantas passadas quentes antes de parar a origem.
 const MAX_HOT_PASSES: u32 = 3;
 /// Uma rodada quente mais longa que isto deixa, em geral, diferença demais
@@ -219,7 +229,11 @@ pub async fn plan(ctx: &AppContext, request: &PlanRequest) -> AppResult<Planned>
     } else {
         None
     };
-    let mut checks = match compose_file::parse(&compose) {
+    let summary = compose_file::parse(&compose);
+    if let Ok(summary) = &summary {
+        plan::retarget(&mut synthesized.spec.volumes, summary, &target_project);
+    }
+    let mut checks = match summary {
         Ok(summary) => plan::checks(&plan::PlanInput {
             kind: request.kind,
             mode: request.mode,
@@ -239,6 +253,9 @@ pub async fn plan(ctx: &AppContext, request: &PlanRequest) -> AppResult<Planned>
             detail: Some(error.to_string()),
         }],
     };
+    if request.mode == TransferMode::Move {
+        checks.extend(plan::auto_remove_check(&source_facts.containers));
+    }
     if request.kind == TransferKind::Project {
         for target in
             followers::deploy_targets_of(&ctx.db, &source_host.key, &request.source_ref).await?
@@ -586,21 +603,10 @@ pub async fn run(ctx: AppContext, id: i64) {
     };
     let mut console = console(&ctx, &transfer);
     let mut progress = Progress::default();
-    // O sinal de vida: a recuperação de outro processo (ou do líder novo)
-    // não toca numa migração que está viva aqui.
-    let heartbeat = {
-        let ctx = ctx.clone();
-        tokio::spawn(async move {
-            loop {
-                if let Err(error) = repository::touch(&ctx.db, id).await {
-                    tracing::debug!(id, %error, "sinal de vida da migração não foi gravado");
-                }
-                tokio::time::sleep(HEARTBEAT_EVERY).await;
-            }
-        })
-    };
+    // Vale até a origem voltar: a recuperação de outro processo (ou do líder
+    // novo) não toca numa migração que está viva aqui.
+    let heartbeat = keep_alive(&ctx, id);
     let result = execute(&ctx, &transfer, &mut console, &mut progress).await;
-    heartbeat.abort();
     match result {
         Ok(()) => {
             console
@@ -625,26 +631,130 @@ pub async fn run(ctx: AppContext, id: i64) {
         Err(error) => {
             console.line(format!("✖ {error}")).await;
             console.line("Devolvendo a origem ao que era…").await;
-            roll_back(&ctx, &transfer, &progress, &mut console).await;
+            let returned = roll_back(&ctx, &transfer, &progress, &mut console).await;
             console.flush().await;
-            if let Ok(true) = repository::transition(
-                &ctx.db,
-                id,
-                &[TransferStatus::Running],
-                TransferStatus::Failed,
-                Change {
-                    error: Some(Some(error.to_string())),
-                    finished: true,
-                    ..Change::default()
-                },
-            )
-            .await
-            {
-                events::publish(&ctx, id).await;
-                if let Ok(updated) = repository::find(&ctx.db, id).await {
-                    events::notify(&ctx, events::Moment::Failed, &updated).await;
-                }
+            drop(heartbeat);
+            close_failed(&ctx, &transfer, &error.to_string(), &returned, Utc::now()).await;
+        }
+    }
+}
+
+fn keep_alive(ctx: &AppContext, id: i64) -> Heartbeat {
+    let ctx = ctx.clone();
+    Heartbeat::start(HEARTBEAT_EVERY, move || {
+        let ctx = ctx.clone();
+        async move {
+            if let Err(error) = repository::touch(&ctx.db, id).await {
+                tracing::debug!(id, %error, "sinal de vida da migração não foi gravado");
             }
+        }
+    })
+}
+
+/// Como a origem ficou depois de uma falha.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Returned {
+    /// A origem não chegou a parar. Leva o que sobrou no destino.
+    Untouched { leftovers: Option<String> },
+    /// A origem voltou. Leva o que sobrou no destino.
+    Back { leftovers: Option<String> },
+    /// Ainda não deu: vale tentar de novo.
+    Pending(String),
+    /// Não há mais o que religar: tentar de novo não resolve.
+    Lost(String),
+}
+
+/// O motivo da falha, sem o aviso de devolução pendente de uma tentativa
+/// anterior.
+fn cause_of(error: &str) -> &str {
+    error
+        .split_once(RETURN_PENDING)
+        .map_or(error, |(cause, _)| cause)
+}
+
+/// O estado e o texto de uma migração que falhou.
+fn closing(
+    cause: &str,
+    source_host: &str,
+    returned: &Returned,
+    give_up: bool,
+) -> (TransferStatus, String) {
+    let cause = cause.trim_end_matches('.');
+    let left = |leftovers: &Option<String>| {
+        leftovers.as_ref().map_or_else(String::new, |leftovers| {
+            format!(
+                " No destino ficou o que a migração criou, remova à mão: {}.",
+                leftovers.trim_end_matches('.')
+            )
+        })
+    };
+    match returned {
+        Returned::Untouched { leftovers } => (
+            TransferStatus::Failed,
+            format!("{cause}. A origem ficou como estava.{}", left(leftovers)),
+        ),
+        Returned::Back { leftovers } => (
+            TransferStatus::Failed,
+            format!("{cause}. A origem foi devolvida.{}", left(leftovers)),
+        ),
+        Returned::Pending(reason) if give_up => (
+            TransferStatus::Failed,
+            format!(
+                "{cause}. A origem NÃO voltou e a central parou de tentar ({reason}): religue-a \
+                 à mão em {source_host}"
+            ),
+        ),
+        Returned::Pending(reason) => (
+            TransferStatus::Running,
+            format!("{cause}{RETURN_PENDING} ({reason}): a central segue tentando sozinha"),
+        ),
+        Returned::Lost(reason) => (
+            TransferStatus::Failed,
+            format!("{cause}. A origem NÃO voltou em {source_host}: {reason}"),
+        ),
+    }
+}
+
+/// Registra a falha. Com a origem ainda por devolver, a migração continua em
+/// andamento: sem sinal de vida, [`recover_interrupted`] tenta de novo.
+/// `finished_at` marca a falha, e é dele que se conta a desistência.
+async fn close_failed(
+    ctx: &AppContext,
+    transfer: &docker_transfers::Model,
+    cause: &str,
+    returned: &Returned,
+    now: chrono::DateTime<Utc>,
+) {
+    let first = transfer.finished_at.is_none();
+    let give_up = transfer
+        .finished_at
+        .is_some_and(|at| now - at.with_timezone(&Utc) >= GIVE_UP_RETURN_AFTER);
+    let (to, error) = closing(cause, &transfer.source_host_name, returned, give_up);
+    let recorded = repository::transition(
+        &ctx.db,
+        transfer.id,
+        &[TransferStatus::Running],
+        to,
+        Change {
+            error: Some(Some(error)),
+            finished: first || to.is_terminal(),
+            ..Change::default()
+        },
+    )
+    .await;
+    match recorded {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            // Segue sem sinal de vida: a rotina do líder refaz a devolução.
+            tracing::warn!(id = transfer.id, %error, "a falha da migração não foi gravada");
+            return;
+        }
+    }
+    events::publish(ctx, transfer.id).await;
+    if first || to.is_terminal() {
+        if let Ok(updated) = repository::find(&ctx.db, transfer.id).await {
+            events::notify(ctx, events::Moment::Failed, &updated).await;
         }
     }
 }
@@ -653,23 +763,18 @@ fn host_key(raw: &str) -> AppResult<HostKey> {
     raw.parse()
 }
 
-fn hosts_of(
-    ctx: &AppContext,
-    transfer: &docker_transfers::Model,
-) -> AppResult<(DockerHost, DockerHost)> {
-    let source = hosts::resolve(ctx, host_key(&transfer.source_host_key)?).map_err(|_| {
-        AppError::service_unavailable(format!(
-            "O agente de {} não está conectado",
-            transfer.source_host_name
-        ))
-    })?;
-    let target = hosts::resolve(ctx, host_key(&transfer.target_host_key)?).map_err(|_| {
-        AppError::service_unavailable(format!(
-            "O agente de {} não está conectado",
-            transfer.target_host_name
-        ))
-    })?;
-    Ok((source, target))
+fn connected(ctx: &AppContext, key: &str, name: &str) -> AppResult<DockerHost> {
+    hosts::resolve(ctx, host_key(key)?).map_err(|_| {
+        AppError::service_unavailable(format!("O agente de {name} não está conectado"))
+    })
+}
+
+fn source_of(ctx: &AppContext, transfer: &docker_transfers::Model) -> AppResult<DockerHost> {
+    connected(ctx, &transfer.source_host_key, &transfer.source_host_name)
+}
+
+fn target_of(ctx: &AppContext, transfer: &docker_transfers::Model) -> AppResult<DockerHost> {
+    connected(ctx, &transfer.target_host_key, &transfer.target_host_name)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -679,7 +784,7 @@ async fn execute(
     console: &mut TransferConsole,
     progress: &mut Progress,
 ) -> AppResult<()> {
-    let (source, target) = hosts_of(ctx, transfer)?;
+    let (source, target) = (source_of(ctx, transfer)?, target_of(ctx, transfer)?);
     let mut spec = repository::spec_of(transfer)?;
     let mut compose = repository::compose_of(transfer)?;
     let env = repository::env_of(transfer)?;
@@ -725,10 +830,11 @@ async fn execute(
     for image in spec.images.iter().filter(|image| image.carry && !same_host) {
         carry_image(&source, &target, &image.reference, console).await?;
     }
-    let copies: Vec<&VolumeCopy> = spec
+    let copies: Vec<VolumeCopy> = spec
         .volumes
         .iter()
         .filter(|copy| declared.contains(&copy.key))
+        .cloned()
         .collect();
     for copy in spec
         .volumes
@@ -793,8 +899,16 @@ async fn execute(
 
     if mode == TransferMode::Move {
         console.stage(TransferStage::StopSource).await;
+        let state = survey(&source, &spec).await?;
+        if !state.missing.is_empty() {
+            return Err(AppError::conflict(format!(
+                "A origem mudou desde a conferência: não existe mais {}",
+                state.missing.join(", ")
+            )));
+        }
+        refuse_unstoppable(&state)?;
         progress.source_stopped = true;
-        stop_source(&source, &spec, console).await?;
+        stop_source(&source, &state, console).await?;
     }
 
     if let Some(images) = &rsync {
@@ -839,6 +953,12 @@ async fn execute(
             ))
             .await;
     }
+
+    // Remover a origem de vez só apaga o que está marcado aqui.
+    for volume in &mut spec.volumes {
+        volume.copied = Some(declared.contains(&volume.key));
+    }
+    repository::save_plan(&ctx.db, transfer.id, &spec, &compose).await?;
 
     console.stage(TransferStage::StartTarget).await;
     progress.target_started = true;
@@ -965,41 +1085,123 @@ async fn carry_image(
     Ok(())
 }
 
-async fn running(host: &DockerHost, id: &str) -> bool {
-    host.engine
-        .inspect_container_raw(id)
-        .await
-        .ok()
-        .and_then(|inspect| inspect.pointer("/State/Running").and_then(Value::as_bool))
-        .unwrap_or(false)
+fn is_running(inspect: &Value) -> AppResult<bool> {
+    inspect
+        .pointer("/State/Running")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            AppError::service_unavailable("A Engine não informou se o container está rodando")
+        })
+}
+
+/// Um container da origem como ele está agora na Engine.
+struct Located<'a> {
+    container: &'a SourceContainer,
+    /// O id de agora: muda se o container foi recriado com o mesmo nome.
+    id: String,
+    inspect: Value,
+}
+
+/// O que ainda existe da origem.
+struct SourceState<'a> {
+    found: Vec<Located<'a>>,
+    /// Containers e volumes que não existem mais.
+    missing: Vec<String>,
+}
+
+/// Procura um container da origem pelo id e, se ele foi recriado (atualização
+/// de imagem, `compose up`), pelo nome.
+async fn locate<'a>(
+    source: &DockerHost,
+    container: &'a SourceContainer,
+) -> AppResult<Option<Located<'a>>> {
+    for reference in [&container.id, &container.name] {
+        match source.engine.inspect_container_raw(reference).await {
+            Ok(inspect) => {
+                let id = inspect
+                    .get("Id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(reference)
+                    .to_string();
+                return Ok(Some(Located {
+                    container,
+                    id,
+                    inspect,
+                }));
+            }
+            Err(DockerError::NotFound) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(None)
+}
+
+/// Confere, só lendo, se a origem ainda existe inteira.
+async fn survey<'a>(source: &DockerHost, spec: &'a TransferSpec) -> AppResult<SourceState<'a>> {
+    let mut state = SourceState {
+        found: Vec::with_capacity(spec.containers.len()),
+        missing: Vec::new(),
+    };
+    for container in &spec.containers {
+        match locate(source, container).await? {
+            Some(located) => state.found.push(located),
+            None => state
+                .missing
+                .push(format!("o container {}", container.name)),
+        }
+    }
+    for copy in &spec.volumes {
+        match source.engine.inspect_volume_raw(&copy.source).await {
+            Ok(_) => {}
+            Err(DockerError::NotFound) => state.missing.push(format!("o volume {}", copy.source)),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(state)
+}
+
+/// Recusa, antes de mexer em qualquer um, a origem que sumiria ao parar.
+fn refuse_unstoppable(state: &SourceState<'_>) -> AppResult<()> {
+    for located in &state.found {
+        refuse_auto_remove(&located.inspect).map_err(|error| {
+            AppError::validation(format!("{}: {error}", located.container.name))
+        })?;
+    }
+    Ok(())
 }
 
 /// Para a origem sem deixá-la voltar sozinha: a política de reinício vira
-/// `no` antes do `stop` (um reboot do host não religa a cópia antiga).
+/// `no` antes do `stop` (um reboot do host não religa a cópia antiga). Só
+/// volta sem erro com cada container conferido parado.
 async fn stop_source(
     source: &DockerHost,
-    spec: &TransferSpec,
+    state: &SourceState<'_>,
     console: &mut TransferConsole,
 ) -> AppResult<()> {
-    for container in &spec.containers {
+    for located in &state.found {
+        let name = &located.container.name;
         source
             .engine
             .container_action(
-                &container.id,
+                &located.id,
                 ContainerAction::SetRestartPolicy {
                     policy: RestartPolicy::No,
                 },
             )
             .await?;
-        if running(source, &container.id).await {
+        if is_running(&located.inspect)? {
             source
                 .engine
-                .container_action(&container.id, ContainerAction::Stop)
+                .container_action(&located.id, ContainerAction::Stop)
                 .await?;
         }
-        console
-            .line(format!("Origem parada: {}", container.name))
-            .await;
+        let after = source.engine.inspect_container_raw(&located.id).await?;
+        if is_running(&after)? {
+            return Err(AppError::conflict(format!(
+                "{name} continua rodando na origem depois do stop"
+            )));
+        }
+        console.line(format!("Origem parada: {name}")).await;
     }
     Ok(())
 }
@@ -1008,33 +1210,19 @@ async fn stop_source(
 /// rodavam quando a migração começou.
 async fn restore_source(
     source: &DockerHost,
-    spec: &TransferSpec,
+    state: &SourceState<'_>,
     console: &mut TransferConsole,
 ) -> AppResult<()> {
     let mut failures = Vec::new();
-    for container in &spec.containers {
-        let policy = RestartPolicy::parse(&container.restart).unwrap_or(RestartPolicy::No);
-        if let Err(error) = source
-            .engine
-            .container_action(&container.id, ContainerAction::SetRestartPolicy { policy })
-            .await
-        {
-            failures.push(format!("{}: {error}", container.name));
-            continue;
-        }
-        if container.running && !running(source, &container.id).await {
-            if let Err(error) = source
-                .engine
-                .container_action(&container.id, ContainerAction::Start)
-                .await
-            {
-                failures.push(format!("{}: {error}", container.name));
-                continue;
+    for located in &state.found {
+        match restore_container(source, located).await {
+            Ok(()) => {
+                console
+                    .line(format!("Origem de volta: {}", located.container.name))
+                    .await;
             }
+            Err(error) => failures.push(format!("{}: {error}", located.container.name)),
         }
-        console
-            .line(format!("Origem de volta: {}", container.name))
-            .await;
     }
     if failures.is_empty() {
         Ok(())
@@ -1046,51 +1234,74 @@ async fn restore_source(
     }
 }
 
-/// Tira do destino os containers do projeto e, se pedido, os volumes que a
-/// migração criou.
-async fn clear_target(
+async fn restore_container(source: &DockerHost, located: &Located<'_>) -> AppResult<()> {
+    let policy = RestartPolicy::parse(&located.container.restart).unwrap_or(RestartPolicy::No);
+    source
+        .engine
+        .container_action(&located.id, ContainerAction::SetRestartPolicy { policy })
+        .await?;
+    if located.container.running && !is_running(&located.inspect)? {
+        source
+            .engine
+            .container_action(&located.id, ContainerAction::Start)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Tira do destino os containers do projeto.
+async fn remove_target_containers(
     target: &DockerHost,
-    transfer: i64,
     project: &str,
-    volumes: &[String],
     console: &mut TransferConsole,
-) {
-    if let Ok(containers) = engine::list_containers(target.engine.as_ref()).await {
-        for container in containers.iter().filter(|container| {
+) -> AppResult<()> {
+    let mut failures = Vec::new();
+    for container in engine::list_containers(target.engine.as_ref())
+        .await?
+        .iter()
+        .filter(|container| {
             container.labels.get(PROJECT_LABEL).map(String::as_str) == Some(project)
-        }) {
-            let name = container
-                .names
-                .first()
-                .map_or(container.id.as_str(), |name| name.trim_start_matches('/'));
-            match target
-                .engine
-                .container_action(&container.id, ContainerAction::Remove { force: true })
-                .await
-            {
-                Ok(()) => console.line(format!("Destino: {name} removido")).await,
-                Err(error) => {
-                    console
-                        .line(format!("Destino: {name} ficou ({error})"))
-                        .await
-                }
-            }
+        })
+    {
+        let name = container
+            .names
+            .first()
+            .map_or(container.id.as_str(), |name| name.trim_start_matches('/'));
+        match target
+            .engine
+            .container_action(&container.id, ContainerAction::Remove { force: true })
+            .await
+        {
+            Ok(()) => console.line(format!("Destino: {name} removido")).await,
+            Err(DockerError::NotFound) => {}
+            Err(error) => failures.push(format!("container {name} ({error})")),
         }
     }
+    leftovers(failures)
+}
+
+/// Tira do destino os volumes que esta migração criou (a marca dela).
+async fn remove_target_volumes(
+    target: &DockerHost,
+    transfer: i64,
+    volumes: &[String],
+    console: &mut TransferConsole,
+) -> AppResult<()> {
+    let mut failures = Vec::new();
     for volume in volumes {
-        // Só o volume que esta migração criou (a marca dela) sai do destino.
-        let ours = target
-            .engine
-            .inspect_volume_raw(volume)
-            .await
-            .ok()
-            .and_then(|raw| {
-                raw.pointer("/Labels")
-                    .and_then(|labels| labels.get(TRANSFER_LABEL))
-                    .and_then(Value::as_str)
-                    .map(|label| label == transfer.to_string())
-            })
-            .unwrap_or(false);
+        let raw = match target.engine.inspect_volume_raw(volume).await {
+            Ok(raw) => raw,
+            Err(DockerError::NotFound) => continue,
+            Err(error) => {
+                failures.push(format!("volume {volume} ({error})"));
+                continue;
+            }
+        };
+        let ours = raw
+            .pointer("/Labels")
+            .and_then(|labels| labels.get(TRANSFER_LABEL))
+            .and_then(Value::as_str)
+            == Some(transfer.to_string().as_str());
         if !ours {
             continue;
         }
@@ -1100,44 +1311,82 @@ async fn clear_target(
                     .line(format!("Destino: volume {volume} removido"))
                     .await;
             }
-            Err(error) => {
-                console
-                    .line(format!("Destino: volume {volume} ficou ({error})"))
-                    .await;
-            }
+            Err(DockerError::NotFound) => {}
+            Err(error) => failures.push(format!("volume {volume} ({error})")),
         }
+    }
+    leftovers(failures)
+}
+
+fn leftovers(failures: Vec<String>) -> AppResult<()> {
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::service_unavailable(failures.join("; ")))
     }
 }
 
-/// Depois de uma falha: o destino perde o que ganhou e a origem volta.
+/// O destino perde o que ganhou.
+async fn clear_target(
+    ctx: &AppContext,
+    transfer: &docker_transfers::Model,
+    progress: &Progress,
+    console: &mut TransferConsole,
+) -> AppResult<()> {
+    if !progress.target_started && progress.created_volumes.is_empty() {
+        return Ok(());
+    }
+    let target = target_of(ctx, transfer)?;
+    remove_target_containers(&target, &transfer.target_project, console).await?;
+    remove_target_volumes(&target, transfer.id, &progress.created_volumes, console).await
+}
+
+/// Depois de uma falha: o destino perde o que ganhou e a origem volta. Cada
+/// host é tratado em separado: o destino fora do ar não segura a origem.
 async fn roll_back(
     ctx: &AppContext,
     transfer: &docker_transfers::Model,
     progress: &Progress,
     console: &mut TransferConsole,
-) {
-    let Ok(spec) = repository::spec_of(transfer) else {
-        return;
-    };
-    let Ok((source, target)) = hosts_of(ctx, transfer) else {
-        console
-            .line("Um dos agentes caiu: confira a origem e o destino à mão")
-            .await;
-        return;
-    };
-    if progress.target_started || !progress.created_volumes.is_empty() {
-        clear_target(
-            &target,
-            transfer.id,
-            &transfer.target_project,
-            &progress.created_volumes,
-            console,
-        )
-        .await;
+) -> Returned {
+    if !progress.source_stopped {
+        let leftovers = clear_target(ctx, transfer, progress, console)
+            .await
+            .err()
+            .map(|error| error.to_string());
+        return Returned::Untouched { leftovers };
     }
-    if progress.source_stopped {
-        if let Err(error) = restore_source(&source, &spec, console).await {
+    let spec = match repository::spec_of(transfer) {
+        Ok(spec) => spec,
+        Err(error) => return Returned::Lost(error.to_string()),
+    };
+    let source = match source_of(ctx, transfer) {
+        Ok(source) => source,
+        Err(error) => return Returned::Pending(error.to_string()),
+    };
+    let state = match survey(&source, &spec).await {
+        Ok(state) => state,
+        Err(error) => return Returned::Pending(error.to_string()),
+    };
+    if !state.missing.is_empty() {
+        let mut reason = format!(
+            "não existe mais {}. O destino não foi mexido, porque pode ser a única cópia",
+            state.missing.join(", ")
+        );
+        if let Err(error) = restore_source(&source, &state, console).await {
+            reason = format!("{reason}. {error}");
+        }
+        return Returned::Lost(reason);
+    }
+    let leftovers = clear_target(ctx, transfer, progress, console)
+        .await
+        .err()
+        .map(|error| error.to_string());
+    match restore_source(&source, &state, console).await {
+        Ok(()) => Returned::Back { leftovers },
+        Err(error) => {
             console.line(format!("✖ {error}")).await;
+            Returned::Pending(error.to_string())
         }
     }
 }
@@ -1310,12 +1559,19 @@ async fn apply(
         Ok(to) => {
             console.line("✔ Feito").await;
             console.flush().await;
-            let _ = repository::transition(&ctx.db, id, from, to, change(to)).await;
+            if let Err(error) = repository::transition(&ctx.db, id, from, to, change(to)).await {
+                tracing::warn!(id, %error, "a decisão da migração foi feita e não gravada");
+            }
         }
         Err(error) => {
             console.line(format!("✖ {error}")).await;
             console.flush().await;
-            let status = repository::status_of(&transfer).unwrap_or(TransferStatus::Failed);
+            // Relido: um "Desfazer" pela metade já mudou o estado.
+            let status = repository::find(&ctx.db, id)
+                .await
+                .and_then(|current| repository::status_of(&current))
+                .or_else(|_| repository::status_of(&transfer))
+                .unwrap_or(TransferStatus::Failed);
             let _ = repository::transition(
                 &ctx.db,
                 id,
@@ -1343,41 +1599,79 @@ async fn perform(
     match decision {
         Decision::CancelSchedule => Ok(TransferStatus::Cancelled),
         Decision::RetireSource => {
-            let source = hosts::resolve(ctx, host_key(&transfer.source_host_key)?)?;
-            stop_source(&source, &spec, console).await?;
+            let source = source_of(ctx, transfer)?;
+            let state = survey(&source, &spec).await?;
+            for missing in &state.missing {
+                console
+                    .line(format!("Origem: {missing} já não existia"))
+                    .await;
+            }
+            refuse_unstoppable(&state)?;
+            stop_source(&source, &state, console).await?;
             Ok(TransferStatus::SourceRetired)
         }
         Decision::KeepBoth => {
             if mode == TransferMode::Move {
-                let source = hosts::resolve(ctx, host_key(&transfer.source_host_key)?)?;
-                restore_source(&source, &spec, console).await?;
+                let source = source_of(ctx, transfer)?;
+                let state = whole_source(&source, &spec).await?;
+                restore_source(&source, &state, console).await?;
             }
             Ok(TransferStatus::Completed)
         }
         Decision::Undo => {
-            let (source, target) = hosts_of(ctx, transfer)?;
+            let (source, target) = (source_of(ctx, transfer)?, target_of(ctx, transfer)?);
+            let state = whole_source(&source, &spec).await?;
             let volumes: Vec<String> = spec
                 .volumes
                 .iter()
                 .map(|copy| copy.target.clone())
                 .collect();
-            clear_target(
-                &target,
-                transfer.id,
-                &transfer.target_project,
-                &volumes,
-                console,
-            )
-            .await;
-            restore_source(&source, &spec, console).await?;
+            // Com um container do destino ainda de pé, a origem não volta: as
+            // duas cópias gravariam ao mesmo tempo.
+            remove_target_containers(&target, &transfer.target_project, console).await?;
+            let volumes = remove_target_volumes(&target, transfer.id, &volumes, console).await;
+            restore_source(&source, &state, console).await?;
+            if let Err(error) = volumes {
+                // A origem está no ar: não pode continuar como "guardada", de
+                // onde ela seria removida de vez.
+                repository::transition(
+                    &ctx.db,
+                    transfer.id,
+                    decision.allowed_from(),
+                    TransferStatus::AwaitingDecision,
+                    Change {
+                        retain_until: Some(None),
+                        ..Change::default()
+                    },
+                )
+                .await?;
+                return Err(AppError::service_unavailable(format!(
+                    "a origem voltou, mas no destino ficou {error}. Tente de novo"
+                )));
+            }
             Ok(TransferStatus::Undone)
         }
         Decision::RemoveSource { remove_volumes } => {
-            let source = hosts::resolve(ctx, host_key(&transfer.source_host_key)?)?;
+            let source = source_of(ctx, transfer)?;
             remove_source(&source, transfer, &spec, remove_volumes, console).await?;
             Ok(TransferStatus::Completed)
         }
     }
+}
+
+/// A origem inteira, ou o que falta dela.
+async fn whole_source<'a>(
+    source: &DockerHost,
+    spec: &'a TransferSpec,
+) -> AppResult<SourceState<'a>> {
+    let state = survey(source, spec).await?;
+    if state.missing.is_empty() {
+        return Ok(state);
+    }
+    Err(AppError::conflict(format!(
+        "na origem não existe mais {}. Nada foi mexido: o destino pode ser a única cópia",
+        state.missing.join(", ")
+    )))
 }
 
 async fn remove_source(
@@ -1408,6 +1702,20 @@ async fn remove_source(
     }
     if remove_volumes {
         for copy in &spec.volumes {
+            if copy.copied != Some(true) {
+                let why = if copy.copied.is_none() {
+                    "esta migração é anterior ao registro do que foi copiado"
+                } else {
+                    "ele não foi copiado para o destino"
+                };
+                console
+                    .line(format!(
+                        "Origem: volume {} ficou — {why}. Confira e remova-o em Volumes",
+                        copy.source
+                    ))
+                    .await;
+                continue;
+            }
             match source.engine.remove_volume(&copy.source, false).await {
                 Ok(()) => {
                     console
@@ -1449,7 +1757,8 @@ async fn remove_source(
 }
 
 /// Uma migração em andamento ainda está sendo executada neste processo?
-fn running_here(id: i64) -> bool {
+#[must_use]
+pub fn running_here(id: i64) -> bool {
     IN_FLIGHT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1457,9 +1766,10 @@ fn running_here(id: i64) -> bool {
 }
 
 /// Migrações em andamento cujo processo caiu (sem sinal de vida há
-/// [`STALE_AFTER`]) não têm mais quem as acompanhe: a origem volta (se os
-/// agentes estiverem conectados) e elas viram falha, com o motivo. As que
-/// outro processo ainda executa seguem gravando o sinal de vida e ficam.
+/// [`STALE_AFTER`]) não têm mais quem as acompanhe, e as que falharam sem a
+/// origem voltar esperam outra tentativa: a origem volta e elas viram falha,
+/// com o motivo. As que outro processo ainda executa seguem gravando o sinal
+/// de vida e ficam.
 ///
 /// # Errors
 ///
@@ -1474,40 +1784,32 @@ pub async fn recover_interrupted(ctx: &AppContext, now: chrono::DateTime<Utc>) -
         let Ok(_turn) = Turn::acquire(transfer.id) else {
             continue;
         };
+        let heartbeat = keep_alive(ctx, transfer.id);
         let mut console = console(ctx, &transfer);
-        console
-            .line("A migração parou sem sinal de vida: devolvendo a origem…")
-            .await;
+        // `finished_at` numa em andamento: já falhou, só falta a origem.
+        let cause = if transfer.finished_at.is_some() {
+            cause_of(transfer.error.as_deref().unwrap_or_default()).to_string()
+        } else {
+            console
+                .line("A migração parou sem sinal de vida: devolvendo a origem…")
+                .await;
+            "A migração parou sem sinal de vida (a central reiniciou ou o processo caiu)".into()
+        };
         let progress = Progress {
-            source_stopped: TransferMode::parse(&transfer.mode)? == TransferMode::Move,
-            created_volumes: repository::spec_of(&transfer)?
+            source_stopped: TransferMode::parse(&transfer.mode).unwrap_or(TransferMode::Move)
+                == TransferMode::Move,
+            created_volumes: repository::spec_of(&transfer)
+                .unwrap_or_default()
                 .volumes
                 .into_iter()
                 .map(|copy| copy.target)
                 .collect(),
             target_started: true,
         };
-        roll_back(ctx, &transfer, &progress, &mut console).await;
+        let returned = roll_back(ctx, &transfer, &progress, &mut console).await;
         console.flush().await;
-        if repository::transition(
-            &ctx.db,
-            transfer.id,
-            &[TransferStatus::Running],
-            TransferStatus::Failed,
-            Change {
-                error: Some(Some(
-                    "A migração parou sem sinal de vida (a central reiniciou ou o processo \
-                     caiu): a origem foi devolvida; confira os dois servidores"
-                        .into(),
-                )),
-                finished: true,
-                ..Change::default()
-            },
-        )
-        .await?
-        {
-            events::publish(ctx, transfer.id).await;
-        }
+        drop(heartbeat);
+        close_failed(ctx, &transfer, &cause, &returned, now).await;
     }
     Ok(())
 }
@@ -1608,6 +1910,38 @@ mod tests {
             Decision::CancelSchedule.allowed_from(),
             &[TransferStatus::Scheduled]
         );
+    }
+
+    #[test]
+    fn falha_so_encerra_com_a_origem_resolvida() {
+        let cause = "O agente caiu";
+        let pending = Returned::Pending("sem conexão".into());
+        let (status, error) = closing(cause, "vps", &pending, false);
+        assert_eq!(status, TransferStatus::Running);
+        assert!(error.contains("ainda não voltou"), "{error}");
+        assert_eq!(cause_of(&error), cause, "a próxima tentativa acha o motivo");
+
+        let (status, error) = closing(cause, "vps", &pending, true);
+        assert_eq!(status, TransferStatus::Failed);
+        assert!(error.contains("NÃO voltou"), "{error}");
+
+        let back = Returned::Back {
+            leftovers: Some("volume x".into()),
+        };
+        let (status, error) = closing(cause, "vps", &back, false);
+        assert_eq!(status, TransferStatus::Failed);
+        assert!(error.contains("foi devolvida"), "{error}");
+        assert!(error.contains("volume x"), "{error}");
+
+        let (status, error) = closing(cause, "vps", &Returned::Lost("sumiu".into()), false);
+        assert_eq!(status, TransferStatus::Failed);
+        assert!(error.contains("NÃO voltou"), "{error}");
+    }
+
+    #[test]
+    fn sem_saber_se_roda_e_erro() {
+        assert!(is_running(&serde_json::json!({ "State": {} })).is_err());
+        assert!(!is_running(&serde_json::json!({ "State": { "Running": false } })).unwrap());
     }
 
     #[test]

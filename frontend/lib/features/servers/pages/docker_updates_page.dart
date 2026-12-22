@@ -13,6 +13,7 @@ import 'package:netmonitor_app/features/servers/providers/image_updates_provider
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/agent_allow_line.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/registry_credential_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/docker_update_history_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_batch_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_policy_dialog.dart';
@@ -35,6 +36,7 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
   final Set<String> _selectedContainers = <String>{};
   String? _lastHostKey;
   bool _acting = false;
+  String? _policiesError;
 
   @override
   void initState() {
@@ -45,16 +47,41 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
       final canAdmin =
           ref.read(authProvider).roleIn(ProductArea.servers) == UserRole.admin;
       if (canAdmin && !ref.read(imageUpdatesProvider).policiesLoaded) {
-        try {
-          await ref.read(imageUpdatesProvider.notifier).fetchPolicies();
-        } catch (_) {}
+        await _loadPolicies();
       }
     });
+  }
+
+  /// Sem as políticas carregadas não dá para editar: o formulário abriria em
+  /// branco e gravaria por cima da que já existe.
+  Future<void> _loadPolicies() async {
+    setState(() => _policiesError = null);
+    try {
+      await ref.read(imageUpdatesProvider.notifier).fetchPolicies();
+    } catch (err) {
+      if (!mounted) return;
+      setState(
+        () => _policiesError = describeError(
+          err,
+          fallback: 'Não foi possível carregar as políticas de atualização.',
+        ),
+      );
+    }
   }
 
   void _showMessage(String text) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  Future<void> _showFailure(Object err, String fallback) async {
+    if (!mounted) return;
+    // Quem espera o diálogo não pode seguir travado como "em ação".
+    setState(() => _acting = false);
+    await showDockerActionError(
+      context,
+      describeError(err, fallback: fallback),
+    );
   }
 
   Future<void> _checkNow(String hostKey) async {
@@ -64,11 +91,9 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
       await ref.read(imageUpdatesProvider.notifier).checkHost(hostKey);
       _showMessage('Verificação iniciada — o resultado chega ao vivo via SSE.');
     } catch (err) {
-      _showMessage(
-        describeError(
-          err,
-          fallback: 'Não foi possível iniciar a verificação de imagens.',
-        ),
+      await _showFailure(
+        err,
+        'Não foi possível iniciar a verificação de imagens.',
       );
     } finally {
       if (mounted) setState(() => _acting = false);
@@ -104,9 +129,7 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
             : 'Lote com ${result.runs.length} container(s) iniciado.',
       );
     } catch (err) {
-      _showMessage(
-        describeError(err, fallback: 'Erro ao iniciar atualização de imagens.'),
-      );
+      await _showFailure(err, 'Erro ao iniciar atualização de imagens.');
     } finally {
       if (mounted) setState(() => _acting = false);
     }
@@ -123,7 +146,7 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
       await action();
       _showMessage(successMessage);
     } catch (err) {
-      _showMessage(describeError(err, fallback: errorFallback));
+      await _showFailure(err, errorFallback);
     } finally {
       if (mounted) setState(() => _acting = false);
     }
@@ -187,9 +210,7 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
           .revertRun(hostKey, lastSucceeded.id);
       _showMessage('Reversão de ${container.name} iniciada.');
     } catch (err) {
-      _showMessage(
-        describeError(err, fallback: 'Não foi possível reverter o container.'),
-      );
+      await _showFailure(err, 'Não foi possível reverter o container.');
     } finally {
       if (mounted) setState(() => _acting = false);
     }
@@ -320,19 +341,21 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                 ),
                 if (canAdmin && agentId != null)
                   OutlinedButton.icon(
-                    onPressed: () => showImageUpdatePolicyDialog(
-                      context,
-                      agentId: agentId,
-                      scope: 'host',
-                      target: '',
-                      targetLabel: selectedHost.name,
-                      existing: _findPolicy(
-                        updatesState.policies,
-                        agentId: agentId,
-                        scope: 'host',
-                        target: '',
-                      ),
-                    ),
+                    onPressed: !updatesState.policiesLoaded
+                        ? null
+                        : () => showImageUpdatePolicyDialog(
+                            context,
+                            agentId: agentId,
+                            scope: 'host',
+                            target: '',
+                            targetLabel: selectedHost.name,
+                            existing: _findPolicy(
+                              updatesState.policies,
+                              agentId: agentId,
+                              scope: 'host',
+                              target: '',
+                            ),
+                          ),
                     icon: const Icon(Icons.tune, size: 17),
                     label: const Text('Política do servidor'),
                   ),
@@ -390,6 +413,28 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                   onPressed: () =>
                       ref.read(imageUpdatesProvider.notifier).fetchInitial(),
                   child: const Text('Tentar novamente'),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+        if (canAdmin &&
+            _policiesError != null &&
+            !updatesState.policiesLoaded) ...<Widget>[
+          NestedPanel(
+            tone: SemanticTone.warning,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '${_policiesError!} Os botões de política ficam desligados '
+                  'até elas carregarem.',
+                ),
+                TextButton.icon(
+                  onPressed: _loadPolicies,
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: const Text('Tentar novamente'),
                 ),
               ],
             ),
@@ -527,20 +572,22 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                 children: <Widget>[
                   if (canAdmin && group.isComposeProject && agentId != null)
                     OutlinedButton.icon(
-                      onPressed: () => showImageUpdatePolicyDialog(
-                        context,
-                        agentId: agentId,
-                        scope: 'project',
-                        target: group.label,
-                        targetLabel: group.label,
-                        sampleImage: group.containers.firstOrNull?.image,
-                        existing: _findPolicy(
-                          updatesState.policies,
-                          agentId: agentId,
-                          scope: 'project',
-                          target: group.label,
-                        ),
-                      ),
+                      onPressed: !updatesState.policiesLoaded
+                          ? null
+                          : () => showImageUpdatePolicyDialog(
+                              context,
+                              agentId: agentId,
+                              scope: 'project',
+                              target: group.label,
+                              targetLabel: group.label,
+                              sampleImage: group.containers.firstOrNull?.image,
+                              existing: _findPolicy(
+                                updatesState.policies,
+                                agentId: agentId,
+                                scope: 'project',
+                                target: group.label,
+                              ),
+                            ),
                       icon: const Icon(Icons.tune, size: 15),
                       label: const Text('Política'),
                     ),
@@ -596,7 +643,10 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
                           c.name,
                         ]),
                       ),
-                      onOpenPolicy: canAdmin && agentId != null
+                      onOpenPolicy:
+                          canAdmin &&
+                              agentId != null &&
+                              updatesState.policiesLoaded
                           ? () => showImageUpdatePolicyDialog(
                               context,
                               agentId: agentId,

@@ -125,11 +125,213 @@ impl ContainerFacts {
     }
 }
 
-/// Os containers do projeto entre todos os do host.
+/// Os containers do projeto e os outros do host.
 #[must_use]
-pub fn project_containers(all: Vec<ContainerFacts>, project: &str) -> Vec<ContainerFacts> {
+pub fn split_project(
+    all: Vec<ContainerFacts>,
+    project: &str,
+) -> (Vec<ContainerFacts>, Vec<ContainerFacts>) {
     all.into_iter()
-        .filter(|container| container.project() == Some(project))
+        .partition(|container| container.project() == Some(project))
+}
+
+/// O caminho do host que cada volume da Engine aponta (`driver_opts.device`,
+/// o volume nomeado que é uma pasta): `(volume, caminho)`.
+#[must_use]
+pub fn volume_devices(volumes: &[Value]) -> Vec<(String, String)> {
+    volumes
+        .iter()
+        .filter_map(|volume| {
+            let device = volume.pointer("/Options/device")?.as_str()?;
+            let name = volume
+                .get("Name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            // `:/export` (NFS) e afins não são pasta deste servidor.
+            device
+                .starts_with('/')
+                .then(|| (name.to_string(), device.to_string()))
+        })
+        .collect()
+}
+
+/// Como um caminho do host se cruza com a pasta do projeto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Overlap {
+    Outside,
+    /// Dentro dela: o caminho relativo.
+    Inside(String),
+    /// É a própria pasta, ou uma acima dela.
+    Covers,
+    /// Está na pasta, mas não dá para dizer o quê.
+    Unclear,
+}
+
+fn overlap(dir: &str, path: &str) -> Overlap {
+    let Some(dir) = normalize_absolute(dir) else {
+        return Overlap::Unclear;
+    };
+    let Some(path) = normalize_absolute(path) else {
+        return if path.starts_with('/') {
+            Overlap::Unclear
+        } else {
+            Overlap::Outside
+        };
+    };
+    // Quem monta a raiz é o coletor de métricas ou o agente: não diz nada
+    // sobre esta pasta.
+    if path == "/" {
+        return Overlap::Outside;
+    }
+    if path == dir || dir.starts_with(&format!("{path}/")) {
+        return Overlap::Covers;
+    }
+    if !path.starts_with(&format!("{dir}/")) {
+        return Overlap::Outside;
+    }
+    relative_to(&dir, &path).map_or(Overlap::Unclear, Overlap::Inside)
+}
+
+/// Guarda `path` se ele está na pasta do projeto; o que impede vai para
+/// `blockers`.
+fn keep_host_path(facts: &mut ProjectFacts, path: &str, reason: KeepReason, who: &str) {
+    match overlap(&facts.working_dir, path) {
+        Overlap::Outside => {}
+        Overlap::Inside(relative) => {
+            facts.keep.entry(relative).or_insert(reason);
+        }
+        Overlap::Covers => facts.blockers.push(format!(
+            "{who} usa a pasta inteira do projeto ({path}): não dá para saber o que sobra"
+        )),
+        Overlap::Unclear => facts.blockers.push(format!(
+            "{who} usa {path}, que a limpeza não consegue conferir"
+        )),
+    }
+}
+
+/// O que o **resto** do host usa desta pasta: montagens de outros containers
+/// (de outro projeto ou avulsos, parados inclusive), projetos aninhados e
+/// volumes que apontam para cá. Na dúvida, impede.
+pub fn keep_for_others(
+    facts: &mut ProjectFacts,
+    others: &[ContainerFacts],
+    devices: &[(String, String)],
+) {
+    for container in others {
+        let who = format!("O container {}", container.name);
+        for source in &container.bind_sources {
+            keep_host_path(facts, source, KeepReason::BindMount, &who);
+        }
+        if let Some(dir) = container.labels.get(WORKING_DIR_LABEL) {
+            // Um projeto numa pasta acima (`/root` com `/root/app` dentro)
+            // não usa esta por isso; na mesma pasta ou dentro dela, sim.
+            let above = normalize_absolute(dir) != normalize_absolute(&facts.working_dir)
+                && overlap(&facts.working_dir, dir) == Overlap::Covers;
+            if !above {
+                keep_host_path(facts, dir, KeepReason::ComposeReference, &who);
+            }
+        }
+        for (label, reason) in [
+            (CONFIG_FILES_LABEL, KeepReason::ComposeFile),
+            (ENV_FILE_LABEL, KeepReason::EnvFile),
+        ] {
+            for file in split_list(container.labels.get(label)) {
+                keep_host_path(facts, &file, reason, &who);
+            }
+        }
+    }
+    for (volume, device) in devices {
+        let who = format!("O volume {volume}");
+        keep_host_path(facts, device, KeepReason::BindMount, &who);
+    }
+    let mut seen = BTreeSet::new();
+    facts
+        .blockers
+        .retain(|blocker| seen.insert(blocker.clone()));
+}
+
+/// Para onde apontam os links que ficam: o alvo dentro da pasta também fica,
+/// senão o link sobra apontando para nada. Devolve o que falta guardar.
+///
+/// # Errors
+///
+/// O impedimento, quando o alvo é a pasta inteira ou não dá para saber.
+pub fn link_targets(
+    working_dir: &str,
+    keep: &BTreeMap<String, KeepReason>,
+    listing: &[Listed],
+) -> Result<BTreeMap<String, KeepReason>, String> {
+    let mut missing = BTreeMap::new();
+    for entry in listing {
+        if entry.kind != PruneEntryKind::Link {
+            continue;
+        }
+        let below = format!("{}/", entry.path);
+        let Some(reason) = keep
+            .iter()
+            .find(|(kept, _)| **kept == entry.path || kept.starts_with(&below))
+            .map(|(_, reason)| *reason)
+        else {
+            continue;
+        };
+        let unclear = || {
+            format!(
+                "O link {} fica, mas não dá para saber para onde ele aponta",
+                entry.path
+            )
+        };
+        let target = entry.target.as_deref().ok_or_else(unclear)?;
+        let absolute = if target.starts_with('/') {
+            target.to_string()
+        } else {
+            let parent = entry
+                .path
+                .rsplit_once('/')
+                .map_or(String::new(), |(parent, _)| format!("/{parent}"));
+            format!("{}{parent}/{target}", working_dir.trim_end_matches('/'))
+        };
+        match overlap(working_dir, &resolve_parents(&absolute)) {
+            Overlap::Outside => {}
+            Overlap::Inside(path) => {
+                let kept = keep
+                    .keys()
+                    .any(|kept| *kept == path || path.starts_with(&format!("{kept}/")));
+                if !kept {
+                    missing.insert(path, reason);
+                }
+            }
+            Overlap::Covers | Overlap::Unclear => return Err(unclear()),
+        }
+    }
+    Ok(missing)
+}
+
+/// Desfaz os `..` de um caminho absoluto.
+fn resolve_parents(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// Só os caminhos de fora: o que está dentro de uma pasta que fica já fica
+/// com ela, e deixá-lo aqui faria a listagem abrir a pasta e tirar o resto.
+#[must_use]
+pub fn outermost(keep: BTreeMap<String, KeepReason>) -> BTreeMap<String, KeepReason> {
+    let all: BTreeSet<String> = keep.keys().cloned().collect();
+    keep.into_iter()
+        .filter(|(path, _)| {
+            !path
+                .match_indices('/')
+                .any(|(end, _)| all.contains(&path[..end]))
+        })
         .collect()
 }
 
@@ -310,10 +512,9 @@ pub fn project_facts(
                 facts.keep.insert(relative, KeepReason::EnvFile);
             }
         }
+        let who = format!("O container {}", container.name);
         for source in &container.bind_sources {
-            if let Some(relative) = relative_to(&working_dir, source) {
-                facts.keep.entry(relative).or_insert(KeepReason::BindMount);
-            }
+            keep_host_path(&mut facts, source, KeepReason::BindMount, &who);
         }
     }
     facts
@@ -494,10 +695,12 @@ pub struct Listed {
     pub path: String,
     pub kind: PruneEntryKind,
     pub bytes: u64,
+    /// Para onde o link aponta.
+    pub target: Option<String>,
 }
 
 /// Lê a saída da listagem: registros `tipo\tKiB\tcaminho`, separados por
-/// NUL. O que não se entende fica de fora — e, fora da listagem, nada é
+/// NUL (o link leva o alvo num quarto campo). O que não se entende fica de fora — e, fora da listagem, nada é
 /// removido.
 #[must_use]
 pub fn parse_listing(output: &[u8]) -> Vec<Listed> {
@@ -505,7 +708,7 @@ pub fn parse_listing(output: &[u8]) -> Vec<Listed> {
         .split(|byte| *byte == 0)
         .filter_map(|record| {
             let record = std::str::from_utf8(record).ok()?;
-            let mut fields = record.splitn(3, '\t');
+            let mut fields = record.splitn(4, '\t');
             let kind = match fields.next()? {
                 "f" => PruneEntryKind::File,
                 "d" => PruneEntryKind::Dir,
@@ -514,10 +717,18 @@ pub fn parse_listing(output: &[u8]) -> Vec<Listed> {
             };
             let kib: u64 = fields.next()?.trim().parse().ok()?;
             let path = normalize_relative(fields.next()?)?;
+            let target = fields.next();
+            // Um TAB a mais no nome de um arquivo comum: não se sabe o que é.
+            if target.is_some() && kind != PruneEntryKind::Link {
+                return None;
+            }
             Some(Listed {
                 path,
                 kind,
                 bytes: kib.saturating_mul(1024),
+                target: target
+                    .filter(|target| !target.is_empty())
+                    .map(ToString::to_string),
             })
         })
         .collect()
@@ -621,7 +832,7 @@ pub fn keep_set(facts: &ProjectFacts, compose: &ComposeFacts) -> BTreeMap<String
         keep.entry(reference.clone())
             .or_insert(KeepReason::ComposeReference);
     }
-    keep
+    outermost(keep)
 }
 
 /// Os motivos de impedimento que vêm do compose.
@@ -832,7 +1043,110 @@ services:
             path: path.into(),
             kind,
             bytes: kib * 1024,
+            target: None,
         }
+    }
+
+    fn link(path: &str, target: &str) -> Listed {
+        Listed {
+            target: Some(target.into()),
+            ..listed(path, PruneEntryKind::Link, 0)
+        }
+    }
+
+    fn sgc_facts() -> ProjectFacts {
+        project_facts("sgcv4", &[container("a", "nginx", &[])], None).unwrap()
+    }
+
+    fn other(binds: &[&str], labels: &[(&str, &str)]) -> ContainerFacts {
+        ContainerFacts {
+            name: "outro".into(),
+            image: "nginx".into(),
+            labels: labels
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            bind_sources: binds.iter().map(ToString::to_string).collect(),
+            is_self: false,
+        }
+    }
+
+    #[test]
+    fn o_que_outro_container_ou_volume_usa_fica() {
+        let mut facts = sgc_facts();
+        keep_for_others(
+            &mut facts,
+            &[
+                other(&["/root/sgcv4/uploads", "/", "/etc/localtime"], &[]),
+                other(&[], &[(WORKING_DIR_LABEL, "/root/sgcv4/monitoria")]),
+                other(&[], &[(WORKING_DIR_LABEL, "/root")]),
+            ],
+            &volume_devices(&[
+                serde_json::json!({ "Name": "dados", "Options": { "device": "/root/sgcv4/dados" } }),
+                serde_json::json!({ "Name": "nfs", "Options": { "device": ":/export" } }),
+                serde_json::json!({ "Name": "comum", "Options": null }),
+            ]),
+        );
+        assert!(facts.blockers.is_empty(), "{:?}", facts.blockers);
+        for path in ["uploads", "monitoria", "dados"] {
+            assert!(facts.keep.contains_key(path), "{path}: {:?}", facts.keep);
+        }
+    }
+
+    #[test]
+    fn pasta_que_fica_nao_e_aberta_por_causa_do_que_ha_dentro() {
+        let keep = outermost(BTreeMap::from([
+            ("config".to_string(), KeepReason::BindMount),
+            ("config-x/a".to_string(), KeepReason::EnvFile),
+            ("config/api/x.env".to_string(), KeepReason::EnvFile),
+        ]));
+        assert_eq!(keep.keys().collect::<Vec<_>>(), ["config", "config-x/a"]);
+        assert_eq!(dirs_to_list(&keep), [".", "config-x"]);
+    }
+
+    #[test]
+    fn na_duvida_a_limpeza_e_impedida() {
+        for (others, devices) in [
+            (vec![other(&["/root/sgcv4"], &[])], vec![]),
+            (vec![other(&["/root"], &[])], vec![]),
+            (vec![other(&["/root/sgcv4/$dados"], &[])], vec![]),
+            (
+                vec![other(&[], &[(WORKING_DIR_LABEL, "/root/sgcv4")])],
+                vec![],
+            ),
+            (
+                vec![],
+                vec![("v".to_string(), "/root/sgcv4/../sgcv4/x".to_string())],
+            ),
+        ] {
+            let mut facts = sgc_facts();
+            keep_for_others(&mut facts, &others, &devices);
+            assert_eq!(facts.blockers.len(), 1, "{others:?} {devices:?}");
+        }
+        // O próprio projeto que monta `.` inteiro também.
+        let whole = container("a", "nginx", &["/root/sgcv4"]);
+        let facts = project_facts("sgcv4", &[whole], None).unwrap();
+        assert_eq!(facts.blockers.len(), 1);
+    }
+
+    #[test]
+    fn alvo_de_link_que_fica_tambem_fica() {
+        let keep = BTreeMap::from([("app/data".to_string(), KeepReason::BindMount)]);
+        let targets = |entry| link_targets("/root/sgcv4", &keep, &[entry]);
+        assert_eq!(
+            targets(link("app/data", "../storage/data")).unwrap(),
+            BTreeMap::from([("storage/data".to_string(), KeepReason::BindMount)])
+        );
+        assert_eq!(
+            targets(link("app", "/root/sgcv4/v2")).unwrap(),
+            BTreeMap::from([("v2".to_string(), KeepReason::BindMount)]),
+            "o link acima do que fica"
+        );
+        assert!(targets(link("app/data", "/mnt/disco")).unwrap().is_empty());
+        assert!(targets(link("sai", "apps")).unwrap().is_empty());
+        assert!(targets(link("app/data", "..")).is_err(), "a pasta inteira");
+        assert!(targets(link("app/data", "../..")).is_err());
+        assert!(targets(listed("app/data", PruneEntryKind::Link, 0)).is_err());
     }
 
     #[test]
@@ -897,6 +1211,8 @@ services:
         assert_eq!(parsed[0].bytes, 4096);
         assert_eq!(parsed[2].path, "docker/link com espaço");
         assert_eq!(parsed[2].kind, PruneEntryKind::Link);
+        let parsed = parse_listing(b"l\t0\tatual\tversoes/2\0");
+        assert_eq!(parsed[0].target.as_deref(), Some("versoes/2"));
     }
 
     #[test]
@@ -915,6 +1231,7 @@ services:
         assert_eq!(facts.name, "sgc-v4-prod-nginx");
         assert_eq!(facts.bind_sources, vec!["/root/sgcv4/docker/nginx"]);
         assert!(facts.is_self);
-        assert_eq!(project_containers(vec![facts], "sgcv4").len(), 1);
+        let (own, others) = split_project(vec![facts], "sgcv4");
+        assert_eq!((own.len(), others.len()), (1, 0));
     }
 }

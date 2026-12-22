@@ -10,9 +10,11 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_target_fields.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy_dialogs.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy_env_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy_run_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -32,6 +34,7 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
   bool _guideExpanded = false;
   bool _processingGithubCallback = false;
   bool _handledInitialQuery = false;
+  final Set<int> _reactivating = <int>{};
 
   @override
   void initState() {
@@ -51,11 +54,13 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
     }
   }
 
+  Future<void> _refresh() => Future.wait<void>(<Future<void>>[
+    ref.read(deploysProvider.notifier).fetchOverview(),
+    ref.read(deploysProvider.notifier).fetchRecentBuilds(),
+  ]);
+
   Future<void> _bootstrap() async {
-    await Future.wait<void>(<Future<void>>[
-      ref.read(deploysProvider.notifier).fetchOverview(),
-      ref.read(deploysProvider.notifier).fetchRecentBuilds(),
-    ]);
+    await _refresh();
     if (!mounted || _handledInitialQuery) return;
     _handledInitialQuery = true;
     await _consumeQueryParams();
@@ -255,6 +260,44 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
     }
   }
 
+  Future<void> _reactivateTarget(
+    DeployApplicationView app,
+    DeployTargetView target,
+  ) async {
+    final probeId = target.agent?.id;
+    if (probeId == null) {
+      // Sem servidor não há como reativar direto: a edição pede outro.
+      await showDeployTargetEditDialog(
+        context,
+        application: app,
+        target: target,
+      );
+      return;
+    }
+    if (!_reactivating.add(target.id)) return;
+    setState(() {});
+    final draft = DeployTargetDraft.of(target)..enabled = true;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref
+          .read(deploysProvider.notifier)
+          .saveTarget(app.id, target.id, draft.toInput(probeId: probeId));
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Alvo ${target.name} reativado: já pode publicar.'),
+        ),
+      );
+    } catch (err) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('Erro ao reativar alvo: ${describeError(err)}')),
+      );
+    } finally {
+      draft.dispose();
+      _reactivating.remove(target.id);
+      if (mounted) setState(() {});
+    }
+  }
+
   void _handleGuideAction(DeployGuideAction action, bool canAdmin) {
     switch (action.kind) {
       case 'connect_github':
@@ -317,12 +360,7 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
     final isCompact = MediaQuery.sizeOf(context).width < 680;
 
     return RefreshIndicator(
-      onRefresh: () async {
-        await Future.wait<void>(<Future<void>>[
-          ref.read(deploysProvider.notifier).fetchOverview(),
-          ref.read(deploysProvider.notifier).fetchRecentBuilds(),
-        ]);
-      },
+      onRefresh: _refresh,
       child: ListView(
         padding: isCompact
             ? const EdgeInsets.only(bottom: 16)
@@ -358,7 +396,7 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                   tooltip: 'Mais ações',
                   onSelected: (cmd) {
                     if (cmd == 'refresh' && !deploys.loading) {
-                      ref.read(deploysProvider.notifier).fetchOverview();
+                      _refresh();
                     } else if (cmd == 'github') {
                       showDeployConnectionsDialog(context);
                     }
@@ -393,10 +431,7 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                   'Automação de stacks Docker Compose com compilação isolada, aprovação e rollback.',
               actions: <Widget>[
                 OutlinedButton.icon(
-                  onPressed: deploys.loading
-                      ? null
-                      : () =>
-                            ref.read(deploysProvider.notifier).fetchOverview(),
+                  onPressed: deploys.loading ? null : _refresh,
                   icon: const Icon(Icons.refresh, size: 18),
                   label: const Text('Atualizar'),
                 ),
@@ -570,7 +605,15 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                 title: 'Compilações recentes',
                 icon: Icons.build_outlined,
                 iconTone: SemanticTone.info,
-                child: deploys.recentBuilds.isEmpty
+                child:
+                    deploys.buildsError != null && deploys.recentBuilds.isEmpty
+                    ? InlineErrorPanel(
+                        message: deploys.buildsError!,
+                        onRetry: ref
+                            .read(deploysProvider.notifier)
+                            .fetchRecentBuilds,
+                      )
+                    : deploys.recentBuilds.isEmpty
                     ? const EmptyStateView(title: 'Nenhuma compilação recente')
                     : Column(
                         children: deploys.recentBuilds
@@ -715,6 +758,17 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                                     step.detail,
                                     style: context.textTheme.bodySmall,
                                   ),
+                                  if (step.how.isNotEmpty &&
+                                      step.status != 'done') ...<Widget>[
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      'Como fazer: ${step.how}',
+                                      style: context.textTheme.bodySmall
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                    ),
+                                  ],
                                 ],
                               ),
                               if (actionAllowed)
@@ -753,8 +807,11 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
 
     final Widget? menuButton = canAdmin
         ? PopupMenuButton<String>(
+            tooltip: 'Ações da aplicação',
             onSelected: (action) {
               switch (action) {
+                case 'edit':
+                  showDeployApplicationEditDialog(context, application: app);
                 case 'build':
                   showDeployBuildStartDialog(context, application: app);
                 case 'secrets':
@@ -766,6 +823,14 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
               }
             },
             itemBuilder: (_) => <PopupMenuEntry<String>>[
+              const PopupMenuItem(
+                value: 'edit',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.edit_outlined),
+                  title: Text('Editar aplicação'),
+                ),
+              ),
               if (isNetmonitorBuilder)
                 const PopupMenuItem(
                   value: 'build',
@@ -877,13 +942,19 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
             const SizedBox(height: 10),
           ],
 
-          ...app.targets.map((target) => _buildTargetRow(target, canAdmin)),
+          ...app.targets.map(
+            (target) => _buildTargetRow(app, target, canAdmin),
+          ),
         ],
       ),
     );
   }
 
-  Widget _buildTargetRow(DeployTargetView target, bool canAdmin) {
+  Widget _buildTargetRow(
+    DeployApplicationView app,
+    DeployTargetView target,
+    bool canAdmin,
+  ) {
     final agent = target.agent;
     final agentTone = agent == null || !agent.connected
         ? SemanticTone.error
@@ -912,6 +983,17 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                     label: 'Desativado',
                     tone: SemanticTone.secondary,
                     compact: true,
+                  ),
+                if (canAdmin)
+                  IconButton(
+                    tooltip: 'Editar alvo',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.edit_outlined, size: 18),
+                    onPressed: () => showDeployTargetEditDialog(
+                      context,
+                      application: app,
+                      target: target,
+                    ),
                   ),
                 if (canAdmin)
                   IconButton(
@@ -998,10 +1080,15 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                     // Alvo desativado não recebe deploy (o backend recusa).
                     onPressed: target.enabled
                         ? () => showDeployPublishDialog(context, target: target)
-                        : null,
-                    icon: const Icon(Icons.publish, size: 16),
-                    label: const Text(
-                      'Publicar',
+                        : _reactivating.contains(target.id)
+                        ? null
+                        : () => _reactivateTarget(app, target),
+                    icon: Icon(
+                      target.enabled ? Icons.publish : Icons.play_arrow,
+                      size: 16,
+                    ),
+                    label: Text(
+                      target.enabled ? 'Publicar' : 'Reativar',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),

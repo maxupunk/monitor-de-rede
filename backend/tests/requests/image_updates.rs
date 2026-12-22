@@ -13,7 +13,7 @@ use netmonitor_servers::{
         image_updates::{ImageHookInput, ImageHookItem},
     },
     image_updates::{
-        auto,
+        auto, dispatcher,
         runs::{self, NewRun},
         RunStatus, RunTrigger,
     },
@@ -450,6 +450,68 @@ async fn hook_oidc_e_credencial_por_registry() {
         assert_eq!(queued.items[0].status, "queued");
         assert_eq!(queued.items[0].runs.len(), 1);
         assert_eq!(queued.items[0].runs[0].container, "api");
+        let first = queued.items[0].runs[0].id;
+
+        // O mesmo aviso de novo -> ignorado, com o motivo de verdade.
+        let again = auto::ci_requested(&ctx, &push_claims, &input)
+            .await
+            .expect("repetido");
+        assert_eq!(again.items[0].status, "ignored");
+        let reason = again.items[0].reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("esperando a vez"), "{reason}");
+
+        // Versão mais nova -> a que esperava é substituída.
+        let newer = ImageHookInput {
+            images: vec![ImageHookItem {
+                image: "ghcr.io/acme/portal:latest".into(),
+                digest: Some(format!("sha256:{}", "5".repeat(64))),
+            }],
+        };
+        let replaced = auto::ci_requested(&ctx, &push_claims, &newer)
+            .await
+            .expect("mais nova");
+        assert_eq!(replaced.items[0].status, "queued");
+        let second = replaced.items[0].runs[0].id;
+        assert_eq!(
+            runs::find(&ctx.db, first).await.expect("run").status,
+            "superseded"
+        );
+
+        // Execução sem sinal de vida vira falha; viva, fica.
+        let now = Utc::now();
+        runs::claim(&ctx.db, second, now).await.expect("claim");
+        dispatcher::recover_interrupted(&ctx, now)
+            .await
+            .expect("viva");
+        assert_eq!(
+            runs::find(&ctx.db, second).await.expect("run").status,
+            "running"
+        );
+        let later = now + chrono::Duration::minutes(10);
+        dispatcher::recover_interrupted(&ctx, later)
+            .await
+            .expect("parada");
+        assert_eq!(
+            runs::find(&ctx.db, second).await.expect("run").status,
+            "failed"
+        );
+
+        // Mudança de estado só vale a partir do estado esperado.
+        assert!(!runs::transition(
+            &ctx.db,
+            second,
+            &runs::PENDING,
+            RunStatus::Cancelled,
+            runs::StatusChange::default(),
+        )
+        .await
+        .expect("transition"));
+
+        // Depois da falha, o mesmo aviso tenta de novo.
+        let retried = auto::ci_requested(&ctx, &push_claims, &newer)
+            .await
+            .expect("nova tentativa");
+        assert_eq!(retried.items[0].status, "queued");
 
         // Credencial por host de registry (`deploys::access::registry_auth_for`).
         let cred = credentials::create(

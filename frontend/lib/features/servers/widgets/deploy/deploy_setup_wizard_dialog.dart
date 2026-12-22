@@ -5,9 +5,13 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
+import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_application_fields.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_env_editor.dart';
+import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_placement_readiness.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_repository_picker.dart';
+import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_target_fields.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_history_widgets.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -46,7 +50,8 @@ class _DeploySetupBody extends ConsumerStatefulWidget {
   ConsumerState<_DeploySetupBody> createState() => _DeploySetupBodyState();
 }
 
-class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
+class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody>
+    with DeployPlacementReadiness<_DeploySetupBody> {
   int _step = 0;
 
   // Step 1: Application
@@ -65,20 +70,11 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
   );
   final String _rollout = 'sequential';
 
+  /// O operador digitou os arquivos: a detecção não os troca.
+  bool _composeEditedManually = false;
+
   // Step 2: Target
-  final TextEditingController _targetNameCtrl = TextEditingController(
-    text: 'Produção',
-  );
-  late final TextEditingController _projectCtrl;
-  final TextEditingController _refCtrl = TextEditingController(text: 'main');
-  int? _probeId;
-  bool _requiresApproval = false;
-  final TextEditingController _windowStartCtrl = TextEditingController();
-  final TextEditingController _windowEndCtrl = TextEditingController();
-  int? _backupConnectionId;
-  bool _autoRollback = true;
-  String _vulnPolicy = 'block_critical';
-  final bool _requireProvenance = false;
+  late final DeployTargetDraft _target;
 
   // Step 3: Initial .env
   String _envContent = '';
@@ -87,7 +83,6 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
   String? _activeEnvTemplateName;
   String? _discoveredRepoKey;
 
-  DeployReadinessView? _readiness;
   List<DeployBuildImage> _discoveredImages = const <DeployBuildImage>[];
   List<DeployRepositoryView> _repositories = const <DeployRepositoryView>[];
   DeployReferencesView? _references;
@@ -100,6 +95,8 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
   String? _autoFilledProject;
   bool _refManuallyEdited = false;
   bool _discovering = false;
+  String? _discoveringKey;
+  int _discoverSeq = 0;
   bool _saving = false;
   String? _error;
 
@@ -126,14 +123,16 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
   void initState() {
     super.initState();
     _existingAppId = widget.presetApplicationId;
-    _probeId = widget.presetProbeId;
-    _projectCtrl = TextEditingController(text: widget.presetProject ?? '');
+    _target = DeployTargetDraft(
+      project: widget.presetProject ?? '',
+      probeId: widget.presetProbeId,
+    );
     final initialDeploys = ref.read(deploysProvider);
     final initialConnection = _preferredConnection(
       initialDeploys.githubConnections,
     );
     _githubConnectionId = initialConnection?.id;
-    _probeId ??= initialDeploys.agents
+    _target.probeId ??= initialDeploys.agents
         .where((a) => a.allowsDeploy)
         .firstOrNull
         ?.id;
@@ -159,11 +158,13 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
           if (conn.installed) _loadRepositories(conn);
         }
       }
-      if (_probeId == null) {
+      if (_target.probeId == null) {
         final deployAgent = deploys.agents
             .where((a) => a.allowsDeploy)
             .firstOrNull;
-        if (deployAgent != null) setState(() => _probeId = deployAgent.id);
+        if (deployAgent != null) {
+          setState(() => _target.probeId = deployAgent.id);
+        }
       }
       final buildAgent = deploys.agents.where((a) => a.allowsBuild).firstOrNull;
       if (buildAgent != null) setState(() => _buildProbeId = buildAgent.id);
@@ -210,7 +211,7 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
       setState(() {
         _references = refs;
         if (!_refManuallyEdited && refs.defaultBranch.isNotEmpty) {
-          _refCtrl.text = refs.defaultBranch;
+          _target.reference.text = refs.defaultBranch;
         }
       });
     } catch (_) {
@@ -220,14 +221,14 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
 
   void _syncSuggestedProject() {
     if (_existingAppId != null) return;
-    final current = _projectCtrl.text.trim();
+    final current = _target.project.text.trim();
     if (current.isNotEmpty && current != _autoFilledProject) return;
     final suggested = suggestComposeProjectName(
       appName: _appNameCtrl.text,
       repository: _repoCtrl.text,
     );
     if (suggested.isNotEmpty) {
-      _projectCtrl.text = suggested;
+      _target.project.text = suggested;
       _autoFilledProject = suggested;
     }
   }
@@ -242,26 +243,24 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
       _repoCtrl.text = repo.fullName;
       _showRepoPicker = false;
       _error = null;
-      _composeSummary = null;
       _references = null;
-      _envTemplates = const <DeployEnvTemplateView>[];
-      _activeEnvTemplateName = null;
-      _discoveredRepoKey = null;
+      _composeEditedManually = false;
+      _forgetDiscovery();
       if (!_envTouched) {
         _envContent = '';
       }
       if (!_refManuallyEdited && repo.defaultBranch.isNotEmpty) {
-        _refCtrl.text = repo.defaultBranch;
+        _target.reference.text = repo.defaultBranch;
       }
       if (_appNameCtrl.text.trim().isEmpty ||
           _appNameCtrl.text.trim() == _autoFilledAppName) {
         _appNameCtrl.text = repoName;
         _autoFilledAppName = repoName;
       }
-      if ((_projectCtrl.text.trim().isEmpty ||
-              _projectCtrl.text.trim() == _autoFilledProject) &&
+      if ((_target.project.text.trim().isEmpty ||
+              _target.project.text.trim() == _autoFilledProject) &&
           slugName.isNotEmpty) {
-        _projectCtrl.text = slugName;
+        _target.project.text = slugName;
         _autoFilledProject = slugName;
       }
     });
@@ -281,10 +280,7 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
       _loadingRepos = false;
       _showRepoPicker = true;
       _references = null;
-      _composeSummary = null;
-      _envTemplates = const <DeployEnvTemplateView>[];
-      _activeEnvTemplateName = null;
-      _discoveredRepoKey = null;
+      _forgetDiscovery();
     });
     if (conn != null && conn.installed) {
       _loadRepositories(conn);
@@ -299,11 +295,7 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
     _repoCtrl.dispose();
     _composeFilesCtrl.dispose();
     _tagVarCtrl.dispose();
-    _targetNameCtrl.dispose();
-    _projectCtrl.dispose();
-    _refCtrl.dispose();
-    _windowStartCtrl.dispose();
-    _windowEndCtrl.dispose();
+    _target.dispose();
     super.dispose();
   }
 
@@ -313,10 +305,16 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
     if (repo != _repoCtrl.text.trim()) {
       _repoCtrl.text = repo;
     }
-    final effectiveRef = (reference ?? _refCtrl.text).trim();
+    final effectiveRef = (reference ?? _target.reference.text).trim();
     final repoKey = '$repo@$effectiveRef';
+    final seq = ++_discoverSeq;
     setState(() {
+      if (repoKey != _discoveredRepoKey) {
+        _discoveredRepoKey = null;
+        _discoveredImages = const <DeployBuildImage>[];
+      }
       _discovering = true;
+      _discoveringKey = repoKey;
       _composeSummary = null;
       _error = null;
     });
@@ -329,7 +327,7 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
             connectionId: _githubConnectionId,
             credentialId: _credentialId,
           );
-      if (!mounted) return;
+      if (!mounted || seq != _discoverSeq) return;
       final summaryParts = <String>[
         if (disc.suggestedFiles.isNotEmpty) disc.suggestedFiles.join(', '),
         if (disc.services.isNotEmpty)
@@ -341,7 +339,7 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
         _discoveredImages = disc.images;
         _envTemplates = disc.envTemplates;
         _discoveredRepoKey = repoKey;
-        if (disc.suggestedFiles.isNotEmpty) {
+        if (disc.suggestedFiles.isNotEmpty && !_composeEditedManually) {
           _composeFilesCtrl.text = disc.suggestedFiles.join(', ');
         }
         if (disc.imageTagVariable.isNotEmpty) {
@@ -352,9 +350,9 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
           _appNameCtrl.text = repoName;
           _autoFilledAppName = repoName;
         }
-        if (_projectCtrl.text.trim().isEmpty) {
+        if (_target.project.text.trim().isEmpty) {
           final slugName = repo.split('/').last.toLowerCase();
-          _projectCtrl.text = slugName;
+          _target.project.text = slugName;
           _autoFilledProject = slugName;
         }
         if (!_envTouched &&
@@ -366,10 +364,14 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
         _composeSummary = summaryParts.isNotEmpty
             ? 'Detectado: ${summaryParts.join(' · ')}'
             : (disc.notes.isNotEmpty ? disc.notes.first : null);
+        if (_composeEditedManually && _composeSummary != null) {
+          _composeSummary =
+              '$_composeSummary. Mantive os arquivos compose que você digitou.';
+        }
         _discovering = false;
       });
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || seq != _discoverSeq) return;
       setState(() {
         _error = describeError(
           err,
@@ -383,22 +385,29 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
   void _ensureEnvTemplatesForStep() {
     if (_existingAppId != null) return;
     final repo = _repoCtrl.text.trim();
-    if (repo.isEmpty || _discovering) return;
-    final effectiveRef = _refCtrl.text.trim();
+    if (repo.isEmpty) return;
+    final effectiveRef = _target.reference.text.trim();
     final repoKey = '$repo@$effectiveRef';
+    if (_discovering && _discoveringKey == repoKey) return;
     if (_discoveredRepoKey != repoKey) {
       _discoverCompose(reference: effectiveRef);
     }
   }
 
-  Future<void> _checkReadiness() async {
-    if (_probeId == null || _projectCtrl.text.trim().isEmpty) return;
-    try {
-      final res = await ref
-          .read(deploysProvider.notifier)
-          .readinessFor(_probeId!, _projectCtrl.text.trim());
-      if (mounted) setState(() => _readiness = res);
-    } catch (_) {}
+  void _checkReadiness() =>
+      checkReadiness(probeId: _target.probeId, project: _target.project.text);
+
+  /// O que foi detectado é de outro repositório (ou conexão): nada disso pode
+  /// seguir para o envio, nem uma resposta que ainda esteja a caminho.
+  void _forgetDiscovery() {
+    _discoverSeq++;
+    _discovering = false;
+    _discoveringKey = null;
+    _discoveredRepoKey = null;
+    _discoveredImages = const <DeployBuildImage>[];
+    _composeSummary = null;
+    _envTemplates = const <DeployEnvTemplateView>[];
+    _activeEnvTemplateName = null;
   }
 
   Future<void> _submit() async {
@@ -416,8 +425,8 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
     _syncSuggestedProject();
     final deploys = ref.read(deploysProvider);
     final validProbeId =
-        deploys.agents.any((a) => a.id == _probeId && a.allowsDeploy)
-        ? _probeId
+        deploys.agents.any((a) => a.id == _target.probeId && a.allowsDeploy)
+        ? _target.probeId
         : null;
     if (validProbeId == null) {
       setState(() {
@@ -427,7 +436,7 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
       });
       return;
     }
-    if (_projectCtrl.text.trim().isEmpty) {
+    if (_target.project.text.trim().isEmpty) {
       setState(() {
         _step = 1;
         _error =
@@ -440,11 +449,6 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
       _error = null;
     });
     try {
-      final composeFiles = _composeFilesCtrl.text
-          .split(',')
-          .map((e) => e.trim())
-          .where((e) => e.isNotEmpty)
-          .toList(growable: false);
       final appName = _appNameCtrl.text.trim().isNotEmpty
           ? _appNameCtrl.text.trim()
           : normalizedRepo.split('/').last;
@@ -465,9 +469,7 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
                       repository: normalizedRepo,
                       credentialId: _credentialId,
                       githubConnectionId: _githubConnectionId,
-                      composeFiles: composeFiles.isEmpty
-                          ? const <String>['docker-compose.yml']
-                          : composeFiles,
+                      composeFiles: parseComposeFiles(_composeFilesCtrl.text),
                       imageTagVariable: _tagVarCtrl.text.trim(),
                       images: _builder == 'netmonitor'
                           ? _discoveredImages
@@ -478,19 +480,7 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
                           ? _buildProbeId
                           : null,
                     ),
-              target: DeployTargetInput(
-                name: _targetNameCtrl.text.trim(),
-                probeId: validProbeId,
-                project: _projectCtrl.text.trim(),
-                reference: _refCtrl.text.trim(),
-                requiresApproval: _requiresApproval,
-                windowStart: _windowStartCtrl.text.trim(),
-                windowEnd: _windowEndCtrl.text.trim(),
-                backupConnectionId: _backupConnectionId,
-                autoRollback: _autoRollback,
-                vulnerabilityPolicy: _vulnPolicy,
-                requireProvenance: _requireProvenance,
-              ),
+              target: _target.toInput(probeId: validProbeId),
               env: _envContent.trim().isEmpty ? null : _envContent,
             ),
           );
@@ -520,13 +510,6 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
       deploys.githubConnections,
       safeGithubConnectionId,
     );
-    final safeBuildProbeId = deploys.agents.any((a) => a.id == _buildProbeId)
-        ? _buildProbeId
-        : null;
-    final safeProbeId = deploys.agents.any((a) => a.id == _probeId)
-        ? _probeId
-        : null;
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -591,50 +574,15 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
             const SizedBox(height: 12),
           ],
           if (_existingAppId == null) ...<Widget>[
-            ChoiceCard(
-              title: 'O NetMonitor compila (recomendado)',
-              subtitle:
-                  'O push chega, o builder isolado compila, escaneia e sobe.',
-              icon: Icons.build_outlined,
-              selected: _builder == 'netmonitor',
-              badge: 'Recomendado',
-              onTap: () => setState(() => _builder = 'netmonitor'),
-            ),
-            const SizedBox(height: 8),
-            ChoiceCard(
-              title: 'O GitHub Actions compila',
-              subtitle:
-                  'Workflow publica no ghcr.io e avisa a central via OIDC.',
-              icon: Icons.code,
-              selected: _builder == 'github_actions',
-              onTap: () => setState(() => _builder = 'github_actions'),
+            DeployBuilderChoice(
+              builder: _builder,
+              onChanged: (value) => setState(() => _builder = value),
             ),
             const SizedBox(height: 12),
             if (deploys.githubConnections.isNotEmpty) ...<Widget>[
-              AppDropdownFormField<int?>(
-                key: ValueKey<int?>(safeGithubConnectionId),
-                initialValue: safeGithubConnectionId,
-                decoration: const InputDecoration(
-                  labelText: 'Conexão GitHub App',
-                ),
-                items: <DropdownMenuItem<int?>>[
-                  const DropdownMenuItem<int?>(
-                    value: null,
-                    child: Text(
-                      'Sem GitHub App',
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  ...deploys.githubConnections.map(
-                    (c) => DropdownMenuItem<int?>(
-                      value: c.id,
-                      child: Text(
-                        '${c.account} (${c.appSlug})',
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ),
-                ],
+              DeployGithubConnectionField(
+                connections: deploys.githubConnections,
+                value: safeGithubConnectionId,
                 onChanged: (v) =>
                     _onGithubConnectionChanged(v, deploys.githubConnections),
               ),
@@ -656,7 +604,7 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
                   }
                   setState(() {
                     _showRepoPicker = true;
-                    _composeSummary = null;
+                    _forgetDiscovery();
                     _error = null;
                   });
                 },
@@ -675,7 +623,7 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
                           onPressed: () => setState(() {
                             _repoCtrl.clear();
                             _showRepoPicker = true;
-                            _composeSummary = null;
+                            _forgetDiscovery();
                           }),
                         )
                       : null,
@@ -734,222 +682,47 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
             const SizedBox(height: 10),
             TextField(
               controller: _composeFilesCtrl,
+              onChanged: (value) =>
+                  _composeEditedManually = value.trim().isNotEmpty,
               decoration: const InputDecoration(
                 labelText: 'Arquivos Compose (separados por vírgula)',
               ),
             ),
             const SizedBox(height: 10),
             if (_builder == 'netmonitor')
-              AppDropdownFormField<int?>(
-                key: ValueKey<int?>(safeBuildProbeId),
-                initialValue: safeBuildProbeId,
-                decoration: const InputDecoration(
-                  labelText: 'Agente builder (permissão build)',
-                ),
-                items: deploys.agents
-                    .map(
-                      (a) => DropdownMenuItem<int?>(
-                        value: a.id,
-                        enabled: a.allowsBuild,
-                        child: Text(
-                          '${a.name}${!a.allowsBuild ? ' (sem permissão build)' : ''}',
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    )
-                    .toList(growable: false),
+              DeployBuildAgentField(
+                agents: deploys.agents,
+                value: _buildProbeId,
                 onChanged: (v) => setState(() => _buildProbeId = v),
               ),
+            if (deploys.agentsError != null) ...<Widget>[
+              const SizedBox(height: 10),
+              InlineErrorPanel(
+                message: deploys.agentsError!,
+                onRetry: ref.read(deploysProvider.notifier).fetchAgents,
+              ),
+            ],
           ],
         ] else if (_step == 1) ...<Widget>[
-          TextField(
-            controller: _targetNameCtrl,
-            decoration: const InputDecoration(
-              labelText: 'Nome do alvo (ex.: Produção, Homologação)',
+          if (deploys.agentsError != null) ...<Widget>[
+            InlineErrorPanel(
+              message: deploys.agentsError!,
+              onRetry: ref.read(deploysProvider.notifier).fetchAgents,
             ),
-          ),
-          const SizedBox(height: 10),
-          AppDropdownFormField<int?>(
-            key: ValueKey<int?>(safeProbeId),
-            initialValue: safeProbeId,
-            decoration: const InputDecoration(
-              labelText: 'Servidor alvo (permissão deploy)',
-            ),
-            items: deploys.agents
-                .map(
-                  (a) => DropdownMenuItem<int?>(
-                    value: a.id,
-                    enabled: a.allowsDeploy,
-                    child: Text(
-                      '${a.name}${!a.allowsDeploy ? ' (sem permissão deploy)' : (!a.connected ? ' (offline)' : '')}',
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                )
-                .toList(growable: false),
-            onChanged: (v) {
-              setState(() => _probeId = v);
-              _checkReadiness();
-            },
-          ),
-          const SizedBox(height: 10),
-          ResponsiveFieldRow(
-            breakpoint: 480,
-            spacing: 8,
-            runSpacing: 10,
-            children: <Widget>[
-              TextField(
-                controller: _projectCtrl,
-                onChanged: (_) => setState(() => _error = null),
-                decoration: const InputDecoration(
-                  labelText: 'Projeto Docker Compose',
-                  hintText: 'ex.: minha-app',
-                ),
-                onEditingComplete: _checkReadiness,
-              ),
-              TextField(
-                controller: _refCtrl,
-                onChanged: (_) => _refManuallyEdited = true,
-                decoration: const InputDecoration(
-                  labelText: 'Branch ou tag',
-                  hintText: 'main ou v*',
-                ),
-              ),
-            ],
-          ),
-          if (_references != null &&
-              _references!.branches.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: _references!.branches
-                  .take(8)
-                  .map(
-                    (branch) => ChoiceChip(
-                      visualDensity: VisualDensity.compact,
-                      selected: _refCtrl.text.trim() == branch,
-                      label: Text(branch),
-                      onSelected: (_) => setState(() {
-                        _refManuallyEdited = true;
-                        _refCtrl.text = branch;
-                      }),
-                    ),
-                  )
-                  .toList(growable: false),
-            ),
-          ],
-          const SizedBox(height: 10),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            value: _requiresApproval,
-            title: const Text('Exigir aprovação antes de publicar'),
-            onChanged: (v) => setState(() => _requiresApproval = v),
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            value: _autoRollback,
-            title: const Text('Rollback automático se falhar saúde'),
-            onChanged: (v) => setState(() => _autoRollback = v),
-          ),
-          ResponsiveFieldRow(
-            breakpoint: 480,
-            spacing: 8,
-            runSpacing: 10,
-            children: <Widget>[
-              TextField(
-                controller: _windowStartCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Janela início (HH:MM)',
-                  hintText: '23:00',
-                ),
-              ),
-              TextField(
-                controller: _windowEndCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Janela fim (HH:MM)',
-                  hintText: '05:00',
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          AppDropdownFormField<int?>(
-            initialValue: dbConnections.any((c) => c.id == _backupConnectionId)
-                ? _backupConnectionId
-                : null,
-            decoration: const InputDecoration(
-              labelText: 'Backup de banco pré-deploy (opcional)',
-            ),
-            items: <DropdownMenuItem<int?>>[
-              const DropdownMenuItem<int?>(
-                value: null,
-                child: Text('Nenhum', overflow: TextOverflow.ellipsis),
-              ),
-              ...dbConnections.map(
-                (c) => DropdownMenuItem<int?>(
-                  value: c.id,
-                  enabled: c.storageDestinationId != null,
-                  child: Text(
-                    '${c.name}${c.storageDestinationId == null ? ' (sem destino de backup)' : ''}',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ),
-            ],
-            onChanged: (v) => setState(() => _backupConnectionId = v),
-          ),
-          if (_builder == 'netmonitor') ...<Widget>[
             const SizedBox(height: 10),
-            AppDropdownFormField<String>(
-              initialValue: _vulnPolicy,
-              decoration: const InputDecoration(
-                labelText: 'Política de vulnerabilidades',
-              ),
-              items: const <DropdownMenuItem<String>>[
-                DropdownMenuItem(
-                  value: 'block_critical',
-                  child: Text(
-                    'Bloquear crítica',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                DropdownMenuItem(
-                  value: 'block_high',
-                  child: Text(
-                    'Bloquear alta ou crítica',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                DropdownMenuItem(
-                  value: 'warn',
-                  child: Text('Só avisar', overflow: TextOverflow.ellipsis),
-                ),
-              ],
-              onChanged: (v) {
-                if (v != null) setState(() => _vulnPolicy = v);
-              },
-            ),
           ],
-          if (_readiness != null && _readiness!.checks.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 12),
-            NestedPanel(
-              tone: _readiness!.ready
-                  ? SemanticTone.success
-                  : SemanticTone.warning,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: _readiness!.checks
-                    .map((c) {
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: Text('• [${c.level.toUpperCase()}] ${c.title}'),
-                      );
-                    })
-                    .toList(growable: false),
-              ),
-            ),
-          ],
+          DeployTargetFields(
+            draft: _target,
+            agents: deploys.agents,
+            databases: dbConnections,
+            branches: _references?.branches ?? const <String>[],
+            showVulnerabilityPolicy: _builder == 'netmonitor',
+            onChanged: () => setState(() => _error = null),
+            onPlacementChanged: clearReadiness,
+            onProjectSubmitted: _checkReadiness,
+            onReferenceEdited: () => _refManuallyEdited = true,
+          ),
+          buildReadiness(onRetry: _checkReadiness),
         ] else ...<Widget>[
           DeployEnvStepEditor(
             content: _envContent,
@@ -975,8 +748,8 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
             onReloadTemplates:
                 _existingAppId == null && _repoCtrl.text.trim().isNotEmpty
                 ? () {
-                    setState(() => _envTouched = false);
-                    _discoverCompose(reference: _refCtrl.text.trim());
+                    if (_envContent.trim().isEmpty) _envTouched = false;
+                    _discoverCompose(reference: _target.reference.text.trim());
                   }
                 : null,
           ),
@@ -1012,9 +785,13 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody> {
               )
             else
               FilledButton.icon(
-                onPressed: _saving ? null : _submit,
+                onPressed: _saving || _discovering ? null : _submit,
                 icon: const Icon(Icons.rocket_launch),
-                label: const Text('Concluir configuração'),
+                label: Text(
+                  _discovering
+                      ? 'Lendo o repositório…'
+                      : 'Concluir configuração',
+                ),
               ),
           ],
         ),

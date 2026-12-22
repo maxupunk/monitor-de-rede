@@ -14,19 +14,29 @@ import 'package:netmonitor_app/features/servers/models/image_update_models.dart'
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
+import 'package:netmonitor_app/features/servers/utils/latest_request.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_history_widgets.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_transfer_wizard.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
+
+/// A ação e o container **como ele está agora**: depois de atualizado, ele tem
+/// outro id.
+typedef DockerContainerActionCallback =
+    Future<void> Function(
+      DockerContainerSummary container,
+      DockerContainerActionMeta action,
+    );
 
 /// Modal / bottom sheet de inspeção completa de container Docker (5 abas:
 /// Consumo, Detalhes, Volumes, Redes e Logs ao vivo via SSE).
 Future<void> showDockerContainerDetailSheet(
   BuildContext context, {
   required DockerContainerSummary container,
-  required Future<void> Function(DockerContainerActionMeta action) onAction,
+  required DockerContainerActionCallback onAction,
 }) {
   return showAdaptiveFormSheet<void>(
     context: context,
@@ -45,7 +55,7 @@ class _ContainerDetailBody extends ConsumerStatefulWidget {
   });
 
   final DockerContainerSummary initialContainer;
-  final Future<void> Function(DockerContainerActionMeta action) onAction;
+  final DockerContainerActionCallback onAction;
 
   @override
   ConsumerState<_ContainerDetailBody> createState() =>
@@ -58,17 +68,23 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
   DockerContainerDetail? _detail;
   bool _loadingDetail = true;
   String? _detailError;
+  String? _detailId;
+  final LatestRequest _detailRequest = LatestRequest();
 
   // Consumo histórico
   String _historyRange = '24h';
   ContainerHistoryResponse? _history;
   bool _loadingHistory = false;
+  String? _historyError;
+  final LatestRequest _historyRequest = LatestRequest();
 
   // Logs
   String _tail = '100';
   List<DockerLogEntry> _logs = const <DockerLogEntry>[];
   bool _loadingLogs = false;
   String? _logStreamId;
+  bool _togglingLive = false;
+  final LatestRequest _logsRequest = LatestRequest();
   String _logSearch = '';
 
   // Redes
@@ -86,6 +102,38 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
       _loadDetail();
       _loadHistory();
     });
+  }
+
+  /// O container na lista atual. Atualizar recria com o mesmo nome e outro id;
+  /// `null` quando ele não existe mais neste servidor.
+  DockerContainerSummary? _liveContainer(DockerState docker) {
+    final containers = docker.current.containers;
+    final name = containerDisplayName(widget.initialContainer);
+    return containers
+            .where((c) => c.id == widget.initialContainer.id)
+            .firstOrNull ??
+        containers.where((c) => containerDisplayName(c) == name).firstOrNull;
+  }
+
+  String get _containerId =>
+      (_liveContainer(ref.read(dockerProvider)) ?? widget.initialContainer).id;
+
+  /// Seguindo ao vivo: o servidor pode ter encerrado o acompanhamento.
+  bool _isFollowing(DockerState docker) {
+    final stream = docker.logStreams[_logStreamId];
+    return stream != null && stream.ended == null;
+  }
+
+  /// Solta o acompanhamento e guarda as linhas dele na tela.
+  Future<void> _detachLogStream() async {
+    final id = _logStreamId;
+    if (id == null) return;
+    final entries = ref.read(dockerProvider).logStreams[id]?.entries;
+    setState(() {
+      if (entries != null && entries.isNotEmpty) _logs = entries;
+      _logStreamId = null;
+    });
+    await ref.read(dockerProvider.notifier).stopLogStream(id);
   }
 
   void _onTabChanged() {
@@ -108,21 +156,24 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
   }
 
   Future<void> _loadDetail() async {
+    final ticket = _detailRequest.begin();
+    final id = _containerId;
     setState(() {
+      _detailId = id;
       _loadingDetail = true;
       _detailError = null;
     });
     try {
       final detail = await ref
           .read(dockerProvider.notifier)
-          .fetchContainerDetail(widget.initialContainer.id);
-      if (!mounted) return;
+          .fetchContainerDetail(id);
+      if (!mounted || !_detailRequest.isCurrent(ticket)) return;
       setState(() {
         _detail = detail;
         _loadingDetail = false;
       });
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || !_detailRequest.isCurrent(ticket)) return;
       setState(() {
         _detailError = describeError(
           err,
@@ -134,7 +185,12 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
   }
 
   Future<void> _loadHistory() async {
-    setState(() => _loadingHistory = true);
+    final ticket = _historyRequest.begin();
+    setState(() {
+      _loadingHistory = true;
+      _history = null;
+      _historyError = null;
+    });
     try {
       final resp = await ref
           .read(dockerProvider.notifier)
@@ -142,68 +198,73 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
             containerDisplayName(widget.initialContainer),
             _historyRange,
           );
-      if (!mounted) return;
+      if (!mounted || !_historyRequest.isCurrent(ticket)) return;
       setState(() {
         _history = resp;
         _loadingHistory = false;
       });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _loadingHistory = false);
+    } catch (err) {
+      if (!mounted || !_historyRequest.isCurrent(ticket)) return;
+      setState(() {
+        _historyError = describeError(
+          err,
+          fallback: 'Erro ao carregar histórico do container.',
+        );
+        _loadingHistory = false;
+      });
     }
   }
 
   Future<void> _loadLogs() async {
+    if (_logStreamId != null) unawaited(_detachLogStream());
+    final ticket = _logsRequest.begin();
     setState(() => _loadingLogs = true);
     try {
       final entries = await ref
           .read(dockerProvider.notifier)
-          .fetchContainerLogs(
-            widget.initialContainer.id,
-            tail: _tail,
-            timestamps: true,
-          );
-      if (!mounted) return;
+          .fetchContainerLogs(_containerId, tail: _tail, timestamps: true);
+      if (!mounted || !_logsRequest.isCurrent(ticket)) return;
       setState(() {
         _logs = entries;
         _loadingLogs = false;
       });
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || !_logsRequest.isCurrent(ticket)) return;
       setState(() => _loadingLogs = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Erro ao carregar logs: ${describeError(err)}')),
+      await showDockerActionError(
+        context,
+        'Erro ao carregar logs: ${describeError(err)}',
       );
     }
   }
 
   Future<void> _toggleLiveLogs() async {
+    if (_togglingLive) return;
     final notifier = ref.read(dockerProvider.notifier);
-    if (_logStreamId != null) {
-      final id = _logStreamId!;
-      setState(() => _logStreamId = null);
-      await notifier.stopLogStream(id);
-      return;
-    }
+    final wasFollowing = _isFollowing(ref.read(dockerProvider));
+    setState(() => _togglingLive = true);
     try {
-      final streamId = await notifier.startLogStream(
-        widget.initialContainer.id,
-        tail: _tail,
-      );
+      await _detachLogStream();
+      if (wasFollowing || !mounted) return;
+      final streamId = await notifier.startLogStream(_containerId, tail: _tail);
       if (!mounted) {
         unawaited(notifier.stopLogStream(streamId));
         return;
       }
-      setState(() => _logStreamId = streamId);
+      _logsRequest.invalidate();
+      setState(() {
+        _logStreamId = streamId;
+        _loadingLogs = false;
+      });
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Falha ao acompanhar logs ao vivo: ${describeError(err)}',
-          ),
-        ),
+      setState(() => _togglingLive = false);
+      await showDockerActionError(
+        context,
+        'Falha ao acompanhar logs ao vivo: ${describeError(err)}',
       );
+    } finally {
+      if (mounted) setState(() => _togglingLive = false);
     }
   }
 
@@ -211,11 +272,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
     try {
       final all = await ref
           .read(dockerProvider.notifier)
-          .fetchContainerLogs(
-            widget.initialContainer.id,
-            tail: 'all',
-            timestamps: true,
-          );
+          .fetchContainerLogs(_containerId, tail: 'all', timestamps: true);
       if (!mounted) return;
       final name = sanitizeFileSlug(
         containerDisplayName(widget.initialContainer),
@@ -228,8 +285,9 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
       );
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Erro ao baixar logs: ${describeError(err)}')),
+      await showDockerActionError(
+        context,
+        'Erro ao baixar logs: ${describeError(err)}',
       );
     }
   }
@@ -244,29 +302,21 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
       tone: SemanticTone.warning,
     );
     if (!ok || !mounted) return;
-    try {
-      await ref
-          .read(dockerProvider.notifier)
-          .clearContainerLogs(widget.initialContainer.id);
-      if (!mounted) return;
-      setState(() => _logs = const <DockerLogEntry>[]);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Logs limpos com sucesso.')));
-    } catch (err) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Erro ao limpar logs: ${describeError(err)}')),
-      );
-    }
+    final cleared = await runDockerAction(
+      context,
+      (docker) => docker.clearContainerLogs(_containerId),
+      success: 'Logs limpos com sucesso.',
+    );
+    if (cleared && mounted) setState(() => _logs = const <DockerLogEntry>[]);
   }
 
   Future<void> _connectNetwork() async {
     if (_selectedConnectNetworkId == null) return;
     final netId = _selectedConnectNetworkId!;
-    final ok = await ref
-        .read(dockerProvider.notifier)
-        .connectNetwork(netId, widget.initialContainer.id);
+    final ok = await runDockerAction(
+      context,
+      (docker) => docker.connectNetwork(netId, _containerId),
+    );
     if (ok && mounted) {
       setState(() => _selectedConnectNetworkId = null);
       await _loadDetail();
@@ -285,6 +335,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
       }
     }
     if (networkId == null) return;
+    final targetNetworkId = networkId;
     final confirmed = await showConfirmActionDialog(
       context: context,
       title: 'Desconectar de ${ep.networkName}?',
@@ -293,9 +344,10 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
       tone: SemanticTone.warning,
     );
     if (!confirmed || !mounted) return;
-    final ok = await ref
-        .read(dockerProvider.notifier)
-        .disconnectNetwork(networkId, widget.initialContainer.id);
+    final ok = await runDockerAction(
+      context,
+      (docker) => docker.disconnectNetwork(targetNetworkId, _containerId),
+    );
     if (ok && mounted) await _loadDetail();
   }
 
@@ -305,17 +357,24 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
     final auth = ref.watch(authProvider);
     final isAdmin = auth.isAdmin;
     final canMove = auth.roleIn(ProductArea.servers) == UserRole.admin;
-    final liveSummary = docker.current.containers.firstWhere(
-      (c) => c.id == widget.initialContainer.id,
-      orElse: () => widget.initialContainer,
-    );
+    // Recriado (atualização): o detalhe passa a ser o do container novo.
+    ref.listen<String?>(dockerProvider.select((s) => _liveContainer(s)?.id), (
+      _,
+      id,
+    ) {
+      if (id != null && id != _detailId) _loadDetail();
+    });
+    final live = _liveContainer(docker);
+    final gone = live == null && docker.current.available;
+    final liveSummary = live ?? widget.initialContainer;
+    final canLifecycle = !gone && isAdmin && docker.can('lifecycle');
     final metric = docker.current.metricFor(liveSummary.id);
     final stateMeta = containerStateMeta(liveSummary.state);
     final actions = allowedContainerActions(
       container: liveSummary,
-      canLifecycle: isAdmin && docker.can('lifecycle'),
-      canUpdate: isAdmin && docker.can('update'),
-      updateCheck: _watchUpdateCheck(),
+      canLifecycle: canLifecycle,
+      canUpdate: !gone && isAdmin && docker.can('update'),
+      updateCheck: _watchUpdateCheck(liveSummary),
     );
 
     final activeStream = _logStreamId != null
@@ -327,17 +386,29 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
+        if (gone) ...<Widget>[
+          const NestedPanel(
+            tone: SemanticTone.warning,
+            child: Text(
+              'Este container não existe mais neste servidor. Se ele estiver '
+              'sendo atualizado, volta aqui em instantes; se foi removido, '
+              'pode fechar.',
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
         Wrap(
           spacing: 8,
           runSpacing: 8,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: <Widget>[
-            SemanticChip(
-              label: stateMeta.label,
-              tone: stateMeta.tone,
-              icon: stateMeta.icon,
-              compact: true,
-            ),
+            if (!gone)
+              SemanticChip(
+                label: stateMeta.label,
+                tone: stateMeta.tone,
+                icon: stateMeta.icon,
+                compact: true,
+              ),
             if (liveSummary.isProtected)
               const Tooltip(
                 message:
@@ -353,12 +424,12 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
               (a) => OutlinedButton.icon(
                 onPressed: docker.actionLoading
                     ? null
-                    : () => widget.onAction(a),
+                    : () => widget.onAction(liveSummary, a),
                 icon: Icon(a.icon, size: 16),
                 label: Text(a.label),
               ),
             ),
-            if (canMove && !liveSummary.isProtected)
+            if (canMove && !gone && !liveSummary.isProtected)
               FilledButton.tonalIcon(
                 onPressed: () => showDockerTransferWizard(
                   context,
@@ -373,6 +444,17 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
               ),
           ],
         ),
+        if (canLifecycle &&
+            !liveSummary.isProtected &&
+            isContainerActive(liveSummary.state)) ...<Widget>[
+          const SizedBox(height: 8),
+          Text(
+            'Para remover, pare o container antes.',
+            style: context.textTheme.bodySmall?.copyWith(
+              color: context.colorScheme.onSurface,
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
 
         AppTabBar(
@@ -394,15 +476,13 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
             controller: _tabController,
             children: <Widget>[
               _buildUsageTab(metric),
-              _buildOverviewTab(),
+              _buildOverviewTab(liveSummary),
               _buildMountsTab(),
-              _buildNetworksTab(
-                isAdmin && docker.can('lifecycle'),
-                docker.current.networks,
-              ),
+              _buildNetworksTab(canLifecycle, docker.current.networks),
               _buildLogsTab(
-                isAdmin,
-                isAdmin && docker.can('lifecycle'),
+                isAdmin && !gone,
+                canLifecycle,
+                _isFollowing(docker),
                 displayLogs,
                 activeStream?.ended,
               ),
@@ -450,6 +530,8 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
         const SizedBox(height: 12),
         if (_loadingHistory)
           const LoadingStateView(message: 'Carregando histórico...')
+        else if (_historyError != null)
+          ErrorStateView(message: _historyError!, onRetry: _loadHistory)
         else
           ContainerHistoryCharts(
             points: points,
@@ -463,17 +545,19 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
 
   /// A verificação de imagem deste container: uma busca só para o resumo e
   /// para as ações (o botão "Atualizar" segue o `actionable` dela).
-  ImageUpdateContainerView? _watchUpdateCheck() {
+  ImageUpdateContainerView? _watchUpdateCheck(
+    DockerContainerSummary container,
+  ) {
     final hostKey = ref.watch(dockerProvider.select((s) => s.selectedHostKey));
     return ref
         .watch(imageUpdatesProvider.select((s) => s.hostFor(hostKey)))
         ?.findContainer(
-          containerId: widget.initialContainer.id,
-          name: containerDisplayName(widget.initialContainer),
+          containerId: container.id,
+          name: containerDisplayName(container),
         );
   }
 
-  Widget _buildOverviewTab() {
+  Widget _buildOverviewTab(DockerContainerSummary container) {
     if (_loadingDetail) {
       return const LoadingStateView(message: 'Inspecionando container...');
     }
@@ -485,7 +569,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
     final updatesHost = ref.watch(
       imageUpdatesProvider.select((s) => s.hostFor(hostKey)),
     );
-    final updateCheck = _watchUpdateCheck();
+    final updateCheck = _watchUpdateCheck(container);
     final updateMeta = updateCheck != null
         ? imageUpdateStatusMeta(updateCheck.status)
         : null;
@@ -705,8 +789,9 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
   }
 
   Widget _buildLogsTab(
-    bool isAdmin,
+    bool canFollow,
     bool canClear,
+    bool following,
     List<DockerLogEntry> entries,
     String? endedReason,
   ) {
@@ -736,7 +821,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
                   DropdownMenuItem(value: '5000', child: Text('5000')),
                   DropdownMenuItem(value: 'all', child: Text('Todos')),
                 ],
-                onChanged: _logStreamId != null
+                onChanged: following
                     ? null
                     : (v) {
                         if (v != null) {
@@ -747,12 +832,9 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
               ),
             );
             final liveBtn = FilledButton.tonalIcon(
-              onPressed: _toggleLiveLogs,
-              icon: Icon(
-                _logStreamId != null ? Icons.pause : Icons.play_arrow,
-                size: 16,
-              ),
-              label: Text(_logStreamId != null ? 'Pausar' : 'Ao vivo'),
+              onPressed: _togglingLive ? null : _toggleLiveLogs,
+              icon: Icon(following ? Icons.pause : Icons.play_arrow, size: 16),
+              label: Text(following ? 'Pausar' : 'Ao vivo'),
             );
 
             if (isCompact) {
@@ -760,13 +842,11 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
                 children: <Widget>[
                   linesField,
                   const SizedBox(width: 8),
-                  if (isAdmin) Expanded(child: liveBtn) else const Spacer(),
+                  if (canFollow) Expanded(child: liveBtn) else const Spacer(),
                   PopupMenuButton<String>(
                     tooltip: 'Mais ações de log',
                     onSelected: (cmd) {
-                      if (cmd == 'refresh' &&
-                          _logStreamId == null &&
-                          !_loadingLogs) {
+                      if (cmd == 'refresh' && !following && !_loadingLogs) {
                         _loadLogs();
                       } else if (cmd == 'download') {
                         _downloadLogs();
@@ -777,7 +857,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
                     itemBuilder: (_) => <PopupMenuEntry<String>>[
                       PopupMenuItem<String>(
                         value: 'refresh',
-                        enabled: _logStreamId == null && !_loadingLogs,
+                        enabled: !following && !_loadingLogs,
                         child: const ListTile(
                           dense: true,
                           leading: Icon(Icons.refresh, size: 18),
@@ -817,13 +897,11 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
               children: <Widget>[
                 linesField,
                 OutlinedButton.icon(
-                  onPressed: _logStreamId != null || _loadingLogs
-                      ? null
-                      : _loadLogs,
+                  onPressed: following || _loadingLogs ? null : _loadLogs,
                   icon: const Icon(Icons.refresh, size: 16),
                   label: const Text('Atualizar'),
                 ),
-                if (isAdmin) liveBtn,
+                if (canFollow) liveBtn,
                 OutlinedButton.icon(
                   onPressed: _downloadLogs,
                   icon: const Icon(Icons.download, size: 16),
@@ -861,7 +939,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
               ? const LoadingStateView(message: 'Lendo logs...')
               : CodeViewer(
                   title:
-                      '${visible.length} linhas${_logStreamId != null ? ' · SSE ao vivo' : ''}',
+                      '${visible.length} linhas${following ? ' · ao vivo' : ''}',
                   code: visible.isEmpty
                       ? '(Nenhuma linha de log encontrada)'
                       : visible.map((e) => e.formattedLine).join('\n'),

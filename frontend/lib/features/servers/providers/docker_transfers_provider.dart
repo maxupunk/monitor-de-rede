@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
+import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/docker_transfer_models.dart';
@@ -78,8 +79,24 @@ class DockerTransfersState {
 /// (`docker:transfer`, `docker:transfer-log`); as chamadas HTTP são das ações
 /// do operador, da página do histórico e do console aberto sob demanda.
 class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
+  /// Quantos eventos do SSE já chegaram, e em qual deles cada migração mudou:
+  /// é o que diz se o item é mais novo que uma consulta em curso.
+  int _liveEvents = 0;
+  final Map<int, int> _liveAt = <int, int>{};
+
   @override
-  DockerTransfersState build() => const DockerTransfersState();
+  DockerTransfersState build() {
+    // O que terminou com o SSE caído não volta no snapshot da reconexão (o
+    // servidor só guarda as ativas): busca uma vez ao reconectar.
+    ref.listen<bool>(sseServiceProvider.select((s) => s.isConnected), (
+      previous,
+      connected,
+    ) {
+      if (previous != false || !connected) return;
+      if (state.loaded || state.items.isNotEmpty) fetch();
+    });
+    return const DockerTransfersState();
+  }
 
   ApiClient get _api => ref.read(apiClientProvider);
 
@@ -87,6 +104,8 @@ class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
   Future<void> fetch({bool more = false}) async {
     if (state.loading) return;
     final page = more ? state.page + 1 : 1;
+    final startedAt = _liveEvents;
+    bool newerThanRequest(int id) => (_liveAt[id] ?? 0) > startedAt;
     state = state.copyWith(loading: true, clearError: true);
     try {
       final raw = await _api.get<Map<String, dynamic>>(
@@ -96,18 +115,17 @@ class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
       final data = asJsonList(raw['data'], DockerTransferView.fromJson);
       final meta = asJsonMap(raw['meta']);
       final lastPage = parseIntOrNull(meta['lastPage']) ?? page;
-      final next = Map<int, DockerTransferView>.from(more ? state.items : {});
-      // O que chegou pelo SSE enquanto a página carregava continua valendo.
-      if (!more) {
-        for (final live in state.items.values) {
-          if (dockerTransferStatusMeta(live.status).active) {
-            next[live.id] = live;
-          }
-        }
-      }
-      for (final transfer in data) {
-        next.putIfAbsent(transfer.id, () => transfer);
-      }
+      final fetched = <int, DockerTransferView>{
+        for (final transfer in data) transfer.id: transfer,
+        if (!more) ...await _activeOutsidePage(data, newerThanRequest),
+      };
+      // A consulta vence, menos sobre o que chegou pelo SSE depois dela.
+      final next = <int, DockerTransferView>{
+        if (more) ...state.items,
+        ...fetched,
+        for (final live in state.items.values)
+          if (newerThanRequest(live.id)) live.id: live,
+      };
       state = state.copyWith(
         items: Map<int, DockerTransferView>.unmodifiable(next),
         loaded: true,
@@ -121,6 +139,33 @@ class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
         error: describeError(err, fallback: 'Erro ao carregar as migrações'),
       );
     }
+  }
+
+  /// As ativas em memória que a primeira página não trouxe (uma origem guardada
+  /// há tempos): conferidas uma a uma, porque podem ter terminado nesse meio.
+  Future<Map<int, DockerTransferView>> _activeOutsidePage(
+    List<DockerTransferView> page,
+    bool Function(int id) newerThanRequest,
+  ) async {
+    final inPage = page.map((transfer) => transfer.id).toSet();
+    final missing = state.active.where(
+      (t) => !inPage.contains(t.id) && !newerThanRequest(t.id),
+    );
+    final checked = await Future.wait(
+      missing.map((known) async {
+        try {
+          return DockerTransferView.fromJson(
+            await _api.get<Map<String, dynamic>>(
+              '/docker/transfers/${known.id}',
+            ),
+          );
+        } catch (_) {
+          // Sem resposta, vale o último estado conhecido.
+          return known;
+        }
+      }),
+    );
+    return <int, DockerTransferView>{for (final t in checked) t.id: t};
   }
 
   /// Confere a migração e devolve o compose e o `.env` propostos.
@@ -152,7 +197,8 @@ class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
       timeout: _planTimeout,
     );
     final transfer = DockerTransferView.fromJson(raw);
-    applyTransfer(transfer);
+    // O SSE pode ter chegado antes desta resposta, e com o andamento já à frente.
+    if (!state.items.containsKey(transfer.id)) _applyLive(transfer);
     state = state.copyWith(
       consoles: Map<int, List<String>>.unmodifiable(<int, List<String>>{
         ...state.consoles,
@@ -265,10 +311,11 @@ class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
 
   void applyTransferPayload(Map<String, dynamic> data) {
     final parsed = DockerTransferView.tryFromJson(data);
-    if (parsed != null) applyTransfer(parsed);
+    if (parsed != null) _applyLive(parsed);
   }
 
-  void applyTransfer(DockerTransferView transfer) {
+  void _applyLive(DockerTransferView transfer) {
+    _liveAt[transfer.id] = ++_liveEvents;
     state = state.copyWith(
       items: Map<int, DockerTransferView>.unmodifiable(
         <int, DockerTransferView>{...state.items, transfer.id: transfer},

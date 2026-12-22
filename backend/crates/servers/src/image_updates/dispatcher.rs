@@ -7,6 +7,8 @@
 //!   de 30 s no backend.
 //! * Reivindicação atômica via [`runs::claim`]: funciona mesmo com runs manuais
 //!   executados no processo da requisição e com múltiplas réplicas (ADR 025).
+//! * Quem executa grava um sinal de vida; a cada ciclo, as execuções sem sinal
+//!   viram falha — e só elas: a que outro processo ainda executa fica.
 //! * Em runs do CI com `expected_digest`, refaz `HEAD` sem cache (até 3
 //!   tentativas em 30 s) antes de puxar a imagem no agente.
 
@@ -18,21 +20,29 @@ use std::{
 
 use chrono::{DateTime, Local, Utc};
 use loco_rs::app::AppContext;
+use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, Notify};
 use uuid::Uuid;
 
-use agent_protocol::docker::updates::{registry_matches, ContainerUpdateRequest};
+use agent_protocol::docker::updates::{registry_matches, ContainerUpdateRequest, UPDATE_LABEL};
 use netmonitor_core::{
     agents::{hub::AgentHub, HostKey},
     audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
     events::{DomainEvent, EventBus},
     models::image_update_runs,
-    shared::errors::AppResult,
+    shared::errors::{AppError, AppResult},
 };
 
 use crate::{
     deploys::access,
-    docker::{hosts, operations},
+    docker::{
+        hosts::{self, DockerHost},
+        operations,
+        transfers::repository::HeldContainers,
+        update::RollbackState,
+        DockerError,
+    },
+    heartbeat::Heartbeat,
     views::docker::DockerOperationEvent,
 };
 
@@ -43,8 +53,8 @@ use super::{
     plan::{self, NextAction},
     policies,
     reference::ImageRef,
-    runs::{self, RunOutcome},
-    settings, RunStatus, RunTrigger,
+    runs::{self, RunOutcome, StatusChange},
+    settings, ModeSource, RunStatus, RunTrigger, UpdateMode,
 };
 
 /// Relógio de controle interno do despachante (30 s, não alimenta a tela).
@@ -55,6 +65,19 @@ const PROGRESS_THROTTLE: Duration = Duration::from_millis(300);
 const CI_DIGEST_ATTEMPTS: usize = 3;
 const CI_DIGEST_RETRY_WAIT: Duration = Duration::from_secs(10);
 const PROBE_STATUS_EVENT: &str = "probe:status";
+/// De quanto em quanto tempo uma execução grava o sinal de vida.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
+/// Sem sinal de vida por este tempo, a execução é dada como interrompida.
+const STALE_AFTER: chrono::Duration = chrono::Duration::minutes(3);
+/// Esperas entre as tentativas de gravar o resultado: o container já mudou, e
+/// uma falha passageira do banco não pode virar "a atualização falhou".
+const FINISH_RETRY_WAITS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
 
 #[derive(Default)]
 struct Inner {
@@ -109,6 +132,10 @@ pub fn spawn_runs(ctx: &AppContext, run_ids: Vec<i64>) {
             let Ok(row) = runs::find(&ctx.db, run_id).await else {
                 continue;
             };
+            // Quem está numa migração fica para o ciclo, que decide.
+            if !matches!(held_by(&ctx, &row).await, Ok(None)) {
+                continue;
+            }
             let batch = match row.batch_id.as_deref() {
                 Some(batch_id) => runs::batch_runs(&ctx.db, batch_id)
                     .await
@@ -122,16 +149,9 @@ pub fn spawn_runs(ctx: &AppContext, run_ids: Vec<i64>) {
                     }
                 }
                 NextAction::Cancel { reason } => {
-                    let _ = runs::transition(
-                        &ctx.db,
-                        row.id,
-                        RunStatus::Cancelled,
-                        None,
-                        Some(reason),
-                        Some(Utc::now()),
-                    )
-                    .await;
-                    events::publish_host(&ctx, &HostKey::agent(row.probe_id)).await;
+                    if let Err(error) = cancel_pending(&ctx, &row, reason, Utc::now()).await {
+                        tracing::warn!(run_id = row.id, %error, "cancelamento não foi gravado");
+                    }
                 }
                 NextAction::Wait { .. } => {}
             }
@@ -140,15 +160,55 @@ pub fn spawn_runs(ctx: &AppContext, run_ids: Vec<i64>) {
     });
 }
 
+async fn held_by(ctx: &AppContext, run: &image_update_runs::Model) -> AppResult<Option<i64>> {
+    Ok(HeldContainers::load(&ctx.db).await?.transfer_of(
+        run.probe_id,
+        &run.container_name,
+        run.project.as_deref(),
+    ))
+}
+
+async fn cancel_pending(
+    ctx: &AppContext,
+    run: &image_update_runs::Model,
+    reason: String,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    let change = StatusChange {
+        error: Some(reason),
+        finished_at: Some(now),
+        ..StatusChange::default()
+    };
+    if runs::transition(
+        &ctx.db,
+        run.id,
+        &runs::PENDING,
+        RunStatus::Cancelled,
+        change,
+    )
+    .await?
+    {
+        events::publish_host(ctx, &HostKey::agent(run.probe_id)).await;
+    }
+    Ok(())
+}
+
+fn is_operator_request(run: &image_update_runs::Model) -> bool {
+    matches!(
+        RunTrigger::parse(&run.trigger),
+        Ok(RunTrigger::Manual | RunTrigger::Revert)
+    )
+}
+
 /// Rotina de fundo no líder da função `Background` (`despachante_de_imagens`).
 pub async fn run(ctx: AppContext) {
-    if let Err(error) = recover_interrupted(&ctx, Utc::now()).await {
-        tracing::warn!(%error, "falha ao encerrar atualizações de imagem interrompidas");
-    }
     let dispatcher = ImageUpdateDispatcher::from_context(&ctx);
     let mut bus_rx = EventBus::from_context(&ctx).ok().map(|bus| bus.subscribe());
 
     loop {
+        if let Err(error) = recover_interrupted(&ctx, Utc::now()).await {
+            tracing::warn!(%error, "falha ao encerrar atualizações de imagem interrompidas");
+        }
         if let Err(error) = dispatch_once(&ctx, Utc::now()).await {
             tracing::warn!(%error, "ciclo do despachante de imagens falhou");
         }
@@ -190,26 +250,21 @@ async fn wait_probe_status(bus_rx: &mut Option<broadcast::Receiver<DomainEvent>>
     }
 }
 
-async fn recover_interrupted(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<()> {
-    let live = runs::live_all(&ctx.db).await?;
-    let mut touched = HashSet::new();
-    for row in live {
-        if row.status == RunStatus::Running.as_str() {
-            let outcome = RunOutcome {
-                status: RunStatus::Failed,
-                to_image_id: None,
-                to_digest: None,
-                error: Some(
-                    "A central reiniciou durante a atualização: confira o container e tente de novo"
-                        .into(),
-                ),
-                log: row.log.clone(),
-                finished_at: now,
-            };
-            let _ = runs::finish(&ctx.db, row.id, &outcome).await;
-            touched.insert(row.probe_id);
-        }
-    }
+/// Encerra as execuções cujo processo caiu. A que outro processo ainda
+/// executa grava o sinal de vida e fica.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn recover_interrupted(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<()> {
+    let touched = runs::fail_stale(
+        &ctx.db,
+        now - STALE_AFTER,
+        "A central parou de acompanhar a atualização (reiniciou ou o processo caiu): confira o \
+         container e tente de novo",
+        now,
+    )
+    .await?;
     for probe_id in touched {
         events::publish_host(ctx, &HostKey::agent(probe_id)).await;
     }
@@ -241,6 +296,7 @@ pub async fn dispatch_once(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<us
     let hub = AgentHub::from_context(ctx).ok();
     let local_now = now.with_timezone(&Local);
     let empty_labels = HashMap::new();
+    let held = HeldContainers::load(&ctx.db).await?;
 
     // Evita rodar dois updates simultâneos no mesmo servidor (segurança em lotes).
     let mut busy_probes: HashSet<i64> = live
@@ -256,6 +312,17 @@ pub async fn dispatch_once(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<us
             RunStatus::parse(&row.status).ok(),
             Some(RunStatus::Running | RunStatus::AwaitingApproval)
         ) {
+            continue;
+        }
+        if let Some(transfer) =
+            held.transfer_of(row.probe_id, &row.container_name, row.project.as_deref())
+        {
+            // A automática espera a migração acabar; quem pediu à mão precisa
+            // saber já.
+            if is_operator_request(&row) {
+                let reason = format!("A migração #{transfer} usa este container");
+                cancel_pending(ctx, &row, reason, now).await?;
+            }
             continue;
         }
         let batch = if let Some(batch_id) = row.batch_id.as_deref() {
@@ -284,16 +351,7 @@ pub async fn dispatch_once(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<us
 
         match plan::next_action(&row, now, local_now, effective.window(), batch) {
             NextAction::Cancel { reason } => {
-                runs::transition(
-                    &ctx.db,
-                    row.id,
-                    RunStatus::Cancelled,
-                    None,
-                    Some(reason),
-                    Some(now),
-                )
-                .await?;
-                events::publish_host(ctx, &HostKey::agent(row.probe_id)).await;
+                cancel_pending(ctx, &row, reason, now).await?;
             }
             NextAction::Wait { until } => {
                 if let Some(next_open) = until {
@@ -301,16 +359,19 @@ pub async fn dispatch_once(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<us
                         || row
                             .not_before
                             .is_none_or(|dt| dt.with_timezone(&Utc) != next_open);
-                    if needs_update {
-                        runs::transition(
+                    if needs_update
+                        && runs::transition(
                             &ctx.db,
                             row.id,
+                            &[RunStatus::Queued, RunStatus::Scheduled],
                             RunStatus::Scheduled,
-                            Some(next_open),
-                            None,
-                            None,
+                            StatusChange {
+                                not_before: Some(next_open),
+                                ..StatusChange::default()
+                            },
                         )
-                        .await?;
+                        .await?
+                    {
                         events::publish_host(ctx, &HostKey::agent(row.probe_id)).await;
                     }
                 }
@@ -326,7 +387,14 @@ pub async fn dispatch_once(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<us
                     continue;
                 }
                 if row.status == RunStatus::Scheduled.as_str() {
-                    runs::transition(&ctx.db, row.id, RunStatus::Queued, None, None, None).await?;
+                    runs::transition(
+                        &ctx.db,
+                        row.id,
+                        &[RunStatus::Scheduled],
+                        RunStatus::Queued,
+                        StatusChange::default(),
+                    )
+                    .await?;
                 }
                 if let Some(claimed) = runs::claim(&ctx.db, row.id, now).await? {
                     busy_probes.insert(row.probe_id);
@@ -344,7 +412,101 @@ pub async fn dispatch_once(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<us
     Ok(started)
 }
 
+fn keep_alive(ctx: &AppContext, id: i64) -> Heartbeat {
+    let ctx = ctx.clone();
+    Heartbeat::start(HEARTBEAT_EVERY, move || {
+        let ctx = ctx.clone();
+        async move {
+            if let Err(error) = runs::touch(&ctx.db, id).await {
+                tracing::debug!(id, %error, "sinal de vida da atualização não foi gravado");
+            }
+        }
+    })
+}
+
+/// Grava o resultado, insistindo numa falha passageira do banco. Se nenhuma
+/// tentativa der certo, a recuperação encerra a execução.
+async fn conclude(
+    ctx: &AppContext,
+    run_id: i64,
+    outcome: &RunOutcome,
+) -> Option<image_update_runs::Model> {
+    let mut waits = FINISH_RETRY_WAITS.into_iter();
+    loop {
+        match runs::finish(&ctx.db, run_id, outcome).await {
+            Ok(finished) => return Some(finished),
+            // O servidor foi removido no meio: não há mais onde gravar.
+            Err(AppError::NotFound(_)) => return None,
+            Err(error) => {
+                tracing::warn!(run_id, %error, "o resultado da atualização não foi gravado");
+                tokio::time::sleep(waits.next()?).await;
+            }
+        }
+    }
+}
+
+/// Encerra sem ter mexido no container.
+async fn conclude_untouched(
+    ctx: &AppContext,
+    run: &image_update_runs::Model,
+    cfg: &settings::ImageUpdateSettings,
+    status: RunStatus,
+    reason: String,
+) {
+    let host_key = HostKey::agent(run.probe_id);
+    let outcome = RunOutcome {
+        status,
+        to_image_id: None,
+        to_digest: None,
+        error: Some(reason),
+        log: None,
+        finished_at: Utc::now(),
+    };
+    let finished = conclude(ctx, run.id, &outcome).await;
+    if let (Some(finished), RunStatus::Failed) = (finished, status) {
+        let name = checker::host_name(ctx, run.probe_id)
+            .await
+            .unwrap_or_else(|| host_key.to_string());
+        notify::run_event(ctx, &name, RunMoment::Failed, &finished, cfg).await;
+    }
+    events::publish_host(ctx, &host_key).await;
+}
+
+/// A label do container **agora** proíbe a atualização automática? A gravada é
+/// a da última verificação, e o container pode ter sido recriado desde então.
+async fn label_veto(
+    host: &DockerHost,
+    run: &image_update_runs::Model,
+) -> Result<Option<String>, DockerError> {
+    if is_operator_request(run) {
+        return Ok(None);
+    }
+    let inspect = host
+        .engine
+        .inspect_container_raw(&run.container_name)
+        .await?;
+    let Some(value) = inspect
+        .pointer("/Config/Labels")
+        .and_then(|labels| labels.get(UPDATE_LABEL))
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
+    let labels = HashMap::from([(UPDATE_LABEL.to_string(), value.to_string())]);
+    let effective = plan::effective_policy(
+        &[],
+        &run.container_name,
+        run.project.as_deref(),
+        &labels,
+        UpdateMode::Auto,
+    );
+    Ok((effective.source == ModeSource::Label).then(|| {
+        format!("O container tem {UPDATE_LABEL}={value}: ele não aceita atualização automática")
+    }))
+}
+
 async fn execute_claimed(ctx: &AppContext, run: image_update_runs::Model) {
+    let _heartbeat = keep_alive(ctx, run.id);
     let host_key = HostKey::agent(run.probe_id);
     let cfg = settings::load(&ctx.db).await.unwrap_or_default();
     let host_policies = policies::list_for_probe(&ctx.db, run.probe_id)
@@ -382,21 +544,7 @@ async fn execute_claimed(ctx: &AppContext, run: image_update_runs::Model) {
             if let Err(reason) =
                 verify_ci_digest(ctx, &cfg, img, registry_auth.as_ref(), expected).await
             {
-                let outcome = RunOutcome {
-                    status: RunStatus::Failed,
-                    to_image_id: None,
-                    to_digest: None,
-                    error: Some(reason),
-                    log: None,
-                    finished_at: Utc::now(),
-                };
-                if let Ok(finished) = runs::finish(&ctx.db, run.id, &outcome).await {
-                    let name = checker::host_name(ctx, run.probe_id)
-                        .await
-                        .unwrap_or_else(|| host_key.to_string());
-                    notify::run_event(ctx, &name, RunMoment::Failed, &finished, &cfg).await;
-                }
-                events::publish_host(ctx, &host_key).await;
+                conclude_untouched(ctx, &run, &cfg, RunStatus::Failed, reason).await;
                 return;
             }
         }
@@ -436,24 +584,33 @@ async fn execute_claimed(ctx: &AppContext, run: image_update_runs::Model) {
                 None,
                 Some(msg.clone()),
             );
-            let outcome = RunOutcome {
-                status: RunStatus::Failed,
-                to_image_id: None,
-                to_digest: None,
-                error: Some(msg),
-                log: None,
-                finished_at: Utc::now(),
-            };
-            if let Ok(finished) = runs::finish(&ctx.db, run.id, &outcome).await {
-                let name = checker::host_name(ctx, run.probe_id)
-                    .await
-                    .unwrap_or_else(|| host_key.to_string());
-                notify::run_event(ctx, &name, RunMoment::Failed, &finished, &cfg).await;
-            }
-            events::publish_host(ctx, &host_key).await;
+            conclude_untouched(ctx, &run, &cfg, RunStatus::Failed, msg).await;
             return;
         }
     };
+
+    let veto = match label_veto(&host, &run).await {
+        Ok(None) => None,
+        Ok(Some(reason)) => Some((RunStatus::Cancelled, reason)),
+        Err(error) => Some((
+            RunStatus::Failed,
+            format!("Não deu para conferir o container antes de atualizar: {error}"),
+        )),
+    };
+    if let Some((status, reason)) = veto {
+        publish_operation(
+            ctx,
+            &operation_id,
+            &host_key,
+            kind,
+            &run.container_name,
+            "failed",
+            None,
+            Some(reason.clone()),
+        );
+        conclude_untouched(ctx, &run, &cfg, status, reason).await;
+        return;
+    }
 
     let request = ContainerUpdateRequest {
         id: run.container_name.clone(),
@@ -531,12 +688,12 @@ async fn execute_claimed(ctx: &AppContext, run: image_update_runs::Model) {
             let outcome = RunOutcome {
                 status,
                 to_image_id: Some(outcome_resp.image_id.clone()),
-                to_digest,
+                to_digest: to_digest.clone(),
                 error: None,
                 log: log_text,
                 finished_at: Utc::now(),
             };
-            let finished = runs::finish(&ctx.db, run.id, &outcome).await.ok();
+            let finished = conclude(ctx, run.id, &outcome).await;
             publish_operation(
                 ctx,
                 &operation_id,
@@ -565,14 +722,20 @@ async fn execute_claimed(ctx: &AppContext, run: image_update_runs::Model) {
                     notify::run_event(ctx, &host_label, RunMoment::Succeeded, row, &cfg).await;
                 }
             }
-            // Relê o host com cache quente para atualizar `image_update_checks` para `up_to_date`.
+            // O digest em cache é o de antes do pull: com ele, a releitura
+            // compararia o container novo com a versão velha e diria "há
+            // atualização". Na reversão ele continua valendo.
+            if let (None, Some(image)) = (&run.revert_to, &parsed_ref) {
+                let gov = RegistryGovernor::from_context(ctx);
+                match to_digest {
+                    Some(digest) => gov.record_success(image, digest, Utc::now()),
+                    None => gov.invalidate(image),
+                }
+            }
             let _ = checker::check_host(ctx, &host_key, Utc::now(), false).await;
         }
         Err(error) => {
-            let rolled_back = lines.iter().any(|line| {
-                let lower = line.to_ascii_lowercase();
-                lower.contains("restaurando o container original") || lower.contains("rollback")
-            });
+            let rolled_back = RollbackState::reported(&lines) == Some(RollbackState::Restored);
             let status = if rolled_back {
                 RunStatus::RolledBack
             } else {
@@ -587,7 +750,7 @@ async fn execute_claimed(ctx: &AppContext, run: image_update_runs::Model) {
                 log: log_text,
                 finished_at: Utc::now(),
             };
-            let finished = runs::finish(&ctx.db, run.id, &outcome).await.ok();
+            let finished = conclude(ctx, run.id, &outcome).await;
             publish_operation(
                 ctx,
                 &operation_id,

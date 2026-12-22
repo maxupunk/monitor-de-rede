@@ -15,6 +15,7 @@ use sea_orm::{
 };
 
 use netmonitor_core::{
+    agents::HostKey,
     models::docker_transfers,
     shared::{
         crypto,
@@ -157,6 +158,75 @@ pub async fn active_conflict<C: ConnectionTrait>(
                 || (transfer.target_host_key == target_host_key
                     && transfer.target_project == target_project)
         }))
+}
+
+/// Os containers que as migrações ativas usam. Recriar um deles (atualização
+/// de imagem) no meio trocaria o que a migração copia ou devolve.
+pub struct HeldContainers(Vec<Held>);
+
+struct Held {
+    transfer: i64,
+    host_key: String,
+    names: Vec<String>,
+    project: Option<String>,
+}
+
+impl HeldContainers {
+    /// As agendadas ficam de fora: elas releem a origem ao começar.
+    ///
+    /// # Errors
+    ///
+    /// Banco.
+    pub async fn load<C: ConnectionTrait>(db: &C) -> AppResult<Self> {
+        let statuses = TransferStatus::ACTIVE.map(|status| status.as_str());
+        let mut held = Vec::new();
+        for transfer in docker_transfers::Entity::find()
+            .filter(docker_transfers::Column::Status.is_in(statuses))
+            .filter(docker_transfers::Column::Status.ne(TransferStatus::Scheduled.as_str()))
+            .all(db)
+            .await?
+        {
+            let names = spec_of(&transfer)
+                .unwrap_or_default()
+                .containers
+                .into_iter()
+                .map(|container| container.name)
+                .collect();
+            held.push(Held {
+                transfer: transfer.id,
+                host_key: transfer.source_host_key,
+                names,
+                project: (transfer.kind == TransferKind::Project.as_str())
+                    .then_some(transfer.source_ref),
+            });
+            held.push(Held {
+                transfer: transfer.id,
+                host_key: transfer.target_host_key,
+                names: Vec::new(),
+                project: Some(transfer.target_project),
+            });
+        }
+        Ok(Self(held))
+    }
+
+    /// A migração que usa este container.
+    #[must_use]
+    pub fn transfer_of(
+        &self,
+        probe_id: i64,
+        container: &str,
+        project: Option<&str>,
+    ) -> Option<i64> {
+        let host_key = HostKey::agent(probe_id).to_string();
+        self.0
+            .iter()
+            .filter(|held| held.host_key == host_key)
+            .find(|held| {
+                held.names.iter().any(|name| name == container)
+                    || (project.is_some() && held.project.as_deref() == project)
+            })
+            .map(|held| held.transfer)
+    }
 }
 
 /// A página do histórico.

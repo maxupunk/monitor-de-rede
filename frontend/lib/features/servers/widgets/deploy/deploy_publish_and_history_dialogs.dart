@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/network_address_utils.dart';
 import 'package:netmonitor_app/core/config/server_config.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/external_link.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
@@ -11,7 +12,6 @@ import 'package:netmonitor_app/features/servers/widgets/deploy_run_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_history_widgets.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 /// Diálogo para iniciar publicação manual em um alvo (`DeployPublishDialog`).
 Future<void> showDeployPublishDialog(
@@ -385,7 +385,15 @@ class _DeployWorkflowBodyState extends ConsumerState<_DeployWorkflowBody> {
       DeployGithubStatusView? ghStatus;
       try {
         ghStatus = await notifier.githubStatus(widget.application.id, url);
-      } catch (_) {}
+      } catch (err) {
+        ghStatus = DeployGithubStatusView(
+          workflow: 'unknown',
+          unavailableReason: describeError(
+            err,
+            fallback: 'O GitHub não respondeu.',
+          ),
+        );
+      }
       if (!mounted) return;
       setState(() {
         _workflow = wf;
@@ -412,9 +420,8 @@ class _DeployWorkflowBodyState extends ConsumerState<_DeployWorkflowBody> {
           .openWorkflowPullRequest(widget.application.id, _urlCtrl.text.trim());
       if (!mounted) return;
       final url = res['url'] as String?;
-      if (url != null) {
-        await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
-      }
+      if (url != null) await openExternalUrl(url);
+      if (!mounted) return;
       await _load();
     } catch (err) {
       if (!mounted) return;
@@ -440,7 +447,10 @@ class _DeployWorkflowBodyState extends ConsumerState<_DeployWorkflowBody> {
             ),
             onChanged: (_) => setState(() {}),
           ),
-          action: OutlinedButton(onPressed: _load, child: const Text('Gerar')),
+          action: OutlinedButton(
+            onPressed: _loading ? null : _load,
+            child: const Text('Gerar'),
+          ),
         ),
         if (isPrivate) ...<Widget>[
           const SizedBox(height: 8),
@@ -453,25 +463,10 @@ class _DeployWorkflowBodyState extends ConsumerState<_DeployWorkflowBody> {
         ],
         if (_status != null) ...<Widget>[
           const SizedBox(height: 10),
-          NestedPanel(
-            tone: _status!.workflow == 'current'
-                ? SemanticTone.success
-                : SemanticTone.info,
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: <Widget>[
-                Text('Status no repositório: ${_status!.workflow}'),
-                if (_status!.canWrite && _status!.workflow != 'current')
-                  FilledButton.tonalIcon(
-                    onPressed: _openingPr ? null : _openPr,
-                    icon: const Icon(Icons.merge_type, size: 16),
-                    label: const Text('Abrir PR com workflow'),
-                  ),
-              ],
-            ),
+          _WorkflowStatusPanel(
+            status: _status!,
+            openingPr: _openingPr,
+            onOpenPr: _openPr,
           ),
         ],
         if (_error != null) ...<Widget>[
@@ -488,6 +483,103 @@ class _DeployWorkflowBodyState extends ConsumerState<_DeployWorkflowBody> {
             maxHeight: 300,
           ),
       ],
+    );
+  }
+}
+
+/// Como está o workflow no repositório e o próximo passo: o PR já aberto, abrir
+/// um, ou copiar o arquivo à mão.
+class _WorkflowStatusPanel extends StatelessWidget {
+  const _WorkflowStatusPanel({
+    required this.status,
+    required this.openingPr,
+    required this.onOpenPr,
+  });
+
+  final DeployGithubStatusView status;
+  final bool openingPr;
+  final VoidCallback onOpenPr;
+
+  @override
+  Widget build(BuildContext context) {
+    final meta = deployWorkflowStatusMeta(status.workflow);
+    final reason = status.unavailableReason?.trim() ?? '';
+    final pullRequestUrl = status.pullRequestUrl;
+    final workflowUrl = status.workflowUrl;
+    final isCurrent = status.workflow == 'current';
+    final canOpenPr =
+        status.canWrite &&
+        !isCurrent &&
+        pullRequestUrl == null &&
+        reason.isEmpty;
+    final nextStep = isCurrent
+        ? null
+        : pullRequestUrl != null
+        ? 'Já há um PR aberto com o workflow: revise e faça o merge no GitHub.'
+        : canOpenPr
+        ? null
+        : 'Copie o arquivo abaixo para o repositório e faça o commit.';
+
+    return NestedPanel(
+      tone: meta.tone,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Icon(meta.icon, size: 18),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  meta.label,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          if (reason.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(reason),
+          ],
+          if (nextStep != null) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(nextStep),
+          ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            alignment: WrapAlignment.end,
+            children: <Widget>[
+              if (workflowUrl != null)
+                OutlinedButton.icon(
+                  onPressed: () => openExternalUrl(workflowUrl),
+                  icon: const Icon(Icons.open_in_new, size: 16),
+                  label: const Text('Ver no GitHub'),
+                ),
+              if (pullRequestUrl != null)
+                FilledButton.tonalIcon(
+                  onPressed: () => openExternalUrl(pullRequestUrl),
+                  icon: const Icon(Icons.merge_type, size: 16),
+                  label: Text(
+                    status.pullRequestNumber == null
+                        ? 'Ver PR aberto'
+                        : 'Ver PR #${status.pullRequestNumber}',
+                  ),
+                )
+              else if (canOpenPr)
+                FilledButton.tonalIcon(
+                  onPressed: openingPr ? null : onOpenPr,
+                  icon: const Icon(Icons.merge_type, size: 16),
+                  label: Text(
+                    openingPr ? 'Abrindo o PR…' : 'Abrir PR com workflow',
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -528,6 +620,10 @@ class _DeployHistoryBodyState extends ConsumerState<_DeployHistoryBody> {
   }
 
   Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       final list = await ref
           .read(deploysProvider.notifier)
@@ -546,19 +642,31 @@ class _DeployHistoryBodyState extends ConsumerState<_DeployHistoryBody> {
     }
   }
 
+  /// O histórico carregado com o estado ao vivo por cima e os deploys novos
+  /// deste alvo que chegaram depois.
+  List<DeployRunView> _currentRuns(DeploysState deploys) {
+    final merged = <int, DeployRunView>{
+      for (final run in _runs) run.id: run,
+      for (final run in deploys.runs.values)
+        if (run.targetId == widget.targetId) run.id: run,
+    };
+    return merged.values.toList()..sort((a, b) => b.id.compareTo(a.id));
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) {
       return const LoadingStateView(message: 'Carregando histórico...');
     }
     if (_error != null) return ErrorStateView(message: _error!, onRetry: _load);
-    if (_runs.isEmpty) {
+    final deploys = ref.watch(deploysProvider);
+    final runs = _currentRuns(deploys);
+    if (runs.isEmpty) {
       return const EmptyStateView(title: 'Nenhum deploy neste alvo');
     }
 
-    final deploys = ref.watch(deploysProvider);
     return Column(
-      children: _runs
+      children: runs
           .map((run) {
             final visual = deployRunStatusMeta(
               run.status,

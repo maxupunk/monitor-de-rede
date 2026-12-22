@@ -106,7 +106,7 @@ void main() {
     });
 
     test(
-      'normal running container with lifecycle+update allows stop, restart, update, remove',
+      'normal running container with lifecycle+update allows stop, restart, update (remove only after stopping)',
       () {
         final actions = allowedContainerActions(
           container: makeContainer(state: 'running', protectedFlag: false),
@@ -120,11 +120,37 @@ void main() {
             DockerContainerActionKey.stop,
             DockerContainerActionKey.restart,
             DockerContainerActionKey.update,
-            DockerContainerActionKey.remove,
           ]),
         );
       },
     );
+
+    test('cada estado da Engine oferece só o que ela aceita', () {
+      List<DockerContainerActionKey> keysFor(String state) =>
+          allowedContainerActions(
+            container: makeContainer(state: state, protectedFlag: false),
+            canLifecycle: true,
+            canUpdate: false,
+          ).map((a) => a.key).toList();
+
+      const live = <DockerContainerActionKey>[
+        DockerContainerActionKey.stop,
+        DockerContainerActionKey.restart,
+      ];
+      const stopped = <DockerContainerActionKey>[
+        DockerContainerActionKey.start,
+        DockerContainerActionKey.restart,
+        DockerContainerActionKey.remove,
+      ];
+      expect(keysFor('restarting'), live);
+      expect(keysFor('paused'), live);
+      expect(keysFor('created'), stopped);
+      expect(keysFor('exited'), stopped);
+      expect(keysFor('dead'), <DockerContainerActionKey>[
+        DockerContainerActionKey.remove,
+      ]);
+      expect(keysFor('removing'), isEmpty);
+    });
   });
 
   group('Lossless .env parser & serializer', () {

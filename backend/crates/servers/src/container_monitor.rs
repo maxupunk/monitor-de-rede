@@ -124,7 +124,18 @@ pub fn evaluate(
             unit: "bool".into(),
         },
     ];
+    // A Engine mantém `Running` verdadeiro entre dois reinícios.
+    let restarting = state
+        .get("Restarting")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let verdict = match (running, health) {
+        _ if restarting => (
+            MonitorStatus::Down,
+            format!(
+                "Container {name} caiu e está reiniciando (código de saída {exit_code}, {restarts} reinícios)"
+            ),
+        ),
         (false, _) => (
             MonitorStatus::Down,
             format!("Container {name} está {status} (código de saída {exit_code})"),
@@ -208,6 +219,15 @@ mod tests {
             state["Health"] = json!({ "Status": health });
         }
         json!({ "Name": "/web", "RestartCount": 2, "State": state })
+    }
+
+    #[test]
+    fn reinicio_em_ciclo_nao_e_rodando() {
+        let mut looping = inspect(true, None);
+        looping["State"]["Restarting"] = json!(true);
+        let (status, message, _) = evaluate(&looping, false);
+        assert_eq!(status, MonitorStatus::Down);
+        assert!(message.contains("reiniciando"), "{message}");
     }
 
     #[test]

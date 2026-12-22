@@ -8,6 +8,11 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+use netmonitor_core::{
+    models::deploy_targets,
+    shared::errors::{AppError, AppResult},
+};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -17,6 +22,7 @@ use super::{
     cli::Cli,
     engine,
     maintenance::{ComposeAction, ComposeRequest, Progress},
+    project_prune::plan::ENV_FILE_LABEL,
     protection::{is_current_container, is_protected},
     source::DockerEngine,
     DockerError,
@@ -46,6 +52,11 @@ pub struct ComposeProject {
     pub name: String,
     pub working_dir: String,
     pub config_files: Vec<String>,
+    /// Os `--env-file` com que o projeto subiu. Só o agente precisa deles,
+    /// para montar o comando.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub env_files: Vec<String>,
     pub services: Vec<ComposeService>,
     pub containers: usize,
     pub running: usize,
@@ -59,6 +70,22 @@ impl ComposeProject {
     pub fn has_service(&self, name: &str) -> bool {
         self.services.iter().any(|service| service.name == name)
     }
+}
+
+/// Uma label do compose com vários caminhos separados por vírgula.
+fn label_list(container: &DockerContainerSummary, label: &str) -> Vec<String> {
+    container
+        .labels
+        .get(label)
+        .map(|files| {
+            files
+                .split(',')
+                .map(str::trim)
+                .filter(|file| !file.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Agrupa os containers pelas labels do compose. Containers sem diretório de
@@ -86,18 +113,8 @@ pub fn projects(containers: &[DockerContainerSummary]) -> Vec<ComposeProject> {
             .or_insert_with(|| ComposeProject {
                 name: name.clone(),
                 working_dir: working_dir.clone(),
-                config_files: container
-                    .labels
-                    .get(CONFIG_FILES_LABEL)
-                    .map(|files| {
-                        files
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|file| !file.is_empty())
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                config_files: label_list(container, CONFIG_FILES_LABEL),
+                env_files: label_list(container, ENV_FILE_LABEL),
                 services: Vec::new(),
                 containers: 0,
                 running: 0,
@@ -179,6 +196,15 @@ pub fn build_args(
         args.push("--file".into());
         args.push(file.clone());
     }
+    // Sem eles o compose recriaria os serviços com as variáveis vazias.
+    for file in &project.env_files {
+        args.push("--env-file".into());
+        args.push(if file.starts_with('/') {
+            file.clone()
+        } else {
+            format!("{}/{file}", project.working_dir.trim_end_matches('/'))
+        });
+    }
     match request.action {
         ComposeAction::Pull => args.push("pull".into()),
         ComposeAction::Up => args.extend(["up".into(), "--detach".into()]),
@@ -192,6 +218,36 @@ pub fn build_args(
         args.push(service.clone());
     }
     Ok(args)
+}
+
+/// Recusa trocar a versão de um projeto do deploy contínuo por aqui: a tag da
+/// imagem só existe no ambiente do deploy, e sem ela o compose subiria outra
+/// versão (`latest`) sem registro.
+///
+/// # Errors
+///
+/// `409` para `up` e `pull` de um projeto que é alvo de deploy neste host.
+pub async fn refuse_deploy_target<C: ConnectionTrait>(
+    db: &C,
+    probe_id: i64,
+    request: &ComposeRequest,
+) -> AppResult<()> {
+    if !matches!(request.action, ComposeAction::Up | ComposeAction::Pull) {
+        return Ok(());
+    }
+    let targets = deploy_targets::Entity::find()
+        .filter(deploy_targets::Column::ProbeId.eq(probe_id))
+        .filter(deploy_targets::Column::Project.eq(request.project.as_str()))
+        .count(db)
+        .await?;
+    if targets > 0 {
+        return Err(AppError::conflict(format!(
+            "O projeto {} é atualizado pelo deploy contínuo: publique ou volte uma versão na tela \
+             Deploys",
+            request.project
+        )));
+    }
+    Ok(())
 }
 
 /// Executa a ação no host desta Engine: confere o CLI, descobre o projeto
@@ -343,6 +399,29 @@ mod tests {
             })
             .collect();
         insta::assert_snapshot!(rendered.join("\n"));
+    }
+
+    #[test]
+    fn env_file_do_projeto_acompanha_o_comando() {
+        let mut web = container("portal", "web", "running");
+        web.labels.insert(
+            ENV_FILE_LABEL.into(),
+            "/etc/portal/prod.env,extra.env".into(),
+        );
+        let request = ComposeRequest {
+            project: "portal".into(),
+            action: ComposeAction::Up,
+            service: None,
+        };
+        let line = build_args(&projects(&[web]), &request)
+            .expect("args")
+            .join(" ");
+        assert!(
+            line.ends_with(
+                "--env-file /etc/portal/prod.env --env-file /srv/portal/extra.env up --detach"
+            ),
+            "{line}"
+        );
     }
 
     #[test]

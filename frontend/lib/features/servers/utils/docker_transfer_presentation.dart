@@ -73,6 +73,22 @@ DockerTransferStatusMeta dockerTransferStatusMeta(String status) =>
       ),
     };
 
+/// Falhou e ainda tenta religar a origem: segue `running` no servidor, mas já
+/// terminou para quem acompanha.
+bool isReturningTransferSource(DockerTransferView transfer) =>
+    transfer.status == 'running' && transfer.finishedAt != null;
+
+/// O estado como a pessoa deve ler, com a devolução da origem à parte.
+DockerTransferStatusMeta dockerTransferMeta(DockerTransferView transfer) =>
+    isReturningTransferSource(transfer)
+    ? const DockerTransferStatusMeta(
+        label: 'Falhou: religando a origem',
+        tone: SemanticTone.error,
+        icon: Icons.settings_backup_restore,
+        active: true,
+      )
+    : dockerTransferStatusMeta(transfer.status);
+
 /// Uma etapa da barra de progresso.
 @immutable
 class DockerTransferStep {

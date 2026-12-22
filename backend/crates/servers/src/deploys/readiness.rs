@@ -22,7 +22,7 @@ use netmonitor_core::{
 };
 use sea_orm::EntityTrait;
 
-use super::env_versions;
+use super::{builds::placement, env_versions};
 use crate::{
     docker::builds::BuilderReadiness,
     docker::{
@@ -48,27 +48,78 @@ pub struct Facts<'a> {
     pub project: &'a str,
     pub has_credential: Option<bool>,
     pub has_env: Option<bool>,
-    /// Este agente compila a aplicação (ADR 023).
+    /// A aplicação compila num servidor (ADR 023), este ou outro.
     pub build: Option<BuildFacts>,
 }
 
-/// O que se sabe do builder deste agente.
+/// O que se sabe do builder da aplicação.
 pub struct BuildFacts {
+    /// O servidor que compila, quando não é o do alvo.
+    pub elsewhere: Option<Elsewhere>,
     pub allows_build: bool,
     pub readiness: Option<BuilderReadiness>,
     pub error: Option<String>,
 }
 
+/// Um servidor de compilação separado do alvo.
+pub struct Elsewhere {
+    pub agent_name: String,
+    pub local_agent: bool,
+    pub connected: bool,
+}
+
+const fn allow_variable_of(local_agent: bool) -> &'static str {
+    if local_agent {
+        "LOCAL_AGENT_ALLOW"
+    } else {
+        "AGENT_ALLOW"
+    }
+}
+
 fn build_checks(facts: &BuildFacts, allow_variable: &str, out: &mut Vec<ReadinessCheck>) {
     use ReadinessLevel::{Error, Ok, Warning};
+    let allow_variable = facts
+        .elsewhere
+        .as_ref()
+        .map_or(allow_variable, |other| allow_variable_of(other.local_agent));
+    let place = facts.elsewhere.as_ref().map_or_else(
+        || "neste servidor".to_string(),
+        |other| format!("em {}", other.agent_name),
+    );
+    if let Some(other) = &facts.elsewhere {
+        let server = other.agent_name.as_str();
+        out.push(if other.connected {
+            check(
+                "build_agent",
+                "Servidor que compila",
+                Ok,
+                format!("{server} compila esta aplicação e está conectado"),
+                None,
+            )
+        } else {
+            check(
+                "build_agent",
+                "Servidor que compila",
+                Error,
+                format!("{server} compila esta aplicação e não está conectado agora"),
+                Some(format!(
+                    "Confira se o container netmonitor-agent está rodando em {server} — ou \
+                     escolha outro servidor em \"Onde compilar\""
+                )),
+            )
+        });
+        if !other.connected {
+            return;
+        }
+    }
     if !facts.allows_build {
         out.push(check(
             "build",
             "Permissão de compilar",
             Error,
-            format!("A política local ({allow_variable}) não libera compilar neste servidor"),
+            format!("A política local ({allow_variable}) não libera compilar {place}"),
             Some(format!(
-                "No servidor, acrescente `build` a {allow_variable} e recrie o agente — ou \
+                "Acrescente `build` a {allow_variable} {place} e recrie o agente — ou \
                  escolha outro servidor em \"Onde compilar\""
             )),
         ));
@@ -110,7 +161,7 @@ fn build_checks(facts: &BuildFacts, allow_variable: &str, out: &mut Vec<Readines
             "builder",
             "Builder (buildx)",
             Error,
-            "O plugin docker buildx não está instalado neste servidor".into(),
+            format!("O plugin docker buildx não está instalado {place}"),
             Some("Use a imagem do agente NetMonitor (já traz o buildx) ou instale docker-buildx-plugin".into()),
         ),
     });
@@ -174,11 +225,7 @@ fn gib(bytes: u64) -> String {
 #[allow(clippy::too_many_lines)]
 pub fn checks(facts: &Facts<'_>) -> Vec<ReadinessCheck> {
     use ReadinessLevel::{Error, Ok, Warning};
-    let allow_variable = if facts.local_agent {
-        "LOCAL_AGENT_ALLOW"
-    } else {
-        "AGENT_ALLOW"
-    };
+    let allow_variable = allow_variable_of(facts.local_agent);
     let mut out = vec![if facts.connected {
         check(
             "agent",
@@ -218,8 +265,10 @@ pub fn checks(facts: &Facts<'_>) -> Vec<ReadinessCheck> {
         });
     }
 
-    if let (true, Some(build)) = (facts.connected, &facts.build) {
-        build_checks(build, allow_variable, &mut out);
+    if let Some(build) = &facts.build {
+        if facts.connected || build.elsewhere.is_some() {
+            build_checks(build, allow_variable, &mut out);
+        }
     }
 
     if let Some(error) = &facts.stack_error {
@@ -385,6 +434,46 @@ pub fn checks(facts: &Facts<'_>) -> Vec<ReadinessCheck> {
     out
 }
 
+/// Pergunta ao agente que compila — que pode não ser o do alvo.
+async fn build_facts(ctx: &AppContext, builder: i64, target_probe: i64) -> AppResult<BuildFacts> {
+    let session = AgentHub::from_context(ctx)
+        .ok()
+        .and_then(|hub| hub.get(builder));
+    let elsewhere = if builder == target_probe {
+        None
+    } else {
+        let agent = probes::Entity::find_by_id(builder)
+            .one(&ctx.db)
+            .await?
+            .ok_or_else(|| AppError::not_found("O servidor que compila não foi encontrado"))?;
+        Some(Elsewhere {
+            local_agent: identity::is_local(&agent),
+            agent_name: agent.name,
+            connected: session.is_some(),
+        })
+    };
+    let allows_build = session
+        .as_ref()
+        .is_some_and(|session| session.allows(Permission::Build));
+    let (readiness, error) = if allows_build {
+        match hosts::resolve(ctx, HostKey::agent(builder)) {
+            Ok(host) => match host.images.builder_readiness().await {
+                Ok(readiness) => (Some(readiness), None),
+                Err(error) => (None, Some(error.to_string())),
+            },
+            Err(error) => (None, Some(error.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+    Ok(BuildFacts {
+        elsewhere,
+        allows_build,
+        readiness,
+        error,
+    })
+}
+
 /// Coleta e monta a checagem de um agente e projeto — e, com `target_id`,
 /// também da aplicação e do `.env` dele.
 ///
@@ -422,32 +511,14 @@ pub async fn inspect(
     } else {
         (None, None)
     };
-    let compiles_here = application.is_some_and(|app| {
-        Builder::parse(&app.builder) == Builder::Netmonitor
-            && app.build_probe_id.is_none_or(|id| id == probe_id)
-    });
-    let build = if compiles_here {
-        let allows_build = session
-            .as_ref()
-            .is_some_and(|session| session.allows(Permission::Build));
-        let (readiness, error) = if connected && allows_build {
-            match hosts::resolve(ctx, HostKey::agent(probe_id)) {
-                Ok(host) => match host.images.builder_readiness().await {
-                    Ok(readiness) => (Some(readiness), None),
-                    Err(error) => (None, Some(error.to_string())),
-                },
-                Err(error) => (None, Some(error.to_string())),
+    let build = match (application, target_id) {
+        (Some(app), Some(target_id)) if Builder::parse(&app.builder) == Builder::Netmonitor => {
+            match placement::builder_for_target(&ctx.db, app, target_id).await? {
+                Some(builder) => Some(build_facts(ctx, builder, probe_id).await?),
+                None => None,
             }
-        } else {
-            (None, None)
-        };
-        Some(BuildFacts {
-            allows_build,
-            readiness,
-            error,
-        })
-    } else {
-        None
+        }
+        _ => None,
     };
     let has_env = match target_id {
         Some(id) => Some(env_versions::current(&ctx.db, id).await?.is_some()),
@@ -513,6 +584,7 @@ mod tests {
         let stack = stack();
         let mut without = facts(&stack);
         without.build = Some(BuildFacts {
+            elsewhere: None,
             allows_build: false,
             readiness: None,
             error: None,
@@ -530,6 +602,7 @@ mod tests {
 
         let mut no_buildx = facts(&stack);
         no_buildx.build = Some(BuildFacts {
+            elsewhere: None,
             allows_build: true,
             readiness: Some(BuilderReadiness::default()),
             error: None,
@@ -537,6 +610,44 @@ mod tests {
         let found = checks(&no_buildx);
         assert_eq!(level(&found, "build"), Some(ReadinessLevel::Ok));
         assert_eq!(level(&found, "builder"), Some(ReadinessLevel::Error));
+    }
+
+    #[test]
+    fn quem_compila_e_outro_servidor_e_a_checagem_diz_qual() {
+        let stack = stack();
+        let mut facts = facts(&stack);
+        let elsewhere = |connected| {
+            Some(Elsewhere {
+                agent_name: "srv-build".into(),
+                local_agent: true,
+                connected,
+            })
+        };
+        facts.build = Some(BuildFacts {
+            elsewhere: elsewhere(true),
+            allows_build: false,
+            readiness: None,
+            error: None,
+        });
+        let found = checks(&facts);
+        let build = found.iter().find(|check| check.id == "build").unwrap();
+        assert_eq!(build.level, ReadinessLevel::Error);
+        assert!(build.detail.contains("srv-build"));
+        assert!(build.fix.as_deref().unwrap().contains("LOCAL_AGENT_ALLOW"));
+
+        facts.build = Some(BuildFacts {
+            elsewhere: elsewhere(false),
+            allows_build: false,
+            readiness: None,
+            error: None,
+        });
+        let found = checks(&facts);
+        assert_eq!(level(&found, "build_agent"), Some(ReadinessLevel::Error));
+        assert_eq!(
+            level(&found, "build"),
+            None,
+            "sem agente não há o que perguntar"
+        );
     }
 
     fn level(checks: &[ReadinessCheck], id: &str) -> Option<ReadinessLevel> {

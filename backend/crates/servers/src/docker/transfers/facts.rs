@@ -76,7 +76,7 @@ fn named(items: Vec<Value>) -> BTreeMap<String, Value> {
         .collect()
 }
 
-fn volume_list(raw: Value) -> Vec<Value> {
+pub(in crate::docker) fn volume_list(raw: Value) -> Vec<Value> {
     match raw {
         Value::Array(items) => items,
         Value::Object(mut object) => match object.remove("Volumes") {

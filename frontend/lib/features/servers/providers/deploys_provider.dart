@@ -18,9 +18,11 @@ class DeploysState {
     this.runs = const <int, DeployRunView>{},
     this.runConsoles = const <int, List<String>>{},
     this.agents = const <DeployAgentView>[],
+    this.agentsError,
     this.builds = const <int, DeployServerBuildView>{},
     this.buildConsoles = const <int, List<String>>{},
     this.buildsLoaded = false,
+    this.buildsError,
   });
 
   final DeployOverview? overview;
@@ -29,9 +31,11 @@ class DeploysState {
   final Map<int, DeployRunView> runs;
   final Map<int, List<String>> runConsoles;
   final List<DeployAgentView> agents;
+  final String? agentsError;
   final Map<int, DeployServerBuildView> builds;
   final Map<int, List<String>> buildConsoles;
   final bool buildsLoaded;
+  final String? buildsError;
 
   List<DeployApplicationView> get applications =>
       overview?.applications ?? const <DeployApplicationView>[];
@@ -103,9 +107,13 @@ class DeploysState {
     Map<int, DeployRunView>? runs,
     Map<int, List<String>>? runConsoles,
     List<DeployAgentView>? agents,
+    String? agentsError,
+    bool clearAgentsError = false,
     Map<int, DeployServerBuildView>? builds,
     Map<int, List<String>>? buildConsoles,
     bool? buildsLoaded,
+    String? buildsError,
+    bool clearBuildsError = false,
   }) {
     return DeploysState(
       overview: overview ?? this.overview,
@@ -114,9 +122,11 @@ class DeploysState {
       runs: runs ?? this.runs,
       runConsoles: runConsoles ?? this.runConsoles,
       agents: agents ?? this.agents,
+      agentsError: clearAgentsError ? null : (agentsError ?? this.agentsError),
       builds: builds ?? this.builds,
       buildConsoles: buildConsoles ?? this.buildConsoles,
       buildsLoaded: buildsLoaded ?? this.buildsLoaded,
+      buildsError: clearBuildsError ? null : (buildsError ?? this.buildsError),
     );
   }
 }
@@ -129,22 +139,83 @@ class DeploysNotifier extends Notifier<DeploysState> {
 
   ApiClient get _api => ref.read(apiClientProvider);
 
+  int _overviewSeq = 0;
+
   Future<bool> fetchOverview() async {
+    final seq = ++_overviewSeq;
+    final runsBefore = state.runs;
     state = state.copyWith(loading: true, clearError: true);
     try {
       final raw = await _api.get<Map<String, dynamic>>('/deploys');
-      state = state.copyWith(
-        overview: DeployOverview.fromJson(raw),
-        loading: false,
-      );
+      // Uma recarga mais nova já saiu: esta resposta é a antiga.
+      if (seq != _overviewSeq) return true;
+      _applyOverview(DeployOverview.fromJson(raw), runsBefore);
       return true;
     } catch (err) {
+      if (seq != _overviewSeq) return false;
       state = state.copyWith(
         loading: false,
         error: describeError(err, fallback: 'Erro ao carregar os deploys'),
       );
       return false;
     }
+  }
+
+  /// A visão geral recarregada corrige os deploys guardados do SSE (um fim
+  /// perdido numa queda da conexão não é reenviado), menos o que chegou
+  /// durante a própria requisição — esse é mais novo que a resposta.
+  void _applyOverview(
+    DeployOverview fresh,
+    Map<int, DeployRunView> runsBefore,
+  ) {
+    final known = <int, DeployRunView>{
+      for (final app in fresh.applications)
+        for (final target in app.targets) ...<int, DeployRunView>{
+          if (target.live != null) target.live!.id: target.live!,
+          if (target.pending != null) target.pending!.id: target.pending!,
+        },
+      for (final run in fresh.recentRuns) run.id: run,
+    };
+    final applicationIds = fresh.applications.map((app) => app.id).toSet();
+    final next = <int, DeployRunView>{};
+    final newer = <DeployRunView>[];
+    for (final run in state.runs.values) {
+      if (_isNewerThanResponse(run, known[run.id], runsBefore)) {
+        next[run.id] = run;
+        newer.add(run);
+        continue;
+      }
+      if (!applicationIds.contains(run.applicationId)) continue;
+      final confirmed = known[run.id];
+      if (confirmed != null) {
+        next[run.id] = confirmed;
+      } else if (isDeployRunFinished(run.status) ||
+          state.runConsoles.containsKey(run.id)) {
+        next[run.id] = run;
+      }
+    }
+    var overview = fresh;
+    for (final run in newer) {
+      overview = _overviewWithRun(overview, run);
+    }
+    state = state.copyWith(
+      overview: overview,
+      runs: Map<int, DeployRunView>.unmodifiable(next),
+      loading: false,
+    );
+  }
+
+  /// [local] mudou depois que a requisição saiu, ou já terminou e a resposta
+  /// ainda o dá em curso.
+  bool _isNewerThanResponse(
+    DeployRunView local,
+    DeployRunView? fetched,
+    Map<int, DeployRunView> runsBefore,
+  ) {
+    if (!identical(runsBefore[local.id], local)) return true;
+    return fetched != null &&
+        isDeployRunFinished(local.status) &&
+        !isDeployRunFinished(fetched.status);
   }
 
   void refreshIfLoaded() {
@@ -159,9 +230,15 @@ class DeploysNotifier extends Notifier<DeploysState> {
       final parsed = asJsonList(raw, DeployAgentView.fromJson);
       state = state.copyWith(
         agents: List<DeployAgentView>.unmodifiable(parsed),
+        clearAgentsError: true,
       );
-    } catch (_) {
-      state = state.copyWith(agents: const <DeployAgentView>[]);
+    } catch (err) {
+      state = state.copyWith(
+        agentsError: describeError(
+          err,
+          fallback: 'Não foi possível listar os servidores.',
+        ),
+      );
     }
   }
 
@@ -180,45 +257,47 @@ class DeploysNotifier extends Notifier<DeploysState> {
       return;
     }
     final nextRuns = Map<int, DeployRunView>.from(state.runs)..[run.id] = run;
-    DeployOverview? nextOverview = state.overview;
-    if (nextOverview != null) {
-      final patchedApps = nextOverview.applications
-          .map((app) {
-            final hasTarget = app.targets.any((t) => t.id == run.targetId);
-            if (!hasTarget) return app;
-            final patchedTargets = app.targets
-                .map((target) {
-                  if (target.id != run.targetId) return target;
-                  var updated = target;
-                  if (isDeployRunPending(run.status) ||
-                      run.status == 'running') {
-                    if (target.pending == null ||
-                        target.pending!.id <= run.id) {
-                      updated = updated.copyWith(pending: run);
-                    }
-                  } else if (target.pending?.id == run.id) {
-                    updated = updated.copyWith(clearPending: true);
-                  }
-                  if (run.status == 'succeeded' &&
-                      (target.live == null || target.live!.id <= run.id)) {
-                    updated = updated.copyWith(live: run);
-                  }
-                  return updated;
-                })
-                .toList(growable: false);
-            return app.copyWith(
-              targets: List<DeployTargetView>.unmodifiable(patchedTargets),
-            );
-          })
-          .toList(growable: false);
-      nextOverview = nextOverview.copyWith(
-        applications: List<DeployApplicationView>.unmodifiable(patchedApps),
-      );
-    }
+    final overview = state.overview;
     state = state.copyWith(
       runs: Map<int, DeployRunView>.unmodifiable(nextRuns),
-      overview: nextOverview,
+      overview: overview == null ? null : _overviewWithRun(overview, run),
     );
+  }
+
+  DeployOverview _overviewWithRun(DeployOverview overview, DeployRunView run) {
+    return overview.copyWith(
+      applications: List<DeployApplicationView>.unmodifiable(
+        overview.applications.map(
+          (app) => app.targets.any((target) => target.id == run.targetId)
+              ? app.copyWith(
+                  targets: List<DeployTargetView>.unmodifiable(
+                    app.targets.map(
+                      (target) => target.id == run.targetId
+                          ? _targetWithRun(target, run)
+                          : target,
+                    ),
+                  ),
+                )
+              : app,
+        ),
+      ),
+    );
+  }
+
+  DeployTargetView _targetWithRun(DeployTargetView target, DeployRunView run) {
+    var updated = target;
+    if (isDeployRunPending(run.status) || run.status == 'running') {
+      if (target.pending == null || target.pending!.id <= run.id) {
+        updated = updated.copyWith(pending: run);
+      }
+    } else if (target.pending?.id == run.id) {
+      updated = updated.copyWith(clearPending: true);
+    }
+    if (run.status == 'succeeded' &&
+        (target.live == null || target.live!.id <= run.id)) {
+      updated = updated.copyWith(live: run);
+    }
+    return updated;
   }
 
   void applyRunLinesPayload(Map<String, dynamic> data) {
@@ -308,6 +387,8 @@ class DeploysNotifier extends Notifier<DeploysState> {
   }
 
   void closeRunConsole(int runId) {
+    // O diálogo avisa depois de fechar; o provider pode já ter saído.
+    if (!ref.mounted) return;
     final next = Map<int, List<String>>.from(state.runConsoles)..remove(runId);
     state = state.copyWith(
       runConsoles: Map<int, List<String>>.unmodifiable(next),
@@ -554,12 +635,20 @@ class DeploysNotifier extends Notifier<DeploysState> {
   }
 
   Future<List<DeployRunView>> targetHistory(int targetId) async {
+    final runsBefore = state.runs;
     final raw = await _api.get<List<dynamic>>(
       '/deploys/targets/$targetId/runs',
     );
-    return List<DeployRunView>.unmodifiable(
+    final history = List<DeployRunView>.unmodifiable(
       asJsonList(raw, DeployRunView.fromJson),
     );
+    for (final run in history) {
+      final local = state.runs[run.id];
+      if (local != null && !_isNewerThanResponse(local, run, runsBefore)) {
+        applyRun(run);
+      }
+    }
+    return history;
   }
 
   /// Os commits recentes da branch do alvo — uma consulta ao abrir o
@@ -688,9 +777,16 @@ class DeploysNotifier extends Notifier<DeploysState> {
       state = state.copyWith(
         builds: Map<int, DeployServerBuildView>.unmodifiable(next),
         buildsLoaded: true,
+        clearBuildsError: true,
       );
-    } catch (_) {
-      state = state.copyWith(buildsLoaded: true);
+    } catch (err) {
+      state = state.copyWith(
+        buildsLoaded: true,
+        buildsError: describeError(
+          err,
+          fallback: 'Não foi possível carregar as compilações.',
+        ),
+      );
     }
   }
 
@@ -719,6 +815,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
   }
 
   void closeBuildConsole(int buildId) {
+    if (!ref.mounted) return;
     final next = Map<int, List<String>>.from(state.buildConsoles)
       ..remove(buildId);
     state = state.copyWith(

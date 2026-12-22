@@ -37,6 +37,9 @@ pub const MAX_RUNNERS_PER_HOST: u32 = 32;
 /// Teto de núcleos que um pedido pode declarar.
 const MAX_RUNNER_CPUS: f64 = 1024.0;
 
+/// O menor limite de memória que o Docker aceita num container (6 MiB).
+pub const MIN_RUNNER_MEMORY_BYTES: u64 = 6 * 1024 * 1024;
+
 /// A imagem padrão com a versão fixada (`repo:tag`).
 #[must_use]
 pub fn default_runner_image() -> String {
@@ -65,7 +68,8 @@ pub struct RunnerLimits {
 impl RunnerLimits {
     /// # Errors
     ///
-    /// `Validation` para CPU fora de `(0, 1024]` ou memória mal escrita.
+    /// `Validation` para CPU fora de `(0, 1024]`, memória mal escrita ou abaixo
+    /// de [`MIN_RUNNER_MEMORY_BYTES`] (quase sempre a unidade esquecida).
     pub fn validate(&self) -> Result<(), DockerError> {
         if let Some(cpus) = self.cpus {
             if !cpus.is_finite() || cpus <= 0.0 || cpus > MAX_RUNNER_CPUS {
@@ -73,9 +77,15 @@ impl RunnerLimits {
             }
         }
         if let Some(memory) = &self.memory {
-            if parse_memory(memory).is_none_or(|bytes| bytes == 0) {
+            let bytes = parse_memory(memory).filter(|bytes| *bytes > 0);
+            let Some(bytes) = bytes else {
                 return Err(invalid(format!(
                     "Memória do runner inválida: '{memory}' (ex.: 4g, 512m)"
+                )));
+            };
+            if bytes < MIN_RUNNER_MEMORY_BYTES {
+                return Err(invalid(format!(
+                    "Memória do runner muito baixa: '{memory}'. Informe a unidade: 4g (gigabytes) ou 512m (megabytes)"
                 )));
             }
         }
@@ -399,6 +409,13 @@ mod tests {
         assert_eq!(parse_memory("4g"), Some(4 * 1024 * 1024 * 1024));
         assert_eq!(parse_memory("512M"), Some(512 * 1024 * 1024));
         assert_eq!(parse_memory("1024"), Some(1024));
+        for (memory, ok) in [("16", false), ("1024", false), ("16k", false), ("6m", true)] {
+            let limits = RunnerLimits {
+                cpus: None,
+                memory: Some(memory.into()),
+            };
+            assert_eq!(limits.validate().is_ok(), ok, "{memory}");
+        }
         for bad in ["", "g", "-1g", "4gg", "quatro"] {
             assert_eq!(parse_memory(bad), None, "{bad}");
         }

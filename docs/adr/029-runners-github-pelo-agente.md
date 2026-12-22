@@ -133,3 +133,29 @@ Para explicar rapidamente por que um runner está ocioso sem exigir permissões 
 - **Análise pura de workflows (`analyze_workflow`)**: lê `.github/workflows/*.yml`/`.yaml` na branch padrão e classifica cada job em `uses_runner`, `ready_to_migrate` (Linux sem Docker/`services:`, pronto para `runs-on: [self-hosted, netmonitor]`) ou `github_hosted_only` (Windows, macOS, Docker ou `services:`), com dicas opcionais (Flutter/Android, Rust, `gh`).
 - **Inspeção de execuções recentes (`inspect_recent_runs`)**: lê `GET /repos/{owner}/{repo}/actions/runs?per_page=5` e os jobs das execuções mais recentes, contabilizando `jobsOnSelfHosted`, `jobsOnGithubHosted` e `unmatchedLabels` (falhas de leitura do Actions preenchem `runsError` sem quebrar a análise de workflows).
 - **Diagnóstico consolidado (`summarize_diagnosis`)**: entrega severidade (`ok` | `warning` | `info`), título e detalhe em português claro, acompanhado do trecho mínimo recomendado (`runs-on: [self-hosted, netmonitor]` quando o pool só possui rótulos padrão).
+
+## Adendo (2026-12-22) — Correções da vistoria do fluxo
+
+- **Vagas do agente.** `RunnerWait` tem semáforo próprio, do tamanho do teto de
+  runners por servidor. Até a v1.0.23 cada runner vivo ocupava uma das 8 vagas
+  de operação longa, e 8 runners deixavam o servidor sem deploy, build nem
+  logs. A prontidão e o diagnóstico avisam quando o agente é antigo e o limite
+  é de 8 ou mais.
+- **Visibilidade conferida antes de cada JIT.** Repositório que ficou público
+  depois da criação do pool põe o pool em erro. Não há como aceitar o termo num
+  pool existente: é preciso removê-lo e criar outro.
+- **Pausar ou reduzir não interrompe job.** O runner sai primeiro do GitHub,
+  que recusa remover quem está ocupado; só então o container para. A parada
+  pedida pelo operador continua valendo com job em curso.
+- **O operador vence a corrida.** Toda gravação do supervisor relê a linha
+  travada (`ci_runners/store.rs`) e desiste se o pool foi pausado, removido ou
+  mudou de estado. Uma subida que deixou de valer é desfeita.
+- **Container que some antes de se conectar é falha** e agenda a espera;
+  depois dela, só um runner de prova por vez.
+- **Remoção com prazo.** O pool insiste 15 min em tirar os runners do GitHub;
+  depois é apagado e a auditoria registra os que sobraram.
+- **Memória com unidade.** `16` era lido como 16 bytes. Agora a unidade é
+  obrigatória, e a migration `m20261222_000001` corrige o que estava gravado.
+
+Limites conhecidos: um runner já ocioso quando o repositório fica público segue
+no ar até ser usado ou parado, e o progresso do pull não aparece na tela.

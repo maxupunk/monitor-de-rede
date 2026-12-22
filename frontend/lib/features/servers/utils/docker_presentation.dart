@@ -281,7 +281,9 @@ dockerActionCatalog = <DockerContainerActionKey, DockerContainerActionMeta>{
   DockerContainerActionKey.stop: DockerContainerActionMeta(
     key: DockerContainerActionKey.stop,
     label: 'Parar',
-    hint: 'Desliga o container sem removê-lo.',
+    hint:
+        'Desliga o container sem removê-lo. Depois de parado, ele pode ser '
+        'religado ou removido.',
     tone: SemanticTone.warning,
     icon: Icons.stop,
     requiresConfirm: true,
@@ -313,6 +315,14 @@ dockerActionCatalog = <DockerContainerActionKey, DockerContainerActionMeta>{
   ),
 };
 
+/// Ligado para a Engine: executando, reiniciando ou pausado. Nesses estados
+/// cabe "Parar", e nunca "Iniciar" nem "Remover".
+bool isContainerActive(String state) => const <String>{
+  'running',
+  'restarting',
+  'paused',
+}.contains(state.toLowerCase());
+
 /// Calcula as ações permitidas respeitando ADR 014 (`com.netmonitor.protected=true`):
 /// Containers protegidos NUNCA permitem stop, restart, update ou remove — somente start se parado!
 ///
@@ -326,17 +336,27 @@ List<DockerContainerActionMeta> allowedContainerActions({
   required bool canUpdate,
   ImageUpdateContainerView? updateCheck,
 }) {
-  final running = container.state == 'running';
+  final state = container.state.toLowerCase();
+  final active = isContainerActive(state);
+  final stopped = state == 'created' || state == 'exited';
   final isProtected = container.isProtected;
   final keys = <DockerContainerActionKey>[];
-  if (canLifecycle && !running) keys.add(DockerContainerActionKey.start);
-  if (canLifecycle && running && !isProtected) {
+  if (canLifecycle && stopped) keys.add(DockerContainerActionKey.start);
+  if (canLifecycle && active && !isProtected) {
     keys.add(DockerContainerActionKey.stop);
   }
-  if (canLifecycle && !isProtected) keys.add(DockerContainerActionKey.restart);
-  if (canUpdate && !isProtected && (updateCheck?.canApply ?? false)) {
+  if (canLifecycle && (active || stopped) && !isProtected) {
+    keys.add(DockerContainerActionKey.restart);
+  }
+  if (canUpdate &&
+      (active || stopped) &&
+      !isProtected &&
+      (updateCheck?.canApply ?? false)) {
     keys.add(DockerContainerActionKey.update);
   }
-  if (canLifecycle && !isProtected) keys.add(DockerContainerActionKey.remove);
+  // A Engine recusa remover um container ligado: primeiro se para.
+  if (canLifecycle && (stopped || state == 'dead') && !isProtected) {
+    keys.add(DockerContainerActionKey.remove);
+  }
   return keys.map((k) => dockerActionCatalog[k]!).toList(growable: false);
 }

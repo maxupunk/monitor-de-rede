@@ -26,7 +26,7 @@ use crate::{
     deploys::{
         access, applications, catalog, credentials, env_versions, events,
         github::{self, app::normalize_origin, app::Scope},
-        next_revision, oidc, orchestrator, readiness, runs, short_sha, webhook, workflow,
+        next_revision, oidc, orchestrator, readiness, removal, runs, short_sha, webhook, workflow,
     },
     dtos::deploys::{
         ApplicationInput, ApproveInput, CentralUrlQuery, CredentialInput, DeployInput, DeployWhen,
@@ -219,7 +219,7 @@ async fn destroy_application(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
-    let row = applications::delete(&ctx.db, id).await?;
+    let row = removal::remove_application(&ctx, id).await?;
     audit(
         &ctx,
         &headers,
@@ -312,7 +312,7 @@ async fn destroy_target(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
-    let row = applications::delete_target(&ctx.db, id).await?;
+    let row = removal::remove_target(&ctx, id).await?;
     audit(
         &ctx,
         &headers,
@@ -500,7 +500,12 @@ async fn env_save(
     let user = author(&ctx, &headers).await?;
     let diff = env_versions::preview(&ctx.db, id, &input.content).await?;
     let note = input.note.clone().or_else(|| Some(diff.summary()));
-    let version = env_versions::save(&ctx.db, id, &input.content, note, Some(user.clone())).await?;
+    let (version, adopted) =
+        env_versions::save_for_pending(&ctx.db, id, &input.content, note, Some(user.clone()))
+            .await?;
+    for run_id in adopted {
+        events::publish_run(&ctx, run_id).await;
+    }
     audit(
         &ctx,
         &headers,

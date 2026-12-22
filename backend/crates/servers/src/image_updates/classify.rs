@@ -9,6 +9,8 @@ use super::{
 
 /// Label do Compose com o nome do serviço.
 pub const COMPOSE_SERVICE_LABEL: &str = "com.docker.compose.service";
+/// Label do Compose com as dependências do serviço.
+pub const COMPOSE_DEPENDS_ON_LABEL: &str = "com.docker.compose.depends_on";
 
 /// O que a conferência anterior de um container concluiu.
 #[derive(Debug, Clone, Copy)]

@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use ts_rs::TS;
 
 use agent_protocol::{
@@ -17,9 +18,14 @@ use agent_protocol::{
 
 use super::{
     compose_file::{ComposeSummary, HostPort},
-    is_database_image, CopyMethod, TransferKind, TransferMode, TransferSpec,
+    is_database_image,
+    synthesis::VOLUME_LABEL,
+    CopyMethod, TransferKind, TransferMode, TransferSpec, VolumeCopy,
 };
-use crate::deploys::console::human_bytes;
+use crate::{
+    deploys::console::human_bytes,
+    docker::{compose::PROJECT_LABEL, lifecycle_guard::refuse_auto_remove},
+};
 
 /// O peso de um item da conferência.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -374,6 +380,62 @@ fn ports(input: &PlanInput<'_>, checks: &mut Vec<PlanCheck>) {
     }
 }
 
+/// O volume do destino é o que o compose **final** monta: o operador pode ter
+/// posto um `name:` ou trocado `external:` no assistente. Copiar para o nome
+/// antigo deixaria o destino subir com um volume vazio.
+pub fn retarget(copies: &mut [VolumeCopy], compose: &ComposeSummary, project: &str) {
+    for copy in copies {
+        let Some(volume) = compose.volumes.iter().find(|v| v.key == copy.key) else {
+            continue;
+        };
+        copy.target = ComposeSummary::volume_name(project, volume);
+        if volume.external {
+            copy.labels.clear();
+        } else {
+            copy.labels
+                .insert(PROJECT_LABEL.to_string(), project.to_string());
+            copy.labels
+                .insert(VOLUME_LABEL.to_string(), volume.key.clone());
+        }
+    }
+}
+
+/// Mover para a origem, e um container `--rm` some ao parar: sem ele não há o
+/// que devolver se a migração falhar.
+#[must_use]
+pub fn auto_remove_check(containers: &[Value]) -> Option<PlanCheck> {
+    let names: Vec<&str> = containers
+        .iter()
+        .filter(|inspect| refuse_auto_remove(inspect).is_err())
+        .map(|inspect| {
+            inspect
+                .get("Name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim_start_matches('/')
+        })
+        .collect();
+    (!names.is_empty()).then(|| {
+        PlanCheck::blocker(
+            "A origem tem container com remoção automática (--rm)",
+            format!(
+                "{}: ao parar, a Engine apaga o container e não há como voltar atrás. Recrie-o \
+                 sem --rm, ou use Clonar.",
+                names.join(", ")
+            ),
+        )
+    })
+}
+
+/// Nome que o Docker aceita. `${VAR}` no compose cai aqui: a central não sabe
+/// o que o `.env` do destino vai pôr no lugar.
+fn valid_volume_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
 fn volumes(input: &PlanInput<'_>, checks: &mut Vec<PlanCheck>) {
     let target = input.target;
     let declared: BTreeSet<String> = input
@@ -383,6 +445,7 @@ fn volumes(input: &PlanInput<'_>, checks: &mut Vec<PlanCheck>) {
         .map(|volume| volume.key.clone())
         .collect();
     let mut existing = Vec::new();
+    let mut targets = BTreeSet::new();
     for copy in &input.spec.volumes {
         if !declared.contains(&copy.key) {
             checks.push(PlanCheck::warning(
@@ -394,6 +457,25 @@ fn volumes(input: &PlanInput<'_>, checks: &mut Vec<PlanCheck>) {
             ));
             continue;
         }
+        if !valid_volume_name(&copy.target) {
+            checks.push(PlanCheck::blocker(
+                format!("O nome do volume {} não dá para resolver", copy.key),
+                format!(
+                    "O compose pede \"{}\": escreva o nome final, sem variável, para a migração \
+                     copiar os dados para o volume certo.",
+                    copy.target
+                ),
+            ));
+            continue;
+        }
+        if !targets.insert(copy.target.clone()) {
+            checks.push(PlanCheck::blocker(
+                format!("Dois volumes com o mesmo nome: {}", copy.target),
+                "Cada volume da origem precisa de um nome próprio no destino (o `name:` em \
+                 volumes:).",
+            ));
+            continue;
+        }
         if target.volumes.contains(&copy.target) {
             existing.push(copy.target.clone());
         }
@@ -402,8 +484,8 @@ fn volumes(input: &PlanInput<'_>, checks: &mut Vec<PlanCheck>) {
         checks.push(PlanCheck::blocker(
             format!("Volume já existe em {}", target.host.name),
             format!(
-                "{}: a migração nunca grava por cima de dados. Dê outro nome ao projeto, ou \
-                 remova o volume no destino.",
+                "{}: a migração nunca grava por cima de dados. Dê outro nome ao projeto (ou ao \
+                 volume, se o compose o declara com `name:`), ou remova-o no destino.",
                 existing.join(", ")
             ),
         ));
@@ -646,7 +728,7 @@ mod tests {
 
     use agent_protocol::docker::views::DockerContainerPort;
 
-    use super::super::{compose_file, ImageCopy, VolumeCopy};
+    use super::super::{compose_file, ImageCopy};
     use super::*;
 
     fn host(key: &str, name: &str) -> HostFacts {
@@ -671,6 +753,7 @@ mod tests {
                 labels: BTreeMap::new(),
                 services: vec!["db".into()],
                 size_bytes: Some(2_000_000_000),
+                copied: None,
             }],
             images: vec![
                 ImageCopy {
@@ -777,6 +860,41 @@ mod tests {
         assert!(blockers.contains(&"Porta ocupada em vps-nova".to_string()));
         assert!(blockers.contains(&"Volume já existe em vps-nova".to_string()));
         assert_eq!(checks[0].level, CheckLevel::Blocker, "bloqueios primeiro");
+    }
+
+    #[test]
+    fn volume_vai_para_o_nome_do_compose_final() {
+        let target_of = |volumes: &str| {
+            let compose = format!("services:\n  db:\n    image: x\nvolumes:\n{volumes}");
+            let mut copies = spec().volumes;
+            retarget(&mut copies, &compose_file::parse(&compose).unwrap(), "novo");
+            copies.remove(0)
+        };
+        assert_eq!(target_of("  pgdata: {}\n").target, "novo_pgdata");
+        let named = target_of("  pgdata:\n    name: dados\n");
+        assert_eq!(named.target, "dados");
+        assert_eq!(
+            named.labels.get(VOLUME_LABEL).map(String::as_str),
+            Some("pgdata")
+        );
+        let external = target_of("  pgdata:\n    external: true\n");
+        assert_eq!(external.target, "pgdata");
+        assert!(external.labels.is_empty());
+        assert_eq!(
+            target_of("  pgdata:\n    external:\n      name: antigo\n").target,
+            "antigo"
+        );
+        let variable = target_of("  pgdata:\n    name: ${NOME}\n");
+        assert!(!valid_volume_name(&variable.target));
+    }
+
+    #[test]
+    fn container_com_rm_bloqueia_mover() {
+        let inspect =
+            |auto| serde_json::json!({ "Name": "/job", "HostConfig": { "AutoRemove": auto } });
+        assert!(auto_remove_check(&[inspect(false)]).is_none());
+        let check = auto_remove_check(&[inspect(false), inspect(true)]).expect("bloqueio");
+        assert_eq!(check.level, CheckLevel::Blocker);
     }
 
     #[test]

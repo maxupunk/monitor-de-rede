@@ -92,6 +92,25 @@ Três tabelas em nova migration (`m20261207_000001_image_updates`, compatível c
 - Registries internos alcançáveis apenas pela LAN de um agente remoto aparecem como `unreachable` na v1.
 - A reversão posterior depende da imagem anterior não ter sido removida por `docker image prune`.
 
+## Adendo (2026-12-22) — Recriar sem perder nem prender nada
+
+- **O container novo não herda a imagem antiga.** O `CMD`, o `ENV`, as labels e
+  o healthcheck que vieram da imagem ficam de fora do recreate
+  (`docker/image_defaults.rs`); vai só o que o operador pediu.
+- **Volume anônimo continua o mesmo**, inclusive o declarado sem origem.
+- **"De pé" exige dez segundos sem cair** quando não há healthcheck
+  (`docker/stability.rs`).
+- **A volta é conferida.** O agente relê o container original depois do
+  rollback e diz se ele voltou; sem essa prova, a tela não afirma que voltou.
+- **Recusas:** container com `--rm` e container que empresta a rede a outros
+  (`network_mode: service:x`), que deve ser atualizado pelo projeto.
+- **Label e `depends_on` gravados na verificação** (`m20261222_000003`), em vez
+  de só na memória. A label é relida no container antes de uma atualização
+  automática.
+- **Orçamento do Docker Hub por ciclo**, somando os servidores; cada ciclo
+  começa por um servidor diferente.
+- **Sinal de vida.** Só a execução sem sinal há 3 min é dada como interrompida.
+
 ## Evoluções previstas (v1.1 / v2)
 
 - **v1.1 — Webhook `registry_package` do GitHub App**: disparar atualizações `auto_ci` via assinatura HMAC (`packages: read` no app), dispensando o job OIDC no workflow.

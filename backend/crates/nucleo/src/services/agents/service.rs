@@ -40,7 +40,7 @@ use netmonitor_core::{
         identity,
         install_policy::InstallPolicy,
         registration::{self, validate_name},
-        HostKey,
+        HostKey, PROBE_DELETED_EVENT,
     },
     vpn_probe::vpn_probe_name,
 };
@@ -608,6 +608,17 @@ pub fn disconnect_session(ctx: &AppContext, probe_id: i64) {
     }
     if let Ok(bus) = EventBus::from_context(ctx) {
         bus.forget_snapshots(&HostKey::agent(probe_id).to_string());
+    }
+}
+
+/// Avisa as áreas de que o agente ou probe `probe_id` foi excluído.
+pub async fn publish_deleted(ctx: &AppContext, probe_id: i64) {
+    let Ok(bus) = EventBus::from_context(ctx) else {
+        return;
+    };
+    let payload = serde_json::json!({ "id": probe_id });
+    if let Err(error) = bus.publish(&ctx.db, PROBE_DELETED_EVENT, payload).await {
+        tracing::warn!(%error, probe_id, "falha ao publicar a exclusão do agente");
     }
 }
 

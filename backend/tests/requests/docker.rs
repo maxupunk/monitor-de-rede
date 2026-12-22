@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use backend::app::App;
 use loco_rs::{app::AppContext, testing::prelude::*};
-use netmonitor_core::models::probes;
+use netmonitor_core::models::{audit_logs, deploy_applications, deploy_targets, probes};
 use netmonitor_nucleo::{
     services::agent_runtime::{executor::CommandExecutor, tunnel::TunnelOpener},
     services::agents::{
@@ -17,6 +17,7 @@ use netmonitor_nucleo::{
     },
     services::users::Role,
 };
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use serde_json::Value;
 use serial_test::serial;
 use tokio::{io::AsyncReadExt, sync::mpsc};
@@ -225,6 +226,95 @@ async fn exportacao_respeita_a_politica_anunciada_pelo_agente() {
         let export = request.get(&format!("{base}/volumes/dados/export")).await;
         assert_eq!(export.status_code(), 403, "{}", export.text());
         assert!(export.text().contains("volume_export"), "{}", export.text());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn compose_nao_troca_a_versao_de_um_alvo_de_deploy() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let policy = vec![Permission::Read, Permission::Compose];
+        let (probe, base) = docker_host(&ctx, policy).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let application = deploy_applications::ActiveModel {
+            name: Set("Loja".into()),
+            slug: Set("loja".into()),
+            repository: Set("acme/loja".into()),
+            compose_files: Set(serde_json::json!(["docker-compose.yml"])),
+            image_tag_variable: Set("IMAGE_TAG".into()),
+            images: Set(serde_json::json!([])),
+            rollout: Set("parallel".into()),
+            builder: Set("netmonitor".into()),
+            build_args: Set(serde_json::json!([])),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("aplicação");
+        deploy_targets::ActiveModel {
+            application_id: Set(application.id),
+            name: Set("Produção".into()),
+            probe_id: Set(Some(probe.id)),
+            project: Set("loja-prod".into()),
+            reference: Set("main".into()),
+            requires_approval: Set(false),
+            wait_timeout_secs: Set(180),
+            auto_rollback: Set(true),
+            keep_images: Set(3),
+            enabled: Set(true),
+            position: Set(0),
+            vulnerability_policy: Set("warn".into()),
+            require_provenance: Set(false),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("alvo");
+
+        for (project, action, status) in [
+            ("loja-prod", "up", 409),
+            ("loja-prod", "pull", 409),
+            ("loja-prod", "restart", 202),
+            ("outro", "up", 202),
+        ] {
+            let response = request
+                .post(&format!("{base}/compose/{project}"))
+                .json(&serde_json::json!({ "action": action }))
+                .await;
+            assert_eq!(
+                response.status_code(),
+                status,
+                "{project} {action}: {}",
+                response.text()
+            );
+            if status == 409 {
+                assert!(response.text().contains("Deploys"), "{}", response.text());
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn limpeza_sem_confirmacao_fica_na_auditoria() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (_, base) = docker_host(&ctx, read_only()).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let response = request.post(&format!("{base}/images/prune")).await;
+        assert_eq!(response.status_code(), 503, "{}", response.text());
+        let logs = audit_logs::Entity::find()
+            .all(&ctx.db)
+            .await
+            .expect("auditoria");
+        assert!(
+            logs.iter().any(|log| log
+                .description
+                .as_deref()
+                .is_some_and(|text| text.contains("sem confirmação"))),
+            "{logs:?}"
+        );
     })
     .await;
 }

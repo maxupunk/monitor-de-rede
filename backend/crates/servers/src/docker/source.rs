@@ -10,7 +10,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bollard::{
     container::{
-        ListContainersOptions, LogsOptions, RemoveContainerOptions, UpdateContainerOptions,
+        ListContainersOptions, LogOutput, LogsOptions, RemoveContainerOptions,
+        UpdateContainerOptions,
     },
     image::{ListImagesOptions, RemoveImageOptions},
     network::{
@@ -214,7 +215,7 @@ impl DockerEngine for LocalEngine {
                 since: filters.since,
                 until: filters.until,
                 timestamps: filters.timestamps,
-                tail: filters.tail.clone(),
+                tail: tail_within(filters, max_lines),
             }),
         );
         let mut chunks = Vec::new();
@@ -228,17 +229,15 @@ impl DockerEngine for LocalEngine {
                 tracing::debug!(%error, container = id, "erro ao ler logs do container");
                 DockerError::Engine
             })?;
-            let (stream_name, bytes) = match output {
-                bollard::container::LogOutput::StdOut { message } => ("stdout", message),
-                bollard::container::LogOutput::StdErr { message } => ("stderr", message),
-                _ => continue,
+            let Some(chunk) = log_chunk(output) else {
+                continue;
             };
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            lines += text.lines().filter(|line| !line.trim().is_empty()).count();
-            chunks.push(LogChunk {
-                stream: stream_name.to_string(),
-                text,
-            });
+            lines += chunk
+                .text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            chunks.push(chunk);
         }
         Ok(chunks)
     }
@@ -252,7 +251,13 @@ impl DockerEngine for LocalEngine {
     }
 
     async fn remove_volume(&self, name: &str, force: bool) -> Result<(), DockerError> {
-        call(client()?.remove_volume(name, Some(RemoveVolumeOptions { force }))).await
+        // Apagar gigabytes passa do teto das consultas; o mesmo vale para as
+        // imagens abaixo.
+        call_within(
+            LIFECYCLE_TIMEOUT,
+            client()?.remove_volume(name, Some(RemoveVolumeOptions { force })),
+        )
+        .await
     }
 
     async fn list_networks_raw(&self) -> Result<Vec<Value>, DockerError> {
@@ -322,20 +327,23 @@ impl DockerEngine for LocalEngine {
     }
 
     async fn remove_image(&self, id: &str, force: bool) -> Result<(), DockerError> {
-        call(client()?.remove_image(
-            id,
-            Some(RemoveImageOptions {
-                force,
-                ..Default::default()
-            }),
-            None,
-        ))
+        call_within(
+            LIFECYCLE_TIMEOUT,
+            client()?.remove_image(
+                id,
+                Some(RemoveImageOptions {
+                    force,
+                    ..Default::default()
+                }),
+                None,
+            ),
+        )
         .await
         .map(|_| ())
     }
 
     async fn prune_images_raw(&self) -> Result<Value, DockerError> {
-        to_value(call(client()?.prune_images::<String>(None)).await?)
+        to_value(call_within(LIFECYCLE_TIMEOUT, client()?.prune_images::<String>(None)).await?)
     }
 
     async fn metrics(&self) -> DockerMetricsResponse {
@@ -366,17 +374,12 @@ impl DockerEngine for LocalEngine {
                 next = stream.next() => next,
             };
             let Some(output) = next else { return Ok(()) };
-            let (stream_name, bytes) = match output.map_err(|error| {
+            let output = output.map_err(|error| {
                 tracing::debug!(%error, container = id, "erro no stream follow_logs");
                 DockerError::Engine
-            })? {
-                bollard::container::LogOutput::StdOut { message } => ("stdout", message),
-                bollard::container::LogOutput::StdErr { message } => ("stderr", message),
-                _ => continue,
-            };
-            let chunk = LogChunk {
-                stream: stream_name.to_string(),
-                text: String::from_utf8_lossy(&bytes).into_owned(),
+            })?;
+            let Some(chunk) = log_chunk(output) else {
+                continue;
             };
             if chunks.send(chunk).is_err() {
                 return Ok(());
@@ -385,9 +388,62 @@ impl DockerEngine for LocalEngine {
     }
 }
 
+/// Um bloco do log. Container com TTY não separa os fluxos: tudo é `Console`.
+fn log_chunk(output: LogOutput) -> Option<LogChunk> {
+    let (stream, bytes) = match output {
+        LogOutput::StdOut { message } | LogOutput::Console { message } => ("stdout", message),
+        LogOutput::StdErr { message } => ("stderr", message),
+        LogOutput::StdIn { .. } => return None,
+    };
+    Some(LogChunk {
+        stream: stream.to_string(),
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+/// "Todas" as linhas são as `max_lines` mais novas: a leitura para nesse
+/// limite e, vinda do começo, ficaria com as mais antigas. Com `until`, a
+/// Engine contaria o fim do log antes de cortar pela data.
+fn tail_within(filters: &LogFilters, max_lines: usize) -> String {
+    if filters.tail == "all" && filters.until == 0 {
+        max_lines.to_string()
+    } else {
+        filters.tail.clone()
+    }
+}
+
 fn to_value<T: Serialize>(value: T) -> Result<Value, DockerError> {
     serde_json::to_value(value).map_err(|error| {
         tracing::debug!(%error, "falha ao serializar resposta da Docker Engine");
         DockerError::Engine
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_de_container_com_tty_nao_se_perde() {
+        let chunk = log_chunk(LogOutput::Console {
+            message: "pronto\n".into(),
+        })
+        .expect("linha");
+        assert_eq!(
+            (chunk.stream.as_str(), chunk.text.as_str()),
+            ("stdout", "pronto\n")
+        );
+    }
+
+    #[test]
+    fn todas_as_linhas_sao_as_mais_novas_dentro_do_limite() {
+        let filters = |tail: &str, until| LogFilters {
+            tail: tail.into(),
+            until,
+            ..Default::default()
+        };
+        assert_eq!(tail_within(&filters("all", 0), 10_000), "10000");
+        assert_eq!(tail_within(&filters("200", 0), 10_000), "200");
+        assert_eq!(tail_within(&filters("all", 1_700_000_000), 10_000), "all");
+    }
 }

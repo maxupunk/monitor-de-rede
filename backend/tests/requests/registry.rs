@@ -7,6 +7,7 @@ use backend::app::App;
 use base64::Engine;
 use loco_rs::testing::prelude::*;
 use netmonitor_core::models::users;
+use netmonitor_servers::deploys::images::ImageStore;
 use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
 use serde_json::{json, Value};
 use serial_test::serial;
@@ -204,6 +205,24 @@ async fn push_e_pull_pelo_fluxo_do_docker() {
         let overview = body(&overview.text());
         assert_eq!(overview["repositories"][0]["name"], "loja/api");
         assert_eq!(overview["repositories"][0]["versions"], 1);
+
+        // Reaproveitar a imagem guardada: a tag da branch passa a apontar para
+        // ela; a de outro commit continua sem mudar de conteúdo.
+        let store = netmonitor_servers_registry::Registry;
+        store
+            .retag(&ctx, "loja/api", &commit, &["main".to_string()])
+            .await
+            .expect("tag da branch");
+        let (branch, _) = store
+            .find(&ctx, "loja/api", "main")
+            .await
+            .expect("consulta")
+            .expect("guardada");
+        assert_eq!(branch, digest(manifest.as_bytes()));
+        assert!(store
+            .retag(&ctx, "loja/api", "nao-existe", &["main".to_string()])
+            .await
+            .is_err());
     })
     .await;
 }
@@ -248,7 +267,7 @@ async fn e2e_arquivo_do_buildx_ate_o_docker_load() {
         return;
     };
     request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
-        use netmonitor_servers::deploys::images::{ImageOrigin, ImageStore};
+        use netmonitor_servers::deploys::images::ImageOrigin;
         let registry = netmonitor_servers_registry::Registry;
         let archive = tokio::fs::File::open(&path)
             .await

@@ -296,6 +296,16 @@ List<String> effectiveRunnerLabels(List<String> customLabels) {
   return result;
 }
 
+/// A linha `runs-on` recomendada: os rótulos base mais os escolhidos pelo
+/// operador; o de arquitetura fica de fora, como na central.
+String recommendedRunnerRunsOn(List<String> customLabels) {
+  const archLabels = <String>{'linux-x64', 'linux-arm64'};
+  final labels = effectiveRunnerLabels(
+    customLabels,
+  ).where((label) => !archLabels.contains(label.toLowerCase()));
+  return 'runs-on: [${labels.join(', ')}]';
+}
+
 /// Prévia do snippet direto (`runs-on: [self-hosted, netmonitor, ...]`).
 String buildPreviewWorkflowSnippet(List<String> customLabels) {
   final labels = effectiveRunnerLabels(customLabels);

@@ -34,6 +34,7 @@ pub mod databases;
 pub mod deploys;
 pub mod docker;
 pub mod dtos;
+mod heartbeat;
 pub mod image_updates;
 pub mod migrations;
 pub mod views;

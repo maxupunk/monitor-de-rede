@@ -349,6 +349,10 @@ pub struct VolumeCopy {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub size_bytes: Option<u64>,
+    /// Chegou ao destino? `None` antes da cópia e nas migrações anteriores a
+    /// este registro.
+    #[serde(default)]
+    pub copied: Option<bool>,
 }
 
 /// Uma imagem que o destino precisa.

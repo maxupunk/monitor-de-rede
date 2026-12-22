@@ -87,7 +87,10 @@ pub(crate) fn spawn_priority_writer(
                         Ok(text) => protocol::WireFrame::Text(text),
                         Err(error) => {
                             tracing::warn!(%error, "quadro de agente descartado por erro de codificação");
-                            continue;
+                            match unsendable_reply(&envelope) {
+                                Some(text) => protocol::WireFrame::Text(text),
+                                None => continue,
+                            }
                         }
                     },
                     None => break,
@@ -100,4 +103,59 @@ pub(crate) fn spawn_priority_writer(
             }
         }
     })
+}
+
+/// O que vai no lugar de uma resposta que não coube no quadro: sem nada, quem
+/// pediu esperaria até o prazo sem saber por quê.
+fn unsendable_reply(envelope: &protocol::Envelope) -> Option<String> {
+    if !matches!(envelope.body, protocol::Body::Response { .. }) {
+        return None;
+    }
+    let error = protocol::RemoteError::new(
+        protocol::ErrorCode::Validation,
+        "A resposta do servidor é grande demais para o canal: peça menos dados (menos linhas de \
+         log, por exemplo)",
+    );
+    protocol::Envelope::reply(
+        envelope.id,
+        protocol::Body::Response {
+            outcome: protocol::Outcome::Err { error },
+        },
+    )
+    .encode()
+    .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resposta_que_nao_cabe_vira_erro_com_o_mesmo_id() {
+        let id = uuid::Uuid::new_v4();
+        let huge = serde_json::Value::String("x".repeat(protocol::MAX_FRAME_BYTES));
+        let response = protocol::Envelope::reply(
+            id,
+            protocol::Body::Response {
+                outcome: protocol::Outcome::Ok {
+                    value: huge.clone(),
+                },
+            },
+        );
+        assert!(response.encode().is_err());
+        let text = unsendable_reply(&response).expect("erro no lugar");
+        let sent = protocol::Envelope::decode(&text).expect("quadro");
+        assert_eq!(sent.id, id);
+        assert!(matches!(
+            sent.body,
+            protocol::Body::Response {
+                outcome: protocol::Outcome::Err { .. }
+            }
+        ));
+        let chunk = protocol::Envelope::reply(id, protocol::Body::Chunk { data: huge });
+        assert!(
+            unsendable_reply(&chunk).is_none(),
+            "um chunk não encerra o pedido"
+        );
+    }
 }

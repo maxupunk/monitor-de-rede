@@ -12,15 +12,23 @@ use crate::views::docker::DockerActionResponse;
 
 use super::{
     call, call_within, client,
+    lifecycle_guard::refuse_auto_remove,
     protection::{is_current_container, is_protected},
     remove_helper, volume_export, DockerError, LIFECYCLE_TIMEOUT,
 };
 
-const LOG_MOUNT_POINT: &str = "/docker-log/container.log";
+const LOG_MOUNT_POINT: &str = "/docker-log";
+/// `$1` é o id do container. Os rotacionados (`max-file`) também saem: a
+/// Engine os lê junto com o atual.
+const CLEAR_SCRIPT: &str = r#"cd /docker-log || exit 1
+[ ! -f "$1-json.log" ] || : > "$1-json.log" || exit 1
+rm -f -- "$1-json.log".*"#;
 const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct LogTarget {
-    path: String,
+    id: String,
+    /// A pasta do container na Engine, só com o que é dele.
+    dir: String,
     running: bool,
 }
 
@@ -36,7 +44,7 @@ pub async fn clear(id: &str) -> Result<DockerActionResponse, DockerError> {
         call_within(LIFECYCLE_TIMEOUT, client.stop_container(id, None)).await?;
     }
 
-    let clear_result = truncate_with_helper(&client, &target.path).await;
+    let clear_result = clear_with_helper(&client, &target).await;
     let restore_result = if target.running {
         call_within(
             LIFECYCLE_TIMEOUT,
@@ -86,17 +94,7 @@ fn log_target(
             "Despause o container antes de limpar os logs".to_string(),
         ));
     }
-    if inspected
-        .host_config
-        .as_ref()
-        .and_then(|config| config.auto_remove)
-        .unwrap_or(false)
-    {
-        return Err(DockerError::Validation(
-            "Containers com remoção automática não podem ser reiniciados para limpar os logs"
-                .to_string(),
-        ));
-    }
+    refuse_auto_remove(&serde_json::to_value(inspected).map_err(|_| DockerError::Engine)?)?;
 
     let id = inspected.id.as_deref().ok_or(DockerError::Engine)?;
     if is_current_container(id) {
@@ -118,10 +116,10 @@ fn log_target(
     let path = inspected.log_path.as_deref().ok_or_else(|| {
         DockerError::Validation("A Docker Engine não informou o arquivo de log".to_string())
     })?;
-    validate_log_path(id, path)?;
 
     Ok(LogTarget {
-        path: path.to_string(),
+        id: id.to_string(),
+        dir: log_dir(id, path)?,
         running: inspected
             .state
             .as_ref()
@@ -130,7 +128,8 @@ fn log_target(
     })
 }
 
-fn validate_log_path(id: &str, value: &str) -> Result<(), DockerError> {
+/// A pasta do log, só quando é mesmo a do container: o auxiliar escreve nela.
+fn log_dir(id: &str, value: &str) -> Result<String, DockerError> {
     let path = Path::new(value);
     let expected_name = format!("{id}-json.log");
     let valid = value.starts_with('/')
@@ -139,15 +138,18 @@ fn validate_log_path(id: &str, value: &str) -> Result<(), DockerError> {
             .components()
             .any(|component| matches!(component, Component::ParentDir))
         && path.file_name().and_then(|name| name.to_str()) == Some(expected_name.as_str());
-    if !valid {
-        return Err(DockerError::Validation(
-            "O caminho de logs informado pela Docker Engine não é seguro".to_string(),
-        ));
-    }
-    Ok(())
+    path.parent()
+        .filter(|dir| valid && dir.file_name().and_then(|name| name.to_str()) == Some(id))
+        .and_then(Path::to_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            DockerError::Validation(
+                "O caminho de logs informado pela Docker Engine não é seguro".to_string(),
+            )
+        })
 }
 
-async fn truncate_with_helper(client: &bollard::Docker, source: &str) -> Result<(), DockerError> {
+async fn clear_with_helper(client: &bollard::Docker, log: &LogTarget) -> Result<(), DockerError> {
     let created = call(client.create_container(
         Some(CreateContainerOptions {
             name: format!("netmonitor-log-clear-{}", uuid::Uuid::new_v4()),
@@ -158,7 +160,9 @@ async fn truncate_with_helper(client: &bollard::Docker, source: &str) -> Result<
             cmd: Some(vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                format!(": > {LOG_MOUNT_POINT}"),
+                CLEAR_SCRIPT.to_string(),
+                "sh".to_string(),
+                log.id.clone(),
             ]),
             host_config: Some(HostConfig {
                 cap_drop: Some(vec!["ALL".to_string()]),
@@ -167,7 +171,7 @@ async fn truncate_with_helper(client: &bollard::Docker, source: &str) -> Result<
                 security_opt: Some(vec!["no-new-privileges:true".to_string()]),
                 mounts: Some(vec![Mount {
                     target: Some(LOG_MOUNT_POINT.to_string()),
-                    source: Some(source.to_string()),
+                    source: Some(log.dir.clone()),
                     typ: Some(MountTypeEnum::BIND),
                     read_only: Some(false),
                     ..Default::default()
@@ -207,13 +211,20 @@ mod tests {
     #[test]
     fn aceita_somente_o_json_log_do_container_inspecionado() {
         let id = "a".repeat(64);
-        assert!(validate_log_path(
-            &id,
-            &format!("/var/lib/docker/containers/{id}/{id}-json.log")
-        )
-        .is_ok());
-        assert!(validate_log_path(&id, "/etc/passwd").is_err());
-        assert!(validate_log_path(&id, &format!("/tmp/../{id}-json.log")).is_err());
+        assert_eq!(
+            log_dir(
+                &id,
+                &format!("/var/lib/docker/containers/{id}/{id}-json.log")
+            )
+            .expect("pasta"),
+            format!("/var/lib/docker/containers/{id}")
+        );
+        assert!(log_dir(&id, "/etc/passwd").is_err());
+        assert!(log_dir(&id, &format!("/tmp/../{id}-json.log")).is_err());
+        assert!(
+            log_dir(&id, &format!("/var/log/{id}-json.log")).is_err(),
+            "pasta que não é só do container"
+        );
     }
 
     #[test]

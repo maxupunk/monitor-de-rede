@@ -114,6 +114,16 @@ pub fn effective_policy(
     }
 }
 
+/// A label soberana gravada na última verificação de `check`.
+#[must_use]
+pub fn recorded_labels(check: &image_update_checks::Model) -> HashMap<String, String> {
+    check
+        .update_label
+        .iter()
+        .map(|value| (UPDATE_LABEL.to_string(), value.clone()))
+        .collect()
+}
+
 /// Estado inicial de um run automático (CI, agenda ou push no registry próprio).
 #[must_use]
 pub fn initial_auto_status(
@@ -180,7 +190,7 @@ pub fn next_action(
                 ) => {
                     return NextAction::Cancel {
                         reason: format!(
-                            "Lote interrompido: '{}' falhou e voltou à versão anterior",
+                            "Lote interrompido: '{}' não foi atualizado",
                             other.container_name
                         ),
                     };
@@ -240,6 +250,60 @@ pub fn should_auto(
     )
 }
 
+/// O que fazer com um pedido automático que chega de fora (aviso do CI, push
+/// no registry próprio).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutomaticRequest {
+    /// Não cria, com o motivo para quem pediu.
+    Skip(&'static str),
+    /// Cria e encerra as que esperavam por uma versão mais antiga.
+    Create { superseded: Vec<i64> },
+}
+
+/// Decide um pedido automático diante das execuções do container, da mais
+/// nova para a mais antiga. Uma falha anterior não impede: o aviso é um pedido
+/// explícito, e quem reenvia quer tentar de novo.
+#[must_use]
+pub fn automatic_request(
+    recent: &[image_update_runs::Model],
+    expected_digest: Option<&str>,
+) -> AutomaticRequest {
+    let mut superseded = Vec::new();
+    let mut last_applied = None;
+    for run in recent {
+        let trigger = RunTrigger::parse(&run.trigger).unwrap_or(RunTrigger::Manual);
+        let same =
+            trigger != RunTrigger::Revert && run.expected_digest.as_deref() == expected_digest;
+        match RunStatus::parse(&run.status) {
+            Ok(RunStatus::Running) if same && expected_digest.is_some() => {
+                return AutomaticRequest::Skip("esta versão já está sendo aplicada");
+            }
+            Ok(RunStatus::Queued | RunStatus::Scheduled | RunStatus::AwaitingApproval) => {
+                if same {
+                    return AutomaticRequest::Skip(
+                        "já há uma atualização para esta versão esperando a vez",
+                    );
+                }
+                if !matches!(trigger, RunTrigger::Manual | RunTrigger::Revert) {
+                    superseded.push(run.id);
+                }
+            }
+            Ok(RunStatus::Succeeded | RunStatus::Unchanged) if last_applied.is_none() => {
+                last_applied = Some(run);
+            }
+            _ => {}
+        }
+    }
+    let already_applied = expected_digest.is_some()
+        && last_applied.is_some_and(|run| {
+            run.to_digest.as_deref().or(run.expected_digest.as_deref()) == expected_digest
+        });
+    if already_applied {
+        return AutomaticRequest::Skip("esta versão já foi aplicada");
+    }
+    AutomaticRequest::Create { superseded }
+}
+
 /// Já existe um run ativo ou para o mesmo digest nesse container?
 #[must_use]
 pub fn has_active_or_same_digest_run(
@@ -252,8 +316,13 @@ pub fn has_active_or_same_digest_run(
         if run.probe_id != probe_id || run.container_name != container_name {
             return false;
         }
-        if RunStatus::parse(&run.status).is_ok_and(RunStatus::is_live) {
+        let status = RunStatus::parse(&run.status);
+        if status.as_ref().is_ok_and(|status| status.is_live()) {
             return true;
+        }
+        // Substituída não foi tentada.
+        if matches!(status, Ok(RunStatus::Superseded)) {
+            return false;
         }
         run.expected_digest.as_deref() == Some(target_digest)
             || run.to_digest.as_deref() == Some(target_digest)
@@ -335,6 +404,38 @@ pub fn order_batch(
         }
     }
     out
+}
+
+/// Põe os containers de um lote na ordem de execução: por projeto e, em cada
+/// um, as dependências primeiro.
+#[must_use]
+pub fn order_checks(checks: Vec<image_update_checks::Model>) -> Vec<image_update_checks::Model> {
+    let mut projects: BTreeMap<Option<String>, Vec<image_update_checks::Model>> = BTreeMap::new();
+    for check in checks {
+        projects
+            .entry(check.project.clone())
+            .or_default()
+            .push(check);
+    }
+    projects
+        .into_values()
+        .flat_map(|mut checks| {
+            let items: Vec<(String, Option<String>)> = checks
+                .iter()
+                .map(|check| (check.container_name.clone(), check.service.clone()))
+                .collect();
+            let depends_on = checks
+                .iter()
+                .filter_map(|check| {
+                    let raw = check.depends_on.as_deref()?;
+                    Some((check.container_name.clone(), parse_compose_depends_on(raw)))
+                })
+                .collect();
+            let order = order_batch(&items, &depends_on);
+            checks.sort_by_key(|check| order.iter().position(|name| *name == check.container_name));
+            checks
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -431,6 +532,8 @@ mod tests {
             remote_changed_at: None,
             notified_digest: None,
             checked_at: Some(now),
+            update_label: None,
+            depends_on: None,
             created_at: now,
             updated_at: now,
         }
@@ -595,5 +698,84 @@ mod tests {
             order_batch(&items, &deps),
             vec!["portal-db", "portal-api", "portal-web"]
         );
+    }
+
+    #[test]
+    fn pedido_novo_do_ci_substitui_o_que_esperava_versao_antiga() {
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        let (old, new) = (digest("a"), digest("b"));
+        let waiting = |id, trigger, expected: &str| {
+            let mut run = run(id, 0, RunStatus::AwaitingApproval, trigger);
+            run.expected_digest = Some(expected.into());
+            run
+        };
+        assert_eq!(
+            automatic_request(
+                &[
+                    waiting(3, RunTrigger::Manual, &old),
+                    waiting(2, RunTrigger::Ci, &old)
+                ],
+                Some(&new)
+            ),
+            AutomaticRequest::Create {
+                superseded: vec![2]
+            },
+            "o pedido manual é do operador"
+        );
+        assert!(matches!(
+            automatic_request(&[waiting(2, RunTrigger::Ci, &new)], Some(&new)),
+            AutomaticRequest::Skip(_)
+        ));
+    }
+
+    #[test]
+    fn aviso_repetido_tenta_de_novo_depois_de_falha_mas_nao_de_sucesso() {
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let ended = |status| {
+            let mut run = run(1, 0, status, RunTrigger::Ci);
+            run.expected_digest = Some(digest.clone());
+            run
+        };
+        for status in [
+            RunStatus::Failed,
+            RunStatus::RolledBack,
+            RunStatus::Superseded,
+            RunStatus::Cancelled,
+        ] {
+            assert_eq!(
+                automatic_request(&[ended(status)], Some(&digest)),
+                AutomaticRequest::Create { superseded: vec![] },
+                "{status:?}"
+            );
+        }
+        for status in [RunStatus::Succeeded, RunStatus::Running] {
+            assert!(
+                matches!(
+                    automatic_request(&[ended(status)], Some(&digest)),
+                    AutomaticRequest::Skip(_)
+                ),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lote_sobe_as_dependencias_primeiro_em_cada_projeto() {
+        let item = |project: &str, name: &str, service: &str, depends: Option<&str>| {
+            let mut item = check(CheckStatus::UpdateAvailable, None);
+            item.project = Some(project.into());
+            item.container_name = name.into();
+            item.service = Some(service.into());
+            item.depends_on = depends.map(Into::into);
+            item
+        };
+        let ordered = order_checks(vec![
+            item("b", "b-api", "api", Some("db:service_healthy:false")),
+            item("b", "b-db", "db", None),
+            item("a", "a-api", "api", Some("db:service_healthy:false")),
+            item("a", "a-db", "db", None),
+        ]);
+        let names: Vec<&str> = ordered.iter().map(|c| c.container_name.as_str()).collect();
+        assert_eq!(names, ["a-db", "a-api", "b-db", "b-api"]);
     }
 }

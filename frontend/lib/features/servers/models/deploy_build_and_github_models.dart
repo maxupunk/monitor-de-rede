@@ -164,11 +164,15 @@ class DeployReadinessCheck {
     required this.level,
     required this.title,
     this.detail,
+    this.fix,
   });
 
   final String level; // 'ok' | 'warning' | 'error'
   final String title;
   final String? detail;
+
+  /// O que fazer para resolver, quando há o que fazer.
+  final String? fix;
 
   factory DeployReadinessCheck.fromJson(Map<String, dynamic> json) {
     return DeployReadinessCheck(
@@ -179,6 +183,7 @@ class DeployReadinessCheck {
           (json['message'] as String?) ??
           '',
       detail: json['detail'] as String?,
+      fix: json['fix'] as String?,
     );
   }
 }
@@ -599,6 +604,25 @@ class DeployApplicationInput {
     this.testTarget,
     this.buildArgs = const <DeployBuildArg>[],
   });
+
+  /// A aplicação gravada com o que o formulário de edição mudou. O `PUT`
+  /// substitui a linha inteira: o que a tela não edita (credencial, estágio de
+  /// testes, argumentos de build) segue como está.
+  DeployApplicationInput.edited(
+    DeployApplicationView current, {
+    required this.name,
+    required this.repository,
+    required this.githubConnectionId,
+    required this.composeFiles,
+    required this.imageTagVariable,
+    required this.images,
+    required this.rollout,
+    required this.builder,
+    required this.buildProbeId,
+  }) : slug = current.slug,
+       credentialId = current.credentialId,
+       testTarget = current.testTarget,
+       buildArgs = current.buildArgs;
 
   final String name;
   final String slug;

@@ -9,8 +9,9 @@ use std::collections::{HashMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    sea_query::{Expr, SimpleExpr},
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
 };
 
 use netmonitor_core::{
@@ -212,15 +213,67 @@ pub async fn pending_for_target<C: ConnectionTrait>(
     db: &C,
     target_id: i64,
 ) -> AppResult<Vec<deploy_runs::Model>> {
+    within(
+        db,
+        deploy_runs::Column::TargetId.eq(target_id),
+        &RunStatus::PENDING,
+    )
+    .await
+}
+
+/// Os deploys de um recorte (de um alvo, de uma aplicação) nestes estados.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn within<C: ConnectionTrait>(
+    db: &C,
+    scope: SimpleExpr,
+    statuses: &[RunStatus],
+) -> AppResult<Vec<deploy_runs::Model>> {
     Ok(select_without_log()
-        .filter(deploy_runs::Column::TargetId.eq(target_id))
-        .filter(
-            deploy_runs::Column::Status
-                .is_in(RunStatus::PENDING.iter().map(|status| status.as_str())),
-        )
+        .filter(scope)
+        .filter(deploy_runs::Column::Status.is_in(statuses.iter().map(|status| status.as_str())))
         .order_by_asc(deploy_runs::Column::Id)
         .all(db)
         .await?)
+}
+
+/// Leva a versão nova do `.env` aos deploys do alvo que ainda não começaram.
+/// A restauração fica com a dela: o que ela promete é o `.env` que funcionava
+/// com aquela imagem. Devolve os que mudaram.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn adopt_env<C: ConnectionTrait>(
+    db: &C,
+    target_id: i64,
+    env_version_id: i64,
+) -> AppResult<Vec<i64>> {
+    let mut adopted = Vec::new();
+    for run in pending_for_target(db, target_id).await? {
+        if run.trigger == RunTrigger::Rollback.as_str() {
+            continue;
+        }
+        let updated = deploy_runs::Entity::update_many()
+            .col_expr(
+                deploy_runs::Column::EnvVersionId,
+                Expr::value(Some(env_version_id)),
+            )
+            .col_expr(deploy_runs::Column::UpdatedAt, Expr::value(Utc::now()))
+            .filter(deploy_runs::Column::Id.eq(run.id))
+            .filter(
+                deploy_runs::Column::Status
+                    .is_in(RunStatus::PENDING.iter().map(|status| status.as_str())),
+            )
+            .exec(db)
+            .await?;
+        if updated.rows_affected == 1 {
+            adopted.push(run.id);
+        }
+    }
+    Ok(adopted)
 }
 
 /// A versão no ar do alvo: o último deploy que terminou bem.

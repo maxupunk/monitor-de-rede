@@ -6,6 +6,7 @@ import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_project_usage.dart';
+import 'package:netmonitor_app/features/servers/utils/latest_request.dart';
 import 'package:netmonitor_app/features/servers/utils/stacked_usage.dart';
 import 'package:netmonitor_app/features/servers/widgets/resource_usage_bar.dart';
 import 'package:netmonitor_app/features/servers/widgets/stacked_container_usage_chart.dart';
@@ -72,7 +73,7 @@ class _ProjectUsageDialogState extends ConsumerState<ProjectUsageDialog> {
   bool _loadingHistory = false;
   String? _historyError;
   int _failedContainers = 0;
-  int _loadVersion = 0;
+  final LatestRequest _historyRequest = LatestRequest();
 
   List<DockerContainerSummary> _resolveContainers(DockerState docker) {
     final matched = docker.current.containers
@@ -93,7 +94,7 @@ class _ProjectUsageDialogState extends ConsumerState<ProjectUsageDialog> {
   ) async {
     if (nextWindow == _window) return;
     if (nextWindow == 'live') {
-      _loadVersion++;
+      _historyRequest.invalidate();
       setState(() {
         _window = 'live';
         _loadingHistory = false;
@@ -115,7 +116,7 @@ class _ProjectUsageDialogState extends ConsumerState<ProjectUsageDialog> {
     String range,
     List<DockerContainerSummary> containers,
   ) async {
-    final version = ++_loadVersion;
+    final ticket = _historyRequest.begin();
     final hostKey = ref.read(dockerProvider).selectedHostKey;
     if (hostKey.isEmpty) {
       setState(() => _loadingHistory = false);
@@ -163,7 +164,7 @@ class _ProjectUsageDialogState extends ConsumerState<ProjectUsageDialog> {
       }),
     );
 
-    if (!mounted || version != _loadVersion) return;
+    if (!mounted || !_historyRequest.isCurrent(ticket)) return;
 
     if (failures == names.length && firstError != null) {
       setState(() {

@@ -3,13 +3,17 @@
 //!
 //! * [`push`] — o aviso do GitHub App (assinado) vira compilações;
 //! * [`runner`] — uma compilação do começo ao fim, com console ao vivo;
+//! * [`placement`] — em qual servidor compila;
+//! * [`reuse`] — o commit já compilado não compila de novo;
 //! * [`secrets`] — os segredos de build da aplicação, cifrados.
 //!
 //! Estados: `queued` → `running` → `succeeded`/`failed`/`cancelled`; uma
 //! compilação na fila vira `superseded` quando chega outra mais nova da mesma
 //! aplicação e ref (a mesma regra de substituição do deploy).
 
+pub mod placement;
 pub mod push;
+pub mod reuse;
 pub mod runner;
 pub mod secrets;
 
@@ -34,7 +38,7 @@ use netmonitor_core::{
     },
 };
 
-use super::images::StoredImage;
+use super::{images::StoredImage, live::LiveExecutions};
 
 pub use agent_protocol::docker::images::BuildStage;
 
@@ -293,23 +297,40 @@ fn snapshot_key(id: i64) -> String {
     format!("deploy-build:{id}")
 }
 
+/// Tira da memória do SSE uma compilação que não existe mais.
+pub(crate) fn forget(ctx: &AppContext, id: i64) {
+    if let Ok(bus) = EventBus::from_context(ctx) {
+        bus.forget_snapshots(&snapshot_key(id));
+    }
+}
+
 /// Publica o estado (snapshot enquanto em curso; quem abre a tela no meio
 /// recebe as compilações em andamento ao conectar).
 pub async fn publish(ctx: &AppContext, id: i64) {
     let Ok(bus) = EventBus::from_context(ctx) else {
         return;
     };
-    let Ok(Some(build)) = select_without_log()
+    let build = match select_without_log()
         .filter(deploy_builds::Column::Id.eq(id))
         .one(&ctx.db)
         .await
-    else {
-        return;
+    {
+        Ok(Some(build)) => build,
+        Ok(None) => {
+            forget(ctx, id);
+            return;
+        }
+        Err(_) => return,
     };
     let Ok(view) = view(&ctx.db, &build).await else {
         return;
     };
-    let key = snapshot_key(id);
+    publish_view(&bus, &view);
+}
+
+/// Publica um estado já montado.
+pub(crate) fn publish_view(bus: &EventBus, view: &BuildView) {
+    let key = snapshot_key(view.id);
     bus.publish_snapshot(BUILD_EVENT, key.clone(), json!(view));
     if view.status.is_terminal() {
         bus.forget_snapshots(&key);
@@ -386,14 +407,25 @@ pub struct Ask {
 }
 
 /// Enfileira e dispara. O mesmo aviso (`delivery_id`) não compila duas vezes,
-/// e o mesmo commit já compilado (ou em curso) também não — salvo pedido
-/// manual.
+/// e o mesmo commit já compilado (ou em curso) no mesmo ref também não.
+///
+/// O commit que chega por **outro** ref (a `main` avançada para a `staging`)
+/// ganha uma linha própria na fila: na vez dela o [`runner`] aproveita as
+/// imagens prontas ([`reuse`]) e só abre os deploys daquele ref. A linha é o
+/// que faz isso sobreviver a um reinício da central.
 ///
 /// # Errors
 ///
 /// Banco.
 pub async fn request(ctx: &AppContext, ask: Ask) -> AppResult<Option<deploy_builds::Model>> {
     let commit = ask.commit_sha.to_lowercase();
+    let reference: Option<String> = ask
+        .reference
+        .map(|reference| reference.chars().take(120).collect());
+    let of_reference = || match &reference {
+        Some(reference) => deploy_builds::Column::Reference.eq(reference.as_str()),
+        None => deploy_builds::Column::Reference.is_null(),
+    };
     // Conferir, substituir e inserir numa transação só: dois avisos (ou dois
     // cliques) ao mesmo tempo não viram duas compilações.
     let txn = begin_write(&ctx.db).await?;
@@ -410,35 +442,33 @@ pub async fn request(ctx: &AppContext, ask: Ask) -> AppResult<Option<deploy_buil
             return Ok(None);
         }
     }
-    // O mesmo commit já na fila ou compilando não compila de novo; pelo push,
-    // nem o já compilado (o pedido manual pode recompilar o que terminou).
-    let busy: &[&str] = if ask.trigger == BuildTrigger::Push {
+    // Pelo push, o mesmo commit no mesmo ref não volta à fila nem depois de
+    // pronto. O pedido manual só espera o que está em curso, em qualquer ref.
+    let push = ask.trigger == BuildTrigger::Push;
+    let busy: &[&str] = if push {
         &["queued", "running", "succeeded"]
     } else {
         &["queued", "running"]
     };
-    let same = deploy_builds::Entity::find()
+    let mut same = deploy_builds::Entity::find()
         .select_only()
         .column(deploy_builds::Column::Id)
         .filter(deploy_builds::Column::ApplicationId.eq(ask.application_id))
         .filter(deploy_builds::Column::CommitSha.eq(commit.as_str()))
-        .filter(deploy_builds::Column::Status.is_in(busy.iter().copied()))
-        .into_tuple::<i64>()
-        .one(&txn)
-        .await?;
-    if same.is_some() {
+        .filter(deploy_builds::Column::Status.is_in(busy.iter().copied()));
+    if push {
+        same = same.filter(of_reference());
+    }
+    if same.into_tuple::<i64>().one(&txn).await?.is_some() {
         return Ok(None);
     }
     // A que ainda espera, da mesma aplicação e ref, sai da fila.
-    let mut waiting = deploy_builds::Entity::find()
+    let waiting = deploy_builds::Entity::find()
         .select_only()
         .column(deploy_builds::Column::Id)
         .filter(deploy_builds::Column::ApplicationId.eq(ask.application_id))
-        .filter(deploy_builds::Column::Status.eq("queued"));
-    waiting = match &ask.reference {
-        Some(reference) => waiting.filter(deploy_builds::Column::Reference.eq(reference.as_str())),
-        None => waiting.filter(deploy_builds::Column::Reference.is_null()),
-    };
+        .filter(deploy_builds::Column::Status.eq("queued"))
+        .filter(of_reference());
     let superseded: Vec<i64> = waiting.into_tuple::<i64>().all(&txn).await?;
     let now_utc = Utc::now();
     if !superseded.is_empty() {
@@ -460,9 +490,7 @@ pub async fn request(ctx: &AppContext, ask: Ask) -> AppResult<Option<deploy_buil
     let now = now_utc.into();
     let build = deploy_builds::ActiveModel {
         application_id: Set(ask.application_id),
-        reference: Set(ask
-            .reference
-            .map(|reference| reference.chars().take(120).collect())),
+        reference: Set(reference),
         commit_sha: Set(commit),
         commit_message: Set(ask
             .commit_message
@@ -551,7 +579,7 @@ pub struct ManualBuild<'a> {
 /// # Errors
 ///
 /// `Validation` sem branch ou com commit inválido; `Conflict` quando esse
-/// commit já está compilando; GitHub inacessível.
+/// commit já está compilando ou já está guardado; GitHub inacessível.
 pub async fn request_manual(
     ctx: &AppContext,
     application: &deploy_applications::Model,
@@ -573,6 +601,7 @@ pub async fn request_manual(
     };
     agent_protocol::docker::stacks::validate_commit(&commit)
         .map_err(|error| AppError::validation(error.to_string()))?;
+    reuse::refuse_if_stored(ctx, application, &commit).await?;
     request(
         ctx,
         Ask {
@@ -594,9 +623,12 @@ pub async fn request_manual(
 ///
 /// # Errors
 ///
-/// `404`; `Conflict` quando esse commit já está compilando.
+/// `404`; `Conflict` quando esse commit já está compilando ou já está
+/// guardado.
 pub async fn rebuild(ctx: &AppContext, id: i64, by: &str) -> AppResult<deploy_builds::Model> {
     let previous = find(&ctx.db, id).await?;
+    let application = super::applications::find(&ctx.db, previous.application_id).await?;
+    reuse::refuse_if_stored(ctx, &application, &previous.commit_sha).await?;
     request(
         ctx,
         Ask {
@@ -722,6 +754,21 @@ pub(crate) async fn finish_status<C: ConnectionTrait>(
     Ok(updated.rows_affected == 1)
 }
 
+/// Anota um problema de uma compilação que já terminou bem (os deploys dela
+/// não puderam ser abertos).
+pub(crate) async fn set_error<C: ConnectionTrait>(db: &C, id: i64, error: &str) -> AppResult<()> {
+    deploy_builds::Entity::update_many()
+        .col_expr(
+            deploy_builds::Column::Error,
+            Expr::value(Some(error.to_string())),
+        )
+        .col_expr(deploy_builds::Column::UpdatedAt, Expr::value(Utc::now()))
+        .filter(deploy_builds::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 /// Cancela uma compilação na fila ou em curso.
 ///
 /// # Errors
@@ -744,12 +791,66 @@ pub async fn cancel(ctx: &AppContext, id: i64) -> AppResult<deploy_builds::Model
         find(&ctx.db, id).await?;
         return Err(AppError::conflict("Esta compilação já terminou"));
     }
-    runner::cancel(id);
+    LiveExecutions::from_context(ctx).cancel_build(id);
     publish(ctx, id).await;
     find(&ctx.db, id).await
 }
 
-/// Na subida da central: o que estava em curso morreu com ela.
+/// Tira da fila as compilações de uma aplicação que vai ser removida.
+///
+/// # Errors
+///
+/// Banco.
+pub(crate) async fn drop_queued<C: ConnectionTrait>(
+    db: &C,
+    application_id: i64,
+) -> AppResult<Vec<BuildView>> {
+    let queued = select_without_log()
+        .filter(deploy_builds::Column::ApplicationId.eq(application_id))
+        .filter(deploy_builds::Column::Status.eq(BuildStatus::Queued.as_str()))
+        .all(db)
+        .await?;
+    let reason = "A aplicação foi removida";
+    let mut dropped = Vec::new();
+    for mut build in queued {
+        if finish_status(
+            db,
+            build.id,
+            &[BuildStatus::Queued],
+            BuildStatus::Cancelled,
+            Some(reason.to_string()),
+            None,
+        )
+        .await?
+        {
+            build.status = BuildStatus::Cancelled.as_str().to_string();
+            build.error = Some(reason.to_string());
+            dropped.push(build);
+        }
+    }
+    views(db, &dropped).await
+}
+
+/// A aplicação tem uma compilação em curso?
+///
+/// # Errors
+///
+/// Banco.
+pub(crate) async fn running_for<C: ConnectionTrait>(
+    db: &C,
+    application_id: i64,
+) -> AppResult<bool> {
+    Ok(select_without_log()
+        .filter(deploy_builds::Column::ApplicationId.eq(application_id))
+        .filter(deploy_builds::Column::Status.eq(BuildStatus::Running.as_str()))
+        .one(db)
+        .await?
+        .is_some())
+}
+
+/// Ao assumir a liderança: a que estava na fila volta a esperar, e a que
+/// compilava num processo que morreu vira falha. A que segue viva **neste**
+/// processo (a liderança trocou, ele não reiniciou) fica como está.
 ///
 /// # Errors
 ///
@@ -759,29 +860,27 @@ pub async fn recover(ctx: &AppContext) -> AppResult<()> {
         .filter(deploy_builds::Column::Status.is_in(["queued", "running"]))
         .all(&ctx.db)
         .await?;
-    let now = Utc::now();
+    let live = LiveExecutions::from_context(ctx);
     for build in stuck {
-        if build.status == "queued" {
+        if live.builds(build.id) {
+            continue;
+        }
+        if build.status == BuildStatus::Queued.as_str() {
             runner::spawn(ctx, build.id);
             continue;
         }
-        deploy_builds::Entity::update_many()
-            .col_expr(
-                deploy_builds::Column::Status,
-                Expr::value(BuildStatus::Failed.as_str()),
-            )
-            .col_expr(
-                deploy_builds::Column::Error,
-                Expr::value(Some(
-                    "A central reiniciou durante a compilação: peça de novo".to_string(),
-                )),
-            )
-            .col_expr(deploy_builds::Column::FinishedAt, Expr::value(Some(now)))
-            .col_expr(deploy_builds::Column::UpdatedAt, Expr::value(now))
-            .filter(deploy_builds::Column::Id.eq(build.id))
-            .filter(deploy_builds::Column::Status.eq("running"))
-            .exec(&ctx.db)
-            .await?;
+        if finish_status(
+            &ctx.db,
+            build.id,
+            &[BuildStatus::Running],
+            BuildStatus::Failed,
+            Some("A central reiniciou durante a compilação: peça de novo".to_string()),
+            None,
+        )
+        .await?
+        {
+            publish(ctx, build.id).await;
+        }
     }
     Ok(())
 }

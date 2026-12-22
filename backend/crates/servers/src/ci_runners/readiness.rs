@@ -50,6 +50,7 @@ pub struct AgentFacts {
     /// A linha do `AGENT_ALLOW` (ou `LOCAL_AGENT_ALLOW`) com `runner`
     /// acrescentado, para copiar.
     pub allow_line: String,
+    pub version: Option<String>,
 }
 
 /// A conexão com o GitHub.
@@ -352,6 +353,15 @@ fn host_checks(facts: &Facts, wanted: &Wanted, out: &mut Vec<RunnerReadinessChec
             "Defina AGENT_RUNNER_MAX no agente ou atualize-o (agentes antigos usam 2).",
         ));
     }
+    let version = facts.agent.as_ref().and_then(|a| a.version.as_deref());
+    if let Some(warning) = runner_hosts::shared_slots_warning(version, server_max) {
+        out.push(check(
+            "agent_limit",
+            Warn,
+            "Agente desatualizado para tantos runners",
+            warning,
+        ));
+    }
     for warning in &host.warnings {
         out.push(check("docker", Warn, "Aviso do servidor", warning.clone()));
     }
@@ -554,6 +564,7 @@ async fn agent_facts(ctx: &AppContext, agent_id: i64) -> Option<AgentFacts> {
                     .filter(|permission| session.allows(*permission)),
                 local,
             ),
+            version: probe.version,
         },
         None => AgentFacts {
             name: probe.name,
@@ -561,6 +572,7 @@ async fn agent_facts(ctx: &AppContext, agent_id: i64) -> Option<AgentFacts> {
             allows_runner: false,
             local,
             allow_line: allow_line(std::iter::empty(), local),
+            version: probe.version,
         },
     })
 }
@@ -682,6 +694,7 @@ mod tests {
             allows_runner: true,
             local: false,
             allow_line: "AGENT_ALLOW=read,runner".into(),
+            version: Some("v1.0.23".into()),
         }
     }
 

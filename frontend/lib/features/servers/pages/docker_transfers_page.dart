@@ -34,9 +34,7 @@ class _DockerTransfersPageState extends ConsumerState<DockerTransfersPage> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      if (!ref.read(dockerTransfersProvider).loaded) {
-        ref.read(dockerTransfersProvider.notifier).fetch();
-      }
+      ref.read(dockerTransfersProvider.notifier).fetch();
     });
   }
 
@@ -118,6 +116,27 @@ class _DockerTransfersPageState extends ConsumerState<DockerTransfersPage> {
         else if (!state.loaded && state.loading)
           const LoadingStateView(message: 'Carregando as migrações…')
         else ...<Widget>[
+          if (state.error != null) ...<Widget>[
+            NestedPanel(
+              tone: SemanticTone.warning,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text('A lista pode estar desatualizada: ${state.error!}'),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: () =>
+                          ref.read(dockerTransfersProvider.notifier).fetch(),
+                      icon: const Icon(Icons.refresh, size: 18),
+                      label: const Text('Tentar novamente'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           if (active.isEmpty && past.isEmpty)
             EmptyStateView(
               title: 'Nenhuma migração ainda',
@@ -184,7 +203,7 @@ class _HistoryRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final meta = dockerTransferStatusMeta(transfer.status);
+    final meta = dockerTransferMeta(transfer);
     return ExpansionTile(
       initiallyExpanded: focused,
       tilePadding: EdgeInsets.zero,

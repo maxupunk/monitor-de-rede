@@ -6,10 +6,13 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
 use agent_protocol::tunnel::TunnelStream;
-use netmonitor_core::shared::errors::{AppError, AppResult};
+use netmonitor_core::shared::{
+    errors::{AppError, AppResult},
+    transaction::begin_write,
+};
 use netmonitor_servers::deploys::images::{ImageOrigin, ImageStore, ScanStatus, ScanVerdict};
 
-use crate::{archive, catalog, events, ingest, scan, settings, storage};
+use crate::{archive, catalog, digest::Digest, events, ingest, scan, settings, storage};
 
 pub struct Registry;
 
@@ -50,6 +53,33 @@ impl ImageStore for Registry {
         Ok(catalog::resolve(&ctx.db, repo.id, tag)
             .await?
             .map(|manifest| (manifest.digest, manifest.total_size)))
+    }
+
+    async fn retag(
+        &self,
+        ctx: &AppContext,
+        repository: &str,
+        tag: &str,
+        aliases: &[String],
+    ) -> AppResult<()> {
+        let missing = || AppError::not_found(format!("A imagem {repository}:{tag} não existe"));
+        let repo = catalog::repository(&ctx.db, repository)
+            .await?
+            .ok_or_else(missing)?;
+        let manifest = catalog::resolve(&ctx.db, repo.id, tag)
+            .await?
+            .ok_or_else(missing)?;
+        let digest: Digest = manifest
+            .digest
+            .parse()
+            .map_err(|_| AppError::validation("Digest gravado inválido"))?;
+        let txn = begin_write(&ctx.db).await?;
+        for alias in aliases {
+            catalog::set_tag(&txn, repo.id, alias, &digest).await?;
+        }
+        txn.commit().await?;
+        events::publish_changed(ctx);
+        Ok(())
     }
 
     async fn deliver(

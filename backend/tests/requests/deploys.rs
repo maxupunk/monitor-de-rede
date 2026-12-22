@@ -541,6 +541,67 @@ async fn env_guarda_versoes_e_mostra_so_os_nomes_que_mudam() {
 }
 
 /// O dublê do GitHub para quando ele não pode ser consultado.
+#[tokio::test]
+#[serial]
+async fn env_corrigido_alcanca_o_pendente_e_o_que_roda_segura_a_remocao() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session(&mut request, &ctx, "admin", json!({})).await;
+        let (agent, _) = enrolled_agent(&ctx, "debian-prod").await;
+        let created = request
+            .post("/api/deploys/setup")
+            .json(&setup(agent.id, "sgc", true))
+            .await;
+        let created = body(&created.text());
+        let target_id = created["targetId"].as_i64().expect("alvo");
+        let pushed = webhook::handle(
+            &ctx,
+            &claims("master-sistemas/sgcv4", "refs/heads/main", &"a".repeat(40)),
+            &HookInput::default(),
+        )
+        .await
+        .expect("push");
+        let run_id = pushed.runs[0].id;
+
+        let saved = request
+            .put(&format!("/api/deploys/targets/{target_id}/env"))
+            .json(&json!({ "content": "APP_KEY=corrigida\n", "redeploy": false }))
+            .await;
+        assert_eq!(saved.status_code(), 200, "{}", saved.text());
+        let version = body(&saved.text())["version"]["id"].clone();
+        let run = body(
+            &request
+                .get(&format!("/api/deploys/runs/{run_id}"))
+                .await
+                .text(),
+        );
+        assert_eq!(run["envVersionId"], version);
+        assert_eq!(run["status"], json!("awaiting_approval"));
+
+        let row = runs::find(&ctx.db, run_id).await.expect("deploy");
+        let application_id = row.application_id;
+        let mut active = row.into_active_model();
+        active.status = Set(RunStatus::Running.as_str().to_owned());
+        let row = active.update(&ctx.db).await.expect("rodando");
+        for path in [
+            format!("/api/deploys/targets/{target_id}"),
+            format!("/api/deploys/applications/{application_id}"),
+        ] {
+            let refused = request.delete(&path).await;
+            assert_eq!(refused.status_code(), 409, "{path}: {}", refused.text());
+        }
+
+        let mut active = row.into_active_model();
+        active.status = Set(RunStatus::Queued.as_str().to_owned());
+        active.update(&ctx.db).await.expect("na fila");
+        let removed = request
+            .delete(&format!("/api/deploys/targets/{target_id}"))
+            .await;
+        assert_eq!(removed.status_code(), 204, "{}", removed.text());
+        assert!(runs::find(&ctx.db, run_id).await.is_err());
+    })
+    .await;
+}
+
 async fn never_asked(branch: String) -> Result<(String, Option<String>), AppError> {
     panic!("perguntou ao GitHub o último commit de {branch} sem precisar")
 }

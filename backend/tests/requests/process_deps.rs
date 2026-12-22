@@ -83,6 +83,7 @@ async fn contexto_de_tarefa_tem_as_dependencias_de_processo() {
             "aprendizado de MAC",
             "cadência SNMP por dispositivo",
             "coleta FDB",
+            "deploys em execução",
             "telemetria dos túneis",
             "roaming Wi-Fi",
         ],

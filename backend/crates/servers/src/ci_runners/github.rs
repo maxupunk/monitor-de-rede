@@ -98,15 +98,30 @@ pub async fn generate_jit(
     })
 }
 
+/// A resposta do GitHub ao pedido de remover um runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// Removido, ou já não existia.
+    Removed,
+    /// O GitHub recusou: o runner está rodando um job.
+    Busy,
+}
+
 /// Remove o runner do GitHub. Runner que já não existe conta como removido.
 ///
 /// # Errors
 ///
-/// `Validation` com repositório malformado; GitHub, menos `NotFound`.
-pub async fn delete_runner(client: &Client, repository: &str, runner_id: i64) -> AppResult<()> {
+/// `Validation` com repositório malformado; GitHub, menos `NotFound` e a
+/// recusa por runner ocupado.
+pub async fn delete_runner(
+    client: &Client,
+    repository: &str,
+    runner_id: i64,
+) -> AppResult<Removal> {
     let path = format!("{}/actions/runners/{runner_id}", repo_path(repository)?);
     match client.send_empty::<()>(Method::DELETE, &path, None).await {
-        Ok(()) | Err(GitHubError::NotFound(_)) => Ok(()),
+        Ok(()) | Err(GitHubError::NotFound(_)) => Ok(Removal::Removed),
+        Err(GitHubError::Rejected(_)) => Ok(Removal::Busy),
         Err(error) => Err(error.into()),
     }
 }
@@ -229,10 +244,10 @@ mod tests {
             .route(
                 "/repos/{owner}/{repo}/actions/runners/{id}",
                 delete(|Path((_o, _r, id)): Path<(String, String, i64)>| async move {
-                    if id == 42 {
-                        StatusCode::NO_CONTENT
-                    } else {
-                        StatusCode::NOT_FOUND
+                    match id {
+                        42 => StatusCode::NO_CONTENT,
+                        43 => StatusCode::UNPROCESSABLE_ENTITY,
+                        _ => StatusCode::NOT_FOUND,
                     }
                 }),
             )
@@ -266,10 +281,14 @@ mod tests {
         assert_eq!(jit.runner_id, 42);
         assert_eq!(jit.config.expose(), "eyJqaXQiOiJvayJ9");
 
-        delete_runner(&client, repo, 42).await.expect("delete 204");
-        delete_runner(&client, repo, 999)
-            .await
-            .expect("404 conta como ok");
+        for (id, expected) in [
+            (42, Removal::Removed),
+            (43, Removal::Busy),
+            (999, Removal::Removed),
+        ] {
+            let removal = delete_runner(&client, repo, id).await.expect("delete");
+            assert_eq!(removal, expected, "runner {id}");
+        }
 
         let vis = visibility(&client, repo).await.expect("visibility");
         assert!(!vis.private);

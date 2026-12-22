@@ -426,6 +426,7 @@ async fn compose_action(
         action: input.action,
         service: service.clone(),
     };
+    compose::refuse_deploy_target(&ctx.db, host.key.probe_id(), &request).await?;
     let target = service.map_or_else(|| project.clone(), |service| format!("{project}/{service}"));
     let audited = label(&host, &target);
     let summary = format!("compose {} solicitado", request.action.label());
@@ -470,18 +471,18 @@ async fn remove_volume(
     Query(query): Query<DockerForceQuery>,
 ) -> AppResult<Response> {
     let name = docker::validate_identifier(&path.name, "Volume")?;
-    let response =
-        engine::remove_volume(host.engine.as_ref(), &name, query.force.unwrap_or(false)).await?;
-    audit(
+    let result =
+        engine::remove_volume(host.engine.as_ref(), &name, query.force.unwrap_or(false)).await;
+    audit_removal(
         &ctx,
         &headers,
-        AuditAction::Delete,
         ResourceType::DockerVolume,
         &label(&host, &name),
-        &response.message,
+        "Volume removido com sucesso.",
+        &result,
     )
     .await;
-    Ok(format::json(response)?)
+    Ok(format::json(result?)?)
 }
 
 /// O tar vem do agente pela ponte binária (ADR 014) e sai comprimido.
@@ -649,18 +650,18 @@ async fn remove_image(
     Query(query): Query<DockerForceQuery>,
 ) -> AppResult<Response> {
     let id = docker::validate_identifier(&path.id, "Imagem")?;
-    let response =
-        engine::remove_image(host.engine.as_ref(), &id, query.force.unwrap_or(false)).await?;
-    audit(
+    let result =
+        engine::remove_image(host.engine.as_ref(), &id, query.force.unwrap_or(false)).await;
+    audit_removal(
         &ctx,
         &headers,
-        AuditAction::Delete,
         ResourceType::DockerImage,
         &label(&host, &id),
-        &response.message,
+        "Imagem removida com sucesso.",
+        &result,
     )
     .await;
-    Ok(format::json(response)?)
+    Ok(format::json(result?)?)
 }
 
 async fn prune_images(
@@ -668,17 +669,17 @@ async fn prune_images(
     Target(host): Target,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let response = engine::prune_images(host.engine.as_ref()).await?;
-    audit(
+    let result = engine::prune_images(host.engine.as_ref()).await;
+    audit_removal(
         &ctx,
         &headers,
-        AuditAction::Delete,
         ResourceType::DockerImage,
         &label(&host, "dangling"),
         "Imagens sem uso removidas",
+        &result,
     )
     .await;
-    Ok(format::json(response)?)
+    Ok(format::json(result?)?)
 }
 
 /// `GET .../history` — série do host e uso por container na janela. Leitura
@@ -792,6 +793,31 @@ async fn audit(
             },
         )
         .await;
+}
+
+/// Audita uma remoção também quando falha: sem resposta a tempo, a Engine
+/// pode ter apagado parte ou tudo.
+async fn audit_removal<T>(
+    ctx: &AppContext,
+    headers: &HeaderMap,
+    resource_type: ResourceType,
+    label: &str,
+    done: &str,
+    result: &Result<T, docker::DockerError>,
+) {
+    let description = match result {
+        Ok(_) => done.to_string(),
+        Err(error) => format!("Remoção solicitada, sem confirmação: {error}"),
+    };
+    audit(
+        ctx,
+        headers,
+        AuditAction::Delete,
+        resource_type,
+        label,
+        &description,
+    )
+    .await;
 }
 
 /// `POST .../compose/{project}/prune/plan`: a prévia da limpeza do resíduo

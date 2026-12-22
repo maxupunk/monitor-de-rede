@@ -377,6 +377,15 @@ para 3.045 tokens, com a justificativa no teste do orçamento):
   - na tela: o snapshot SSE atualiza o estado sem chamar a API, e os botões
     certos em cada estado.
 
+## Adendo (2026-12-22) — Containers em migração e volumes copiados
+
+- Enquanto a migração segura um container, a atualização de imagens não mexe
+  nele: a automática espera, a pedida à mão é cancelada com o motivo.
+- Cada volume guarda se foi copiado (`copied`). Remover a origem apaga só os
+  copiados, e a confirmação diz quais ficam.
+- Container com `--rm` é recusado: parado, a Engine o apaga e não sobraria
+  origem para devolver.
+
 ## Ficou para depois
 
 Nada do combinado. Só a `x86_64` rodou na Engine de verdade; as outras

@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -197,6 +198,10 @@ class _DeployBuildBodyState extends ConsumerState<_DeployBuildBody> {
 
   Future<void> _loadConsole() async {
     if (!mounted) return;
+    setState(() {
+      _logLoaded = false;
+      _loadError = null;
+    });
     try {
       await ref.read(deploysProvider.notifier).openBuildConsole(_buildId);
       if (mounted) setState(() => _logLoaded = true);
@@ -259,7 +264,7 @@ class _DeployBuildBodyState extends ConsumerState<_DeployBuildBody> {
         _buildId = next.id;
         _acting = false;
       });
-      await ref.read(deploysProvider.notifier).openBuildConsole(_buildId);
+      await _loadConsole();
     } catch (err) {
       if (!mounted) return;
       setState(() => _acting = false);
@@ -362,7 +367,10 @@ class _DeployBuildBodyState extends ConsumerState<_DeployBuildBody> {
         ),
         if (build.error != null && build.error!.isNotEmpty) ...<Widget>[
           const SizedBox(height: 12),
-          _BuildErrorPanel(message: build.error!),
+          _BuildErrorPanel(
+            message: build.error!,
+            compiled: build.status == 'succeeded',
+          ),
         ],
         if (build.images.isNotEmpty) ...<Widget>[
           const SizedBox(height: 12),
@@ -401,7 +409,8 @@ class _DeployBuildBodyState extends ConsumerState<_DeployBuildBody> {
                   icon: const Icon(Icons.cancel_outlined),
                   label: const Text('Cancelar compilação'),
                 )
-              else
+              // Pronta, a imagem do commit não muda: não há o que recompilar.
+              else if (build.status != 'succeeded')
                 FilledButton.tonalIcon(
                   onPressed: _acting ? null : _rebuild,
                   icon: const Icon(Icons.refresh),
@@ -411,11 +420,19 @@ class _DeployBuildBodyState extends ConsumerState<_DeployBuildBody> {
           ),
         ],
         const SizedBox(height: 14),
+        if (_loadError != null) ...<Widget>[
+          InlineErrorPanel(message: _loadError!, onRetry: _loadConsole),
+          const SizedBox(height: 10),
+        ],
         CodeViewer(
           title: 'Console da compilação (${lines.length} linhas)',
-          code: lines.isEmpty
-              ? '(Aguardando logs do builder...)'
-              : lines.join('\n'),
+          code: lines.isNotEmpty
+              ? lines.join('\n')
+              : _loadError != null
+              ? '(Console não carregado.)'
+              : !_logLoaded
+              ? '(Carregando o console...)'
+              : emptyConsoleMessage(finished: !statusVisual.live),
           maxHeight: 280,
           followTail: true,
           actions: <Widget>[_analyzeButton(build.application, lines)],
@@ -426,19 +443,23 @@ class _DeployBuildBodyState extends ConsumerState<_DeployBuildBody> {
 }
 
 class _BuildErrorPanel extends StatelessWidget {
-  const _BuildErrorPanel({required this.message});
+  const _BuildErrorPanel({required this.message, required this.compiled});
 
   final String message;
 
+  /// Compilou, mas os deploys não foram abertos: é um aviso, não uma falha.
+  final bool compiled;
+
   @override
   Widget build(BuildContext context) {
+    final tone = compiled ? SemanticTone.warning : SemanticTone.error;
     final errorColors = context.semanticColors.resolve(
-      SemanticTone.error,
+      tone,
       context.colorScheme,
     );
 
     return NestedPanel(
-      tone: SemanticTone.error,
+      tone: tone,
       padding: const EdgeInsets.fromLTRB(14, 8, 14, 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -446,14 +467,14 @@ class _BuildErrorPanel extends StatelessWidget {
           Row(
             children: <Widget>[
               Icon(
-                Icons.error_outline,
+                compiled ? Icons.warning_amber_outlined : Icons.error_outline,
                 size: 16,
                 color: errorColors.foreground,
               ),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  'Erro na compilação',
+                  compiled ? 'Falta publicar' : 'Erro na compilação',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: context.textTheme.labelMedium?.copyWith(
@@ -517,6 +538,7 @@ class _BuildSecretsBodyState extends ConsumerState<_BuildSecretsBody> {
   List<DeployBuildSecretView> _secrets = const <DeployBuildSecretView>[];
   bool _loading = true;
   bool _saving = false;
+  String? _removing;
   String? _error;
 
   @override
@@ -597,10 +619,26 @@ class _BuildSecretsBodyState extends ConsumerState<_BuildSecretsBody> {
       tone: SemanticTone.error,
     );
     if (!ok || !mounted) return;
-    await ref
-        .read(deploysProvider.notifier)
-        .removeBuildSecret(widget.applicationId, name);
-    if (mounted) await _load();
+    setState(() {
+      _removing = name;
+      _error = null;
+    });
+    try {
+      await ref
+          .read(deploysProvider.notifier)
+          .removeBuildSecret(widget.applicationId, name);
+      if (mounted) await _load();
+    } catch (err) {
+      if (!mounted) return;
+      setState(
+        () => _error = describeError(
+          err,
+          fallback: 'Não foi possível remover o segredo $name.',
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _removing = null);
+    }
   }
 
   @override
@@ -642,9 +680,10 @@ class _BuildSecretsBodyState extends ConsumerState<_BuildSecretsBody> {
         const SizedBox(height: 14),
         if (_loading)
           const LoadingStateView(message: 'Carregando segredos...')
-        else if (_secrets.isEmpty)
-          const EmptyStateView(title: 'Nenhum segredo de build cadastrado')
-        else
+        else if (_secrets.isEmpty) ...<Widget>[
+          if (_error == null)
+            const EmptyStateView(title: 'Nenhum segredo de build cadastrado'),
+        ] else
           ..._secrets.map(
             (s) => ListTile(
               contentPadding: EdgeInsets.zero,
@@ -658,8 +697,9 @@ class _BuildSecretsBodyState extends ConsumerState<_BuildSecretsBody> {
               ),
               subtitle: Text('Atualizado em ${formatDateTime(s.updatedAt)}'),
               trailing: IconButton(
+                tooltip: 'Remover segredo',
                 icon: const Icon(Icons.delete_outline),
-                onPressed: () => _remove(s.name),
+                onPressed: _removing != null ? null : () => _remove(s.name),
               ),
             ),
           ),

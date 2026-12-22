@@ -12,7 +12,8 @@
 //! 6. só então remove o antigo — sem apagar volumes.
 //!
 //! Qualquer falha a partir do passo 3 desfaz o que foi feito: o novo sai, o
-//! antigo volta ao nome e ao estado originais.
+//! antigo volta ao nome e ao estado originais. Se a volta deu certo é
+//! conferido na Engine e relatado em [`RollbackState`].
 
 use std::{collections::HashMap, time::Duration};
 
@@ -38,16 +39,53 @@ use serde_json::{Map, Value};
 use crate::views::docker::DockerActionResponse;
 
 use super::{
-    call, call_within, client,
+    call, client, helper_call, image_defaults,
+    lifecycle_guard::refuse_auto_remove,
     maintenance::Progress,
     protection::{is_current_container, is_protected_inspect},
-    DockerError, LIFECYCLE_TIMEOUT,
+    source::{DockerEngine, LocalEngine},
+    stability::{self, Verdict},
+    to_completion, DockerError,
 };
 
 const PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const PULL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(90);
 const HEALTH_STEP: Duration = Duration::from_secs(2);
+const CONTAINER_NETWORK: &str = "container:";
+
+/// Como terminou a tentativa de devolver o container original.
+///
+/// Vai ao progresso como uma linha exata, a última antes do erro: o canal do
+/// agente já a leva, sem mudar o protocolo. Quem precisa saber (a execução de
+/// uma atualização) usa [`RollbackState::reported`]; sem linha, nada foi
+/// desfeito ou o agente é antigo — em nenhum dos casos há prova da volta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackState {
+    Restored,
+    NotRestored,
+}
+
+impl RollbackState {
+    const ALL: [Self; 2] = [Self::Restored, Self::NotRestored];
+
+    #[must_use]
+    pub const fn line(self) -> &'static str {
+        match self {
+            Self::Restored => "Atualização desfeita: o container original está de volta.",
+            Self::NotRestored => "Atualização não desfeita: o container original não voltou.",
+        }
+    }
+
+    /// O que o agente relatou nas linhas de progresso de uma atualização.
+    #[must_use]
+    pub fn reported<S: AsRef<str>>(lines: &[S]) -> Option<Self> {
+        lines.iter().rev().find_map(|line| {
+            Self::ALL
+                .into_iter()
+                .find(|state| state.line() == line.as_ref())
+        })
+    }
+}
 
 /// O que o recreate precisa saber do container atual, já decidido.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,13 +102,18 @@ pub struct RecreatePlan {
 }
 
 /// Monta o plano a partir do `inspect` cru. Função pura: é aqui que mora a
-/// regra de "o que é preservado", e é isso que os testes fixam.
+/// regra de "o que é preservado", e é isso que os testes fixam. `old_image` é
+/// o `inspect` da imagem em uso; sem ela não há como separar o que o
+/// container herdou, e tudo é mantido.
 ///
 /// # Errors
 ///
 /// `Validation` quando o container não referencia uma tag que possa ser
 /// baixada (imagem por id) ou quando o inspect vem incompleto.
-pub fn recreate_plan(inspect: &Value) -> Result<RecreatePlan, DockerError> {
+pub fn recreate_plan(
+    inspect: &Value,
+    old_image: Option<&Value>,
+) -> Result<RecreatePlan, DockerError> {
     let id = inspect
         .get("Id")
         .and_then(Value::as_str)
@@ -106,7 +149,10 @@ pub fn recreate_plan(inspect: &Value) -> Result<RecreatePlan, DockerError> {
         .unwrap_or(false);
 
     let short_id: String = id.chars().take(12).collect();
-    let mut body = config.clone();
+    let mut body = match old_image {
+        Some(image) => image_defaults::own_config(inspect, image)?,
+        None => config.clone(),
+    };
     // O Docker usa o id curto como hostname padrão: copiá-lo faria o novo
     // container se apresentar com o nome do antigo.
     if body.get("Hostname").and_then(Value::as_str) == Some(short_id.as_str()) {
@@ -125,6 +171,12 @@ pub fn recreate_plan(inspect: &Value) -> Result<RecreatePlan, DockerError> {
         .and_then(Value::as_str)
         .unwrap_or("default")
         .to_string();
+    if network_mode.starts_with(CONTAINER_NETWORK) {
+        // São do dono da rede: a Engine recusa o create que os declare.
+        for field in ["Hostname", "Domainname", "ExposedPorts", "MacAddress"] {
+            body.remove(field);
+        }
+    }
     body.insert("HostConfig".into(), Value::Object(host_config));
 
     let (first, extra_networks) = endpoints(inspect, &network_mode, &short_id);
@@ -147,9 +199,51 @@ pub fn recreate_plan(inspect: &Value) -> Result<RecreatePlan, DockerError> {
     })
 }
 
-/// Volume anônimo declarado pela imagem ganharia um volume **novo e vazio**
-/// no recreate. Montá-lo explicitamente pelo nome preserva os dados.
+/// Volume anônimo ganharia um volume **novo e vazio** no recreate. Montá-lo
+/// explicitamente pelo nome preserva os dados.
 fn preserve_anonymous_volumes(inspect: &Value, host_config: &mut Map<String, Value>) {
+    let mounted: Vec<(&str, &str, bool)> = inspect
+        .get("Mounts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|mount| mount.get("Type").and_then(Value::as_str) == Some("volume"))
+        .filter_map(|mount| {
+            Some((
+                mount.get("Destination").and_then(Value::as_str)?,
+                mount.get("Name").and_then(Value::as_str)?,
+                !mount.get("RW").and_then(Value::as_bool).unwrap_or(true),
+            ))
+        })
+        .collect();
+
+    // Declarado sem origem (`--mount type=volume,target=/dados`, `- /dados`
+    // no compose): o nome que a Engine deu só aparece em `Mounts`.
+    for mount in host_config
+        .get_mut("Mounts")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        let is_volume = mount.get("Type").and_then(Value::as_str) == Some("volume");
+        let has_source = mount
+            .get("Source")
+            .and_then(Value::as_str)
+            .is_some_and(|source| !source.is_empty());
+        if !is_volume || has_source {
+            continue;
+        }
+        let target = mount.get("Target").and_then(Value::as_str);
+        let name = mounted
+            .iter()
+            .find(|(destination, ..)| Some(*destination) == target)
+            .map(|(_, name, _)| (*name).to_string());
+        if let Some(name) = name {
+            mount.insert("Source".into(), Value::String(name));
+        }
+    }
+
     let declared: Vec<String> = host_config
         .get("Binds")
         .and_then(Value::as_array)
@@ -167,23 +261,18 @@ fn preserve_anonymous_volumes(inspect: &Value, host_config: &mut Map<String, Val
                 .map(ToString::to_string),
         )
         .collect();
-    let anonymous: Vec<Value> = inspect
-        .get("Mounts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|mount| mount.get("Type").and_then(Value::as_str) == Some("volume"))
-        .filter_map(|mount| {
-            let name = mount.get("Name").and_then(Value::as_str)?;
-            let target = mount.get("Destination").and_then(Value::as_str)?;
+    let anonymous: Vec<Value> = mounted
+        .iter()
+        .filter(|(target, name, _)| {
             let is_anonymous = name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit());
-            (is_anonymous && !declared.iter().any(|path| path == target)).then(|| {
-                serde_json::json!({
-                    "Type": "volume",
-                    "Source": name,
-                    "Target": target,
-                    "ReadOnly": !mount.get("RW").and_then(Value::as_bool).unwrap_or(true),
-                })
+            is_anonymous && !declared.iter().any(|path| path == target)
+        })
+        .map(|(target, name, read_only)| {
+            serde_json::json!({
+                "Type": "volume",
+                "Source": name,
+                "Target": target,
+                "ReadOnly": read_only,
             })
         })
         .collect();
@@ -200,6 +289,42 @@ fn preserve_anonymous_volumes(inspect: &Value, host_config: &mut Map<String, Val
     }
 }
 
+/// Os containers que usam a rede deste (`network_mode: service:x`). Recriá-lo
+/// os deixaria presos a um id que não existe mais: sem rede e sem reiniciar.
+fn network_dependents(containers: &[Value], id: &str, name: &str) -> Vec<String> {
+    containers
+        .iter()
+        .filter(|container| {
+            container
+                .pointer("/HostConfig/NetworkMode")
+                .and_then(Value::as_str)
+                .and_then(|mode| mode.strip_prefix(CONTAINER_NETWORK))
+                .is_some_and(|owner| owner == name || (owner.len() >= 12 && id.starts_with(owner)))
+        })
+        .map(|container| {
+            container
+                .pointer("/Names/0")
+                .or_else(|| container.get("Id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim_start_matches('/')
+                .to_string()
+        })
+        .collect()
+}
+
+fn refuse_network_owner(containers: &[Value], id: &str, name: &str) -> Result<(), DockerError> {
+    let dependents = network_dependents(containers, id, name);
+    if dependents.is_empty() {
+        return Ok(());
+    }
+    Err(DockerError::Validation(format!(
+        "{name} empresta a rede dele a {}: recriá-lo os deixaria sem rede. Atualize o projeto \
+         inteiro pelo Compose (baixar imagens e aplicar), que recria todos juntos",
+        dependents.join(", ")
+    )))
+}
+
 type Endpoint = (String, Value);
 
 /// Endpoints a recriar. Só a configuração declarada viaja; IP, MAC e ids são
@@ -209,7 +334,7 @@ fn endpoints(
     network_mode: &str,
     short_id: &str,
 ) -> (Option<Endpoint>, Vec<Endpoint>) {
-    if matches!(network_mode, "host" | "none") || network_mode.starts_with("container:") {
+    if matches!(network_mode, "host" | "none") || network_mode.starts_with(CONTAINER_NETWORK) {
         return (None, Vec::new());
     }
     let mut networks: Vec<Endpoint> = inspect
@@ -285,10 +410,20 @@ fn split_repo_tag(image: &str) -> Result<(String, String), DockerError> {
     };
     if repo.is_empty() || tag.is_empty() {
         return Err(DockerError::Validation(format!(
-            "Tag de imagem inválida para reversão: '{image}'"
+            "Tag de imagem inválida: '{image}'"
         )));
     }
     Ok((repo.to_string(), tag.to_string()))
+}
+
+/// A referência para o pull. Sem tag, a Engine baixaria **todas** as do
+/// repositório: quem acrescenta o `latest` é o CLI, não a API.
+fn pull_reference(image: &str) -> Result<String, DockerError> {
+    if image.contains('@') {
+        return Ok(image.to_string());
+    }
+    let (repo, tag) = split_repo_tag(image)?;
+    Ok(format!("{repo}:{tag}"))
 }
 
 /// Converte `404` do inspect local da versão anterior em mensagem clara.
@@ -319,12 +454,13 @@ pub async fn pull_image(
         return Err(DockerError::Validation("Imagem inválida".into()));
     }
     let credentials = docker_credentials(image, auth)?;
+    let reference = pull_reference(image)?;
     let client = client()?;
     let _ = progress.send(format!("Baixando {image}…"));
     let pull = async {
         let mut stream = client.create_image(
             Some(CreateImageOptions {
-                from_image: image,
+                from_image: reference.as_str(),
                 ..Default::default()
             }),
             None,
@@ -415,7 +551,21 @@ pub async fn update_container(
             "Container protegido da instalação NetMonitor: a ação derrubaria a central".into(),
         ));
     }
-    let plan = recreate_plan(&inspect)?;
+    refuse_auto_remove(&inspect)?;
+    let old_image = match inspect.get("Image").and_then(Value::as_str) {
+        Some(image) => match LocalEngine.inspect_image_raw(image).await {
+            Ok(image) => Some(image),
+            Err(DockerError::NotFound) => None,
+            Err(error) => return Err(error),
+        },
+        None => None,
+    };
+    let plan = recreate_plan(&inspect, old_image.as_ref())?;
+    refuse_network_owner(
+        &LocalEngine.list_containers_raw().await?,
+        &full_id,
+        &plan.name,
+    )?;
 
     let (target_image, retag_rollback) = if let Some(revert_to) = request.revert_to.as_deref() {
         let (repo, tag) = split_repo_tag(&plan.image)?;
@@ -469,89 +619,126 @@ pub async fn update_container(
         (pulled, None)
     };
 
-    let backup = format!("{}-old-{}", plan.name, chrono::Utc::now().timestamp());
-    let _ = progress.send(format!("Renomeando {} para {backup}…", plan.name));
-    call(client.rename_container(
-        &full_id,
-        RenameContainerOptions {
-            name: backup.clone(),
-        },
-    ))
-    .await?;
-    if plan.running {
-        let _ = progress.send("Parando o container atual…".into());
-        if let Err(error) = call_within(
-            LIFECYCLE_TIMEOUT,
-            client.stop_container(&full_id, None::<StopContainerOptions>),
+    // Daqui em diante não há meio-termo: se quem pediu desistir (prazo do
+    // pedido), a troca ou a volta ainda termina.
+    let new_id = {
+        let (full_id, plan, progress) = (full_id, plan.clone(), progress.clone());
+        to_completion(async move {
+            replace_or_restore(&client, &full_id, &plan, retag_rollback.as_ref(), &progress).await
+        })
+        .await?
+    };
+    let short_id: String = new_id.chars().take(12).collect();
+    let message = if request.revert_to.is_some() {
+        format!(
+            "{} revertido para a versão anterior de {} ({short_id}).",
+            plan.name, plan.image
         )
-        .await
-        {
-            rollback(
-                &client,
-                &full_id,
-                &plan,
-                None,
-                retag_rollback.as_ref(),
-                progress,
-            )
-            .await;
-            return Err(error);
-        }
-    }
+    } else {
+        format!(
+            "{} recriado com a imagem atual de {} ({short_id}).",
+            plan.name, plan.image
+        )
+    };
+    Ok(ContainerUpdateOutcome {
+        name: plan.name,
+        image: plan.image,
+        changed: true,
+        previous_image_id: plan.image_id,
+        image_id: target_image.id.unwrap_or_default(),
+        repo_digests: target_image.repo_digests.unwrap_or_default(),
+        message,
+    })
+}
 
-    match create_and_start(&client, &plan, progress).await {
+/// Troca o container; qualquer falha devolve o original.
+async fn replace_or_restore(
+    client: &bollard::Docker,
+    original_id: &str,
+    plan: &RecreatePlan,
+    retag_rollback: Option<&(String, String)>,
+    progress: &Progress,
+) -> Result<String, DockerError> {
+    let (error, created) = match replace(client, original_id, plan, progress).await {
         Ok(new_id) => {
             let _ = progress.send("Removendo o container anterior…".into());
             // Sem `v: true`: volumes nomeados e anônimos agora pertencem ao novo.
-            if let Err(error) = call_within(
-                LIFECYCLE_TIMEOUT,
-                client.remove_container(
-                    &full_id,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                ),
-            )
-            .await
-            {
-                tracing::warn!(%error, container = %full_id, "falha ao remover container antigo após atualização");
+            if let Err(error) = force_remove(client, original_id).await {
+                tracing::warn!(%error, container = original_id, "falha ao remover container antigo após atualização");
             }
-            let short_id: String = new_id.chars().take(12).collect();
-            let message = if request.revert_to.is_some() {
-                format!(
-                    "{} revertido para a versão anterior de {} ({short_id}).",
-                    plan.name, plan.image
-                )
-            } else {
-                format!(
-                    "{} recriado com a imagem atual de {} ({short_id}).",
-                    plan.name, plan.image
-                )
-            };
-            Ok(ContainerUpdateOutcome {
-                name: plan.name,
-                image: plan.image,
-                changed: true,
-                previous_image_id: plan.image_id,
-                image_id: target_image.id.unwrap_or_default(),
-                repo_digests: target_image.repo_digests.unwrap_or_default(),
-                message,
-            })
+            return Ok(new_id);
         }
-        Err((error, created)) => {
-            rollback(
-                &client,
-                &full_id,
-                &plan,
-                created.as_deref(),
-                retag_rollback.as_ref(),
-                progress,
-            )
-            .await;
-            Err(error)
-        }
+        Err(failure) => failure,
+    };
+    let restored = rollback(
+        client,
+        original_id,
+        plan,
+        created.as_deref(),
+        retag_rollback,
+        progress,
+    )
+    .await;
+    let state = if restored.is_ok() {
+        RollbackState::Restored
+    } else {
+        RollbackState::NotRestored
+    };
+    let _ = progress.send(state.line().into());
+    Err(match restored {
+        Ok(()) => error,
+        Err(reason) => DockerError::Validation(format!(
+            "{error}. O container original não voltou: {reason}"
+        )),
+    })
+}
+
+async fn replace(
+    client: &bollard::Docker,
+    original_id: &str,
+    plan: &RecreatePlan,
+    progress: &Progress,
+) -> Result<String, (DockerError, Option<String>)> {
+    let backup = format!("{}-old-{}", plan.name, chrono::Utc::now().timestamp());
+    let _ = progress.send(format!("Renomeando {} para {backup}…", plan.name));
+    helper_call(client.rename_container(original_id, RenameContainerOptions { name: backup }))
+        .await
+        .map_err(|error| (error, None))?;
+    if plan.running {
+        let _ = progress.send("Parando o container atual…".into());
+        helper_call(client.stop_container(original_id, None::<StopContainerOptions>))
+            .await
+            .map_err(|error| (error, None))?;
     }
+    create_and_start(client, plan, progress).await
+}
+
+async fn force_remove(client: &bollard::Docker, id: &str) -> Result<(), DockerError> {
+    helper_call(client.remove_container(
+        id,
+        Some(RemoveContainerOptions {
+            force: true,
+            ..Default::default()
+        }),
+    ))
+    .await
+}
+
+/// Depois de um create sem resposta: a Engine pode tê-lo concluído, e o
+/// container ficaria com o nome que o original precisa de volta. Só vale para
+/// falta de resposta — num conflito, o dono do nome é de outra pessoa.
+async fn created_anyway(
+    client: &bollard::Docker,
+    plan: &RecreatePlan,
+    error: &DockerError,
+) -> Option<String> {
+    if !matches!(error, DockerError::Unavailable) {
+        return None;
+    }
+    helper_call(client.inspect_container(&plan.name, None))
+        .await
+        .ok()?
+        .id
 }
 
 async fn create_and_start(
@@ -562,7 +749,7 @@ async fn create_and_start(
     let config: Config<String> = serde_json::from_value(plan.create_body.clone())
         .map_err(|_| (DockerError::Engine, None))?;
     let _ = progress.send(format!("Criando {} com a nova imagem…", plan.name));
-    let created = call(client.create_container(
+    let created = match helper_call(client.create_container(
         Some(CreateContainerOptions {
             name: plan.name.clone(),
             platform: None,
@@ -570,12 +757,18 @@ async fn create_and_start(
         config,
     ))
     .await
-    .map_err(|error| (error, None))?;
+    {
+        Ok(created) => created,
+        Err(error) => {
+            let leftover = created_anyway(client, plan, &error).await;
+            return Err((error, leftover));
+        }
+    };
     let new_id = created.id;
     for (network, endpoint) in &plan.extra_networks {
         let endpoint: EndpointSettings =
             serde_json::from_value(endpoint.clone()).unwrap_or_default();
-        call(client.connect_network(
+        helper_call(client.connect_network(
             network,
             ConnectNetworkOptions {
                 container: new_id.clone(),
@@ -587,58 +780,58 @@ async fn create_and_start(
     }
     if plan.running {
         let _ = progress.send("Iniciando o novo container…".into());
-        call_within(
-            LIFECYCLE_TIMEOUT,
-            client.start_container::<String>(&new_id, None),
-        )
-        .await
-        .map_err(|error| (error, Some(new_id.clone())))?;
-        wait_healthy(client, &new_id, progress)
+        helper_call(client.start_container::<String>(&new_id, None))
+            .await
+            .map_err(|error| (error, Some(new_id.clone())))?;
+        wait_stable(client, &new_id, progress)
             .await
             .map_err(|error| (error, Some(new_id.clone())))?;
     }
     Ok(new_id)
 }
 
-/// Espera o healthcheck declarado. Sem healthcheck, basta estar rodando.
-async fn wait_healthy(
+/// Espera o container se firmar ([`stability::judge`]).
+async fn wait_stable(
     client: &bollard::Docker,
     id: &str,
     progress: &Progress,
 ) -> Result<(), DockerError> {
-    let deadline = tokio::time::Instant::now() + HEALTH_TIMEOUT;
+    let started = tokio::time::Instant::now();
+    let _ = progress.send("Conferindo se o novo container ficou de pé…".into());
     loop {
-        let inspect = call(client.inspect_container(id, None)).await?;
-        let state = inspect.state.unwrap_or_default();
-        let health = state
-            .health
-            .and_then(|health| health.status)
-            .map(|status| status.to_string());
-        match (state.running.unwrap_or(false), health.as_deref()) {
-            (false, _) => {
-                return Err(DockerError::Validation(
-                    "O novo container parou logo após iniciar".into(),
-                ))
-            }
-            (true, None | Some("none" | "healthy" | "")) => return Ok(()),
-            (true, Some("unhealthy")) => {
-                return Err(DockerError::Validation(
-                    "O novo container ficou unhealthy".into(),
-                ))
-            }
-            (true, Some(_)) => {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(DockerError::Validation(
-                        "O healthcheck do novo container não ficou healthy a tempo".into(),
-                    ));
-                }
-                let _ = progress.send("Aguardando o healthcheck…".into());
-                tokio::time::sleep(HEALTH_STEP).await;
-            }
+        let inspect = serde_json::to_value(helper_call(client.inspect_container(id, None)).await?)
+            .map_err(|_| DockerError::Engine)?;
+        match stability::judge(&inspect, started.elapsed()) {
+            Verdict::Ready => return Ok(()),
+            Verdict::Failed(reason) => return Err(DockerError::Validation(reason.into())),
+            Verdict::Wait => tokio::time::sleep(HEALTH_STEP).await,
         }
     }
 }
 
+/// O original está com o nome dele e rodando, se rodava? `Err` diz o que há.
+fn check_restored(inspect: &Value, plan: &RecreatePlan) -> Result<(), String> {
+    let name = inspect
+        .get("Name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim_start_matches('/');
+    let running = inspect
+        .pointer("/State/Running")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let state = if running { "rodando" } else { "parado" };
+    if name != plan.name {
+        return Err(format!("ele está {state}, com o nome {name}"));
+    }
+    if plan.running && !running {
+        return Err("ele está parado; inicie-o e veja o log dele".into());
+    }
+    Ok(())
+}
+
+/// Tenta devolver o original e confere na Engine como ficou: o que vale é o
+/// estado final, não cada passo.
 async fn rollback(
     client: &bollard::Docker,
     original_id: &str,
@@ -646,8 +839,8 @@ async fn rollback(
     created: Option<&str>,
     retag_rollback: Option<&(String, String)>,
     progress: &Progress,
-) {
-    let _ = progress.send("Falha na atualização; restaurando o container original…".into());
+) -> Result<(), String> {
+    let _ = progress.send("Falha na atualização; desfazendo…".into());
     if let Some((repo, tag)) = retag_rollback {
         if let Err(error) = call(client.tag_image(
             &plan.image_id,
@@ -662,41 +855,36 @@ async fn rollback(
         }
     }
     if let Some(created) = created {
-        if let Err(error) = call_within(
-            LIFECYCLE_TIMEOUT,
-            client.remove_container(
-                created,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            ),
-        )
-        .await
-        {
+        if let Err(error) = force_remove(client, created).await {
             tracing::error!(%error, container = created, "rollback: falha ao remover container novo");
         }
     }
-    if let Err(error) = call(client.rename_container(
-        original_id,
-        RenameContainerOptions {
-            name: plan.name.clone(),
-        },
-    ))
-    .await
-    {
-        tracing::error!(%error, container = original_id, target_name = %plan.name, "rollback: falha ao restaurar nome original");
-    }
-    if plan.running {
-        if let Err(error) = call_within(
-            LIFECYCLE_TIMEOUT,
-            client.start_container::<String>(original_id, None),
-        )
+    let inspect = || async {
+        let inspected = helper_call(client.inspect_container(original_id, None)).await;
+        inspected
+            .map_err(|error| error.to_string())
+            .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
+    };
+    let renamed = inspect().await?.get("Name").and_then(Value::as_str)
+        != Some(format!("/{}", plan.name).as_str());
+    if renamed {
+        if let Err(error) = helper_call(client.rename_container(
+            original_id,
+            RenameContainerOptions {
+                name: plan.name.clone(),
+            },
+        ))
         .await
         {
+            tracing::error!(%error, container = original_id, target_name = %plan.name, "rollback: falha ao restaurar nome original");
+        }
+    }
+    if plan.running {
+        if let Err(error) = helper_call(client.start_container::<String>(original_id, None)).await {
             tracing::error!(%error, container = original_id, "rollback: falha ao reiniciar container original");
         }
     }
+    check_restored(&inspect().await?, plan)
 }
 
 /// Rótulos que o novo container herda do antigo; exposto para os testes.
@@ -753,7 +941,7 @@ mod tests {
 
     #[test]
     fn plano_preserva_configuracao_e_descarta_o_que_e_dinamico() {
-        let plan = recreate_plan(&inspect()).expect("plano");
+        let plan = recreate_plan(&inspect(), None).expect("plano");
         assert_eq!(plan.name, "web");
         assert_eq!(plan.image, "nginx:alpine");
         assert!(plan.running);
@@ -786,7 +974,7 @@ mod tests {
 
     #[test]
     fn volume_anonimo_e_montado_pelo_nome_para_nao_perder_dados() {
-        let plan = recreate_plan(&inspect()).expect("plano");
+        let plan = recreate_plan(&inspect(), None).expect("plano");
         let mounts = plan.create_body["HostConfig"]["Mounts"]
             .as_array()
             .expect("mounts");
@@ -801,8 +989,86 @@ mod tests {
     }
 
     #[test]
+    fn volume_anonimo_declarado_sem_origem_recebe_o_nome() {
+        let mut value = inspect();
+        value["HostConfig"]["Mounts"] = json!([
+            { "Type": "volume", "Target": "/var/cache/nginx" },
+            { "Type": "volume", "Source": "dados", "Target": "/dados" },
+            { "Type": "tmpfs", "Target": "/tmp" }
+        ]);
+        let plan = recreate_plan(&value, None).expect("plano");
+        let mounts = &plan.create_body["HostConfig"]["Mounts"];
+        assert_eq!(mounts.as_array().map(Vec::len), Some(3), "nada duplicado");
+        assert_eq!(mounts[0]["Source"], "a".repeat(64));
+        assert_eq!(mounts[1]["Source"], "dados");
+        assert!(mounts[2].get("Source").is_none());
+    }
+
+    #[test]
+    fn pull_sem_tag_nao_baixa_o_repositorio_inteiro() {
+        for (image, expected) in [
+            ("nginx", "nginx:latest"),
+            ("nginx:alpine", "nginx:alpine"),
+            (
+                "registry.local:5000/acme/api",
+                "registry.local:5000/acme/api:latest",
+            ),
+            ("acme/api@sha256:abc", "acme/api@sha256:abc"),
+        ] {
+            assert_eq!(pull_reference(image).expect(image), expected);
+        }
+    }
+
+    #[test]
+    fn dependente_da_rede_nao_leva_o_que_e_do_dono() {
+        let mut value = inspect();
+        value["HostConfig"]["NetworkMode"] = json!("container:fff");
+        value["Config"]["Hostname"] = json!("vpn");
+        value["Config"]["ExposedPorts"] = json!({ "80/tcp": {} });
+        let body = recreate_plan(&value, None).expect("plano").create_body;
+        assert!(body.get("Hostname").is_none());
+        assert!(body.get("ExposedPorts").is_none());
+    }
+
+    #[test]
+    fn dono_da_rede_com_dependentes_e_recusado() {
+        let id = "ab".repeat(32);
+        let containers = [
+            json!({ "Names": ["/torrent"], "HostConfig": { "NetworkMode": format!("container:{id}") } }),
+            json!({ "Names": ["/outro"], "HostConfig": { "NetworkMode": "bridge" } }),
+        ];
+        let error = refuse_network_owner(&containers, &id, "vpn").expect_err("tem dependente");
+        assert!(error.to_string().contains("torrent"), "{error}");
+        assert!(!error.to_string().contains("outro"), "{error}");
+        assert!(refuse_network_owner(&containers, &"cd".repeat(32), "web").is_ok());
+    }
+
+    #[test]
+    fn volta_do_original_e_conferida_e_relatada() {
+        let plan = recreate_plan(&inspect(), None).expect("plano");
+        let original =
+            |name: &str, running: bool| json!({ "Name": name, "State": { "Running": running } });
+        assert!(check_restored(&original("/web", true), &plan).is_ok());
+        assert!(check_restored(&original("/web", false), &plan).is_err());
+        let reason = check_restored(&original("/web-old-1", true), &plan).expect_err("nome");
+        assert!(reason.contains("web-old-1"), "{reason}");
+
+        for state in RollbackState::ALL {
+            assert_eq!(
+                RollbackState::reported(&["Baixando…", state.line()]),
+                Some(state)
+            );
+        }
+        assert_eq!(
+            RollbackState::reported(&["Falha na atualização; restaurando o container original…"]),
+            None,
+            "tentativa não é prova"
+        );
+    }
+
+    #[test]
     fn plano_vira_config_da_engine() {
-        let plan = recreate_plan(&inspect()).expect("plano");
+        let plan = recreate_plan(&inspect(), None).expect("plano");
         let config: Config<String> =
             serde_json::from_value(plan.create_body).expect("config de criação");
         assert_eq!(config.image.as_deref(), Some("nginx:alpine"));
@@ -814,7 +1080,7 @@ mod tests {
     fn rede_do_host_nao_leva_endpoints() {
         let mut value = inspect();
         value["HostConfig"]["NetworkMode"] = json!("host");
-        let plan = recreate_plan(&value).expect("plano");
+        let plan = recreate_plan(&value, None).expect("plano");
         assert!(plan.create_body.get("NetworkingConfig").is_none());
         assert!(plan.extra_networks.is_empty());
     }
@@ -824,7 +1090,7 @@ mod tests {
         let mut value = inspect();
         value["Config"]["Image"] = json!("sha256:abc");
         assert!(matches!(
-            recreate_plan(&value),
+            recreate_plan(&value, None),
             Err(DockerError::Validation(_))
         ));
     }

@@ -5,6 +5,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/registry_models.dart';
 import 'package:netmonitor_app/features/servers/providers/registry_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -56,6 +57,11 @@ class _RegistryRepositoryDetailBodyState
   }
 
   Future<void> _load() async {
+    if (!mounted) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       final d = await ref
           .read(registryProvider.notifier)
@@ -90,161 +96,166 @@ class _RegistryRepositoryDetailBodyState
     if (_loading && _detail == null) {
       return const LoadingStateView(message: 'Carregando versões...');
     }
-    if (_error != null) return ErrorStateView(message: _error!, onRetry: _load);
+    if (_error != null && _detail == null) {
+      return ErrorStateView(message: _error!, onRetry: _load);
+    }
     final versions = _detail?.versions ?? const <RegistryVersionView>[];
-    if (versions.isEmpty) {
+    if (versions.isEmpty && _error == null) {
       return const EmptyStateView(title: 'Nenhuma versão neste repositório');
     }
 
     return Column(
-      children: versions
-          .map((v) {
-            final scanTone = registryScanTone(v.scan);
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: NestedPanel(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: <Widget>[
-                        ...v.tags.map(
-                          (tag) => SemanticChip(
-                            label: shortRegistryTag(tag),
-                            tone: isCommitTag(tag)
-                                ? SemanticTone.info
-                                : SemanticTone.primary,
-                            icon: isCommitTag(tag)
-                                ? Icons.lock_outline
-                                : Icons.local_offer_outlined,
-                            compact: true,
-                          ),
-                        ),
-                        if (v.pinned)
-                          const SemanticChip(
-                            label: 'Fixada',
-                            tone: SemanticTone.success,
-                            icon: Icons.push_pin_outlined,
-                            compact: true,
-                          ),
-                        ...v.usedBy.map(
-                          (target) => SemanticChip(
-                            label: 'No ar em $target',
-                            tone: SemanticTone.success,
-                            compact: true,
-                          ),
-                        ),
-                        SemanticChip(
-                          label: registryScanSentence(v.scan),
-                          tone: scanTone,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (_error != null) ...<Widget>[
+          InlineErrorPanel(message: _error!, onRetry: _load),
+          const SizedBox(height: 10),
+        ],
+        ...versions.map((v) {
+          final scanTone = registryScanTone(v.scan);
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: NestedPanel(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: <Widget>[
+                      ...v.tags.map(
+                        (tag) => SemanticChip(
+                          label: shortRegistryTag(tag),
+                          tone: isCommitTag(tag)
+                              ? SemanticTone.info
+                              : SemanticTone.primary,
+                          icon: isCommitTag(tag)
+                              ? Icons.lock_outline
+                              : Icons.local_offer_outlined,
                           compact: true,
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      '${shortRegistryDigest(v.digest)} · ${formatDecimalBytes(v.bytes)} · '
-                      '${registryPlatformsLabel(v.platforms)} · ${formatDateTime(v.createdAt)}',
-                      style: context.textTheme.bodySmall?.copyWith(
-                        fontFamily: 'monospace',
                       ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: <Widget>[
-                        OutlinedButton.icon(
-                          onPressed: () => showAdaptiveFormSheet<void>(
-                            context: context,
-                            title:
-                                'Vulnerabilidades · ${shortRegistryDigest(v.digest)}',
-                            maxWidth: 780,
-                            builder: (_) => RegistryFindingsDialogBody(
-                              version: v,
-                              applicationId: _detail?.repository.applicationId,
-                              canAdmin: widget.canAdmin,
-                            ),
-                          ),
-                          icon: const Icon(Icons.shield_outlined, size: 16),
-                          label: const Text('Vulnerabilidades'),
+                      if (v.pinned)
+                        const SemanticChip(
+                          label: 'Fixada',
+                          tone: SemanticTone.success,
+                          icon: Icons.push_pin_outlined,
+                          compact: true,
                         ),
-                        if (widget.canAdmin)
-                          OutlinedButton.icon(
-                            onPressed: () async {
-                              final messenger = ScaffoldMessenger.of(context);
-                              try {
-                                await ref
-                                    .read(registryProvider.notifier)
-                                    .pinVersion(v.id, pinned: !v.pinned);
-                                if (!mounted) return;
-                                await _load();
-                              } catch (err) {
-                                if (!mounted) return;
-                                messenger.showSnackBar(
-                                  SnackBar(content: Text(describeError(err))),
-                                );
-                              }
-                            },
-                            icon: Icon(
-                              v.pinned
-                                  ? Icons.push_pin
-                                  : Icons.push_pin_outlined,
-                              size: 16,
-                            ),
-                            label: Text(v.pinned ? 'Soltar' : 'Fixar'),
-                          ),
-                        if (widget.canAdmin)
-                          Tooltip(
-                            message: v.canDelete
-                                ? 'Apagar versão'
-                                : 'Versões em uso, protegidas ou fixadas não podem ser apagadas.',
-                            child: TextButton.icon(
-                              onPressed: v.canDelete
-                                  ? () async {
-                                      final messenger = ScaffoldMessenger.of(
-                                        context,
-                                      );
-                                      final ok = await showConfirmActionDialog(
-                                        context: context,
-                                        title:
-                                            'Apagar versão ${shortRegistryDigest(v.digest)}?',
-                                        message:
-                                            'Esta versão será removida do catálogo.',
-                                        confirmLabel: 'Apagar',
-                                        tone: SemanticTone.error,
-                                      );
-                                      if (!ok || !mounted) return;
-                                      try {
-                                        await ref
-                                            .read(registryProvider.notifier)
-                                            .removeVersion(v.id);
-                                        if (!mounted) return;
-                                        await _load();
-                                      } catch (err) {
-                                        if (!mounted) return;
-                                        messenger.showSnackBar(
-                                          SnackBar(
-                                            content: Text(describeError(err)),
-                                          ),
-                                        );
-                                      }
-                                    }
-                                  : null,
-                              icon: const Icon(Icons.delete_outline, size: 16),
-                              label: const Text('Apagar'),
-                            ),
-                          ),
-                      ],
+                      ...v.usedBy.map(
+                        (target) => SemanticChip(
+                          label: 'No ar em $target',
+                          tone: SemanticTone.success,
+                          compact: true,
+                        ),
+                      ),
+                      SemanticChip(
+                        label: registryScanSentence(v.scan),
+                        tone: scanTone,
+                        compact: true,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '${shortRegistryDigest(v.digest)} · ${formatDecimalBytes(v.bytes)} · '
+                    '${registryPlatformsLabel(v.platforms)} · ${formatDateTime(v.createdAt)}',
+                    style: context.textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
                     ),
-                  ],
-                ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: <Widget>[
+                      OutlinedButton.icon(
+                        onPressed: () => showAdaptiveFormSheet<void>(
+                          context: context,
+                          title:
+                              'Vulnerabilidades · ${shortRegistryDigest(v.digest)}',
+                          maxWidth: 780,
+                          builder: (_) => RegistryFindingsDialogBody(
+                            version: v,
+                            applicationId: _detail?.repository.applicationId,
+                            canAdmin: widget.canAdmin,
+                          ),
+                        ),
+                        icon: const Icon(Icons.shield_outlined, size: 16),
+                        label: const Text('Vulnerabilidades'),
+                      ),
+                      if (widget.canAdmin)
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            final messenger = ScaffoldMessenger.of(context);
+                            try {
+                              await ref
+                                  .read(registryProvider.notifier)
+                                  .pinVersion(v.id, pinned: !v.pinned);
+                              if (!mounted) return;
+                              await _load();
+                            } catch (err) {
+                              if (!mounted) return;
+                              messenger.showSnackBar(
+                                SnackBar(content: Text(describeError(err))),
+                              );
+                            }
+                          },
+                          icon: Icon(
+                            v.pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                            size: 16,
+                          ),
+                          label: Text(v.pinned ? 'Soltar' : 'Fixar'),
+                        ),
+                      if (widget.canAdmin)
+                        Tooltip(
+                          message: v.canDelete
+                              ? 'Apagar versão'
+                              : 'Versões em uso, protegidas ou fixadas não podem ser apagadas.',
+                          child: TextButton.icon(
+                            onPressed: v.canDelete
+                                ? () async {
+                                    final messenger = ScaffoldMessenger.of(
+                                      context,
+                                    );
+                                    final ok = await showConfirmActionDialog(
+                                      context: context,
+                                      title:
+                                          'Apagar versão ${shortRegistryDigest(v.digest)}?',
+                                      message:
+                                          'Esta versão será removida do catálogo.',
+                                      confirmLabel: 'Apagar',
+                                      tone: SemanticTone.error,
+                                    );
+                                    if (!ok || !mounted) return;
+                                    try {
+                                      await ref
+                                          .read(registryProvider.notifier)
+                                          .removeVersion(v.id);
+                                      if (!mounted) return;
+                                      await _load();
+                                    } catch (err) {
+                                      if (!mounted) return;
+                                      messenger.showSnackBar(
+                                        SnackBar(
+                                          content: Text(describeError(err)),
+                                        ),
+                                      );
+                                    }
+                                  }
+                                : null,
+                            icon: const Icon(Icons.delete_outline, size: 16),
+                            label: const Text('Apagar'),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
               ),
-            );
-          })
-          .toList(growable: false),
+            ),
+          );
+        }),
+      ],
     );
   }
 }

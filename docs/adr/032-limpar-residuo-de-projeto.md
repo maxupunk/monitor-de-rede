@@ -106,3 +106,9 @@ pasta".
 - A regra de "o que o projeto usa" é heurística conservadora: na dúvida,
   fica. Caminho citado por variável (`${DIR}/x`) não é resolvido — por isso
   o compose com `build:` vivo impede, e a prévia é obrigatória.
+
+## Adendo (2026-12-22) — Os scripts chamam o BusyBox
+
+A imagem auxiliar só tem o `busybox`, sem os atalhos dos comandos. Os scripts
+chamavam `rm`, `du`, `cut` e `head` direto e a remoção não apagava nada; agora
+usam `busybox <comando>`.

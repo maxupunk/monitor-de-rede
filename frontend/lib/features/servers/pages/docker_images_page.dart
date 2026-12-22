@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -67,10 +68,9 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
       );
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Erro ao limpar imagens: ${describeError(err)}'),
-        ),
+      await showDockerActionError(
+        context,
+        describeError(err, fallback: 'Não foi possível limpar as imagens.'),
       );
     }
   }
@@ -85,12 +85,11 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
       tone: SemanticTone.error,
     );
     if (!confirmed || !mounted) return;
-    final ok = await ref.read(dockerProvider.notifier).removeImage(image.id);
-    if (ok && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Imagem ${image.primaryTag} removida.')),
-      );
-    }
+    await runDockerAction(
+      context,
+      (docker) => docker.removeImage(image.id),
+      success: 'Imagem ${image.primaryTag} removida.',
+    );
   }
 
   Future<void> _inspectImage(DockerImageSummary image) {
@@ -205,7 +204,8 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
                   subtitle: Text(
                     '${shortDockerId(img.id)} · ${formatDecimalBytes(img.size)}'
                     '${createdAt != null ? ' · Criada em ${formatDate(createdAt)}' : ''}'
-                    ' · ${countNoun(img.containers, 'container')}',
+                    // A Engine manda -1 quando não contou.
+                    '${img.containers >= 0 ? ' · ${countNoun(img.containers, 'container')}' : ''}',
                   ),
                   trailing: canLifecycle
                       ? IconButton(
@@ -245,10 +245,13 @@ class _PullDockerImageFormState extends ConsumerState<_PullDockerImageForm> {
     final image = _controller.text.trim();
     if (image.isEmpty || _submitting) return;
     setState(() => _submitting = true);
-    final ok = await ref.read(dockerProvider.notifier).pullImage(image);
+    final ok = await runDockerAction(
+      context,
+      (docker) => docker.pullImage(image),
+    );
     if (!mounted) return;
     setState(() => _submitting = false);
-    Navigator.of(context).pop(ok);
+    if (ok) Navigator.of(context).pop(true);
   }
 
   @override

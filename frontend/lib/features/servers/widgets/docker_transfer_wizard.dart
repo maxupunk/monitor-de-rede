@@ -8,6 +8,7 @@ import 'package:netmonitor_app/features/servers/models/docker_transfer_models.da
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_transfers_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_transfer_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_transfer_card.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -94,6 +95,13 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
 
   /// O compose ou o `.env` mudaram desde a última conferência.
   bool _edited = false;
+
+  /// O operador mexeu nos arquivos: toda conferência os leva junto, até ele
+  /// pedir para refazê-los.
+  bool _customFiles = false;
+
+  /// Destino e nome da última conferência: os arquivos foram feitos para eles.
+  (String?, String)? _plannedFor;
   bool _starting = false;
   int? _startedId;
 
@@ -152,17 +160,74 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
       time.minute,
     );
     if (at.isBefore(_earliest())) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Escolha um horário pelo menos 2 minutos à frente.'),
-        ),
+      await showDockerActionError(
+        context,
+        'Escolha um horário pelo menos 2 minutos à frente.',
       );
       return;
     }
     setState(() => _scheduledAt = at);
   }
 
-  Future<void> _check({bool withFiles = false}) async {
+  /// Sai do assistente antes de começar; só pergunta se há edição a perder.
+  Future<void> _cancel() async {
+    if (_starting) return;
+    if (_customFiles) {
+      final leave = await showConfirmActionDialog(
+        context: context,
+        title: 'Sair sem migrar?',
+        message:
+            'Nada foi mexido nos servidores, mas as suas edições no compose e '
+            'no .env serão perdidas.',
+        confirmLabel: 'Sair',
+        cancelLabel: 'Continuar aqui',
+        tone: SemanticTone.warning,
+      );
+      if (!leave || !mounted) return;
+    }
+    Navigator.of(context).pop();
+  }
+
+  /// "Conferir" do primeiro passo. Com arquivos editados e outro destino,
+  /// pergunta o que fazer com eles em vez de descartar em silêncio.
+  Future<void> _checkDestination() async {
+    final target = (_targetHost, _project.text.trim());
+    if (_customFiles && _plannedFor != target) {
+      final keep = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: AppTheme.borderRadius),
+          title: const Text('Manter o compose e o .env editados?'),
+          content: const Text(
+            'O destino mudou. Dá para levar os arquivos como você os deixou '
+            'ou refazê-los a partir da origem, perdendo as edições.',
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Refazer'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Manter edições'),
+            ),
+          ],
+        ),
+      );
+      if (keep == null || !mounted) return;
+      _customFiles = keep;
+    }
+    await _check();
+  }
+
+  void _onFileEdited() => setState(() {
+    _edited = true;
+    _customFiles = true;
+  });
+
+  Future<void> _check() async {
+    final withFiles = _customFiles;
+    final target = (_targetHost, _project.text.trim());
     setState(() {
       _step = 1;
       _planning = true;
@@ -173,6 +238,7 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
       if (!mounted) return;
       setState(() {
         _plan = plan;
+        _plannedFor = target;
         _planning = false;
         _edited = false;
         _compose.text = plan.compose;
@@ -193,10 +259,9 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
   Future<void> _start() async {
     final scheduledAt = _scheduledAt;
     if (scheduledAt != null && scheduledAt.isBefore(_earliest())) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('O horário escolhido já passou: escolha outro.'),
-        ),
+      await showDockerActionError(
+        context,
+        'O horário escolhido já passou: escolha outro.',
       );
       return;
     }
@@ -217,29 +282,51 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
     } catch (err) {
       if (!mounted) return;
       setState(() => _starting = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(describeError(err)),
-          backgroundColor: context.colorScheme.error,
-        ),
-      );
+      await showDockerActionError(context, describeError(err));
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        _StepHeader(step: _step),
-        const SizedBox(height: 16),
-        switch (_step) {
-          0 => _destination(context),
-          1 => _review(context),
-          _ => _progress(context),
-        },
-      ],
+    final started = _step > 1;
+    // A folha não fecha por toque fora (perderia as edições): o "Voltar" do
+    // Android passa pela mesma saída do botão Cancelar.
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (started) {
+          Navigator.of(context).pop();
+        } else {
+          _cancel();
+        }
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Expanded(child: _StepHeader(step: _step)),
+              if (!started) ...<Widget>[
+                const SizedBox(width: 8),
+                TextButton.icon(
+                  onPressed: _starting ? null : _cancel,
+                  icon: const Icon(Icons.close, size: 18),
+                  label: const Text('Cancelar'),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 16),
+          switch (_step) {
+            0 => _destination(context),
+            1 => _review(context),
+            _ => _progress(context),
+          },
+        ],
+      ),
     );
   }
 
@@ -371,7 +458,7 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
           alignment: Alignment.centerRight,
           child: FilledButton.icon(
             onPressed: _targetHost != null && _projectValid
-                ? () => _check()
+                ? _checkDestination
                 : null,
             icon: const Icon(Icons.fact_check_outlined, size: 18),
             label: const Text('Conferir'),
@@ -418,15 +505,28 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
           ErrorStateView(
             message: _planError!,
             title: 'A conferência não terminou',
-            onRetry: () => _check(),
+            onRetry: _check,
           ),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton.icon(
-              onPressed: () => setState(() => _step = 0),
-              icon: const Icon(Icons.arrow_back, size: 18),
-              label: const Text('Voltar'),
-            ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: <Widget>[
+              TextButton.icon(
+                onPressed: () => setState(() => _step = 0),
+                icon: const Icon(Icons.arrow_back, size: 18),
+                label: const Text('Voltar'),
+              ),
+              // Um arquivo editado com erro também para aqui.
+              if (_customFiles && _plan != null)
+                TextButton.icon(
+                  onPressed: () => setState(() {
+                    _planError = null;
+                    _edited = true;
+                  }),
+                  icon: const Icon(Icons.edit_outlined, size: 18),
+                  label: const Text('Corrigir os arquivos'),
+                ),
+            ],
           ),
         ],
       );
@@ -460,7 +560,7 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
               'Reconstruído da Engine da origem. Troque portas, nomes ou '
               'pastas se precisar.',
           controller: _compose,
-          onChanged: () => setState(() => _edited = true),
+          onChanged: _onFileEdited,
         ),
         _FileEditor(
           title: '.env do destino',
@@ -468,7 +568,7 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
               'As variáveis dos serviços. Troque aqui o que precisa ser '
               'diferente no destino (senhas, URLs). Vai cifrado.',
           controller: _env,
-          onChanged: () => setState(() => _edited = true),
+          onChanged: _onFileEdited,
         ),
         const SizedBox(height: 8),
         _sectionTitle(context, 'Quando?'),
@@ -518,7 +618,7 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
                 ),
                 const SizedBox(width: 8),
                 FilledButton.tonalIcon(
-                  onPressed: () => _check(withFiles: true),
+                  onPressed: _check,
                   icon: const Icon(Icons.refresh, size: 18),
                   label: const Text('Conferir de novo'),
                 ),

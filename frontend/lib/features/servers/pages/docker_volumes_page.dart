@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/utils/file_download.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -59,14 +60,11 @@ class _DockerVolumesPageState extends ConsumerState<DockerVolumesPage> {
       tone: SemanticTone.error,
     );
     if (!confirmed || !mounted) return;
-    final ok = await ref
-        .read(dockerProvider.notifier)
-        .removeVolume(volume.name);
-    if (ok && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Volume ${volume.name} removido.')),
-      );
-    }
+    await runDockerAction(
+      context,
+      (docker) => docker.removeVolume(volume.name),
+      success: 'Volume ${volume.name} removido.',
+    );
   }
 
   Future<void> _inspectVolume(

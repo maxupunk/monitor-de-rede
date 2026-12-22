@@ -8,6 +8,7 @@ import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_container_detail_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/project_usage_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/resource_usage_bar.dart';
@@ -80,21 +81,13 @@ class _DockerContainersPageState extends ConsumerState<DockerContainersPage> {
       if (!confirmed || !mounted) return;
     }
 
-    final ok = await ref
-        .read(dockerProvider.notifier)
-        .executeContainerAction(container.id, action.key);
-
-    if (ok && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            action.key == DockerContainerActionKey.update
-                ? 'Atualização de ${containerDisplayName(container)} iniciada (acompanhe no painel de operações).'
-                : '${action.label} concluído para ${containerDisplayName(container)}.',
-          ),
-        ),
-      );
-    }
+    await runDockerAction(
+      context,
+      (docker) => docker.executeContainerAction(container.id, action.key),
+      success: action.key == DockerContainerActionKey.update
+          ? 'Atualização de ${containerDisplayName(container)} iniciada (acompanhe no painel de operações).'
+          : '${action.label} concluído para ${containerDisplayName(container)}.',
+    );
   }
 
   @override
@@ -360,8 +353,7 @@ class _DockerContainersPageState extends ConsumerState<DockerContainersPage> {
                                       showDockerContainerDetailSheet(
                                         context,
                                         container: container,
-                                        onAction: (action) =>
-                                            _executeAction(container, action),
+                                        onAction: _executeAction,
                                       ),
                                   onAction: (action) =>
                                       _executeAction(container, action),

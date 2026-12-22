@@ -117,3 +117,12 @@ A central já tem quase tudo para isso:
   por isso o padrão é o servidor de destino. A medição fica no SPIKE-BLD-03.
 - `AGENTS.md` §7 ganha a regra quando for implementado: compilar só pela
   operação fechada, só no builder dedicado e só com a permissão `build`.
+
+## Adendo (2026-12-22) — Commit já compilado não é compilado de novo
+
+A tag de um commit é imutável ([ADR 022](022-registry-proprio.md)): recompilar
+produziria outro digest, que o registry recusaria. A central passa a usar a
+imagem que já guardou (`deploys/builds/reuse.rs`). Para compilar de novo o
+mesmo commit, é preciso apagar a versão no registry. A escolha do servidor que
+compila é uma regra só, usada pela compilação e pela prontidão
+(`deploys/builds/placement.rs`).

@@ -10,7 +10,7 @@ use loco_rs::app::AppContext;
 
 use netmonitor_core::{
     agents::HostKey,
-    models::{image_update_checks, image_update_runs},
+    models::image_update_runs,
     shared::errors::{AppError, AppResult},
 };
 
@@ -20,13 +20,13 @@ use crate::{
         refs::{self, GitRef},
         webhook,
     },
+    docker::transfers::repository::HeldContainers,
     dtos::image_updates::ImageHookInput,
     views::image_updates::{ImageHookItemResponse, ImageHookResponse, ImageHookRunRef},
 };
 
 use super::{
     checker, dispatcher, events,
-    governor::RegistryGovernor,
     notify::{self, RunMoment},
     plan, policies,
     reference::ImageRef,
@@ -46,15 +46,21 @@ pub async fn schedule_detected(
     now: DateTime<Utc>,
 ) -> AppResult<usize> {
     let cfg = settings::load(&ctx.db).await?;
-    let gov = RegistryGovernor::from_context(ctx);
     let host_policies = policies::list_for_probe(&ctx.db, probe_id).await?;
     let checks = runs::checks_for_probe(&ctx.db, probe_id).await?;
     let (recent_runs, _) = runs::history(&ctx.db, Some(probe_id), None, Some(1), Some(200)).await?;
     let local_now = now.with_timezone(&Local);
 
+    let held = HeldContainers::load(&ctx.db).await?;
     let mut to_create = Vec::new();
     for check in &checks {
-        let labels = gov.container_update_labels(probe_id, &check.container_name);
+        if held
+            .transfer_of(probe_id, &check.container_name, check.project.as_deref())
+            .is_some()
+        {
+            continue;
+        }
+        let labels = plan::recorded_labels(check);
         let effective = plan::effective_policy(
             &host_policies,
             &check.container_name,
@@ -111,7 +117,8 @@ pub async fn schedule_detected(
 ///
 /// O token OIDC nunca escolhe host nem container: só casa com políticas
 /// `auto_ci` que autorizam `claims.repository` e `claims.git_ref`. Imagens sem
-/// política compatível retornam `status: "ignored"` sem vazar o inventário.
+/// política compatível retornam `status: "ignored"` sem vazar o inventário; o
+/// motivo específico só vai para quem a política autoriza.
 ///
 /// # Errors
 ///
@@ -132,7 +139,6 @@ pub async fn ci_requested(
     let git_ref = GitRef::parse(&claims.git_ref)?;
 
     let cfg = settings::load(&ctx.db).await?;
-    let gov = RegistryGovernor::from_context(ctx);
     let all_policies = policies::list(&ctx.db).await?;
     let mut policies_by_probe: HashMap<i64, Vec<_>> = HashMap::new();
     for policy in all_policies {
@@ -142,7 +148,9 @@ pub async fn ci_requested(
             .push(policy);
     }
 
-    let local_now = Local::now();
+    let held = HeldContainers::load(&ctx.db).await?;
+    let now = Utc::now();
+    let local_now = now.with_timezone(&Local);
     let mut items = Vec::with_capacity(input.images.len());
     let mut touched_probes = HashSet::new();
     let mut total_runs = 0usize;
@@ -167,15 +175,13 @@ pub async fn ci_requested(
             .map(ToString::to_string);
 
         let mut new_runs = Vec::new();
+        let mut skipped = Vec::new();
         for check in checks {
-            if !is_ci_eligible_status(&check.status) {
-                continue;
-            }
             let host_policies = policies_by_probe
                 .get(&check.probe_id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let labels = gov.container_update_labels(check.probe_id, &check.container_name);
+            let labels = plan::recorded_labels(&check);
             let effective = plan::effective_policy(
                 host_policies,
                 &check.container_name,
@@ -201,19 +207,20 @@ pub async fn ci_requested(
                     continue;
                 }
             }
-            if expected_digest.is_some() && check.local_digest == expected_digest {
+            if let Some(reason) = ineligible_reason(&check.status) {
+                skipped.push(reason.to_string());
                 continue;
             }
-            let (recent, _) = runs::history(
-                &ctx.db,
-                Some(check.probe_id),
-                Some(&check.container_name),
-                Some(1),
-                Some(20),
-            )
-            .await
-            .unwrap_or_default();
-            if should_skip_ci_container(&check, expected_digest.as_deref(), &recent) {
+            if expected_digest.is_some() && check.local_digest == expected_digest {
+                skipped.push("o container já está nesta versão".into());
+                continue;
+            }
+            if let Some(transfer) = held.transfer_of(
+                check.probe_id,
+                &check.container_name,
+                check.project.as_deref(),
+            ) {
+                skipped.push(format!("o container está na migração #{transfer}"));
                 continue;
             }
             let (status, not_before) = plan::initial_auto_status(
@@ -242,20 +249,25 @@ pub async fn ci_requested(
             });
         }
 
-        if new_runs.is_empty() {
+        let requested = runs::create_automatic(&ctx.db, &new_runs, now).await?;
+        skipped.extend(requested.skipped.iter().map(ToString::to_string));
+        let created = requested.created;
+        if created.is_empty() {
+            skipped.sort();
+            skipped.dedup();
             items.push(ImageHookItemResponse {
                 image: item.image.clone(),
                 status: "ignored".into(),
-                reason: Some(
-                    "nenhuma política auto_ci autoriza este repositório/ref para esta imagem"
-                        .into(),
-                ),
+                reason: Some(if skipped.is_empty() {
+                    "nenhuma política auto_ci autoriza este repositório/ref para esta imagem".into()
+                } else {
+                    skipped.join("; ")
+                }),
                 runs: Vec::new(),
             });
             continue;
         }
 
-        let created = runs::create(&ctx.db, &new_runs).await?;
         total_runs += created.len();
         let item_status = summarize_statuses(&created);
         let mut refs_out = Vec::with_capacity(created.len());
@@ -321,8 +333,11 @@ pub async fn internal_tag_moved(ctx: &AppContext, repository: &str, tag: &str, d
             .push(policy);
     }
 
-    let gov = RegistryGovernor::from_context(ctx);
-    let local_now = Local::now();
+    let Ok(held) = HeldContainers::load(&ctx.db).await else {
+        return;
+    };
+    let now = Utc::now();
+    let local_now = now.with_timezone(&Local);
     let mut touched_probes = HashSet::new();
     let mut created_any = false;
 
@@ -335,17 +350,23 @@ pub async fn internal_tag_moved(ctx: &AppContext, repository: &str, tag: &str, d
         };
         let mut to_create = Vec::new();
         for check in checks {
-            if !is_ci_eligible_status(&check.status) {
-                continue;
-            }
-            if check.local_digest.as_deref() == Some(digest) {
+            if ineligible_reason(&check.status).is_some()
+                || check.local_digest.as_deref() == Some(digest)
+                || held
+                    .transfer_of(
+                        check.probe_id,
+                        &check.container_name,
+                        check.project.as_deref(),
+                    )
+                    .is_some()
+            {
                 continue;
             }
             let host_policies = policies_by_probe
                 .get(&check.probe_id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let labels = gov.container_update_labels(check.probe_id, &check.container_name);
+            let labels = plan::recorded_labels(&check);
             let effective = plan::effective_policy(
                 host_policies,
                 &check.container_name,
@@ -362,23 +383,6 @@ pub async fn internal_tag_moved(ctx: &AppContext, repository: &str, tag: &str, d
                 UpdateMode::Off | UpdateMode::Notify => false,
             };
             if !allowed {
-                continue;
-            }
-            let (recent, _) = runs::history(
-                &ctx.db,
-                Some(check.probe_id),
-                Some(&check.container_name),
-                Some(1),
-                Some(20),
-            )
-            .await
-            .unwrap_or_default();
-            if plan::has_active_or_same_digest_run(
-                &recent,
-                check.probe_id,
-                &check.container_name,
-                digest,
-            ) {
                 continue;
             }
             let (status, not_before) = plan::initial_auto_status(
@@ -407,9 +411,9 @@ pub async fn internal_tag_moved(ctx: &AppContext, repository: &str, tag: &str, d
             });
         }
         if !to_create.is_empty() {
-            if let Ok(created) = runs::create(&ctx.db, &to_create).await {
-                created_any = true;
-                for row in &created {
+            if let Ok(requested) = runs::create_automatic(&ctx.db, &to_create, now).await {
+                created_any |= !requested.created.is_empty();
+                for row in &requested.created {
                     touched_probes.insert(row.probe_id);
                     if row.status == RunStatus::AwaitingApproval.as_str() {
                         let host_key = HostKey::agent(row.probe_id);
@@ -431,40 +435,16 @@ pub async fn internal_tag_moved(ctx: &AppContext, repository: &str, tag: &str, d
     }
 }
 
-fn is_ci_eligible_status(raw: &str) -> bool {
-    !matches!(
-        CheckStatus::parse(raw).ok(),
-        Some(
-            CheckStatus::Protected
-                | CheckStatus::ManagedByDeploy
-                | CheckStatus::Excluded
-                | CheckStatus::Pinned
-                | CheckStatus::LocalOnly
-        )
-    )
-}
-
-fn should_skip_ci_container(
-    check: &image_update_checks::Model,
-    expected_digest: Option<&str>,
-    recent_runs: &[image_update_runs::Model],
-) -> bool {
-    if let Some(digest) = expected_digest {
-        if check.local_digest.as_deref() == Some(digest) {
-            return true;
-        }
-        return plan::has_active_or_same_digest_run(
-            recent_runs,
-            check.probe_id,
-            &check.container_name,
-            digest,
-        );
+/// Por que a última verificação tira este container da atualização automática.
+fn ineligible_reason(raw: &str) -> Option<&'static str> {
+    match CheckStatus::parse(raw).ok()? {
+        CheckStatus::Protected => Some("o container é protegido da instalação NetMonitor"),
+        CheckStatus::ManagedByDeploy => Some("o projeto é publicado pelo deploy contínuo"),
+        CheckStatus::Excluded => Some("o container está excluído das atualizações"),
+        CheckStatus::Pinned => Some("o container usa a imagem fixada por digest"),
+        CheckStatus::LocalOnly => Some("a imagem do container foi compilada no servidor"),
+        _ => None,
     }
-    recent_runs.iter().any(|run| {
-        run.probe_id == check.probe_id
-            && run.container_name == check.container_name
-            && RunStatus::parse(&run.status).is_ok_and(RunStatus::is_live)
-    })
 }
 
 fn summarize_statuses(runs: &[image_update_runs::Model]) -> String {
@@ -484,7 +464,7 @@ fn summarize_statuses(runs: &[image_update_runs::Model]) -> String {
 mod tests {
     use chrono::TimeZone;
 
-    use netmonitor_core::models::image_update_policies;
+    use netmonitor_core::models::{image_update_checks, image_update_policies};
 
     use super::*;
     use crate::image_updates::{ModeSource, PolicyScope};
@@ -519,55 +499,19 @@ mod tests {
             remote_changed_at: None,
             notified_digest: None,
             checked_at: Some(now),
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
-    fn sample_run(
-        status: RunStatus,
-        expected_digest: Option<&str>,
-        to_digest: Option<&str>,
-    ) -> image_update_runs::Model {
-        let now = ts();
-        image_update_runs::Model {
-            id: 10,
-            probe_id: 12,
-            container_name: "api".into(),
-            project: Some("portal".into()),
-            image: "ghcr.io/acme/portal:latest".into(),
-            trigger: RunTrigger::Ci.as_str().into(),
-            status: status.as_str().into(),
-            batch_id: None,
-            position: 0,
-            from_image_id: None,
-            to_image_id: None,
-            from_digest: None,
-            to_digest: to_digest.map(ToString::to_string),
-            expected_digest: expected_digest.map(ToString::to_string),
-            revert_to: None,
-            requested_by: None,
-            github_repository: None,
-            github_ref: None,
-            commit_sha: None,
-            operation_id: None,
-            not_before: None,
-            approved_by: None,
-            error: None,
-            log: None,
-            started_at: None,
-            finished_at: None,
+            update_label: None,
+            depends_on: None,
             created_at: now,
             updated_at: now,
         }
     }
 
     #[test]
-    fn label_soberana_notify_no_governor_bloqueia_auto_e_auto_ci() {
+    fn label_soberana_notify_gravada_bloqueia_auto_e_auto_ci() {
         let now = ts();
-        let gov = RegistryGovernor::default();
-        gov.set_host_update_labels(12, HashMap::from([("api".into(), "notify".into())]));
-        let labels = gov.container_update_labels(12, "api");
+        let mut labeled = sample_check(None, None);
+        labeled.update_label = Some("notify".into());
+        let labels = plan::recorded_labels(&labeled);
 
         let auto_policy = image_update_policies::Model {
             id: 1,
@@ -623,45 +567,5 @@ mod tests {
         );
         assert_eq!(eff_ci.mode, UpdateMode::Notify);
         assert_eq!(eff_ci.source, ModeSource::Label);
-    }
-
-    #[test]
-    fn dedupe_do_ci_pula_digest_local_igual_e_runs_ativos_ou_repetidos() {
-        let d_old = format!("sha256:{}", "a".repeat(64));
-        let d_new = format!("sha256:{}", "b".repeat(64));
-        let d_newer = format!("sha256:{}", "c".repeat(64));
-        let chk = sample_check(Some(&d_old), Some(&d_new));
-
-        // Container já está no digest informado pelo CI -> pula.
-        assert!(should_skip_ci_container(&chk, Some(&d_old), &[]));
-
-        // Digest novo sem runs anteriores -> permite.
-        assert!(!should_skip_ci_container(&chk, Some(&d_new), &[]));
-
-        // Retry do curl enquanto run anterior está na fila -> pula (com ou sem digest).
-        let queued = sample_run(RunStatus::Queued, Some(&d_new), None);
-        assert!(should_skip_ci_container(
-            &chk,
-            Some(&d_new),
-            std::slice::from_ref(&queued)
-        ));
-        assert!(should_skip_ci_container(
-            &chk,
-            None,
-            std::slice::from_ref(&queued)
-        ));
-
-        // Run já concluído para o mesmo digest -> pula; digest mais novo -> permite.
-        let done = sample_run(RunStatus::Succeeded, Some(&d_new), Some(&d_new));
-        assert!(should_skip_ci_container(
-            &chk,
-            Some(&d_new),
-            std::slice::from_ref(&done)
-        ));
-        assert!(!should_skip_ci_container(
-            &chk,
-            Some(&d_newer),
-            std::slice::from_ref(&done)
-        ));
     }
 }

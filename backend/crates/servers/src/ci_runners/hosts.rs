@@ -18,6 +18,7 @@ use sea_orm::{
 
 use agent_protocol::docker::ci_runners::{parse_memory, RunnerLimits, MAX_RUNNERS_PER_HOST};
 use netmonitor_core::{
+    build::compare_release,
     models::{ci_runner_hosts, ci_runner_pools, ci_runners},
     shared::{
         errors::{AppError, AppResult},
@@ -30,6 +31,27 @@ use crate::{dtos::ci_runners::RunnerHostInput, views::ci_runners::RunnerHostView
 
 /// Padrão de runners simultâneos de um servidor sem configuração explícita.
 pub const DEFAULT_MAX_RUNNERS: i32 = 2;
+
+/// Até esta versão, cada runner vivo ocupava uma das vagas de operação longa
+/// do agente (deploy, build, logs, pull).
+const LAST_AGENT_SHARING_SLOTS: &str = "v1.0.23";
+/// Quantas vagas de operação longa esses agentes têm.
+const SHARED_SLOTS: u32 = 8;
+
+/// O aviso para um servidor cujo limite de runners esgota as vagas de operação
+/// longa de um agente antigo. Versão que não dá para comparar não avisa.
+#[must_use]
+pub fn shared_slots_warning(agent_version: Option<&str>, max_runners: u32) -> Option<String> {
+    let version = agent_version?;
+    let shares = compare_release(version, LAST_AGENT_SHARING_SLOTS)?.is_le();
+    (shares && max_runners >= SHARED_SLOTS).then(|| {
+        format!(
+            "Com {SHARED_SLOTS} runners vivos, o agente {version} fica sem vaga para deploy, \
+             build, logs e para subir outro runner. Atualize o agente deste servidor ou reduza \
+             o limite para menos de {SHARED_SLOTS}."
+        )
+    })
+}
 
 /// Os limites configurados na central para um servidor.
 #[derive(Debug, Clone, PartialEq)]
@@ -430,6 +452,16 @@ mod tests {
         )
         .expect_err("memória");
         assert!(too_mem.to_string().contains("Memória"));
+    }
+
+    #[test]
+    fn agente_antigo_com_limite_alto_avisa_da_falta_de_vagas() {
+        assert!(shared_slots_warning(Some("v1.0.23 (abc1234)"), 8).is_some());
+        assert!(shared_slots_warning(Some("v1.0.9"), 32).is_some());
+        assert!(shared_slots_warning(Some("v1.0.23"), 7).is_none());
+        assert!(shared_slots_warning(Some("v1.0.24"), 32).is_none());
+        assert!(shared_slots_warning(Some("dev"), 32).is_none());
+        assert!(shared_slots_warning(None, 32).is_none());
     }
 
     #[test]

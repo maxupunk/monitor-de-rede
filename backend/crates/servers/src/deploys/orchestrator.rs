@@ -42,7 +42,9 @@ use netmonitor_core::{
 
 use super::{
     applications::{self, rollout_of},
-    builds, env_versions, events, executor, next_revision,
+    builds, env_versions, events, executor,
+    live::LiveExecutions,
+    next_revision,
     notify::{self, Moment},
     runs::{self, Change, NewRun},
     window::Window,
@@ -108,6 +110,15 @@ fn scheduled_status(
     }
 }
 
+/// O `.env` com que o deploy sobe.
+enum EnvChoice {
+    /// O em vigor no alvo, lido na mesma transação que cria o deploy: um `.env`
+    /// salvo no meio do pedido não fica para trás.
+    Current,
+    /// O da versão que está sendo restaurada.
+    Restored(Option<i64>),
+}
+
 struct Ask<'a> {
     application: &'a deploy_applications::Model,
     target: &'a deploy_targets::Model,
@@ -117,7 +128,7 @@ struct Ask<'a> {
     /// Quem aprovou ao pedir (manual, rollback, IA confirmada).
     approver: Option<String>,
     when: DeployWhen,
-    env_version_id: Option<i64>,
+    env: EnvChoice,
     rollback_of_run_id: Option<i64>,
     after_run_id: Option<i64>,
 }
@@ -144,6 +155,12 @@ async fn create(ctx: &AppContext, ask: Ask<'_>) -> AppResult<deploy_runs::Model>
     }
     let (status, scheduled_for) =
         initial_status(ask.target, ask.approver.is_some(), ask.when, Local::now());
+    let env_version_id = match ask.env {
+        EnvChoice::Current => env_versions::current(&txn, ask.target.id)
+            .await?
+            .map(|version| version.id),
+        EnvChoice::Restored(id) => id,
+    };
     let run = runs::insert(
         &txn,
         NewRun {
@@ -156,7 +173,7 @@ async fn create(ctx: &AppContext, ask: Ask<'_>) -> AppResult<deploy_runs::Model>
             commit_message: ask.revision.commit_message.clone(),
             image_tag: ask.revision.image_tag.clone(),
             build_id: ask.revision.build_id,
-            env_version_id: ask.env_version_id,
+            env_version_id,
             status,
             rollback_of_run_id: ask.rollback_of_run_id,
             after_run_id: ask.after_run_id,
@@ -179,12 +196,6 @@ async fn create(ctx: &AppContext, ask: Ask<'_>) -> AppResult<deploy_runs::Model>
         _ => {}
     }
     Ok(run)
-}
-
-async fn current_env(ctx: &AppContext, target_id: i64) -> AppResult<Option<i64>> {
-    Ok(env_versions::current(&ctx.db, target_id)
-        .await?
-        .map(|version| version.id))
 }
 
 /// Os deploys de um push: um por alvo, na ordem dos alvos. Na estratégia
@@ -214,7 +225,7 @@ pub async fn request_from_hook(
                 triggered_by: actor.clone(),
                 approver: None,
                 when: DeployWhen::Window,
-                env_version_id: current_env(ctx, target.id).await?,
+                env: EnvChoice::Current,
                 rollback_of_run_id: None,
                 after_run_id: if sequential { previous } else { None },
             },
@@ -282,7 +293,7 @@ pub async fn request_manual_with_approval_policy(
             triggered_by: Some(user.to_string()),
             approver: auto_approve.then(|| user.to_string()),
             when: input.when,
-            env_version_id: current_env(ctx, target.id).await?,
+            env: EnvChoice::Current,
             rollback_of_run_id: None,
             after_run_id: None,
         },
@@ -355,7 +366,7 @@ pub async fn request_restore_with_approval_policy(
             triggered_by: Some(user.to_string()),
             approver: auto_approve.then(|| user.to_string()),
             when,
-            env_version_id: source.env_version_id,
+            env: EnvChoice::Restored(source.env_version_id),
             rollback_of_run_id: Some(source.id),
             after_run_id: None,
         },
@@ -483,12 +494,11 @@ pub async fn cancel(ctx: &AppContext, run_id: i64, user: &str) -> AppResult<depl
 }
 
 /// O despachante, para sempre. Rotina do processo líder (ADR 024), subida
-/// pelo ponto de montagem fora do ambiente de teste: a recuperação do começo
-/// roda a cada vez que este processo assume.
+/// pelo ponto de montagem fora do ambiente de teste: recomeça a cada vez que
+/// este processo assume. Os deploys sem dono são encerrados pelo primeiro
+/// [`dispatch`].
 pub async fn run(ctx: AppContext) {
-    if let Err(error) = recover_interrupted(&ctx).await {
-        tracing::warn!(%error, "não foi possível encerrar os deploys interrompidos");
-    }
+    LiveExecutions::from_context(&ctx).forget_absences();
     if let Err(error) = super::builds::recover(&ctx).await {
         tracing::warn!(%error, "não foi possível retomar as compilações interrompidas");
     }
@@ -503,58 +513,45 @@ pub async fn run(ctx: AppContext) {
     }
 }
 
-/// Deploys que estavam rodando quando o processo caiu não têm mais quem os
-/// acompanhe: viram falha, com o motivo.
-async fn recover_interrupted(ctx: &AppContext) -> AppResult<()> {
+/// Deploys `running` que ninguém acompanha: a central reiniciou no meio, a
+/// tarefa morreu ou o fim não pôde ser gravado. Viram falha, com o que
+/// conferir, em vez de segurar o alvo para sempre.
+async fn close_orphans(ctx: &AppContext, live: &LiveExecutions) -> AppResult<()> {
     for run in runs::with_status(&ctx.db, &[RunStatus::Running]).await? {
-        if runs::transition(
-            &ctx.db,
-            run.id,
-            &[RunStatus::Running],
-            RunStatus::Failed,
-            Change {
-                error: Some(Some(
-                    "A central reiniciou durante o deploy: confira o estado da stack e publique de \
-                     novo"
-                        .into(),
-                )),
-                finished: true,
-                ..Change::default()
-            },
-        )
-        .await?
-        {
-            events::publish_run(ctx, run.id).await;
+        if live.runs(run.id) {
+            continue;
         }
+        close(
+            ctx,
+            run.id,
+            RunStatus::Running,
+            RunStatus::Failed,
+            "A central deixou de acompanhar este deploy (ela reiniciou ou a execução foi \
+             interrompida): confira o estado da stack e publique de novo"
+                .into(),
+        )
+        .await?;
     }
     Ok(())
 }
 
-/// Desde quando o deploy está pronto na fila: a aprovação, a abertura da
-/// janela, o fim do alvo anterior na sequência ou a criação — o que for mais
-/// recente.
-fn queued_since(
-    run: &deploy_runs::Model,
-    upstream_finished: Option<sea_orm::prelude::DateTimeWithTimeZone>,
-) -> DateTime<Utc> {
-    [
-        Some(run.created_at),
-        run.approved_at,
-        run.scheduled_for,
-        upstream_finished,
-    ]
-    .into_iter()
-    .flatten()
-    .map(|at| at.with_timezone(&Utc))
-    .max()
-    .unwrap_or_else(Utc::now)
+/// O agente está ausente há tempo demais?
+fn agent_gave_up(absent_since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now - absent_since > AGENT_PATIENCE
 }
 
-async fn fail(ctx: &AppContext, run_id: i64, to: RunStatus, message: String) -> AppResult<()> {
+/// Encerra um deploy que não chegou ao fim pelo caminho normal.
+async fn close(
+    ctx: &AppContext,
+    run_id: i64,
+    from: RunStatus,
+    to: RunStatus,
+    message: String,
+) -> AppResult<()> {
     if runs::transition(
         &ctx.db,
         run_id,
-        &[RunStatus::Queued],
+        &[from],
         to,
         Change {
             error: Some(Some(message)),
@@ -576,12 +573,18 @@ async fn fail(ctx: &AppContext, run_id: i64, to: RunStatus, message: String) -> 
     Ok(())
 }
 
+async fn fail(ctx: &AppContext, run_id: i64, to: RunStatus, message: String) -> AppResult<()> {
+    close(ctx, run_id, RunStatus::Queued, to, message).await
+}
+
 /// Uma passada: janelas que abriram viram fila; da fila, começa quem pode.
 ///
 /// # Errors
 ///
 /// Banco.
 pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> {
+    let live = LiveExecutions::from_context(ctx);
+    close_orphans(ctx, &live).await?;
     // Cancela pendentes (`awaiting_approval`/`scheduled`) cujo predecessor na
     // sequência já terminou sem sucesso, evitando aprovações ou agendamentos órfãos.
     let pending = runs::with_status(
@@ -672,7 +675,9 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
 
     let hub = AgentHub::from_context(ctx).ok();
     let mut started = 0;
-    for run in runs::with_status(&ctx.db, &[RunStatus::Queued]).await? {
+    let queue = runs::with_status(&ctx.db, &[RunStatus::Queued]).await?;
+    live.retain_absences(&queue.iter().map(|run| run.id).collect());
+    for run in queue {
         let target = match applications::find_target(&ctx.db, run.target_id).await {
             Ok(target) => target,
             Err(AppError::NotFound(_)) => continue,
@@ -691,16 +696,14 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
         if runs::running_on(&ctx.db, target.id).await? {
             continue;
         }
-        let mut upstream_finished = None;
         if let Some(after) = run.after_run_id {
             match runs::find_without_log(&ctx.db, after).await {
                 Ok(upstream) => {
                     let status = runs::status_of(&upstream);
-                    if status == RunStatus::Succeeded {
-                        upstream_finished = upstream.finished_at;
-                    } else if !status.is_terminal() {
+                    if !status.is_terminal() {
                         continue;
-                    } else {
+                    }
+                    if status != RunStatus::Succeeded {
                         fail(
                             ctx,
                             run.id,
@@ -728,7 +731,7 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
             continue;
         };
         let Some(session) = hub.as_ref().and_then(|hub| hub.get(probe_id)) else {
-            if now - queued_since(&run, upstream_finished) > AGENT_PATIENCE {
+            if agent_gave_up(live.absent_since(run.id, now), now) {
                 fail(
                     ctx,
                     run.id,
@@ -743,6 +746,7 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
             }
             continue;
         };
+        live.agent_present(run.id);
         if !session.allows(Permission::Deploy) {
             fail(
                 ctx,
@@ -755,6 +759,10 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
             .await?;
             continue;
         }
+        // Antes do `running`: não há instante em que a linha pareça órfã.
+        let Some(guard) = live.begin_run(run.id) else {
+            continue;
+        };
         if runs::transition(
             &ctx.db,
             run.id,
@@ -770,7 +778,10 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
             events::publish_run(ctx, run.id).await;
             started += 1;
             let ctx = ctx.clone();
-            tokio::spawn(async move { executor::execute(ctx, run.id).await });
+            tokio::spawn(async move {
+                let _guard = guard;
+                executor::execute(ctx, run.id).await;
+            });
         }
     }
     Ok(started)
@@ -779,8 +790,10 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
+    use sea_orm::{ActiveModelTrait, Set};
 
     use super::*;
+    use crate::deploys::testing::*;
 
     fn target(requires_approval: bool, window: Option<(&str, &str)>) -> deploy_targets::Model {
         let now = Utc::now().into();
@@ -846,5 +859,66 @@ mod tests {
         assert_eq!(status, RunStatus::Queued);
         let (status, _) = initial_status(&night, false, DeployWhen::Window, at(23));
         assert_eq!(status, RunStatus::Queued);
+    }
+
+    #[test]
+    fn o_prazo_do_agente_conta_da_ausencia() {
+        let absent = Utc::now();
+        assert!(!agent_gave_up(absent, absent + AGENT_PATIENCE));
+        assert!(agent_gave_up(
+            absent,
+            absent + AGENT_PATIENCE + chrono::Duration::seconds(1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn deploy_antigo_na_fila_ainda_espera_o_agente_o_prazo_inteiro() {
+        let ctx = test_ctx().await;
+        let agent = insert_agent(&ctx, "srv").await;
+        let app = insert_app(&ctx, "App", "app").await;
+        let target = insert_target(&ctx, app.id, agent.id, "Prod", "app", false).await;
+        let run = insert_run(&ctx, app.id, target.id, RunStatus::Queued, None).await;
+        let mut active: deploy_runs::ActiveModel = run.into();
+        active.created_at = Set((Utc::now() - chrono::Duration::hours(3)).into());
+        let run = active.update(&ctx.db).await.expect("antigo");
+        let status = || async {
+            let run = runs::find(&ctx.db, run.id).await.expect("deploy");
+            runs::status_of(&run)
+        };
+
+        let first = Utc::now();
+        dispatch(&ctx, first).await.expect("ciclo");
+        dispatch(&ctx, first + chrono::Duration::minutes(9))
+            .await
+            .expect("ciclo");
+        assert_eq!(status().await, RunStatus::Queued);
+        dispatch(&ctx, first + chrono::Duration::minutes(11))
+            .await
+            .expect("ciclo");
+        assert_eq!(status().await, RunStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn so_o_running_sem_dono_e_encerrado() {
+        let ctx = test_ctx().await;
+        let agent = insert_agent(&ctx, "srv").await;
+        let app = insert_app(&ctx, "App", "app").await;
+        let target = insert_target(&ctx, app.id, agent.id, "Prod", "app", false).await;
+        let run = insert_run(&ctx, app.id, target.id, RunStatus::Running, None).await;
+        let guard = LiveExecutions::from_context(&ctx)
+            .begin_run(run.id)
+            .expect("livre");
+
+        // Trocar de líder sem reiniciar não derruba o que segue rodando aqui.
+        dispatch(&ctx, Utc::now()).await.expect("ciclo");
+        let alive = runs::find(&ctx.db, run.id).await.expect("deploy");
+        assert_eq!(runs::status_of(&alive), RunStatus::Running);
+
+        drop(guard);
+        dispatch(&ctx, Utc::now()).await.expect("ciclo");
+        let closed = runs::find(&ctx.db, run.id).await.expect("deploy");
+        assert_eq!(runs::status_of(&closed), RunStatus::Failed);
+        assert!(closed.error.unwrap_or_default().contains("confira"));
+        assert!(closed.finished_at.is_some());
     }
 }

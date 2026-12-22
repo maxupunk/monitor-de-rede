@@ -25,7 +25,7 @@ use netmonitor_core::shared::errors::{AppError, AppResult};
 use super::{ImageCopy, NetworkNeed, SourceContainer, TransferSpec, VolumeCopy};
 use crate::docker::compose::{PROJECT_LABEL, SERVICE_LABEL};
 
-const VOLUME_LABEL: &str = "com.docker.compose.volume";
+pub(super) const VOLUME_LABEL: &str = "com.docker.compose.volume";
 const NETWORK_LABEL: &str = "com.docker.compose.network";
 const NUMBER_LABEL: &str = "com.docker.compose.container-number";
 const DEPENDS_ON_LABEL: &str = "com.docker.compose.depends_on";
@@ -279,7 +279,7 @@ fn is_default_name(name: &str, project: Option<&str>, service: &str) -> bool {
 }
 
 /// O ambiente do container menos o que a imagem já traz.
-fn own_environment(container: &Value, image: Option<&Value>) -> Vec<(String, String)> {
+pub(crate) fn own_environment(container: &Value, image: Option<&Value>) -> Vec<(String, String)> {
     let inherited: BTreeSet<String> = image
         .map(|image| strings_at(image, "/Config/Env"))
         .unwrap_or_default()
@@ -447,7 +447,7 @@ fn sequence(items: Vec<String>) -> Yaml {
 }
 
 /// O que difere entre o container e a imagem, campo a campo.
-fn differs(container: &Value, image: Option<&Value>, pointer: &str) -> Option<Value> {
+pub(crate) fn differs(container: &Value, image: Option<&Value>, pointer: &str) -> Option<Value> {
     let own = container
         .pointer(pointer)
         .filter(|value| !value.is_null())?;
@@ -513,6 +513,7 @@ impl VolumePlan<'_> {
                 labels: BTreeMap::new(),
                 services: Vec::new(),
                 size_bytes: None,
+                copied: None,
             })
             .services
             .push(service.to_string());
@@ -536,6 +537,7 @@ impl VolumePlan<'_> {
                 ]),
                 services: Vec::new(),
                 size_bytes: None,
+                copied: None,
             })
             .services
             .push(service.to_string());

@@ -20,6 +20,10 @@ class FormValidators {
     r'^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$',
   );
   static final RegExp _cronFieldRegex = RegExp(r'^[\d*/,\-]+$');
+
+  /// O menor limite de memória que o Docker aceita num container.
+  static const int _dockerMinMemoryBytes = 6 * 1024 * 1024;
+
   static final RegExp _dockerMemoryRegex = RegExp(
     r'^(\d+)([kmgb]?)$',
     caseSensitive: false,
@@ -248,6 +252,12 @@ class FormValidators {
       final bytes = parseDockerMemoryBytes(trimmed);
       if (bytes == null) {
         return message ?? 'Use número inteiro + b, k, m ou g (ex.: 512m, 4g).';
+      }
+      if (bytes < _dockerMinMemoryBytes) {
+        final amount = int.tryParse(trimmed);
+        return amount == null
+            ? 'Muito baixo: use ao menos 6m (ex.: 512m, 4g).'
+            : 'Falta a unidade: ${amount}g (gigabytes) ou ${amount}m (megabytes).';
       }
       if (maxBytes != null && bytes > maxBytes) {
         return maxMessage ?? 'Ultrapassa o teto de memória do servidor.';

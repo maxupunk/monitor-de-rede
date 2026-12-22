@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/clipboard_utils.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
+import 'package:netmonitor_app/features/servers/widgets/readiness_check_tile.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -152,105 +153,32 @@ class RunnerReadinessPanel extends StatelessWidget {
         ),
         const SizedBox(height: 10),
         for (final check in data.checks) ...<Widget>[
-          _ReadinessCheckRow(
-            check: check,
-            busy: busyActionKey == check.key || loading,
-            actionIcon: check.action != null
-                ? _actionIcon(check.action!.kind)
-                : null,
-            onAction: check.action != null
-                ? () => _handleAction(context, check, check.action!)
-                : null,
+          ReadinessCheckTile(
+            level: check.status,
+            title: check.title,
+            detail: check.detail,
+            action: _actionButton(context, check),
           ),
           const SizedBox(height: 8),
         ],
       ],
     );
   }
-}
 
-class _ReadinessCheckRow extends StatelessWidget {
-  const _ReadinessCheckRow({
-    required this.check,
-    required this.busy,
-    this.actionIcon,
-    this.onAction,
-  });
-
-  final RunnerReadinessCheck check;
-  final bool busy;
-  final IconData? actionIcon;
-  final VoidCallback? onAction;
-
-  @override
-  Widget build(BuildContext context) {
-    final tone = check.isError
-        ? SemanticTone.error
-        : (check.isWarning ? SemanticTone.warning : SemanticTone.success);
-    final colors = context.semanticColors.resolve(tone, context.colorScheme);
-    final icon = check.isError
-        ? Icons.cancel_outlined
-        : (check.isWarning
-              ? Icons.warning_amber_outlined
-              : Icons.check_circle_outline);
-
-    return NestedPanel(
-      tone: tone,
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Icon(icon, size: 18, color: colors.foreground),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      check.title,
-                      style: context.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                        color: colors.onContainer,
-                      ),
-                    ),
-                    if (check.detail.trim().isNotEmpty) ...<Widget>[
-                      const SizedBox(height: 2),
-                      Text(
-                        check.detail,
-                        style: context.textTheme.bodySmall?.copyWith(
-                          color: colors.onContainer,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-          ),
-          if (check.action != null &&
-              check.action!.label.trim().isNotEmpty &&
-              onAction != null) ...<Widget>[
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.centerRight,
-              child: FilledButton.tonalIcon(
-                onPressed: busy ? null : onAction,
-                icon: busy
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : Icon(actionIcon ?? Icons.play_arrow_outlined, size: 16),
-                label: Text(check.action!.label),
-              ),
-            ),
-          ],
-        ],
-      ),
+  Widget? _actionButton(BuildContext context, RunnerReadinessCheck check) {
+    final action = check.action;
+    if (action == null || action.label.trim().isEmpty) return null;
+    final busy = busyActionKey == check.key || loading;
+    return FilledButton.tonalIcon(
+      onPressed: busy ? null : () => _handleAction(context, check, action),
+      icon: busy
+          ? const SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(_actionIcon(action.kind), size: 16),
+      label: Text(action.label),
     );
   }
 }

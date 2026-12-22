@@ -579,6 +579,7 @@ class DeployGuideStep {
     required this.key,
     required this.title,
     required this.detail,
+    this.how = '',
     required this.status,
     this.action,
   });
@@ -586,6 +587,9 @@ class DeployGuideStep {
   final String key;
   final String title;
   final String detail;
+
+  /// Como fazer a etapa.
+  final String how;
   final String status; // 'done' | 'current' | 'todo' | 'optional'
   final DeployGuideAction? action;
 
@@ -594,6 +598,7 @@ class DeployGuideStep {
       key: (json['key'] as String?) ?? '',
       title: (json['title'] as String?) ?? '',
       detail: (json['detail'] as String?) ?? '',
+      how: (json['how'] as String?) ?? '',
       status: (json['status'] as String?) ?? 'todo',
       action: json['action'] is Map
           ? DeployGuideAction.fromJson(asJsonMap(json['action']))

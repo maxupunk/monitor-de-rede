@@ -251,6 +251,7 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
       <(int, RunnerHostLimitsInput)>[];
   final List<int> fetchedDiagnosticsIds = <int>[];
   int readinessCalls = 0;
+  final List<bool> readinessAcknowledged = <bool>[];
 
   @override
   CiRunnersState build() =>
@@ -295,18 +296,29 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
   @override
   Future<RunnerReadinessView> checkReadiness(RunnerPoolInput input) async {
     readinessCalls++;
-    return readinessResult ??
-        const RunnerReadinessView(
-          canCreate: true,
-          repositoryPublic: false,
-          checks: <RunnerReadinessCheck>[
-            RunnerReadinessCheck(
-              key: 'agent_online',
-              status: 'ok',
-              title: 'Servidor conectado',
-            ),
-          ],
-        );
+    readinessAcknowledged.add(input.acknowledgePublic);
+    final result = readinessResult;
+    if (result != null) {
+      // Como a central: repositório público só pode criar com o termo aceito.
+      return RunnerReadinessView(
+        canCreate:
+            result.canCreate &&
+            (!result.repositoryPublic || input.acknowledgePublic),
+        repositoryPublic: result.repositoryPublic,
+        checks: result.checks,
+      );
+    }
+    return const RunnerReadinessView(
+      canCreate: true,
+      repositoryPublic: false,
+      checks: <RunnerReadinessCheck>[
+        RunnerReadinessCheck(
+          key: 'agent_online',
+          status: 'ok',
+          title: 'Servidor conectado',
+        ),
+      ],
+    );
   }
 
   @override
@@ -748,6 +760,7 @@ void main() {
         await tester.tap(find.byType(Checkbox));
         await tester.pumpAndSettle();
         expect(_findCreatePoolButton(tester).onPressed, isNotNull);
+        expect(notifier.readinessAcknowledged, <bool>[false, true]);
 
         await tester.ensureVisible(find.text('Criar pool'));
         await tester.tap(find.text('Criar pool'));
@@ -758,6 +771,42 @@ void main() {
         expect(notifier.createdInputs.first.toolCache, isFalse);
       },
     );
+
+    testWidgets('o termo aceito não passa para outro servidor', (tester) async {
+      final notifier = await pumpWizard(
+        tester,
+        agents: <AgentView>[
+          _agent(id: 12, name: 'central'),
+          _agent(id: 15, name: 'edge-01'),
+        ],
+        readiness: const RunnerReadinessView(
+          canCreate: true,
+          repositoryPublic: true,
+          checks: <RunnerReadinessCheck>[],
+        ),
+      );
+      await tester.ensureVisible(find.byType(Checkbox));
+      await tester.tap(find.byType(Checkbox));
+      await tester.pumpAndSettle();
+
+      Future<void> tapText(String text) async {
+        await tester.ensureVisible(find.text(text));
+        await tester.tap(find.text(text));
+        await tester.pumpAndSettle();
+      }
+
+      for (var i = 0; i < 3; i++) {
+        await tapText('Voltar');
+      }
+      await tapText('edge-01');
+      for (var i = 0; i < 3; i++) {
+        await tapText('Continuar');
+      }
+
+      expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
+      expect(notifier.readinessAcknowledged.last, isFalse);
+      expect(_findCreatePoolButton(tester).onPressed, isNull);
+    });
 
     testWidgets(
       'passo 1 mostra agente elegível selecionado e linha AGENT_ALLOW nos inelegíveis',
@@ -788,6 +837,57 @@ void main() {
   });
 
   group('RunnerPoolCard e RunnerWorkflowSnippet', () {
+    test('a linha recomendada leva os rótulos próprios, sem a arquitetura', () {
+      expect(
+        recommendedRunnerRunsOn(const <String>['linux-x64', 'rust']),
+        'runs-on: [self-hosted, netmonitor, rust]',
+      );
+    });
+
+    testWidgets('editar o pool não aceita apagar o limite em silêncio', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(360, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final pool = RunnerPoolView.fromJson(_poolJson());
+      final notifier = _FakeCiRunnersNotifier(
+        initialPools: <RunnerPoolView>[pool],
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[ciRunnersProvider.overrideWith(() => notifier)],
+          child: MaterialApp(
+            theme: AppTheme.light(),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: RunnerPoolCard(pool: pool, canAdmin: true),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(PopupMenuButton<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Editar'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Limite de memória'),
+        '',
+      );
+      await tester.ensureVisible(find.text('Salvar alterações'));
+      await tester.tap(find.text('Salvar alterações'));
+      await tester.pumpAndSettle();
+
+      expect(notifier.updatedPools, isEmpty);
+      expect(
+        find.textContaining('vazio não remove o limite atual (4g)'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets(
       'renderiza sem overflow em 360px, exibe aviso público e copia runs-on recomendado no diálogo de diagnóstico',
       (tester) async {

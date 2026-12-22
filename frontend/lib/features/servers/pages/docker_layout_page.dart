@@ -489,8 +489,12 @@ class _DockerOperationsPanel extends StatelessWidget {
                             const SizedBox(height: 2),
                             Text(
                               lastLine,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
+                              // O motivo de uma recusa vai inteiro: é ele que
+                              // diz o próximo passo.
+                              maxLines: op.state == 'failed' ? null : 2,
+                              overflow: op.state == 'failed'
+                                  ? null
+                                  : TextOverflow.ellipsis,
                               style: context.textTheme.bodySmall,
                             ),
                           ],

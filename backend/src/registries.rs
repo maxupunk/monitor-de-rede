@@ -346,6 +346,9 @@ pub fn install_id_keyed_memories(ctx: &AppContext) {
         Arc::new(DeviceCadence::install(ctx)),
         // Instalado antes, com o worker de resolução da topologia.
         Arc::new(FdbCoordinator::from_context(ctx)),
+        Arc::new(netmonitor_servers::deploys::live::LiveExecutions::install(
+            ctx,
+        )),
         Arc::new(netmonitor_vpn::traffic_recorder::TrafficMemory::install(
             ctx,
         )),

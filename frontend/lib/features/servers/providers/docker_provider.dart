@@ -92,6 +92,7 @@ class DockerState {
     this.loading = false,
     this.actionLoading = false,
     this.error,
+    this.actionError,
   });
 
   final List<DockerHostView> hosts;
@@ -102,7 +103,12 @@ class DockerState {
   final Map<String, DockerLogStreamState> logStreams;
   final bool loading;
   final bool actionLoading;
+
+  /// Falha ao carregar os dados: o próximo snapshot do SSE a resolve.
   final String? error;
+
+  /// Falha da última ação pedida: só outra ação (ou a troca de host) a limpa.
+  final String? actionError;
 
   DockerHostView? get localHost {
     for (final host in hosts) {
@@ -167,6 +173,8 @@ class DockerState {
     bool? actionLoading,
     String? error,
     bool clearError = false,
+    String? actionError,
+    bool clearActionError = false,
   }) {
     return DockerState(
       hosts: hosts ?? this.hosts,
@@ -178,6 +186,7 @@ class DockerState {
       loading: loading ?? this.loading,
       actionLoading: actionLoading ?? this.actionLoading,
       error: clearError ? null : (error ?? this.error),
+      actionError: clearActionError ? null : (actionError ?? this.actionError),
     );
   }
 }
@@ -560,7 +569,11 @@ class DockerNotifier extends Notifier<DockerState> {
   void selectHost(String hostKey) {
     final resolved = hostKey.isNotEmpty ? hostKey : state.defaultHostKey;
     if (resolved == state.selectedHostKey) return;
-    state = state.copyWith(selectedHostKey: resolved, clearError: true);
+    state = state.copyWith(
+      selectedHostKey: resolved,
+      clearError: true,
+      clearActionError: true,
+    );
   }
 
   /// Atualização manual explícita (botão "Atualizar" na barra).
@@ -609,7 +622,7 @@ class DockerNotifier extends Notifier<DockerState> {
   /// publica um snapshot pelo SSE logo depois de toda mudança. Reler aqui
   /// fazia uma ação concluída virar "falha" quando a releitura demorava.
   Future<bool> runAction(Future<void> Function() action) async {
-    state = state.copyWith(actionLoading: true, clearError: true);
+    state = state.copyWith(actionLoading: true, clearActionError: true);
     try {
       await action();
       state = state.copyWith(actionLoading: false);
@@ -617,7 +630,7 @@ class DockerNotifier extends Notifier<DockerState> {
     } catch (err) {
       state = state.copyWith(
         actionLoading: false,
-        error: describeActionError(
+        actionError: describeActionError(
           err,
           fallback: 'Operação Docker não concluída',
         ),
@@ -658,8 +671,8 @@ class DockerNotifier extends Notifier<DockerState> {
     bool timestamps = true,
   }) => apiFor().containerLogs(containerId, tail: tail, timestamps: timestamps);
 
-  Future<void> clearContainerLogs(String containerId) =>
-      apiFor().clearLogs(containerId);
+  Future<bool> clearContainerLogs(String containerId) =>
+      runAction(() => apiFor().clearLogs(containerId));
 
   Future<DockerVolumeDetail> fetchVolumeDetail(String volumeName) =>
       apiFor().volumeDetail(volumeName);
@@ -895,6 +908,8 @@ class DockerNotifier extends Notifier<DockerState> {
   }
 
   Future<void> stopLogStream(String streamId) async {
+    // A folha de logs pode fechar junto com a sessão.
+    if (!ref.mounted) return;
     final next = Map<String, DockerLogStreamState>.from(state.logStreams)
       ..remove(streamId);
     state = state.copyWith(

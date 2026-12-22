@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use agent_protocol::docker::ci_runners::{RunnerReadiness, DEFAULT_RUNNER_IMAGE};
 
-use super::hosts::HostLimits;
+use super::hosts::{shared_slots_warning, HostLimits};
 
 /// Fatos conhecidos de um servidor (agente) para diagnóstico.
 #[derive(Debug, Clone)]
@@ -21,6 +21,7 @@ pub struct HostFacts {
     pub online: bool,
     pub allows_runner: bool,
     pub refused_protocol: Option<i32>,
+    pub agent_version: Option<String>,
     pub limits: HostLimits,
     pub live: u32,
     pub desired: u32,
@@ -166,6 +167,25 @@ pub fn diagnose(hosts: &[HostFacts], pools: &[PoolFacts]) -> Vec<Finding> {
                 title: format!("Limite de runners zerado em '{}'", host.agent_name),
                 detail: "O limite configurado na central para este servidor é 0 (runners desligados).".into(),
                 fix: "Aumente o limite em Runners do GitHub → Limites por servidor (ou ci_runner_action set_host_limits).".into(),
+            });
+        }
+
+        // Agente antigo: os runners disputam as vagas de operação longa.
+        if let Some(detail) =
+            shared_slots_warning(host.agent_version.as_deref(), host.limits.max_runners)
+        {
+            findings.push(Finding {
+                severity: "warning",
+                agent_id: Some(host.agent_id),
+                agent_name: Some(host.agent_name.clone()),
+                pool_id: None,
+                pool_name: None,
+                title: format!(
+                    "Agente '{}' desatualizado para tantos runners",
+                    host.agent_name
+                ),
+                detail,
+                fix: "Atualize o agente deste servidor em Servidores remotos.".into(),
             });
         }
 
@@ -368,6 +388,7 @@ mod tests {
             online: true,
             allows_runner: true,
             refused_protocol: None,
+            agent_version: Some("v1.0.23".into()),
             limits: HostLimits {
                 max_runners: 6,
                 limits: RunnerLimits::default(),
@@ -431,6 +452,21 @@ mod tests {
         assert!(findings
             .iter()
             .any(|f| f.title.contains("atingiu o teto em uso")));
+    }
+
+    #[test]
+    fn agente_antigo_so_avisa_das_vagas_com_limite_alto() {
+        let warned = |max_runners: u32, version: &str| {
+            let mut host = base_host(false);
+            host.limits.max_runners = max_runners;
+            host.agent_version = Some(version.into());
+            diagnose(&[host], &[])
+                .iter()
+                .any(|f| f.title.contains("desatualizado para tantos runners"))
+        };
+        assert!(warned(12, "v1.0.23"));
+        assert!(!warned(6, "v1.0.23"));
+        assert!(!warned(12, "v1.0.24"));
     }
 
     #[test]

@@ -5,6 +5,7 @@ import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_history_widgets.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -51,12 +52,11 @@ class _DockerNetworksPageState extends ConsumerState<DockerNetworksPage> {
       tone: SemanticTone.error,
     );
     if (!confirmed || !mounted) return;
-    final ok = await ref.read(dockerProvider.notifier).removeNetwork(net.id);
-    if (ok && mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Rede ${net.name} removida.')));
-    }
+    await runDockerAction(
+      context,
+      (docker) => docker.removeNetwork(net.id),
+      success: 'Rede ${net.name} removida.',
+    );
   }
 
   Future<void> _inspectNetwork(DockerNetworkSummary net) {
@@ -242,12 +242,13 @@ class _CreateDockerNetworkFormState
     final name = _nameController.text.trim();
     if (name.isEmpty || _submitting) return;
     setState(() => _submitting = true);
-    final ok = await ref
-        .read(dockerProvider.notifier)
-        .createNetwork(name, driver: _driver);
+    final ok = await runDockerAction(
+      context,
+      (docker) => docker.createNetwork(name, driver: _driver),
+    );
     if (!mounted) return;
     setState(() => _submitting = false);
-    Navigator.of(context).pop(ok);
+    if (ok) Navigator.of(context).pop(true);
   }
 
   @override
@@ -337,9 +338,11 @@ class _NetworkDetailBodyState extends ConsumerState<_NetworkDetailBody> {
 
   Future<void> _connect() async {
     if (_selectedContainerId == null) return;
-    final ok = await ref
-        .read(dockerProvider.notifier)
-        .connectNetwork(widget.networkId, _selectedContainerId!);
+    final containerId = _selectedContainerId!;
+    final ok = await runDockerAction(
+      context,
+      (docker) => docker.connectNetwork(widget.networkId, containerId),
+    );
     if (ok && mounted) {
       setState(() => _selectedContainerId = null);
       await _load();
@@ -355,9 +358,10 @@ class _NetworkDetailBodyState extends ConsumerState<_NetworkDetailBody> {
       tone: SemanticTone.warning,
     );
     if (!confirmed || !mounted) return;
-    final ok = await ref
-        .read(dockerProvider.notifier)
-        .disconnectNetwork(widget.networkId, c.containerId);
+    final ok = await runDockerAction(
+      context,
+      (docker) => docker.disconnectNetwork(widget.networkId, c.containerId),
+    );
     if (ok && mounted) await _load();
   }
 

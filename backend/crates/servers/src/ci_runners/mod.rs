@@ -14,8 +14,8 @@
 //! * [`github`] — a configuração JIT, a remoção do runner, a visibilidade e
 //!   a política de PR de fork, pelo GitHub App;
 //! * [`readiness`] — a conferência antes de criar um pool;
-//! * [`plan`], [`supervisor`], [`events`] — a reconciliação no líder e o
-//!   tempo real pelo SSE.
+//! * [`plan`], [`supervisor`], `store`, [`events`] — a decisão, a
+//!   reconciliação no líder, as gravações dela e o tempo real pelo SSE.
 
 pub mod ai_tools;
 pub mod diagnosis;
@@ -26,6 +26,7 @@ pub mod hosts;
 pub mod plan;
 pub mod pools;
 pub mod readiness;
+mod store;
 pub mod supervisor;
 
 use netmonitor_core::shared::errors::{AppError, AppResult};

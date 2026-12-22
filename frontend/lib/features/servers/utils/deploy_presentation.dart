@@ -124,6 +124,39 @@ StatusVisual deployBuildStatusMeta(String status) {
   };
 }
 
+/// A situação do `deploy.yml` no repositório, dita a quem opera.
+StatusVisual deployWorkflowStatusMeta(String workflow) {
+  return switch (workflow) {
+    'current' => const StatusVisual(
+      label: 'O workflow está no repositório e atualizado.',
+      tone: SemanticTone.success,
+      icon: Icons.check_circle_outline,
+    ),
+    'missing' => const StatusVisual(
+      label: 'O workflow ainda não está no repositório.',
+      tone: SemanticTone.warning,
+      icon: Icons.warning_amber_outlined,
+    ),
+    'different' => const StatusVisual(
+      label:
+          'O workflow do repositório é diferente deste: foi editado à mão ou a '
+          'aplicação mudou depois.',
+      tone: SemanticTone.warning,
+      icon: Icons.difference_outlined,
+    ),
+    _ => const StatusVisual(
+      label: 'Não deu para conferir o workflow no repositório.',
+      tone: SemanticTone.info,
+      icon: Icons.help_outline,
+    ),
+  };
+}
+
+/// O que o console vazio diz: ainda vem saída ou já não vem mais.
+String emptyConsoleMessage({required bool finished}) => finished
+    ? '(Terminou sem registrar saída no console.)'
+    : '(Aguardando saída do agente...)';
+
 const List<({String key, String label, IconData icon})> deployStagesOrder =
     <({String key, String label, IconData icon})>[
       (key: 'backup', label: 'Backup do banco', icon: Icons.backup_outlined),

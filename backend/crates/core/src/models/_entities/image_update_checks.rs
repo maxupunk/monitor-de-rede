@@ -25,6 +25,9 @@ pub struct Model {
     pub remote_changed_at: Option<DateTimeWithTimeZone>,
     pub notified_digest: Option<String>,
     pub checked_at: Option<DateTimeWithTimeZone>,
+    pub update_label: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub depends_on: Option<String>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

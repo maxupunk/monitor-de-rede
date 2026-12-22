@@ -180,7 +180,7 @@ void main() {
 
         expect(ok, isTrue);
         expect(api.calls, <String>['stop 692de2f68d60']);
-        expect(container.read(dockerProvider).error, isNull);
+        expect(container.read(dockerProvider).actionError, isNull);
       },
     );
 
@@ -204,7 +204,7 @@ void main() {
 
       expect(ok, isFalse);
       expect(
-        container.read(dockerProvider).error,
+        container.read(dockerProvider).actionError,
         contains('pode ter sido concluída'),
       );
     });

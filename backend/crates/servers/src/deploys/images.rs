@@ -312,6 +312,20 @@ pub trait ImageStore: Send + Sync {
         tag: &str,
     ) -> AppResult<Option<(String, i64)>>;
 
+    /// Aponta as tags móveis (a da branch) para a imagem já guardada em
+    /// `repository:tag`.
+    ///
+    /// # Errors
+    ///
+    /// Imagem ausente; `Conflict` para a tag de outro commit.
+    async fn retag(
+        &self,
+        ctx: &AppContext,
+        repository: &str,
+        tag: &str,
+        aliases: &[String],
+    ) -> AppResult<()>;
+
     /// Escreve em `sink` o tar que o `docker load` do host lê, com a imagem
     /// da arquitetura dele marcada como `reference`, e fecha a escrita.
     ///

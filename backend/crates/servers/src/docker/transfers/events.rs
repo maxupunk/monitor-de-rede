@@ -124,7 +124,7 @@ pub fn message(moment: Moment, transfer: &docker_transfers::Model) -> Notificati
         Moment::Failed => (
             format!("Migração falhou: {}", transfer.target_project),
             format!(
-                "{what}: {}. A origem ficou como estava.",
+                "{what}: {}",
                 transfer.error.as_deref().unwrap_or("erro desconhecido")
             ),
             Severity::Critical,

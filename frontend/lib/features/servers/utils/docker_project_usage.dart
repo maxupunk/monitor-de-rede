@@ -357,10 +357,17 @@ ProjectUsageSeries buildLiveProjectUsage({
     final cpuHist = cpuValuesById[c.id];
     final memHist = memValuesById[c.id];
 
-    final cpuNow = m != null
+    // Parado não consome nada: o último valor da janela só vale para o
+    // container ligado cuja coleta falhou nesta amostra.
+    final active = isContainerActive(c.state);
+    final cpuNow = !active
+        ? 0.0
+        : m != null
         ? math.max(0.0, m.cpu.usagePercent)
         : (cpuHist != null && cpuHist.isNotEmpty ? cpuHist.last : 0.0);
-    final memNow = m != null
+    final memNow = !active
+        ? 0
+        : m != null
         ? math.max(0, m.memory.usageBytes)
         : (memHist != null && memHist.isNotEmpty ? memHist.last : 0);
     final rxNow = m != null

@@ -45,6 +45,9 @@ class _DeployEnvBodyState extends ConsumerState<_DeployEnvBody>
 
   bool _rawMode = false;
   bool _loading = true;
+
+  /// Sem o conteúdo gravado não há o que editar: salvar apagaria o resto.
+  bool _loaded = false;
   bool _saving = false;
   String? _error;
   List<EnvLine> _lines = const <EnvLine>[];
@@ -85,6 +88,7 @@ class _DeployEnvBodyState extends ConsumerState<_DeployEnvBody>
       setState(() {
         _versions = results[1] as List<DeployEnvVersionView>;
         _loading = false;
+        _loaded = true;
       });
     } catch (err) {
       if (!mounted) return;
@@ -233,6 +237,13 @@ class _DeployEnvBodyState extends ConsumerState<_DeployEnvBody>
   Widget build(BuildContext context) {
     if (_loading) {
       return const LoadingStateView(message: 'Carregando variáveis .env...');
+    }
+
+    if (!_loaded) {
+      return ErrorStateView(
+        message: _error ?? 'Erro ao carregar variáveis .env.',
+        onRetry: _load,
+      );
     }
 
     final term = _searchController.text.trim().toLowerCase();

@@ -234,15 +234,24 @@ pub fn services_of(containers: &[DockerContainerSummary], project: &str) -> Vec<
     output
 }
 
-/// Serviços que caíram ou não ficaram saudáveis.
+/// Serviços do projeto que caíram ou não ficaram saudáveis. O que terminou
+/// com código 0 (uma migração, um preparo) fez o trabalho dele.
 #[must_use]
-pub fn failed_services(services: &[StackServiceState]) -> Vec<String> {
-    let mut names: Vec<String> = services
+pub fn failed_services(containers: &[DockerContainerSummary], project: &str) -> Vec<String> {
+    let failing: Vec<DockerContainerSummary> = containers
         .iter()
-        .filter(|service| {
-            service.state != "running" || service.health.as_deref() == Some("unhealthy")
+        .filter(|container| {
+            let finished =
+                container.state == "exited" && container.status.starts_with("Exited (0)");
+            let healthy = container.state == "running"
+                && health_of(&container.status).as_deref() != Some("unhealthy");
+            !finished && !healthy
         })
-        .map(|service| service.name.clone())
+        .cloned()
+        .collect();
+    let mut names: Vec<String> = services_of(&failing, project)
+        .into_iter()
+        .map(|service| service.name)
         .collect();
     names.dedup();
     names
@@ -376,7 +385,7 @@ pub async fn run(
     let containers = engine::list_containers(engine).await?;
     let services = services_of(&containers, &request.project);
     if !started.success {
-        let failed = failed_services(&services);
+        let failed = failed_services(&containers, &request.project);
         for service in &failed {
             line(events, format!("── últimas linhas de {service} ──"));
             let _ = compose
@@ -423,8 +432,9 @@ pub async fn run(
     })
 }
 
-/// Remove as tags antigas das imagens da stack e as camadas órfãs. Falha
-/// aqui não desfaz o deploy: é só limpeza.
+/// Remove as tags antigas das imagens da stack, e só delas: uma imagem sem
+/// tag do host pode ser a versão anterior de outro container, guardada para
+/// reverter (ADR 030). Falha aqui não desfaz o deploy: é só limpeza.
 async fn prune(
     engine: &dyn DockerEngine,
     containers: &[DockerContainerSummary],
@@ -452,7 +462,6 @@ async fn prune(
             removed += 1;
         }
     }
-    let _ = engine.prune_images_raw().await;
     removed
 }
 
@@ -597,10 +606,10 @@ mod tests {
             container("sgc", "api", "running", "Up (unhealthy)"),
             container("sgc", "nginx", "running", "Up (healthy)"),
             container("sgc", "worker", "exited", "Exited (1)"),
+            container("sgc", "migrate", "exited", "Exited (0) 5 seconds ago"),
             container("outro", "db", "exited", "Exited (1)"),
         ];
-        let services = services_of(&containers, "sgc");
-        assert_eq!(services.len(), 3);
-        assert_eq!(failed_services(&services), vec!["api", "worker"]);
+        assert_eq!(services_of(&containers, "sgc").len(), 4);
+        assert_eq!(failed_services(&containers, "sgc"), vec!["api", "worker"]);
     }
 }

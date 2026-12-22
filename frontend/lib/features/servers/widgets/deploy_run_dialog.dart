@@ -6,6 +6,7 @@ import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_restore_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -43,7 +44,8 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
   late int _runId;
   DeployChangesView? _changes;
   List<DeployBackupView> _backups = const <DeployBackupView>[];
-  bool _loadingMeta = false;
+  bool _loadingMeta = true;
+  String? _loadError;
   bool _acting = false;
   DeploysNotifier? _deploysNotifier;
 
@@ -67,7 +69,10 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
 
   Future<void> _open() async {
     if (!mounted) return;
-    setState(() => _loadingMeta = true);
+    setState(() {
+      _loadingMeta = true;
+      _loadError = null;
+    });
     final notifier = ref.read(deploysProvider.notifier);
     try {
       await notifier.openRunConsole(_runId);
@@ -87,8 +92,15 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
         _backups = meta[1] as List<DeployBackupView>;
         _loadingMeta = false;
       });
-    } catch (_) {
-      if (mounted) setState(() => _loadingMeta = false);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _loadingMeta = false;
+        _loadError = describeError(
+          err,
+          fallback: 'Não foi possível carregar este deploy.',
+        );
+      });
     }
   }
 
@@ -201,6 +213,12 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
     final run = deploys.runById(_runId);
     final lines = deploys.runConsoles[_runId] ?? const <String>[];
 
+    if (run == null && !_loadingMeta) {
+      return ErrorStateView(
+        message: _loadError ?? 'Este deploy não existe mais.',
+        onRetry: _open,
+      );
+    }
     if (run == null) {
       return const LoadingStateView(
         message: 'Carregando detalhes do deploy...',
@@ -444,11 +462,19 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
         ],
 
         const SizedBox(height: 14),
+        if (_loadError != null) ...<Widget>[
+          InlineErrorPanel(message: _loadError!, onRetry: _open),
+          const SizedBox(height: 10),
+        ],
         CodeViewer(
           title: 'Console do deploy (${lines.length} linhas)',
-          code: lines.isEmpty
-              ? '(Aguardando saída do agente...)'
-              : lines.join('\n'),
+          code: lines.isNotEmpty
+              ? lines.join('\n')
+              : _loadError != null
+              ? '(Console não carregado.)'
+              : _loadingMeta
+              ? '(Carregando o console...)'
+              : emptyConsoleMessage(finished: isDeployRunFinished(run.status)),
           maxHeight: 280,
           followTail: true,
           actions: <Widget>[

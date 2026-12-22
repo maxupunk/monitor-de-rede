@@ -190,11 +190,11 @@ impl DockerEngine for AgentEngine {
     }
 
     async fn remove_volume(&self, name: &str, force: bool) -> Result<(), DockerError> {
-        self.unit(DockerCall::RemoveVolume {
+        let call = DockerCall::RemoveVolume {
             name: name.into(),
             force,
-        })
-        .await
+        };
+        self.call(call, LIFECYCLE_TIMEOUT).await.map(|_| ())
     }
 
     async fn list_networks_raw(&self) -> Result<Vec<Value>, DockerError> {
@@ -249,15 +249,15 @@ impl DockerEngine for AgentEngine {
     }
 
     async fn remove_image(&self, id: &str, force: bool) -> Result<(), DockerError> {
-        self.unit(DockerCall::RemoveImage {
+        let call = DockerCall::RemoveImage {
             id: id.into(),
             force,
-        })
-        .await
+        };
+        self.call(call, LIFECYCLE_TIMEOUT).await.map(|_| ())
     }
 
     async fn prune_images_raw(&self) -> Result<Value, DockerError> {
-        self.query(DockerCall::PruneImages).await
+        self.call(DockerCall::PruneImages, LIFECYCLE_TIMEOUT).await
     }
 
     async fn metrics(&self) -> DockerMetricsResponse {

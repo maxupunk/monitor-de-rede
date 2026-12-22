@@ -32,6 +32,10 @@ pub mod views;
 
 pub use host_key::HostKey;
 
+/// Evento de domínio: um agente ou probe foi excluído (`{ "id": <id> }`). O que
+/// as áreas tinham dele no banco já caiu em cascata; cada uma descarta o que
+/// guarda em memória.
+pub const PROBE_DELETED_EVENT: &str = "probe:deleted";
 /// Tópico SSE em que a central republica o snapshot Docker ao vivo de um
 /// agente (`AgentEvent::DockerLive`).
 pub const DOCKER_LIVE_EVENT: &str = "docker:snapshot";

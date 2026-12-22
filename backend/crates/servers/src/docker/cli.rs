@@ -9,7 +9,7 @@
 use std::{collections::VecDeque, future::Future, path::Path, process::Stdio, time::Duration};
 
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     sync::mpsc,
 };
 
@@ -17,6 +17,8 @@ use super::{maintenance::Progress, DockerError};
 
 /// Linhas finais guardadas para a mensagem de erro.
 const TAIL_LINES: usize = 20;
+/// Teto de uma linha: a que passa disso sai em pedaços.
+const MAX_LINE_BYTES: u64 = 64 * 1024;
 
 /// O que o comando deixou: se terminou bem e as últimas linhas.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,14 +95,7 @@ impl<'a> Cli<'a> {
             Box::new(stderr),
         ] {
             let lines_tx = lines_tx.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(reader).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if lines_tx.send(line).is_err() {
-                        break;
-                    }
-                }
-            });
+            tokio::spawn(forward_output(reader, lines_tx));
         }
         drop(lines_tx);
 
@@ -123,6 +118,28 @@ impl<'a> Cli<'a> {
             success: status.success(),
             tail: tail.into(),
         })
+    }
+}
+
+/// Lê a saída até o fim, qualquer que seja a codificação: parar no meio
+/// fecharia o pipe e derrubaria o processo na próxima escrita.
+async fn forward_output(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    lines: mpsc::UnboundedSender<String>,
+) {
+    let mut reader = BufReader::new(reader);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        let read = (&mut reader)
+            .take(MAX_LINE_BYTES)
+            .read_until(b'\n', &mut buffer)
+            .await;
+        if !matches!(read, Ok(size) if size > 0) {
+            break;
+        }
+        let text = String::from_utf8_lossy(&buffer);
+        let _ = lines.send(text.trim_end_matches(['\r', '\n']).to_string());
     }
 }
 
@@ -197,4 +214,34 @@ pub async fn capture_with_envs(
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).trim().to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn lines_of(output: &[u8]) -> Vec<String> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        forward_output(output, tx).await;
+        let mut lines = Vec::new();
+        while let Some(line) = rx.recv().await {
+            lines.push(line);
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn byte_fora_de_utf8_nao_interrompe_a_leitura() {
+        assert_eq!(
+            lines_of(b"antes\r\na\xE7\xE3o\n\ndepois").await,
+            ["antes", "a\u{FFFD}\u{FFFD}o", "", "depois"]
+        );
+    }
+
+    #[tokio::test]
+    async fn linha_sem_fim_sai_em_pedacos() {
+        let size = usize::try_from(MAX_LINE_BYTES).expect("cabe");
+        let lines = lines_of(&vec![b'x'; size + 1]).await;
+        assert_eq!(lines.iter().map(String::len).collect::<Vec<_>>(), [size, 1]);
+    }
 }

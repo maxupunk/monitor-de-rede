@@ -49,7 +49,10 @@ fn shared_http() -> Result<reqwest::Client, GitHubError> {
 pub enum GitHubError {
     #[error("GitHub fora de alcance: {0}")]
     Unreachable(String),
-    /// 401/403: credencial recusada, sem permissão ou limite de uso.
+    /// 5xx ou limite de uso: passa sozinho, sem o operador mudar nada.
+    #[error("{0}")]
+    Transient(String),
+    /// 401/403: credencial recusada ou sem permissão.
     #[error("{0}")]
     Denied(String),
     #[error("{0}")]
@@ -244,12 +247,17 @@ async fn failure(response: Response) -> GitHubError {
     classify(status, exhausted, &detail)
 }
 
+const RATE_LIMITED: &str =
+    "O limite de requisições do GitHub acabou: tente de novo em alguns minutos";
+
 fn classify(status: StatusCode, rate_limited: bool, detail: &str) -> GitHubError {
     let detail = detail.trim();
     match status.as_u16() {
-        403 | 429 if rate_limited => GitHubError::Denied(
-            "O limite de requisições do GitHub acabou: tente de novo em alguns minutos".into(),
-        ),
+        429 => GitHubError::Transient(RATE_LIMITED.into()),
+        403 if rate_limited => GitHubError::Transient(RATE_LIMITED.into()),
+        code @ 500..=599 => {
+            GitHubError::Transient(format!("O GitHub está com problemas (respondeu {code})"))
+        }
         401 => GitHubError::Denied(
             "O GitHub não aceitou a credencial: o token expirou ou foi revogado".into(),
         ),
@@ -307,8 +315,13 @@ mod tests {
     fn erros_em_palavras() {
         assert!(matches!(
             classify(StatusCode::FORBIDDEN, true, ""),
-            GitHubError::Denied(message) if message.contains("limite")
+            GitHubError::Transient(message) if message.contains("limite")
         ));
+        for status in [StatusCode::BAD_GATEWAY, StatusCode::TOO_MANY_REQUESTS] {
+            let error = classify(status, false, "");
+            assert!(matches!(error, GitHubError::Transient(_)), "{status}");
+            assert!(AppError::from(error).status().is_server_error());
+        }
         assert!(matches!(
             classify(StatusCode::UNAUTHORIZED, false, "Bad credentials"),
             GitHubError::Denied(message) if message.contains("expirou")

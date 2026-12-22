@@ -206,6 +206,19 @@ void main() {
       expect(dockerTransferSummary(spec), contains('1 volume ('));
     });
 
+    test('falha com a origem por religar não parece em andamento', () {
+      final json = _transferJson();
+      expect(
+        dockerTransferMeta(DockerTransferView.fromJson(json)).label,
+        'Em andamento',
+      );
+      json['finishedAt'] = '2026-11-30T10:05:00Z';
+      json['error'] = 'O agente do destino caiu';
+      final meta = dockerTransferMeta(DockerTransferView.fromJson(json));
+      expect(meta.label, contains('religando a origem'));
+      expect(meta.active, isTrue);
+    });
+
     test('a origem guardada diz até quando', () {
       final forever = DockerTransferView.fromJson(
         _transferJson(status: 'source_retired', retainDays: null),
@@ -352,6 +365,47 @@ void main() {
         api.calls.where((call) => call.startsWith('POST')),
         isEmpty,
         reason: 'nada sai antes de confirmar',
+      );
+    });
+
+    testWidgets('remover a origem só oferece os volumes copiados', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1100, 1400);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final json = _transferJson(status: 'source_retired', stage: 'verify');
+      Map<String, dynamic> volume(String source, {bool? copied}) =>
+          <String, dynamic>{
+            'key': source,
+            'source': source,
+            'target': source,
+            'copied': ?copied,
+          };
+      (json['spec'] as Map<String, dynamic>)['volumes'] = <dynamic>[
+        volume('sgc_pgdata', copied: true),
+        volume('sgc_cache', copied: false),
+        volume('sgc_antigo'),
+      ];
+      await tester.pumpWidget(
+        _host(
+          DockerTransferCard(
+            transfer: DockerTransferView.fromJson(json),
+            canDecide: true,
+          ),
+          role: UserRole.admin,
+          api: _RecordingApi(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Remover a origem de vez'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Remover também 1 volume'), findsOneWidget);
+      expect(find.textContaining('destino: sgc_pgdata'), findsOneWidget);
+      expect(
+        find.textContaining('destino: sgc_cache, sgc_antigo.'),
+        findsOneWidget,
       );
     });
   });

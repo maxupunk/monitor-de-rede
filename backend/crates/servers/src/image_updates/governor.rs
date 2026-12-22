@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use loco_rs::app::AppContext;
 use tokio::sync::Semaphore;
 
-use agent_protocol::docker::{stacks::RegistryAuth, updates::UPDATE_LABEL};
+use agent_protocol::docker::stacks::RegistryAuth;
 
 use super::{
     reference::ImageRef,
@@ -57,7 +57,6 @@ struct Inner {
     backoff_until: Mutex<HashMap<String, DateTime<Utc>>>,
     cache: Mutex<HashMap<CacheKey, CacheEntry>>,
     checking_hosts: Mutex<HashSet<i64>>,
-    update_labels: Mutex<HashMap<(i64, String), String>>,
     client: RegistryClient,
 }
 
@@ -69,7 +68,6 @@ impl Default for Inner {
             backoff_until: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             checking_hosts: Mutex::new(HashSet::new()),
-            update_labels: Mutex::new(HashMap::new()),
             client: RegistryClient::default(),
         }
     }
@@ -138,30 +136,6 @@ impl RegistryGovernor {
     #[must_use]
     pub fn is_checking(&self, probe_id: i64) -> bool {
         self.lock_checking().contains(&probe_id)
-    }
-
-    /// Atualiza as labels soberanas `com.netmonitor.update` observadas no
-    /// último inventário de `probe_id` (substitui entradas antigas do host).
-    pub fn set_host_update_labels(&self, probe_id: i64, labels: HashMap<String, String>) {
-        let mut map = self.lock_update_labels();
-        map.retain(|(id, _), _| *id != probe_id);
-        for (container_name, value) in labels {
-            map.insert((probe_id, container_name), value);
-        }
-    }
-
-    /// Mapa contendo a label soberana `com.netmonitor.update` do container,
-    /// caso observada no último inventário do host.
-    #[must_use]
-    pub fn container_update_labels(
-        &self,
-        probe_id: i64,
-        container_name: &str,
-    ) -> HashMap<String, String> {
-        self.lock_update_labels()
-            .get(&(probe_id, container_name.to_string()))
-            .map(|value| HashMap::from([(UPDATE_LABEL.to_string(), value.clone())]))
-            .unwrap_or_default()
     }
 
     /// Consulta o cache sem fazer rede.
@@ -320,13 +294,6 @@ impl RegistryGovernor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
-    fn lock_update_labels(&self) -> std::sync::MutexGuard<'_, HashMap<(i64, String), String>> {
-        self.inner
-            .update_labels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 }
 
 #[cfg(test)]
@@ -389,35 +356,5 @@ mod tests {
         assert!(gov.begin_host_check(12).is_none());
         drop(guard);
         assert!(!gov.is_checking(12));
-    }
-
-    #[test]
-    fn labels_soberanas_sao_substituidas_por_host() {
-        let gov = RegistryGovernor::default();
-        gov.set_host_update_labels(
-            12,
-            HashMap::from([
-                ("web".into(), "notify".into()),
-                ("old".into(), "disabled".into()),
-            ]),
-        );
-        gov.set_host_update_labels(99, HashMap::from([("other".into(), "notify".into())]));
-
-        assert_eq!(
-            gov.container_update_labels(12, "web")
-                .get(UPDATE_LABEL)
-                .map(String::as_str),
-            Some("notify")
-        );
-
-        // Novo inventário no host 12 remove `old` sem tocar no host 99.
-        gov.set_host_update_labels(12, HashMap::from([("web".into(), "notify".into())]));
-        assert!(gov.container_update_labels(12, "old").is_empty());
-        assert_eq!(
-            gov.container_update_labels(99, "other")
-                .get(UPDATE_LABEL)
-                .map(String::as_str),
-            Some("notify")
-        );
     }
 }

@@ -13,6 +13,7 @@ class DockerTransferVolume {
     required this.target,
     this.services = const <String>[],
     this.sizeBytes,
+    this.copied,
   });
 
   final String key;
@@ -23,6 +24,9 @@ class DockerTransferVolume {
   /// O tamanho na origem, quando a Engine mediu.
   final int? sizeBytes;
 
+  /// Já está no destino. `null`: migração antiga, sem esse registro.
+  final bool? copied;
+
   factory DockerTransferVolume.fromJson(Map<String, dynamic> json) =>
       DockerTransferVolume(
         key: (json['key'] as String?) ?? '',
@@ -30,6 +34,7 @@ class DockerTransferVolume {
         target: (json['target'] as String?) ?? '',
         services: asStringList(json['services']),
         sizeBytes: parseIntOrNull(json['sizeBytes']),
+        copied: json['copied'] as bool?,
       );
 }
 

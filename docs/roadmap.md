@@ -826,6 +826,15 @@ Cada item carrega severidade, esforço, responsável sugerido e critério de ace
     - Raiz das stacks do deploy contínuo num volume nomeado (`/stacks`): o agente descobre o caminho dele no host pela Engine e cria o link no próprio container, sem pasta a preparar no servidor ([ADR 021](adr/021-deploy-continuo-pelo-agente.md) §3).
     - Compose sem repetição (âncoras `x-service`, `x-logging`, `x-netmonitor-image`) e `.env.example` sem nenhuma linha ativa que só repetisse o padrão (o `FRONTEND_ORIGIN` de dev vazava para a produção).
 
+- [x] **Vistoria de Docker, runners e deploy** 🟢 Concluído (2026-12-22; adendos nos ADRs [021](adr/021-deploy-continuo-pelo-agente.md), [023](adr/023-compilacao-no-servidor.md), [026](adr/026-mover-projeto-entre-servidores.md), [029](adr/029-runners-github-pelo-agente.md), [030](adr/030-atualizacao-de-imagens.md) e [032](adr/032-limpar-residuo-de-projeto.md))
+  - **Arquivos:** `backend/crates/servers/src/{ci_runners,deploys,docker,image_updates}/`, `backend/crates/servers/src/heartbeat.rs`, `backend/crates/nucleo/src/services/agent_runtime/session.rs`, `frontend/lib/features/servers/`
+  - **Implementado:**
+    - Runners: vagas próprias no agente, visibilidade conferida antes de cada JIT, pausa sem interromper job, contenção do laço de quebra e memória com unidade.
+    - Deploy: execução órfã encerrada, rollback só do que mudou, `.env` corrigido no deploy pendente, commit já compilado reaproveitado, remoção segura.
+    - Docker: recreate sem herdar a imagem antiga, volume anônimo preservado, rollback conferido, logs de container com TTY, limpeza de projeto que apaga de fato.
+    - Telas: editar aplicação e alvo, erro visível em cada ação, ações por estado do container, migração com cancelar e estado certo ao devolver a origem.
+  - **Migrations:** `m20261222_000001_ci_runner_memory_unit` e `m20261222_000003_image_update_labels`.
+
 ---
 
 ## 7. Matriz obrigatória de validação

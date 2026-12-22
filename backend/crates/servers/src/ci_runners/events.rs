@@ -10,10 +10,13 @@
 //!   `{ "id": id, "deleted": true }` no mesmo tópico.
 //! * A configuração JIT nunca passa por aqui.
 
-use loco_rs::app::AppContext;
-use serde_json::json;
+use std::collections::HashSet;
 
-use netmonitor_core::events::EventBus;
+use loco_rs::app::AppContext;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use serde_json::{json, Value};
+
+use netmonitor_core::{events::EventBus, models::ci_runner_pools, shared::errors::AppResult};
 
 use super::{hosts, pools};
 
@@ -84,6 +87,68 @@ pub async fn publish_pool(ctx: &AppContext, pool_id: i64) {
             );
         }
     }
+}
+
+/// Republica o servidor e os pools dele quando o agente conecta ou cai: a
+/// ficha "online" muda mesmo sem o estado do pool mudar (pausado, em erro).
+pub async fn publish_agent(ctx: &AppContext, agent_id: i64) {
+    let pools = ci_runner_pools::Entity::find()
+        .filter(ci_runner_pools::Column::ProbeId.eq(agent_id))
+        .order_by_asc(ci_runner_pools::Column::Id)
+        .all(&ctx.db)
+        .await;
+    match pools {
+        Ok(pools) if !pools.is_empty() => {
+            for pool in pools {
+                publish_pool(ctx, pool.id).await;
+            }
+        }
+        Ok(_) => publish_host(ctx, agent_id).await,
+        Err(error) => {
+            tracing::warn!(agent_id, %error, "não foi possível republicar os pools do servidor");
+        }
+    }
+}
+
+fn snapshot_ids(bus: &EventBus, topic: &str, field: &str) -> HashSet<i64> {
+    bus.current_snapshots()
+        .iter()
+        .filter(|event| event.event_type == topic)
+        .filter_map(|event| event.payload.get(field).and_then(Value::as_i64))
+        .collect()
+}
+
+/// Descarta os snapshots de pools e servidores que já não existem no banco (o
+/// agente foi excluído e levou os pools em cascata), avisando as abas.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn forget_missing(ctx: &AppContext) -> AppResult<()> {
+    let Ok(bus) = EventBus::from_context(ctx) else {
+        return Ok(());
+    };
+    // Os snapshots antes do banco: um pool criado no meio não parece excluído.
+    let known_pools = snapshot_ids(&bus, POOL_EVENT, "id");
+    let known_hosts = snapshot_ids(&bus, HOST_EVENT, "agentId");
+    if !known_pools.is_empty() {
+        let stored: HashSet<i64> = ci_runner_pools::Entity::find()
+            .all(&ctx.db)
+            .await?
+            .into_iter()
+            .map(|pool| pool.id)
+            .collect();
+        for id in known_pools.difference(&stored) {
+            forget_and_notify_deleted(&bus, *id);
+        }
+    }
+    if !known_hosts.is_empty() {
+        let agents = pools::agents(ctx).await?;
+        for id in known_hosts.iter().filter(|id| !agents.contains_key(id)) {
+            bus.forget_snapshots(&host_snapshot_key(*id));
+        }
+    }
+    Ok(())
 }
 
 /// Publica o pool no SSE (mais ocupação do host) e acorda o supervisor para

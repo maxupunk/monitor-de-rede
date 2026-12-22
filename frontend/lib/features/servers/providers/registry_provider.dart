@@ -12,10 +12,12 @@ class RegistryState {
     this.tokens = const <RegistryTokenView>[],
     this.loadingTokens = false,
     this.tokensLoaded = false,
+    this.tokensError,
     this.justCreatedToken,
     this.exceptions = const <RegistryExceptionView>[],
     this.loadingExceptions = false,
     this.exceptionsLoaded = false,
+    this.exceptionsError,
     this.loading = false,
     this.error,
     this.revision = 0,
@@ -25,10 +27,12 @@ class RegistryState {
   final List<RegistryTokenView> tokens;
   final bool loadingTokens;
   final bool tokensLoaded;
+  final String? tokensError;
   final RegistryTokenCreated? justCreatedToken;
   final List<RegistryExceptionView> exceptions;
   final bool loadingExceptions;
   final bool exceptionsLoaded;
+  final String? exceptionsError;
   final bool loading;
   final String? error;
   final int revision;
@@ -38,11 +42,15 @@ class RegistryState {
     List<RegistryTokenView>? tokens,
     bool? loadingTokens,
     bool? tokensLoaded,
+    String? tokensError,
+    bool clearTokensError = false,
     RegistryTokenCreated? justCreatedToken,
     bool clearJustCreatedToken = false,
     List<RegistryExceptionView>? exceptions,
     bool? loadingExceptions,
     bool? exceptionsLoaded,
+    String? exceptionsError,
+    bool clearExceptionsError = false,
     bool? loading,
     String? error,
     bool clearError = false,
@@ -53,12 +61,16 @@ class RegistryState {
       tokens: tokens ?? this.tokens,
       loadingTokens: loadingTokens ?? this.loadingTokens,
       tokensLoaded: tokensLoaded ?? this.tokensLoaded,
+      tokensError: clearTokensError ? null : (tokensError ?? this.tokensError),
       justCreatedToken: clearJustCreatedToken
           ? null
           : (justCreatedToken ?? this.justCreatedToken),
       exceptions: exceptions ?? this.exceptions,
       loadingExceptions: loadingExceptions ?? this.loadingExceptions,
       exceptionsLoaded: exceptionsLoaded ?? this.exceptionsLoaded,
+      exceptionsError: clearExceptionsError
+          ? null
+          : (exceptionsError ?? this.exceptionsError),
       loading: loading ?? this.loading,
       error: clearError ? null : (error ?? this.error),
       revision: revision ?? this.revision,
@@ -165,7 +177,7 @@ class RegistryNotifier extends Notifier<RegistryState> {
   }
 
   Future<List<RegistryTokenView>> fetchTokens() async {
-    state = state.copyWith(loadingTokens: true);
+    state = state.copyWith(loadingTokens: true, clearTokensError: true);
     try {
       final raw = await _api.get<List<dynamic>>('/registry/tokens');
       final list = List<RegistryTokenView>.unmodifiable(
@@ -177,8 +189,14 @@ class RegistryNotifier extends Notifier<RegistryState> {
         tokensLoaded: true,
       );
       return list;
-    } catch (_) {
-      state = state.copyWith(loadingTokens: false);
+    } catch (err) {
+      state = state.copyWith(
+        loadingTokens: false,
+        tokensError: describeError(
+          err,
+          fallback: 'Não foi possível carregar os tokens.',
+        ),
+      );
       return state.tokens;
     }
   }
@@ -216,7 +234,7 @@ class RegistryNotifier extends Notifier<RegistryState> {
   }
 
   Future<List<RegistryExceptionView>> fetchExceptions() async {
-    state = state.copyWith(loadingExceptions: true);
+    state = state.copyWith(loadingExceptions: true, clearExceptionsError: true);
     try {
       final raw = await _api.get<List<dynamic>>('/registry/exceptions');
       final list = List<RegistryExceptionView>.unmodifiable(
@@ -228,8 +246,14 @@ class RegistryNotifier extends Notifier<RegistryState> {
         exceptionsLoaded: true,
       );
       return list;
-    } catch (_) {
-      state = state.copyWith(loadingExceptions: false);
+    } catch (err) {
+      state = state.copyWith(
+        loadingExceptions: false,
+        exceptionsError: describeError(
+          err,
+          fallback: 'Não foi possível carregar as exceções.',
+        ),
+      );
       return state.exceptions;
     }
   }

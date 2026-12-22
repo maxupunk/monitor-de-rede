@@ -26,6 +26,8 @@
 //! | [`runs`] | o registro de cada deploy e a visão que a tela recebe |
 //! | [`orchestrator`] | pedir, aprovar, agendar, despachar |
 //! | [`executor`] | executar: backup, agente, rollback |
+//! | [`live`] | o que este processo executa agora (ADR 028) |
+//! | [`removal`] | apagar aplicação ou alvo sem deixar execução solta |
 //! | [`events`] | o andamento pelo SSE |
 //! | [`notify`] | os avisos (canais e Web Push) |
 //! | [`workflow`] | o `.github/workflows/deploy.yml` sugerido — puro |
@@ -41,6 +43,7 @@
 pub mod access;
 pub mod ai_tools;
 pub mod applications;
+pub mod backoff;
 pub mod builds;
 pub mod catalog;
 pub mod connections;
@@ -53,13 +56,17 @@ pub mod executor;
 pub mod github;
 pub mod guide;
 pub mod images;
+pub mod live;
 pub mod next_revision;
 pub mod notify;
 pub mod oidc;
 pub mod orchestrator;
 pub mod readiness;
 pub mod refs;
+pub mod removal;
 pub mod runs;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod usage;
 pub mod webhook;
 pub mod window;

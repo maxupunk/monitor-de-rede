@@ -31,6 +31,7 @@ use crate::{
 };
 
 use agent_protocol::docker::{
+    ci_runners::MAX_RUNNERS_PER_HOST,
     images::ImageImportRequest,
     transfers::{ImageSaveRequest, VolumeImportRequest, VolumeSyncRequest},
 };
@@ -47,6 +48,10 @@ const MAX_CONCURRENT_REQUESTS: usize = 16;
 /// Operações longas/de stream simultâneas (`FollowLogs`, `ImageBuild`, `StackDeploy`, etc.)
 /// em cota separada para nunca matarem de fome monitores nem ações rápidas.
 const MAX_CONCURRENT_STREAMS: usize = 8;
+/// Acompanhamentos de runner (`RunnerWait`) simultâneos: cada um só espera, por
+/// até um dia. Na cota dos streams, 8 runners vivos deixariam o host sem vaga
+/// para deploy, build, logs e para subir o runner seguinte.
+const MAX_RUNNER_WAITS: usize = MAX_RUNNERS_PER_HOST as usize;
 const INVENTORY_EVERY: u32 = 5;
 /// Pontes simultâneas (banco, ADR 013; volume, ADR 014): o resto dos pedidos
 /// não pode ficar sem vaga por causa de backups e downloads.
@@ -174,9 +179,17 @@ const fn is_long_running(command: &Command) -> bool {
                 | DockerCall::Compose { .. }
                 | DockerCall::UpdateContainer { .. }
                 | DockerCall::RunnerStart { .. }
-                | DockerCall::RunnerWait { .. }
         } | Command::Throughput { .. }
             | Command::Discovery { .. }
+    )
+}
+
+const fn is_runner_wait(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Docker {
+            call: DockerCall::RunnerWait { .. }
+        }
     )
 }
 
@@ -263,6 +276,7 @@ pub async fn run_with_shutdown(
     let mut live = LivePublisher::new(deps.clone(), envelopes.clone());
     let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     let stream_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS));
+    let runner_wait_limiter = Arc::new(Semaphore::new(MAX_RUNNER_WAITS));
     let tunnel_slots = Arc::new(Semaphore::new(MAX_TUNNELS));
     let mut in_flight: HashMap<Uuid, CancellationToken> = HashMap::new();
     let mut tunnel_routes: HashMap<Uuid, mpsc::Sender<Vec<u8>>> = HashMap::new();
@@ -329,7 +343,9 @@ pub async fn run_with_shutdown(
                                 }));
                             }
                             None => {
-                                let chosen_limiter = if is_long_running(&command) {
+                                let chosen_limiter = if is_runner_wait(&command) {
+                                    runner_wait_limiter.clone()
+                                } else if is_long_running(&command) {
                                     stream_limiter.clone()
                                 } else {
                                     limiter.clone()
@@ -1052,6 +1068,90 @@ mod tests {
         })
         .await
         .expect("pedido rápido não pode esperar FollowLogs");
+        assert!(matches!(
+            answered,
+            Some(Body::Response {
+                outcome: Outcome::Ok { .. }
+            })
+        ));
+
+        drop(to_agent);
+        let _ = tokio::time::timeout(Duration::from_secs(2), agent).await;
+    }
+
+    struct EndlessRunnerWait;
+
+    #[async_trait]
+    impl CommandExecutor for EndlessRunnerWait {
+        async fn execute(
+            &self,
+            command: Command,
+            _chunks: mpsc::UnboundedSender<Value>,
+            cancel: CancellationToken,
+        ) -> Result<Value, RemoteError> {
+            if is_runner_wait(&command) {
+                cancel.cancelled().await;
+                return Err(RemoteError::cancelled());
+            }
+            Ok(json!(["ok"]))
+        }
+    }
+
+    #[tokio::test]
+    async fn runners_no_teto_do_host_nao_travam_as_operacoes_longas() {
+        let (to_agent, incoming) = mpsc::channel(64);
+        let (outgoing, mut from_agent) = mpsc::channel(64);
+        let deps = SessionDeps {
+            executor: Arc::new(EndlessRunnerWait),
+            outbox: Arc::new(Outbox::in_memory(10)),
+            live: Arc::new(NoLiveSource),
+            tunnels: Arc::new(NoTunnels),
+        };
+        let agent = tokio::spawn(run(deps, hello(), incoming, outgoing));
+
+        from_agent.recv().await.expect("hello");
+        to_agent
+            .send(text(&Envelope::new(Body::Welcome(Welcome {
+                probe_id: 1,
+                name: "srv".into(),
+                live_interval_ms: 0,
+            }))))
+            .await
+            .expect("welcome");
+
+        for i in 0..MAX_RUNNERS_PER_HOST {
+            let wait = Envelope::new(Body::Request {
+                deadline_ms: 60_000,
+                command: Command::Docker {
+                    call: DockerCall::RunnerWait {
+                        name: format!("netmonitor-ci-1-{i}"),
+                    },
+                },
+            });
+            to_agent.send(text(&wait)).await.expect("wait");
+        }
+        let pull = Envelope::new(Body::Request {
+            deadline_ms: 5_000,
+            command: Command::Docker {
+                call: DockerCall::PullImage {
+                    image: "nginx:1".into(),
+                    registry: None,
+                },
+            },
+        });
+        to_agent.send(text(&pull)).await.expect("pull");
+
+        let answered = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(WireFrame::Text(raw)) = from_agent.recv().await {
+                let env = Envelope::decode(&raw).expect("quadro");
+                if env.id == pull.id {
+                    return Some(env.body);
+                }
+            }
+            None
+        })
+        .await
+        .expect("operação longa não pode esperar os RunnerWait");
         assert!(matches!(
             answered,
             Some(Body::Response {

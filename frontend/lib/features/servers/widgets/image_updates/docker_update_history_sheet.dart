@@ -5,6 +5,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -126,15 +127,10 @@ class _DockerUpdateHistoryBodyState
       await _load();
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            describeError(
-              err,
-              fallback: 'Não foi possível iniciar a reversão.',
-            ),
-          ),
-        ),
+      setState(() => _revertingIds.remove(run.id));
+      await showDockerActionError(
+        context,
+        describeError(err, fallback: 'Não foi possível iniciar a reversão.'),
       );
     } finally {
       if (mounted) setState(() => _revertingIds.remove(run.id));

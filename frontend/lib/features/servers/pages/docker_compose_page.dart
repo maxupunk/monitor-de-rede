@@ -11,6 +11,7 @@ import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_transfer_wizard.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_batch_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/project_prune_dialog.dart';
@@ -51,8 +52,20 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
     final confirmed = await showConfirmActionDialog(
       context: context,
       title: '$label em $targetLabel?',
-      message:
-          'A operação será executada pelo agente Docker remoto e o progresso aparecerá no painel de operações.',
+      message: switch (action) {
+        'down' =>
+          'Os containers e as redes do projeto serão removidos; os volumes '
+              '(os dados) ficam. O projeto sai desta lista e não dá para '
+              'religá-lo por aqui. Para só desligar e poder voltar, use '
+              '"Parar".',
+        'stop' =>
+          'Os containers são desligados, mas continuam guardados. Para '
+              'religar, use "Reiniciar". O andamento aparece no painel de '
+              'operações.',
+        _ =>
+          'O agente deste servidor executa a operação, e o andamento aparece '
+              'no painel de operações.',
+      },
       confirmLabel: label,
       tone: (action == 'down' || action == 'stop')
           ? SemanticTone.warning
@@ -60,14 +73,12 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
     );
     if (!confirmed || !mounted) return;
 
-    final ok = await ref
-        .read(dockerProvider.notifier)
-        .runComposeAction(project.name, action, service: service);
-    if (ok && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Operação "$label" enviada para $targetLabel.')),
-      );
-    }
+    await runDockerAction(
+      context,
+      (docker) =>
+          docker.runComposeAction(project.name, action, service: service),
+      success: 'Operação "$label" enviada para $targetLabel.',
+    );
   }
 
   Future<void> _updateProjectImages(
@@ -97,14 +108,11 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
       }
     } catch (err) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              describeError(
-                err,
-                fallback: 'Não foi possível iniciar a atualização do projeto.',
-              ),
-            ),
+        await showDockerActionError(
+          context,
+          describeError(
+            err,
+            fallback: 'Não foi possível iniciar a atualização do projeto.',
           ),
         );
       }
@@ -141,11 +149,15 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
         ),
         const SizedBox(height: 10),
 
-        if (!composeReady) ...<Widget>[
+        // Desconectado não é falta de permissão nem de plugin: o aviso do
+        // layout já diz que o agente está fora.
+        if (selectedHost != null &&
+            selectedHost.online &&
+            !composeReady) ...<Widget>[
           NestedPanel(
             tone: SemanticTone.info,
             child: Text(
-              selectedHost?.composeAvailable != true
+              !selectedHost.composeAvailable
                   ? 'O plugin docker compose não está disponível neste host.'
                   : 'A permissão "compose" não está liberada em AGENT_ALLOW / LOCAL_AGENT_ALLOW neste agente.',
             ),

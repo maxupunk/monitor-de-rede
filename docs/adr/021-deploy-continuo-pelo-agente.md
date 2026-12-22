@@ -184,3 +184,27 @@ agentes). O andamento vai pelo SSE (`deploys:run` como snapshot, `deploys:log`,
   `deploy_env_versions`, `deploy_runs`).
 - Remover a conexão apaga a chave da central, mas o app continua no GitHub: a
   tela leva às configurações dele para apagá-lo de vez.
+
+## Adendo (2026-12-22) — O deploy que não termina sozinho
+
+- **Execução com dono.** Um `running` do banco só vale enquanto alguém o
+  acompanha neste processo (`deploys/live.rs`). O que ficou órfão (a central
+  reiniciou, a tarefa morreu) vira falha com o que conferir, em vez de travar
+  o alvo. O registro é por processo: com várias instâncias da API, quem
+  encerra é o líder.
+- **O fim não se perde.** A gravação do resultado insiste por alguns minutos
+  com o banco fora (`deploys/backoff.rs`).
+- **Voltar atrás só o que mudou.** O executor sabe se o `up` chegou a começar:
+  sem isso, só os arquivos da stack voltam, e os containers no ar não são
+  tocados.
+- **`.env` corrigido vale para o deploy que ainda não começou.** A restauração
+  de uma versão fica com o `.env` dela.
+- **Remover aplicação ou alvo** é recusado com deploy em curso; o que estava
+  na fila é cancelado antes.
+- **O compose manual não troca a versão de um alvo de deploy** (`409` em `up` e
+  `pull`): a tag da imagem só existe no ambiente do deploy.
+- **A limpeza depois do deploy** remove só as tags antigas das imagens da
+  stack, nunca as imagens sem tag do host: uma delas pode ser a versão
+  anterior guardada para reverter ([ADR 030](030-atualizacao-de-imagens.md)).
+- Serviço que terminou com código 0 (uma migração) não conta como falha.
+- Queda ou limite de uso do GitHub é erro passageiro (`503`), não recusa.

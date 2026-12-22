@@ -48,7 +48,8 @@ use crate::{
             },
             release, send_bounded,
             service::{
-                disconnect_session, publish_status, to_view, AgentService, ENROLLMENT_TTL_SECONDS,
+                disconnect_session, publish_deleted, publish_status, to_view, AgentService,
+                ENROLLMENT_TTL_SECONDS,
             },
             updates,
         },
@@ -326,6 +327,7 @@ async fn destroy(
 ) -> AppResult<Response> {
     let probe = AgentService::new(&ctx.db).delete(id).await?;
     disconnect_session(&ctx, probe.id);
+    publish_deleted(&ctx, probe.id).await;
     audit(
         &ctx,
         &headers,

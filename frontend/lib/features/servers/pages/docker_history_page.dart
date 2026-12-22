@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/latest_request.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_history_widgets.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -36,6 +37,10 @@ class _DockerHistoryPageState extends ConsumerState<DockerHistoryPage> {
   String? _selectedContainerName;
   ContainerHistoryResponse? _containerHistory;
   bool _loadingContainer = false;
+  String? _containerError;
+
+  final LatestRequest _hostRequest = LatestRequest();
+  final LatestRequest _containerRequest = LatestRequest();
 
   @override
   void initState() {
@@ -43,19 +48,31 @@ class _DockerHistoryPageState extends ConsumerState<DockerHistoryPage> {
     Future<void>.microtask(_loadHistory);
   }
 
-  Future<void> _loadHistory() async {
+  /// [clear] tira da tela os números de outro servidor ou período; recarregar
+  /// o mesmo os mantém até a resposta.
+  Future<void> _loadHistory({bool clear = false}) async {
+    if (!mounted) return;
     final hostKey = ref.read(dockerProvider).selectedHostKey;
     if (hostKey.isEmpty) return;
+    final ticket = _hostRequest.begin();
+    _containerRequest.invalidate();
     setState(() {
+      if (clear || hostKey != _loadedHostKey) {
+        _history = null;
+        _containerHistory = null;
+      }
+      if (hostKey != _loadedHostKey) _selectedContainerName = null;
       _loading = true;
+      _loadingContainer = false;
       _error = null;
+      _containerError = null;
       _loadedHostKey = hostKey;
     });
     try {
       final resp = await ref
           .read(dockerProvider.notifier)
           .fetchHostHistory(_range, hostKey: hostKey);
-      if (!mounted) return;
+      if (!mounted || !_hostRequest.isCurrent(ticket)) return;
       final containers = resp.containers;
       String? nextSelected = _selectedContainerName;
       if (nextSelected != null &&
@@ -74,7 +91,7 @@ class _DockerHistoryPageState extends ConsumerState<DockerHistoryPage> {
         await _loadContainerHistory(nextSelected);
       }
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || !_hostRequest.isCurrent(ticket)) return;
       setState(() {
         _error = describeError(err, fallback: 'Erro ao carregar histórico.');
         _loading = false;
@@ -96,20 +113,29 @@ class _DockerHistoryPageState extends ConsumerState<DockerHistoryPage> {
   Future<void> _loadContainerHistory(String name) async {
     final hostKey = ref.read(dockerProvider).selectedHostKey;
     if (hostKey.isEmpty) return;
+    final ticket = _containerRequest.begin();
     setState(() {
       _selectedContainerName = name;
+      _containerHistory = null;
+      _containerError = null;
       _loadingContainer = true;
     });
     try {
       final resp = await _fetchContainerSeries(name);
-      if (!mounted) return;
+      if (!mounted || !_containerRequest.isCurrent(ticket)) return;
       setState(() {
         _containerHistory = resp;
         _loadingContainer = false;
       });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _loadingContainer = false);
+    } catch (err) {
+      if (!mounted || !_containerRequest.isCurrent(ticket)) return;
+      setState(() {
+        _containerError = describeError(
+          err,
+          fallback: 'Erro ao carregar histórico do container.',
+        );
+        _loadingContainer = false;
+      });
     }
   }
 
@@ -135,8 +161,10 @@ class _DockerHistoryPageState extends ConsumerState<DockerHistoryPage> {
   @override
   Widget build(BuildContext context) {
     final hostKey = ref.watch(dockerProvider).selectedHostKey;
-    if (hostKey.isNotEmpty && hostKey != _loadedHostKey && !_loading) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _loadHistory());
+    if (hostKey.isNotEmpty && hostKey != _loadedHostKey) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && hostKey != _loadedHostKey) _loadHistory();
+      });
     }
 
     final isDesktop = MediaQuery.sizeOf(context).width >= 840;
@@ -156,7 +184,7 @@ class _DockerHistoryPageState extends ConsumerState<DockerHistoryPage> {
           selectedRange: _range,
           onChanged: (nextRange) {
             setState(() => _range = nextRange);
-            _loadHistory();
+            _loadHistory(clear: true);
           },
           trailing: IconButton.filledTonal(
             tooltip: 'Recarregar histórico',
@@ -469,7 +497,12 @@ class _DockerHistoryPageState extends ConsumerState<DockerHistoryPage> {
                 '${selectedSummary.project?.isNotEmpty == true ? '${selectedSummary.project} · ' : ''}Período $_range',
             icon: Icons.insights,
             iconTone: SemanticTone.info,
-            child: _loadingContainer
+            child: _containerError != null
+                ? ErrorStateView(
+                    message: _containerError!,
+                    onRetry: () => _loadContainerHistory(selectedSummary.name),
+                  )
+                : _loadingContainer
                 ? const LoadingStateView(
                     message: 'Carregando série do container...',
                   )

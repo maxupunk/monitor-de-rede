@@ -1031,9 +1031,8 @@ async fn cancel_build(ctx: &AppContext, args: &ToolArgs, origin: &str) -> AppRes
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use loco_rs::app::AppContext;
-    use sea_orm::{ActiveModelTrait, ConnectOptions, Database, Set};
+    use sea_orm::{ActiveModelTrait, Set};
     use serde_json::json;
     use uuid::Uuid;
 
@@ -1041,33 +1040,14 @@ mod tests {
         ai::args::{McpToolContext, ToolArgs},
         audit::AuditActor,
         mcp::McpDeployAppCatalog,
-        models::{deploy_applications, deploy_builds, deploy_runs, deploy_targets, probes, users},
+        models::users,
         shared::errors::AppError,
     };
 
     use super::*;
-    use crate::{
-        deploys::ServersDeployAppCatalog,
-        migrations::{MigratorTrait, TestMigrator},
-    };
+    use crate::deploys::{testing::*, ServersDeployAppCatalog};
 
-    const COMMIT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const COMMIT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    async fn test_ctx() -> AppContext {
-        let db = Database::connect(
-            ConnectOptions::new("sqlite::memory:".to_owned())
-                .max_connections(1)
-                .min_connections(1)
-                .to_owned(),
-        )
-        .await
-        .expect("banco em memória");
-        TestMigrator::up(&db, None).await.expect("migrations");
-        let mut ctx = loco_rs::tests_cfg::app::get_app_context().await;
-        ctx.db = db;
-        ctx
-    }
 
     async fn insert_user(ctx: &AppContext, role: &str, active: bool) -> users::Model {
         let pid = Uuid::new_v4();
@@ -1085,113 +1065,6 @@ mod tests {
         .insert(&ctx.db)
         .await
         .expect("usuário")
-    }
-
-    async fn insert_agent(ctx: &AppContext, name: &str) -> probes::Model {
-        probes::ActiveModel {
-            name: Set(name.into()),
-            token_hash: Set(format!("hash-{name}")),
-            status: Set("offline".into()),
-            configuration: Set(Some(json!({ "role": "agent" }))),
-            ..Default::default()
-        }
-        .insert(&ctx.db)
-        .await
-        .expect("agente")
-    }
-
-    async fn insert_app(ctx: &AppContext, name: &str, slug: &str) -> deploy_applications::Model {
-        deploy_applications::ActiveModel {
-            name: Set(name.into()),
-            slug: Set(slug.into()),
-            repository: Set(format!("acme/{slug}")),
-            compose_files: Set(json!(["docker-compose.yml"])),
-            image_tag_variable: Set("IMAGE_TAG".into()),
-            images: Set(json!([])),
-            rollout: Set("parallel".into()),
-            builder: Set("netmonitor".into()),
-            build_args: Set(json!([])),
-            ..Default::default()
-        }
-        .insert(&ctx.db)
-        .await
-        .expect("aplicação")
-    }
-
-    async fn insert_target(
-        ctx: &AppContext,
-        app_id: i64,
-        probe_id: i64,
-        name: &str,
-        project: &str,
-        requires_approval: bool,
-    ) -> deploy_targets::Model {
-        deploy_targets::ActiveModel {
-            application_id: Set(app_id),
-            name: Set(name.into()),
-            probe_id: Set(Some(probe_id)),
-            project: Set(project.into()),
-            reference: Set("main".into()),
-            requires_approval: Set(requires_approval),
-            wait_timeout_secs: Set(180),
-            auto_rollback: Set(true),
-            keep_images: Set(3),
-            enabled: Set(true),
-            position: Set(0),
-            vulnerability_policy: Set("warn".into()),
-            require_provenance: Set(false),
-            ..Default::default()
-        }
-        .insert(&ctx.db)
-        .await
-        .expect("alvo")
-    }
-
-    async fn insert_run(
-        ctx: &AppContext,
-        app_id: i64,
-        target_id: i64,
-        status: RunStatus,
-        log: Option<&str>,
-    ) -> deploy_runs::Model {
-        deploy_runs::ActiveModel {
-            application_id: Set(app_id),
-            target_id: Set(target_id),
-            trigger: Set("manual".into()),
-            commit_sha: Set(COMMIT_A.into()),
-            image_tag: Set(COMMIT_A.into()),
-            status: Set(status.as_str().into()),
-            log: Set(log.map(str::to_owned)),
-            ..Default::default()
-        }
-        .insert(&ctx.db)
-        .await
-        .expect("run")
-    }
-
-    async fn insert_build(
-        ctx: &AppContext,
-        app_id: i64,
-        status: &str,
-        log: Option<&str>,
-    ) -> deploy_builds::Model {
-        let now = Utc::now().into();
-        deploy_builds::ActiveModel {
-            application_id: Set(app_id),
-            reference: Set(Some("refs/heads/main".into())),
-            commit_sha: Set(COMMIT_A.into()),
-            trigger: Set("manual".into()),
-            status: Set(status.into()),
-            no_cache: Set(false),
-            images: Set(json!([])),
-            log: Set(log.map(str::to_owned)),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
-        .insert(&ctx.db)
-        .await
-        .expect("build")
     }
 
     fn actor(user_id: i64) -> AuditActor {

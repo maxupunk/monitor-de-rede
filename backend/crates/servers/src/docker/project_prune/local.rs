@@ -14,8 +14,12 @@ use crate::docker::{
     protection::is_current_container,
     source::{DockerEngine, LocalEngine},
     stacks::StacksRoot,
+    transfers::facts::volume_list,
     DockerError,
 };
+
+/// Quantos links encadeados a prévia segue.
+const MAX_LINK_ROUNDS: usize = 8;
 
 /// A prévia da limpeza de um projeto deste host.
 ///
@@ -34,7 +38,7 @@ pub async fn plan(
         .iter()
         .map(|raw| ContainerFacts::from_summary(raw, is_current_container))
         .collect();
-    let containers = plan::project_containers(all, &request.project);
+    let (containers, others) = plan::split_project(all, &request.project);
     if containers.is_empty() {
         return Err(DockerError::NotFound);
     }
@@ -44,8 +48,10 @@ pub async fn plan(
         .path()
         .to_string_lossy()
         .into_owned();
-    let facts = plan::project_facts(&request.project, &containers, Some(&stacks_root))
+    let mut facts = plan::project_facts(&request.project, &containers, Some(&stacks_root))
         .map_err(DockerError::Validation)?;
+    let volumes = volume_list(engine.list_volumes_raw().await?);
+    plan::keep_for_others(&mut facts, &others, &plan::volume_devices(&volumes));
     let mut blockers = facts.blockers.clone();
     // Pasta recusada não é montada nem para olhar.
     if plan::unsafe_working_dir(&facts.working_dir, Some(&stacks_root)).is_some() {
@@ -54,20 +60,34 @@ pub async fn plan(
 
     let compose = read_compose(&request.image, &facts).await?;
     blockers.extend(plan::compose_blockers(&compose));
-    let keep = plan::keep_set(&facts, &compose);
-    let listing = helper::run(
-        &request.image,
-        &facts.working_dir,
-        Task::List,
-        &plan::dirs_to_list(&keep),
-    )
-    .await?;
-    Ok(plan::assemble(
-        &facts,
-        &keep,
-        plan::parse_listing(&listing),
-        blockers,
-    ))
+    let mut keep = plan::keep_set(&facts, &compose);
+    // Um link que fica pode apontar para outro: cada volta abre as pastas dos
+    // alvos novos.
+    for _ in 0..MAX_LINK_ROUNDS {
+        let output = helper::run(
+            &request.image,
+            &facts.working_dir,
+            Task::List,
+            &plan::dirs_to_list(&keep),
+        )
+        .await?;
+        let listing = plan::parse_listing(&output);
+        match plan::link_targets(&facts.working_dir, &keep, &listing) {
+            Ok(missing) if missing.is_empty() => {
+                return Ok(plan::assemble(&facts, &keep, listing, blockers));
+            }
+            Ok(missing) => {
+                keep.extend(missing);
+                keep = plan::outermost(keep);
+            }
+            Err(blocker) => {
+                blockers.push(blocker);
+                return Ok(plan::assemble(&facts, &keep, listing, blockers));
+            }
+        }
+    }
+    blockers.push("Os links da pasta do projeto se encadeiam demais: limpe pelo servidor".into());
+    Ok(plan::assemble(&facts, &keep, Vec::new(), blockers))
 }
 
 async fn read_compose(

@@ -32,7 +32,9 @@ use crate::{
 
 use super::{
     auto, check_is_actionable,
-    classify::{self, Classification, PreviousCheck, COMPOSE_SERVICE_LABEL},
+    classify::{
+        self, Classification, PreviousCheck, COMPOSE_DEPENDS_ON_LABEL, COMPOSE_SERVICE_LABEL,
+    },
     events,
     governor::{self, RegistryGovernor},
     notify,
@@ -48,6 +50,22 @@ use super::{
 /// Frequência com que o verificador no líder confere se algum host venceu o
 /// intervalo configurado (`interval_hours`).
 const POLL_SCHEDULE_TICK: Duration = Duration::from_secs(5 * 60);
+
+/// Consultas novas ao Docker Hub num ciclo. O limite do Hub é por conta ou IP
+/// da central, não por servidor verificado.
+#[derive(Debug, Default)]
+struct HubBudget {
+    used: u32,
+}
+
+impl HubBudget {
+    /// Gasta uma consulta; `false` com o orçamento esgotado.
+    fn spend(&mut self, limit: u32) -> bool {
+        let allowed = self.used < limit;
+        self.used += u32::from(allowed);
+        allowed
+    }
+}
 
 /// Resolve o digest de uma tag do registry próprio direto pelo banco (sem HTTP).
 pub async fn resolve_internal_digest(
@@ -89,6 +107,16 @@ pub async fn check_host(
     now: DateTime<Utc>,
     force: bool,
 ) -> AppResult<()> {
+    check_host_within(ctx, host_key, now, force, &mut HubBudget::default()).await
+}
+
+async fn check_host_within(
+    ctx: &AppContext,
+    host_key: &HostKey,
+    now: DateTime<Utc>,
+    force: bool,
+    budget: &mut HubBudget,
+) -> AppResult<()> {
     let probe_id = host_key.probe_id();
     let gov = RegistryGovernor::from_context(ctx);
     let Some(guard) = gov.begin_host_check(probe_id) else {
@@ -96,7 +124,7 @@ pub async fn check_host(
     };
     events::publish_host(ctx, host_key).await;
 
-    let result = check_host_inner(ctx, host_key, &gov, now, force).await;
+    let result = check_host_inner(ctx, host_key, &gov, now, force, budget).await;
     drop(guard);
     events::publish_host(ctx, host_key).await;
     result
@@ -125,6 +153,7 @@ async fn check_host_inner(
     gov: &RegistryGovernor,
     now: DateTime<Utc>,
     force: bool,
+    budget: &mut HubBudget,
 ) -> AppResult<()> {
     let probe_id = host_key.probe_id();
     let host = hosts::resolve(ctx, *host_key)?;
@@ -155,13 +184,9 @@ async fn check_host_inner(
     // 1. Prepara containers e coleta o conjunto deduplicado de consultas.
     let mut prepared = Vec::with_capacity(containers.len());
     let mut unique_queries: HashMap<QueryKey, ImageRef> = HashMap::new();
-    let mut observed_update_labels: HashMap<String, String> = HashMap::new();
 
     for summary in containers {
         let name = summary.display_name();
-        if let Some(raw_label) = summary.labels.get(UPDATE_LABEL) {
-            observed_update_labels.insert(name.clone(), raw_label.clone());
-        }
         let service = summary.labels.get(COMPOSE_SERVICE_LABEL).cloned();
         let effective = plan::effective_policy(
             &host_policies,
@@ -223,11 +248,9 @@ async fn check_host_inner(
             query_key,
         });
     }
-    gov.set_host_update_labels(probe_id, observed_update_labels);
 
     // 2. Consulta cada referência única (registry próprio no banco ou HTTP via governor).
     let ttl = governor::cache_ttl(cfg.interval_hours);
-    let mut hub_budget_used: u32 = 0;
     let mut results: HashMap<QueryKey, Result<RemoteDigest, RegistryError>> = HashMap::new();
 
     for (key, img) in unique_queries {
@@ -240,7 +263,7 @@ async fn check_host_inner(
             ttl,
             force,
             now,
-            &mut hub_budget_used,
+            budget,
         )
         .await;
         if let Some(outcome) = outcome {
@@ -315,7 +338,7 @@ async fn query_reference(
     ttl: chrono::Duration,
     force: bool,
     now: DateTime<Utc>,
-    hub_budget_used: &mut u32,
+    budget: &mut HubBudget,
 ) -> Option<Result<RemoteDigest, RegistryError>> {
     if cfg.is_internal_registry(&img.registry) {
         let tag = img.tag.as_deref().unwrap_or("latest");
@@ -325,12 +348,9 @@ async fn query_reference(
     // Orçamento do Docker Hub conta apenas consultas novas (fora do cache).
     let is_hub = img.registry == DOCKER_HUB_REGISTRY;
     let in_cache = gov.cached(img, ttl, force, now).is_some();
-    if is_hub && !in_cache {
-        if *hub_budget_used >= cfg.docker_hub_budget {
-            // Fica para o próximo ciclo (`None` mantém pendente/stale).
-            return None;
-        }
-        *hub_budget_used += 1;
+    if is_hub && !in_cache && !budget.spend(cfg.docker_hub_budget) {
+        // Fica para o próximo ciclo (`None` mantém pendente/stale).
+        return None;
     }
 
     let auth = match access::registry_auth_for(&ctx.db, &img.registry, pinned_credential_id).await {
@@ -375,6 +395,13 @@ async fn upsert_check<C: sea_orm::ConnectionTrait>(
         (None, None) => None,
     };
 
+    let update_label = item
+        .summary
+        .labels
+        .get(UPDATE_LABEL)
+        .map(|value| value.trim().chars().take(64).collect::<String>());
+    let depends_on = item.summary.labels.get(COMPOSE_DEPENDS_ON_LABEL).cloned();
+
     let notified_digest = previous.and_then(|prev| prev.notified_digest.clone());
 
     if let Some(prev) = previous {
@@ -393,6 +420,8 @@ async fn upsert_check<C: sea_orm::ConnectionTrait>(
         active.remote_changed_at = Set(remote_changed_at);
         active.notified_digest = Set(notified_digest);
         active.checked_at = Set(Some(now.into()));
+        active.update_label = Set(update_label);
+        active.depends_on = Set(depends_on);
         Ok(active.update(db).await?)
     } else {
         Ok(image_update_checks::ActiveModel {
@@ -412,6 +441,8 @@ async fn upsert_check<C: sea_orm::ConnectionTrait>(
             remote_changed_at: Set(remote_changed_at),
             notified_digest: Set(None),
             checked_at: Set(Some(now.into())),
+            update_label: Set(update_label),
+            depends_on: Set(depends_on),
             ..Default::default()
         }
         .insert(db)
@@ -428,6 +459,19 @@ pub(crate) async fn host_name(ctx: &AppContext, probe_id: i64) -> Option<String>
         .map(|probe| probe.name)
 }
 
+/// Cada ciclo começa por um servidor diferente: com o orçamento do Hub curto,
+/// os últimos da lista nunca seriam consultados.
+fn rotate<T>(hosts: &mut [T], now: DateTime<Utc>, interval: chrono::Duration) {
+    let (Ok(cycle), false) = (
+        usize::try_from(now.timestamp() / interval.num_seconds().max(1)),
+        hosts.is_empty(),
+    ) else {
+        return;
+    };
+    let start = cycle % hosts.len();
+    hosts.rotate_left(start);
+}
+
 /// Verifica todos os hosts online cujo intervalo de verificação venceu.
 ///
 /// # Errors
@@ -439,7 +483,9 @@ pub async fn check_due_hosts(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<
         return Ok(0);
     }
     let interval = chrono::Duration::hours(i64::from(cfg.interval_hours));
-    let all_hosts = hosts::list(ctx).await?;
+    let mut all_hosts = hosts::list(ctx).await?;
+    rotate(&mut all_hosts, now, interval);
+    let mut budget = HubBudget::default();
     let mut checked = 0;
 
     for host in all_hosts {
@@ -456,7 +502,7 @@ pub async fn check_due_hosts(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<
             continue;
         }
         let host_key = HostKey::agent(host.agent_id);
-        if let Err(error) = check_host(ctx, &host_key, now, false).await {
+        if let Err(error) = check_host_within(ctx, &host_key, now, false, &mut budget).await {
             tracing::warn!(%host_key, %error, "verificação agendada de imagens falhou");
         } else {
             checked += 1;
@@ -472,5 +518,37 @@ pub async fn run(ctx: AppContext) {
             tracing::warn!(%error, "ciclo do verificador de imagens falhou");
         }
         tokio::time::sleep(POLL_SCHEDULE_TICK).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn orcamento_do_hub_e_do_ciclo() {
+        let mut budget = HubBudget::default();
+        assert!(budget.spend(2) && budget.spend(2));
+        assert!(!budget.spend(2), "o servidor seguinte não ganha outro");
+    }
+
+    #[test]
+    fn cada_ciclo_comeca_por_outro_servidor() {
+        let interval = chrono::Duration::hours(6);
+        let first = |cycle: i64| {
+            let mut hosts = ["a", "b", "c"];
+            let now = Utc
+                .timestamp_opt(cycle * interval.num_seconds(), 0)
+                .unwrap();
+            rotate(&mut hosts, now, interval);
+            hosts[0]
+        };
+        assert_eq!(
+            [first(0), first(1), first(2), first(3)],
+            ["a", "b", "c", "a"]
+        );
+        rotate::<u8>(&mut [], Utc::now(), interval);
     }
 }

@@ -17,7 +17,7 @@ use agent_protocol::docker::{
 use agent_protocol::DockerCall;
 use async_trait::async_trait;
 use backend::app::App;
-use loco_rs::{app::AppContext, testing::prelude::*};
+use loco_rs::{app::AppContext, testing::prelude::*, TestServer};
 use netmonitor_core::models::{_entities::monitors, docker_transfers, probes};
 use netmonitor_nucleo::{
     services::agent_runtime::{executor::CommandExecutor, tunnel::TunnelOpener},
@@ -53,6 +53,12 @@ struct Seen {
     imports: Vec<(VolumeImportRequest, Vec<u8>)>,
     /// Imagens carregadas pelo `docker load` (a do rsync).
     loaded: Vec<String>,
+    /// O container foi recriado: o id antigo não existe, o nome leva a este.
+    recreated_as: Option<String>,
+    /// O container sumiu do host.
+    gone: bool,
+    /// Canal derrubado quando este host recebe o deploy.
+    cut_on_deploy: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// A Engine de mentira de um host: um projeto (ou nada) e o registro.
@@ -64,6 +70,8 @@ struct FakeEngine {
     running: Mutex<HashMap<String, bool>>,
     seen: Arc<Mutex<Seen>>,
     deploy_fails: bool,
+    /// O `stop` responde ok e o container segue rodando.
+    ignores_stop: bool,
     /// `Info.Architecture` deste host.
     arch: &'static str,
 }
@@ -78,6 +86,7 @@ impl FakeEngine {
             running: Mutex::new(HashMap::new()),
             seen,
             deploy_fails: false,
+            ignores_stop: false,
             arch: std::env::consts::ARCH,
         }
     }
@@ -143,11 +152,30 @@ impl FakeEngine {
     }
 
     fn inspect(&self, id: &str) -> Result<Value, RemoteError> {
-        let mut inspect = self
+        let missing = || RemoteError::new(ErrorCode::NotFound, "sem container");
+        let (gone, recreated) = {
+            let seen = self.seen.lock().unwrap();
+            (seen.gone, seen.recreated_as.clone())
+        };
+        let by_name = self
             .inspects
-            .get(id)
-            .cloned()
-            .ok_or_else(|| RemoteError::new(ErrorCode::NotFound, "sem container"))?;
+            .values()
+            .find(|inspect| inspect["Name"] == format!("/{id}"));
+        let mut inspect = match (&recreated, by_name) {
+            _ if gone => return Err(missing()),
+            (Some(new_id), found) if found.is_some() || new_id == id => {
+                let mut inspect = self.inspects.values().next().cloned().unwrap();
+                inspect["Id"] = json!(new_id);
+                inspect
+            }
+            (Some(_), _) => return Err(missing()),
+            (None, found) => self
+                .inspects
+                .get(id)
+                .or(found)
+                .cloned()
+                .ok_or_else(missing)?,
+        };
         let running = self
             .running
             .lock()
@@ -218,6 +246,7 @@ impl CommandExecutor for FakeEngine {
             })),
             DockerCall::ContainerAction { id, action } => {
                 match action {
+                    ContainerAction::Stop if self.ignores_stop => {}
                     ContainerAction::Stop => {
                         self.running.lock().unwrap().insert(id.clone(), false);
                     }
@@ -234,7 +263,15 @@ impl CommandExecutor for FakeEngine {
                 Ok(Value::Null)
             }
             DockerCall::StackDeploy { request } => {
-                self.seen.lock().unwrap().deploys.push(request.clone());
+                let cut = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.deploys.push(request.clone());
+                    seen.cut_on_deploy.take()
+                };
+                if let Some(link) = cut {
+                    link.abort();
+                    let _ = link.await;
+                }
                 if self.deploy_fails {
                     return Err(RemoteError::new(
                         ErrorCode::Validation,
@@ -385,6 +422,16 @@ async fn host_with_link(
     engine: FakeEngine,
 ) -> (probes::Model, tokio::task::JoinHandle<()>) {
     let (probe, _) = enrolled_agent(ctx, name).await;
+    let link = connect(ctx, &probe, engine).await;
+    (probe, link)
+}
+
+/// Conecta (ou reconecta) o agente de `probe`.
+async fn connect(
+    ctx: &AppContext,
+    probe: &probes::Model,
+    engine: FakeEngine,
+) -> tokio::task::JoinHandle<()> {
     let mut hello = agent_hello(Permission::ALL.to_vec());
     let available = Capability {
         available: true,
@@ -394,15 +441,52 @@ async fn host_with_link(
     hello.docker = available.clone();
     hello.compose = available;
     let seen = engine.seen.clone();
-    let link = connect_agent_with(
+    connect_agent_with(
         ctx,
         probe.clone(),
         hello,
         Arc::new(engine),
         Arc::new(FakeTunnels { seen }),
     )
-    .await;
-    (probe, link)
+    .await
+}
+
+fn seen() -> Arc<Mutex<Seen>> {
+    Arc::new(Mutex::new(Seen::default()))
+}
+
+fn actions(seen: &Arc<Mutex<Seen>>) -> String {
+    seen.lock().unwrap().actions.join(" | ")
+}
+
+async fn start_transfer(request: &TestServer, body: &Value) -> i64 {
+    let started = request.post("/api/docker/transfers").json(body).await;
+    assert_eq!(started.status_code(), 202, "{}", started.text());
+    serde_json::from_str::<Value>(&started.text()).unwrap()["id"]
+        .as_i64()
+        .unwrap()
+}
+
+/// O estado vai ao banco um instante antes de a execução soltar a vez dela
+/// (ainda publica e avisa): até lá, a ação seguinte seria recusada ou pulada.
+fn settled(id: i64) -> bool {
+    !netmonitor_servers::docker::transfers::runner::running_here(id)
+}
+
+/// Espera uma migração parada em `status` ganhar um erro.
+async fn wait_error(ctx: &AppContext, id: i64, status: &str) -> String {
+    for _ in 0..100 {
+        let transfer = docker_transfers::Entity::find_by_id(id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .expect("migração");
+        if let (true, Some(error)) = (transfer.status == status && settled(id), transfer.error) {
+            return error;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("a migração {id} não ficou em {status} com erro");
 }
 
 async fn wait_status(ctx: &AppContext, id: i64, wanted: &str) -> docker_transfers::Model {
@@ -412,7 +496,7 @@ async fn wait_status(ctx: &AppContext, id: i64, wanted: &str) -> docker_transfer
             .await
             .unwrap()
             .expect("migração");
-        if transfer.status == wanted {
+        if transfer.status == wanted && settled(id) {
             return transfer;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -601,6 +685,171 @@ async fn falha_no_destino_devolve_a_origem() {
             target_actions.contains("remove-volume:sgc_pgdata"),
             "o volume copiado saiu do destino: {target_actions}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn origem_fora_do_ar_na_falha_e_devolvida_quando_o_agente_volta() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let (source, link) = host_with_link(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        target_seen.lock().unwrap().cut_on_deploy = Some(link);
+        let mut failing = FakeEngine::empty(target_seen.clone());
+        failing.deploy_fails = true;
+        let target = host(&ctx, "vps-nova", failing).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+
+        let error = wait_error(&ctx, id, "running").await;
+        assert!(error.contains("saudáveis"), "{error}");
+        assert!(error.contains("ainda não voltou"), "{error}");
+        assert!(
+            !actions(&target_seen).contains("remove-volume"),
+            "sem ver a origem, a cópia do destino fica"
+        );
+
+        // O agente volta com o container parado; a rotina termina o serviço.
+        let engine = FakeEngine::with_project(source_seen.clone());
+        engine
+            .running
+            .lock()
+            .unwrap()
+            .insert("db0001".into(), false);
+        let _link = connect(&ctx, &source, engine).await;
+        let later = chrono::Utc::now() + chrono::Duration::minutes(10);
+        netmonitor_servers::docker::transfers::runner::recover_interrupted(&ctx, later)
+            .await
+            .unwrap();
+        let error = wait_error(&ctx, id, "failed").await;
+        assert!(error.contains("saudáveis"), "o motivo original: {error}");
+        assert!(error.contains("A origem foi devolvida"), "{error}");
+        assert!(actions(&source_seen).ends_with("db0001:Start"));
+        assert!(actions(&target_seen).contains("remove-volume:sgc_pgdata"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn origem_que_nao_para_nao_e_copiada() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let target_seen = seen();
+        let mut stubborn = FakeEngine::with_project(seen());
+        stubborn.ignores_stop = true;
+        let source = host(&ctx, "vps-antiga", stubborn).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        let error = wait_error(&ctx, id, "failed").await;
+        assert!(error.contains("continua rodando"), "{error}");
+        assert!(target_seen.lock().unwrap().imports.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn desfazer_confere_a_origem_antes_de_mexer_no_destino() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+
+        // Enquanto a migração está aberta, ninguém recria os containers dela.
+        let held = netmonitor_servers::docker::transfers::repository::HeldContainers::load(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(held.transfer_of(source.id, "sgc-db-1", None), Some(id));
+        assert_eq!(held.transfer_of(target.id, "x", Some("sgc")), Some(id));
+        assert_eq!(held.transfer_of(target.id, "x", None), None);
+
+        source_seen.lock().unwrap().gone = true;
+        let undo = format!("/api/docker/transfers/{id}/undo");
+        assert_eq!(request.post(&undo).await.status_code(), 202);
+        let error = wait_error(&ctx, id, "awaiting_decision").await;
+        assert!(error.contains("sgc-db-1"), "{error}");
+        assert!(
+            !actions(&target_seen).contains("remove-volume"),
+            "o destino era a única cópia"
+        );
+
+        // Recriado com outro id: é achado pelo nome.
+        {
+            let mut seen = source_seen.lock().unwrap();
+            seen.gone = false;
+            seen.recreated_as = Some("db0002".into());
+        }
+        assert_eq!(request.post(&undo).await.status_code(), 202);
+        wait_status(&ctx, id, "undone").await;
+        let source_actions = actions(&source_seen);
+        assert!(source_actions.ends_with("db0002:Start"), "{source_actions}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn volume_vai_para_o_nome_editado_e_o_nao_copiado_fica_na_origem() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let mut body = plan_body(&source, &target);
+        body["compose"] = json!(
+            "services:\n  db:\n    image: postgres:16\n    volumes: [\"pgdata:/var/lib/postgresql/data\"]\n\
+             volumes:\n  pgdata:\n    name: dados-do-sgc\n"
+        );
+        let id = start_transfer(&request, &body).await;
+        let transfer = wait_status(&ctx, id, "awaiting_decision").await;
+        assert_eq!(
+            target_seen.lock().unwrap().imports[0].0.name,
+            "dados-do-sgc"
+        );
+
+        // Como numa migração de antes do registro do que foi copiado.
+        let mut spec: Value = serde_json::from_str(&transfer.spec).unwrap();
+        assert_eq!(spec["volumes"][0]["copied"], true);
+        spec["volumes"][0].as_object_mut().unwrap().remove("copied");
+        let mut active = transfer.into_active_model();
+        active.spec = Set(spec.to_string());
+        active.update(&ctx.db).await.unwrap();
+
+        let retire = request
+            .post(&format!("/api/docker/transfers/{id}/retire-source"))
+            .json(&json!({ "keepUntilCleared": true }))
+            .await;
+        assert_eq!(retire.status_code(), 202, "{}", retire.text());
+        wait_status(&ctx, id, "source_retired").await;
+        let remove = request
+            .post(&format!("/api/docker/transfers/{id}/remove-source"))
+            .json(&json!({ "confirm": "sgc", "removeVolumes": true }))
+            .await;
+        assert_eq!(remove.status_code(), 202, "{}", remove.text());
+        wait_status(&ctx, id, "completed").await;
+        let source_actions = actions(&source_seen);
+        assert!(source_actions.contains("db0001:Remove"), "{source_actions}");
+        assert!(!source_actions.contains("remove-volume"), "{source_actions}");
     })
     .await;
 }
@@ -1165,6 +1414,7 @@ async fn rsync_de_verdade_pelas_pontes_do_canal() {
             labels: std::collections::BTreeMap::new(),
             services: Vec::new(),
             size_bytes: None,
+            copied: None,
         };
         for hot in [true, false] {
             if !hot {

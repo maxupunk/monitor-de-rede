@@ -258,6 +258,7 @@ impl AiToolHandler for CiRunnerStatus {
                     online,
                     allows_runner,
                     refused_protocol,
+                    agent_version: probe.and_then(|item| item.version.clone()),
                     limits: hosts::HostLimits {
                         max_runners: u32::try_from(host.max_runners.max(0)).unwrap_or(0),
                         limits: RunnerLimits {

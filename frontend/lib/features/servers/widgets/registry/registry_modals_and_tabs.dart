@@ -5,8 +5,10 @@ import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/registry_models.dart';
+import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/registry_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/features/servers/widgets/registry/registry_repository_sheets.dart';
 import 'package:netmonitor_app/features/servers/widgets/registry/registry_vulnerability_alerts_card.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -227,8 +229,23 @@ class _CreateRegistryExceptionFormState
   final TextEditingController _advisoryCtrl = TextEditingController();
   final TextEditingController _reasonCtrl = TextEditingController();
   int _days = 30;
+  int? _applicationId;
   bool _submitting = false;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    Future<void>.microtask(_loadApplications);
+  }
+
+  /// As aplicações vêm da visão geral dos deploys, que pode não ter sido
+  /// aberta ainda.
+  void _loadApplications() {
+    if (mounted && ref.read(deploysProvider).overview == null) {
+      ref.read(deploysProvider.notifier).fetchOverview();
+    }
+  }
 
   @override
   void dispose() {
@@ -254,7 +271,12 @@ class _CreateRegistryExceptionFormState
     try {
       await ref
           .read(registryProvider.notifier)
-          .addException(advisory: advisory, reason: reason, days: _days);
+          .addException(
+            applicationId: _applicationId,
+            advisory: advisory,
+            reason: reason,
+            days: _days,
+          );
       if (!mounted) return;
       Navigator.of(context).pop(true);
     } catch (err) {
@@ -268,6 +290,11 @@ class _CreateRegistryExceptionFormState
 
   @override
   Widget build(BuildContext context) {
+    final deploys = ref.watch(deploysProvider);
+    final applications = deploys.applications;
+    final applicationId = applications.any((app) => app.id == _applicationId)
+        ? _applicationId
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -279,6 +306,38 @@ class _CreateRegistryExceptionFormState
             hintText: 'ex.: GHSA-xxxx-xxxx-xxxx ou CVE-2026-1234',
           ),
         ),
+        const SizedBox(height: 10),
+        AppDropdownFormField<int?>(
+          key: ValueKey<(int?, int)>((applicationId, applications.length)),
+          initialValue: applicationId,
+          decoration: InputDecoration(
+            labelText: 'Onde vale',
+            helperText: applicationId == null
+                ? 'Libera esta vulnerabilidade nos deploys de todas as aplicações.'
+                : 'As outras aplicações continuam bloqueadas.',
+            helperMaxLines: 2,
+          ),
+          items: <DropdownMenuItem<int?>>[
+            const DropdownMenuItem<int?>(
+              value: null,
+              child: Text(
+                'Todas as aplicações',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            ...applications.map(
+              (app) => DropdownMenuItem<int?>(
+                value: app.id,
+                child: Text(app.name, overflow: TextOverflow.ellipsis),
+              ),
+            ),
+          ],
+          onChanged: (value) => setState(() => _applicationId = value),
+        ),
+        if (deploys.overview == null && deploys.error != null) ...<Widget>[
+          const SizedBox(height: 8),
+          InlineErrorPanel(message: deploys.error!, onRetry: _loadApplications),
+        ],
         const SizedBox(height: 10),
         TextField(
           controller: _reasonCtrl,
@@ -386,14 +445,22 @@ class RegistryTokensTab extends ConsumerWidget {
             ),
           ),
         const SizedBox(height: 12),
+        if (reg.tokensError != null) ...<Widget>[
+          InlineErrorPanel(
+            message: reg.tokensError!,
+            onRetry: ref.read(registryProvider.notifier).fetchTokens,
+          ),
+          const SizedBox(height: 10),
+        ],
         if (reg.loadingTokens && !reg.tokensLoaded)
           const LoadingStateView(message: 'Carregando tokens...')
-        else if (reg.tokens.isEmpty)
-          const EmptyStateView(
-            title: 'Nenhum token pessoal criado',
-            icon: Icons.vpn_key_outlined,
-          )
-        else
+        else if (reg.tokens.isEmpty) ...<Widget>[
+          if (reg.tokensError == null)
+            const EmptyStateView(
+              title: 'Nenhum token pessoal criado',
+              icon: Icons.vpn_key_outlined,
+            ),
+        ] else
           ...reg.tokens.map(
             (t) => Padding(
               padding: const EdgeInsets.only(bottom: 10),
@@ -577,89 +644,116 @@ class RegistryVulnerabilitiesTab extends ConsumerWidget {
               : null,
           child: reg.loadingExceptions && !reg.exceptionsLoaded
               ? const LoadingStateView(message: 'Carregando exceções...')
+              : reg.exceptionsError != null && reg.exceptions.isEmpty
+              ? InlineErrorPanel(
+                  message: reg.exceptionsError!,
+                  onRetry: ref.read(registryProvider.notifier).fetchExceptions,
+                )
               : reg.exceptions.isEmpty
               ? const EmptyStateView(title: 'Nenhuma exceção registrada')
               : Column(
-                  children: reg.exceptions
-                      .map((ex) {
-                        return Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: NestedPanel(
-                            child: Row(
-                              children: <Widget>[
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: <Widget>[
-                                      Wrap(
-                                        spacing: 6,
-                                        children: <Widget>[
-                                          Text(
-                                            ex.advisory,
-                                            style: const TextStyle(
-                                              fontFamily: 'monospace',
-                                              fontWeight: FontWeight.w700,
-                                            ),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    if (reg.exceptionsError != null) ...<Widget>[
+                      InlineErrorPanel(
+                        message: reg.exceptionsError!,
+                        onRetry: ref
+                            .read(registryProvider.notifier)
+                            .fetchExceptions,
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    ...reg.exceptions.map((ex) {
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: NestedPanel(
+                          child: Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Wrap(
+                                      spacing: 6,
+                                      children: <Widget>[
+                                        Text(
+                                          ex.advisory,
+                                          style: const TextStyle(
+                                            fontFamily: 'monospace',
+                                            fontWeight: FontWeight.w700,
                                           ),
-                                          SemanticChip(
-                                            label:
-                                                ex.application ??
-                                                'Todas as aplicações',
-                                            tone: SemanticTone.secondary,
+                                        ),
+                                        SemanticChip(
+                                          label:
+                                              ex.application ??
+                                              'Todas as aplicações',
+                                          tone: SemanticTone.secondary,
+                                          compact: true,
+                                        ),
+                                        if (ex.expired)
+                                          const SemanticChip(
+                                            label: 'Expirada',
+                                            tone: SemanticTone.warning,
                                             compact: true,
                                           ),
-                                          if (ex.expired)
-                                            const SemanticChip(
-                                              label: 'Expirada',
-                                              tone: SemanticTone.warning,
-                                              compact: true,
-                                            ),
-                                        ],
-                                      ),
-                                      const SizedBox(height: 4),
-                                      Text(
-                                        ex.reason,
-                                        style: context.textTheme.bodySmall,
-                                      ),
-                                      Text(
-                                        'Validade: ${formatDate(ex.expiresAt)}',
-                                        style: context.textTheme.bodySmall
-                                            ?.copyWith(
-                                              color: context
-                                                  .colorScheme
-                                                  .onSurfaceVariant,
-                                            ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                if (canAdmin)
-                                  IconButton(
-                                    icon: const Icon(Icons.delete_outline),
-                                    onPressed: () async {
-                                      try {
-                                        await ref
-                                            .read(registryProvider.notifier)
-                                            .removeException(ex.id);
-                                      } catch (err) {
-                                        if (!context.mounted) return;
-                                        ScaffoldMessenger.of(
-                                          context,
-                                        ).showSnackBar(
-                                          SnackBar(
-                                            content: Text(describeError(err)),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      ex.reason,
+                                      style: context.textTheme.bodySmall,
+                                    ),
+                                    Text(
+                                      'Validade: ${formatDate(ex.expiresAt)}',
+                                      style: context.textTheme.bodySmall
+                                          ?.copyWith(
+                                            color: context
+                                                .colorScheme
+                                                .onSurfaceVariant,
                                           ),
-                                        );
-                                      }
-                                    },
-                                  ),
-                              ],
-                            ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (canAdmin)
+                                IconButton(
+                                  tooltip: 'Remover exceção',
+                                  icon: const Icon(Icons.delete_outline),
+                                  onPressed: () async {
+                                    final ok = await showConfirmActionDialog(
+                                      context: context,
+                                      title:
+                                          'Remover a exceção ${ex.advisory}?',
+                                      message:
+                                          'A vulnerabilidade volta a contar em '
+                                          '${ex.application ?? 'todas as aplicações'}: '
+                                          'o próximo deploy pode ser bloqueado.',
+                                      confirmLabel: 'Remover exceção',
+                                      tone: SemanticTone.error,
+                                    );
+                                    if (!ok || !context.mounted) return;
+                                    try {
+                                      await ref
+                                          .read(registryProvider.notifier)
+                                          .removeException(ex.id);
+                                    } catch (err) {
+                                      if (!context.mounted) return;
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        SnackBar(
+                                          content: Text(describeError(err)),
+                                        ),
+                                      );
+                                    }
+                                  },
+                                ),
+                            ],
                           ),
-                        );
-                      })
-                      .toList(growable: false),
+                        ),
+                      );
+                    }),
+                  ],
                 ),
         ),
       ],
@@ -702,9 +796,11 @@ class _OpenVulnerabilitiesSection extends StatelessWidget {
                 const NestedPanel(
                   tone: SemanticTone.info,
                   child: Text(
-                    'Para fechar o alerta: recompile a aplicação sem cache e publique a versão '
-                    'corrigida, ou aceite o risco com uma exceção abaixo. Toque na imagem para '
-                    'ver cada vulnerabilidade e o pacote que a corrige.',
+                    'Para fechar o alerta: atualize o pacote ou a imagem base, envie o commit e '
+                    'publique a versão nova; ou aceite o risco com uma exceção abaixo. Toque na '
+                    'imagem para ver cada vulnerabilidade e o pacote que a corrige. A imagem de '
+                    'um commit não muda: para recompilar o mesmo commit, apague antes a versão '
+                    'dele aqui no Registry.',
                   ),
                 ),
                 const SizedBox(height: 10),

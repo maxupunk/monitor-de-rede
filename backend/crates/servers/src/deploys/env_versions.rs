@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
 };
 use serde_json::json;
 
@@ -17,10 +17,14 @@ use netmonitor_core::{
     shared::{
         crypto,
         errors::{AppError, AppResult},
+        transaction::begin_write,
     },
 };
 
-use super::env::{self, EnvDiff};
+use super::{
+    env::{self, EnvDiff},
+    runs,
+};
 
 /// # Errors
 ///
@@ -46,6 +50,27 @@ pub async fn save<C: ConnectionTrait>(
     }
     .insert(db)
     .await?)
+}
+
+/// Salva e leva a versão nova aos deploys do alvo que ainda não começaram:
+/// quem corrige o `.env` com um deploy esperando aprovação espera que ele suba
+/// já corrigido. Devolve também os deploys que mudaram.
+///
+/// # Errors
+///
+/// Como [`save`].
+pub async fn save_for_pending(
+    db: &DatabaseConnection,
+    target_id: i64,
+    content: &str,
+    note: Option<String>,
+    author: Option<String>,
+) -> AppResult<(deploy_env_versions::Model, Vec<i64>)> {
+    let txn = begin_write(db).await?;
+    let version = save(&txn, target_id, content, note, author).await?;
+    let adopted = runs::adopt_env(&txn, target_id, version.id).await?;
+    txn.commit().await?;
+    Ok((version, adopted))
 }
 
 /// Mais recentes primeiro.
@@ -159,4 +184,51 @@ pub async fn preview<C: ConnectionTrait>(
 #[must_use]
 pub fn keys_of(version: &deploy_env_versions::Model) -> Vec<String> {
     serde_json::from_value(version.keys.clone()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ActiveModelTrait, Set};
+
+    use super::*;
+    use crate::deploys::{testing::*, RunStatus, RunTrigger};
+
+    #[tokio::test]
+    async fn salvar_o_env_alcanca_os_pendentes_menos_a_restauracao() {
+        let ctx = test_ctx().await;
+        let agent = insert_agent(&ctx, "srv").await;
+        let app = insert_app(&ctx, "App", "app").await;
+        let target = insert_target(&ctx, app.id, agent.id, "Prod", "app", true).await;
+        let old = save(&ctx.db, target.id, "A=1", None, None)
+            .await
+            .expect("versão antiga");
+        let mut ids = Vec::new();
+        for (status, trigger) in [
+            (RunStatus::AwaitingApproval, RunTrigger::Webhook),
+            (RunStatus::Scheduled, RunTrigger::Rollback),
+            (RunStatus::Running, RunTrigger::Manual),
+        ] {
+            let run = insert_run(&ctx, app.id, target.id, status, None).await;
+            let mut active: netmonitor_core::models::deploy_runs::ActiveModel = run.into();
+            active.trigger = Set(trigger.as_str().into());
+            active.env_version_id = Set(Some(old.id));
+            ids.push(active.update(&ctx.db).await.expect("deploy").id);
+        }
+
+        let (version, adopted) = save_for_pending(&ctx.db, target.id, "A=2", None, None)
+            .await
+            .expect("salvo");
+
+        assert_eq!(adopted, vec![ids[0]]);
+        let mut used = Vec::new();
+        for id in ids {
+            used.push(
+                runs::find(&ctx.db, id)
+                    .await
+                    .expect("deploy")
+                    .env_version_id,
+            );
+        }
+        assert_eq!(used, vec![Some(version.id), Some(old.id), Some(old.id)]);
+    }
 }

@@ -19,6 +19,7 @@ use crate::{
     deploys::{
         applications, connections,
         refs::{self, GitRef},
+        short_sha,
     },
     dtos::deploys::Builder,
 };
@@ -134,6 +135,7 @@ pub async fn handle(
         .map_err(|error| AppError::validation(error.to_string()))?;
 
     let mut created = Vec::new();
+    let mut followed_by_any = false;
     for application in applications::by_repository(&ctx.db, &payload.repository.full_name).await? {
         if Builder::parse(&application.builder) != Builder::Netmonitor
             || application.github_connection_id != Some(connection.id)
@@ -147,6 +149,7 @@ pub async fn handle(
         if !followed {
             continue;
         }
+        followed_by_any = true;
         if let Some(build) = request(
             ctx,
             Ask {
@@ -172,13 +175,19 @@ pub async fn handle(
         }
     }
     Ok(PushResponse {
-        message: if created.is_empty() {
+        message: if !created.is_empty() {
+            format!("{} compilação(ões) na fila", created.len())
+        } else if followed_by_any {
+            format!(
+                "O commit {} já foi compilado (ou está na fila) para {}",
+                short_sha(&commit),
+                reference.name()
+            )
+        } else {
             format!(
                 "Nenhuma aplicação compila {} deste repositório",
                 reference.name()
             )
-        } else {
-            format!("{} compilação(ões) na fila", created.len())
         },
         builds: created,
     })

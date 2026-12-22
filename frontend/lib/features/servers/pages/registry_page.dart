@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/auth/area_access.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/config/server_config.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/form_validators.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/registry_models.dart';
 import 'package:netmonitor_app/features/servers/providers/registry_provider.dart';
@@ -37,6 +38,8 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
   final TextEditingController _quotaGibCtrl = TextEditingController();
   bool _settingsDirty = false;
   bool _savingSettings = false;
+  bool _collecting = false;
+  final GlobalKey<FormState> _settingsForm = GlobalKey<FormState>();
 
   @override
   void initState() {
@@ -103,7 +106,16 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
   String _currentOrigin() =>
       resolveCentralOrigin(ref.read(serverConfigProvider).baseUrl);
 
+  FormFieldValidator<String> _settingValidator(int max) {
+    final message = 'Use um número de 1 a $max.';
+    return FormValidators.compose(<FormFieldValidator<String>>[
+      FormValidators.required(message),
+      FormValidators.integerRange(1, max, message: message),
+    ]);
+  }
+
   Future<void> _saveSettings() async {
+    if (!(_settingsForm.currentState?.validate() ?? false)) return;
     setState(() => _savingSettings = true);
     // O que esta aba não edita (o alerta de vulnerabilidade) segue como está.
     final current =
@@ -114,12 +126,8 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
           .read(registryProvider.notifier)
           .saveSettings(
             current.copyWith(
-              keepVersions: (int.tryParse(_keepVersionsCtrl.text.trim()) ?? 10)
-                  .clamp(1, 200),
-              quotaGib: (int.tryParse(_quotaGibCtrl.text.trim()) ?? 20).clamp(
-                1,
-                10000,
-              ),
+              keepVersions: int.parse(_keepVersionsCtrl.text.trim()),
+              quotaGib: int.parse(_quotaGibCtrl.text.trim()),
             ),
           );
       if (!mounted) return;
@@ -149,13 +157,26 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
       tone: SemanticTone.warning,
     );
     if (!confirmed || !mounted) return;
-    final freed = await ref.read(registryProvider.notifier).collectGarbage();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Limpeza concluída: ${formatBytes(freed)} liberados.'),
-      ),
-    );
+    setState(() => _collecting = true);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final freed = await ref.read(registryProvider.notifier).collectGarbage();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Limpeza concluída: ${formatBytes(freed)} liberados.'),
+        ),
+      );
+    } catch (err) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            describeError(err, fallback: 'Não foi possível fazer a limpeza.'),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _collecting = false);
+    }
   }
 
   @override
@@ -362,49 +383,65 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
       subtitle: 'Aviso em 80% da cota; novos pushes são recusados em 95%.',
       icon: Icons.tune,
       iconTone: SemanticTone.primary,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          ResponsiveFieldRow(
-            breakpoint: 480,
-            spacing: 12,
-            runSpacing: 12,
-            children: <Widget>[
-              TextField(
-                controller: _keepVersionsCtrl,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Versões mantidas (1–200)',
+      child: Form(
+        key: _settingsForm,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            ResponsiveFieldRow(
+              breakpoint: 480,
+              spacing: 12,
+              runSpacing: 12,
+              children: <Widget>[
+                TextFormField(
+                  controller: _keepVersionsCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Versões mantidas (1–200)',
+                  ),
+                  validator: _settingValidator(200),
+                  onChanged: (_) => setState(() => _settingsDirty = true),
                 ),
-                onChanged: (_) => setState(() => _settingsDirty = true),
-              ),
-              TextField(
-                controller: _quotaGibCtrl,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Cota (GiB)'),
-                onChanged: (_) => setState(() => _settingsDirty = true),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            alignment: WrapAlignment.end,
-            children: <Widget>[
-              OutlinedButton.icon(
-                onPressed: _settingsDirty ? null : _collectGarbage,
-                icon: const Icon(Icons.cleaning_services_outlined, size: 16),
-                label: const Text('Limpar agora (GC)'),
-              ),
-              FilledButton.icon(
-                onPressed: _savingSettings ? null : _saveSettings,
-                icon: const Icon(Icons.save),
-                label: const Text('Salvar configurações'),
+                TextFormField(
+                  controller: _quotaGibCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Cota em GiB (1–10000)',
+                  ),
+                  validator: _settingValidator(10000),
+                  onChanged: (_) => setState(() => _settingsDirty = true),
+                ),
+              ],
+            ),
+            if (_settingsDirty) ...<Widget>[
+              const SizedBox(height: 8),
+              const Text(
+                'Salve as configurações para liberar a limpeza: ela usa a '
+                'retenção salva.',
               ),
             ],
-          ),
-        ],
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.end,
+              children: <Widget>[
+                OutlinedButton.icon(
+                  onPressed: _settingsDirty || _collecting
+                      ? null
+                      : _collectGarbage,
+                  icon: const Icon(Icons.cleaning_services_outlined, size: 16),
+                  label: Text(_collecting ? 'Limpando…' : 'Limpar agora (GC)'),
+                ),
+                FilledButton.icon(
+                  onPressed: _savingSettings ? null : _saveSettings,
+                  icon: const Icon(Icons.save),
+                  label: const Text('Salvar configurações'),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

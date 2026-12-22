@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set, TransactionSession, TransactionTrait,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionSession, TransactionTrait,
 };
 
 use netmonitor_core::{
@@ -18,11 +18,18 @@ use netmonitor_core::{
     },
 };
 
-use super::{check_is_actionable, reference::is_valid_digest, RunStatus, RunTrigger};
-use crate::dtos::image_updates::ApplySelection;
+use super::{
+    check_is_actionable,
+    plan::{self, AutomaticRequest},
+    reference::is_valid_digest,
+    RunStatus, RunTrigger,
+};
+use crate::{docker::transfers::repository::HeldContainers, dtos::image_updates::ApplySelection};
 
 /// Limite de linhas guardadas no log de uma execução.
 pub const MAX_LOG_LINES: usize = 200;
+/// Quantas execuções de um container pesam na decisão de um pedido automático.
+const RECENT_RUNS: u64 = 50;
 
 /// Dados para inserir uma linha em `image_update_runs`.
 #[derive(Debug, Clone)]
@@ -83,40 +90,105 @@ pub async fn create<C: ConnectionTrait + TransactionTrait>(
     let txn = begin_write(db).await?;
     let mut created = Vec::with_capacity(items.len());
     for item in items {
-        let row = image_update_runs::ActiveModel {
-            probe_id: Set(item.probe_id),
-            container_name: Set(item.container_name.clone()),
-            project: Set(item.project.clone()),
-            image: Set(item.image.clone()),
-            trigger: Set(item.trigger.as_str().to_string()),
-            status: Set(item.status.as_str().to_string()),
-            batch_id: Set(item.batch_id.clone()),
-            position: Set(item.position),
-            from_image_id: Set(item.from_image_id.clone()),
-            to_image_id: Set(None),
-            from_digest: Set(item.from_digest.clone()),
-            to_digest: Set(None),
-            expected_digest: Set(item.expected_digest.clone()),
-            revert_to: Set(item.revert_to.clone()),
-            requested_by: Set(item.requested_by.clone()),
-            github_repository: Set(item.github_repository.clone()),
-            github_ref: Set(item.github_ref.clone()),
-            commit_sha: Set(item.commit_sha.clone()),
-            operation_id: Set(None),
-            not_before: Set(item.not_before.map(Into::into)),
-            approved_by: Set(None),
-            error: Set(None),
-            log: Set(None),
-            started_at: Set(None),
-            finished_at: Set(None),
-            ..Default::default()
-        }
-        .insert(&txn)
-        .await?;
-        created.push(row);
+        created.push(insert(&txn, item).await?);
     }
     txn.commit().await?;
     Ok(created)
+}
+
+async fn insert<C: ConnectionTrait>(db: &C, item: &NewRun) -> AppResult<image_update_runs::Model> {
+    Ok(image_update_runs::ActiveModel {
+        probe_id: Set(item.probe_id),
+        container_name: Set(item.container_name.clone()),
+        project: Set(item.project.clone()),
+        image: Set(item.image.clone()),
+        trigger: Set(item.trigger.as_str().to_string()),
+        status: Set(item.status.as_str().to_string()),
+        batch_id: Set(item.batch_id.clone()),
+        position: Set(item.position),
+        from_image_id: Set(item.from_image_id.clone()),
+        to_image_id: Set(None),
+        from_digest: Set(item.from_digest.clone()),
+        to_digest: Set(None),
+        expected_digest: Set(item.expected_digest.clone()),
+        revert_to: Set(item.revert_to.clone()),
+        requested_by: Set(item.requested_by.clone()),
+        github_repository: Set(item.github_repository.clone()),
+        github_ref: Set(item.github_ref.clone()),
+        commit_sha: Set(item.commit_sha.clone()),
+        operation_id: Set(None),
+        not_before: Set(item.not_before.map(Into::into)),
+        approved_by: Set(None),
+        error: Set(None),
+        log: Set(None),
+        started_at: Set(None),
+        finished_at: Set(None),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?)
+}
+
+/// O que saiu de um pedido automático.
+#[derive(Debug, Default)]
+pub struct AutomaticRuns {
+    pub created: Vec<image_update_runs::Model>,
+    /// Por que cada container ficou de fora.
+    pub skipped: Vec<&'static str>,
+}
+
+/// Cria os runs de um pedido que chegou de fora (CI, registry próprio). Na
+/// mesma transação, as que esperavam por uma versão mais antiga viram
+/// `superseded`: nunca há duas na fila nem um instante sem nenhuma.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn create_automatic<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    items: &[NewRun],
+    now: DateTime<Utc>,
+) -> AppResult<AutomaticRuns> {
+    let mut out = AutomaticRuns::default();
+    let txn = begin_write(db).await?;
+    for item in items {
+        // Dois avisos ao mesmo tempo para o mesmo container entram em fila.
+        image_update_checks::Entity::find()
+            .filter(image_update_checks::Column::ProbeId.eq(item.probe_id))
+            .filter(image_update_checks::Column::ContainerName.eq(&item.container_name))
+            .lock_exclusive()
+            .one(&txn)
+            .await?;
+        let recent = image_update_runs::Entity::find()
+            .filter(image_update_runs::Column::ProbeId.eq(item.probe_id))
+            .filter(image_update_runs::Column::ContainerName.eq(&item.container_name))
+            .order_by_desc(image_update_runs::Column::Id)
+            .limit(RECENT_RUNS)
+            .all(&txn)
+            .await?;
+        match plan::automatic_request(&recent, item.expected_digest.as_deref()) {
+            AutomaticRequest::Skip(reason) => out.skipped.push(reason),
+            AutomaticRequest::Create { superseded } => {
+                for id in superseded {
+                    transition(
+                        &txn,
+                        id,
+                        &PENDING,
+                        RunStatus::Superseded,
+                        StatusChange {
+                            error: Some("Substituída por uma versão mais nova".into()),
+                            finished_at: Some(now),
+                            ..StatusChange::default()
+                        },
+                    )
+                    .await?;
+                }
+                out.created.push(insert(&txn, item).await?);
+            }
+        }
+    }
+    txn.commit().await?;
+    Ok(out)
 }
 
 /// Reivindicação atômica: move `queued` → `running` e devolve o registro se
@@ -135,15 +207,15 @@ pub async fn claim<C: ConnectionTrait + TransactionTrait>(
     let res = image_update_runs::Entity::update_many()
         .col_expr(
             image_update_runs::Column::Status,
-            sea_orm::sea_query::Expr::value(RunStatus::Running.as_str()),
+            Expr::value(RunStatus::Running.as_str()),
         )
         .col_expr(
             image_update_runs::Column::StartedAt,
-            sea_orm::sea_query::Expr::value(Some(now.fixed_offset())),
+            Expr::value(Some(now.fixed_offset())),
         )
         .col_expr(
             image_update_runs::Column::UpdatedAt,
-            sea_orm::sea_query::Expr::value(now.fixed_offset()),
+            Expr::value(now.fixed_offset()),
         )
         .filter(image_update_runs::Column::Id.eq(id))
         .filter(image_update_runs::Column::Status.eq(RunStatus::Queued.as_str()))
@@ -206,34 +278,119 @@ pub async fn finish<C: ConnectionTrait + TransactionTrait>(
     Ok(updated)
 }
 
-/// Atualiza o status/janela/erro de um run (ex.: `scheduled` → `queued` ou
-/// cancelamento em cascata no lote).
+/// Estados de quem ainda não começou.
+pub const PENDING: [RunStatus; 3] = [
+    RunStatus::Queued,
+    RunStatus::AwaitingApproval,
+    RunStatus::Scheduled,
+];
+
+/// O que uma mudança de estado grava além do estado.
+#[derive(Debug, Default)]
+pub struct StatusChange {
+    pub not_before: Option<DateTime<Utc>>,
+    /// `None` mantém o erro gravado.
+    pub error: Option<String>,
+    /// `None` mantém o fim gravado.
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Muda o estado se ele ainda é um de `from`. `false` quando outro caminho (o
+/// operador que cancelou, outro processo) mudou antes.
 ///
 /// # Errors
 ///
-/// `404`; banco.
-pub async fn transition<C: ConnectionTrait + TransactionTrait>(
+/// Banco.
+pub async fn transition<C: ConnectionTrait>(
     db: &C,
     id: i64,
-    status: RunStatus,
-    not_before: Option<DateTime<Utc>>,
-    error: Option<String>,
-    finished_at: Option<DateTime<Utc>>,
-) -> AppResult<image_update_runs::Model> {
-    let txn = begin_write(db).await?;
-    let row = find(&txn, id).await?;
-    let mut active: image_update_runs::ActiveModel = row.into();
-    active.status = Set(status.as_str().to_string());
-    active.not_before = Set(not_before.map(Into::into));
-    if error.is_some() {
-        active.error = Set(error);
+    from: &[RunStatus],
+    to: RunStatus,
+    change: StatusChange,
+) -> AppResult<bool> {
+    let mut update = image_update_runs::Entity::update_many()
+        .col_expr(image_update_runs::Column::Status, Expr::value(to.as_str()))
+        .col_expr(
+            image_update_runs::Column::NotBefore,
+            Expr::value(change.not_before),
+        )
+        .col_expr(
+            image_update_runs::Column::UpdatedAt,
+            Expr::value(Utc::now()),
+        )
+        .filter(image_update_runs::Column::Id.eq(id))
+        .filter(image_update_runs::Column::Status.is_in(from.iter().map(|s| s.as_str())));
+    if let Some(error) = change.error {
+        update = update.col_expr(image_update_runs::Column::Error, Expr::value(Some(error)));
     }
-    if let Some(finished_at) = finished_at {
-        active.finished_at = Set(Some(finished_at.into()));
+    if let Some(finished_at) = change.finished_at {
+        update = update.col_expr(
+            image_update_runs::Column::FinishedAt,
+            Expr::value(Some(finished_at)),
+        );
     }
-    let updated = active.update(&txn).await?;
-    txn.commit().await?;
-    Ok(updated)
+    Ok(update.exec(db).await?.rows_affected == 1)
+}
+
+/// O sinal de vida de uma execução: quem a executa grava de tempos em tempos,
+/// e a recuperação só encerra as que pararam de gravar.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn touch<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<()> {
+    image_update_runs::Entity::update_many()
+        .col_expr(
+            image_update_runs::Column::UpdatedAt,
+            Expr::value(Utc::now()),
+        )
+        .filter(image_update_runs::Column::Id.eq(id))
+        .filter(image_update_runs::Column::Status.eq(RunStatus::Running.as_str()))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Encerra como falha as execuções sem sinal de vida desde `before` e devolve
+/// os servidores delas.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn fail_stale<C: ConnectionTrait>(
+    db: &C,
+    before: DateTime<Utc>,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> AppResult<Vec<i64>> {
+    let stale = image_update_runs::Entity::find()
+        .filter(image_update_runs::Column::Status.eq(RunStatus::Running.as_str()))
+        .filter(image_update_runs::Column::UpdatedAt.lt(before))
+        .all(db)
+        .await?;
+    let mut probes = Vec::new();
+    for run in stale {
+        // O sinal pode ter voltado entre a leitura e a escrita.
+        let result = image_update_runs::Entity::update_many()
+            .col_expr(
+                image_update_runs::Column::Status,
+                Expr::value(RunStatus::Failed.as_str()),
+            )
+            .col_expr(image_update_runs::Column::Error, Expr::value(Some(reason)))
+            .col_expr(
+                image_update_runs::Column::FinishedAt,
+                Expr::value(Some(now)),
+            )
+            .filter(image_update_runs::Column::Id.eq(run.id))
+            .filter(image_update_runs::Column::Status.eq(RunStatus::Running.as_str()))
+            .filter(image_update_runs::Column::UpdatedAt.lt(before))
+            .exec(db)
+            .await?;
+        if result.rows_affected == 1 && !probes.contains(&run.probe_id) {
+            probes.push(run.probe_id);
+        }
+    }
+    Ok(probes)
 }
 
 /// Busca uma execução por id.
@@ -406,8 +563,9 @@ pub async fn create_revert<C: ConnectionTrait + TransactionTrait>(
 
 /// Monta e grava os runs manuais de `POST /api/docker/{host}/updates/apply`.
 ///
-/// Só entra container com versão nova ([`super::CheckStatus::is_actionable`]):
-/// `Containers(names)` recusa os demais; `Project` e `All` os ignoram.
+/// Só entra container com versão nova ([`super::CheckStatus::is_actionable`])
+/// e fora de uma migração ativa: `Containers(names)` recusa os demais;
+/// `Project` e `All` os ignoram.
 ///
 /// # Errors
 ///
@@ -419,7 +577,11 @@ pub async fn enqueue_manual<C: ConnectionTrait + TransactionTrait>(
     actor: &str,
 ) -> AppResult<(Option<String>, Vec<image_update_runs::Model>)> {
     let checks = checks_for_probe(db, probe_id).await?;
-    let mut selected: Vec<image_update_checks::Model> = match selection {
+    let held = HeldContainers::load(db).await?;
+    let held_by = |check: &image_update_checks::Model| {
+        held.transfer_of(probe_id, &check.container_name, check.project.as_deref())
+    };
+    let selected: Vec<image_update_checks::Model> = match selection {
         ApplySelection::Containers(names) => {
             let mut out = Vec::new();
             for name in names {
@@ -437,6 +599,11 @@ pub async fn enqueue_manual<C: ConnectionTrait + TransactionTrait>(
                         check.status
                     )));
                 }
+                if let Some(transfer) = held_by(check) {
+                    return Err(AppError::conflict(format!(
+                        "A migração #{transfer} usa o container '{name}': conclua-a antes de atualizar"
+                    )));
+                }
                 out.push(check.clone());
             }
             out
@@ -444,21 +611,19 @@ pub async fn enqueue_manual<C: ConnectionTrait + TransactionTrait>(
         ApplySelection::Project(project) => checks
             .into_iter()
             .filter(|c| c.project.as_deref() == Some(project.as_str()) && check_is_actionable(c))
+            .filter(|c| held_by(c).is_none())
             .collect(),
-        ApplySelection::All => checks.into_iter().filter(check_is_actionable).collect(),
+        ApplySelection::All => checks
+            .into_iter()
+            .filter(|c| check_is_actionable(c) && held_by(c).is_none())
+            .collect(),
     };
     if selected.is_empty() {
         return Err(AppError::validation(
             "Nenhum container com atualização disponível para aplicar",
         ));
     }
-    if !matches!(selection, ApplySelection::Containers(_)) {
-        selected.sort_by(|a, b| {
-            a.project
-                .cmp(&b.project)
-                .then_with(|| a.container_name.cmp(&b.container_name))
-        });
-    }
+    let selected = plan::order_checks(selected);
     let batch_id = (selected.len() > 1).then(|| uuid::Uuid::new_v4().to_string());
     let new_runs: Vec<NewRun> = selected
         .into_iter()

@@ -23,7 +23,7 @@ use std::{
 use async_trait::async_trait;
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use netmonitor_core::shared::errors::{AppError, AppResult};
 
@@ -39,6 +39,8 @@ const JWKS_TTL: Duration = Duration::from_secs(3600);
 /// Chave desconhecida não refaz a busca mais que isso (um token forjado
 /// com `kid` inventado não vira martelo no GitHub).
 const JWKS_RETRY: Duration = Duration::from_secs(60);
+/// Depois de uma busca que falhou.
+const JWKS_FAILED_RETRY: Duration = Duration::from_secs(5);
 const JWKS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// O `audience` que esta central espera.
@@ -175,30 +177,54 @@ fn replay_guard() -> &'static ReplayGuard {
     GUARD.get_or_init(ReplayGuard::default)
 }
 
+/// A última ida ao GitHub buscar as chaves.
+#[derive(Clone, Copy)]
+struct LastFetch {
+    at: Instant,
+    ok: bool,
+}
+
+impl LastFetch {
+    /// Ainda é cedo para ir de novo? Depois de uma falha a espera é curta: as
+    /// chaves fazem falta e o workflow vai repetir.
+    fn is_recent(self, now: Instant) -> bool {
+        let wait = if self.ok {
+            JWKS_RETRY
+        } else {
+            JWKS_FAILED_RETRY
+        };
+        now.saturating_duration_since(self.at) < wait
+    }
+}
+
 /// As chaves do GitHub, em cache.
 pub struct GithubKeys {
     client: reqwest::Client,
+    url: String,
     cache: RwLock<Option<(Instant, JwkSet)>>,
-    last_fetch: Mutex<Option<Instant>>,
+    /// Trava também a busca: vários avisos com a chave nova ao mesmo tempo
+    /// fazem uma ida só, e os outros esperam por ela.
+    last_fetch: AsyncMutex<Option<LastFetch>>,
 }
 
 impl GithubKeys {
-    fn new() -> Self {
+    fn new(url: &str) -> Self {
         Self {
             client: reqwest::Client::builder()
                 .timeout(JWKS_TIMEOUT)
                 .user_agent("netmonitor-deploy")
                 .build()
                 .unwrap_or_default(),
+            url: url.to_string(),
             cache: RwLock::new(None),
-            last_fetch: Mutex::new(None),
+            last_fetch: AsyncMutex::new(None),
         }
     }
 
     async fn fetch(&self) -> AppResult<JwkSet> {
         let set = self
             .client
-            .get(JWKS_URL)
+            .get(&self.url)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -213,16 +239,14 @@ impl GithubKeys {
         Ok(set)
     }
 
-    fn may_refetch(&self) -> bool {
-        let mut last = self
-            .last_fetch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last.is_some_and(|at| at.elapsed() < JWKS_RETRY) {
-            return false;
-        }
-        *last = Some(Instant::now());
-        true
+    /// A chave no cache; com `max_age`, só se ele não passou da idade.
+    async fn cached(&self, kid: &str, max_age: Option<Duration>) -> Option<DecodingKey> {
+        self.cache
+            .read()
+            .await
+            .as_ref()
+            .filter(|(at, _)| max_age.is_none_or(|max_age| at.elapsed() < max_age))
+            .and_then(|(_, set)| key_in(set, kid))
     }
 }
 
@@ -236,22 +260,34 @@ pub fn key_in(set: &JwkSet, kid: &str) -> Option<DecodingKey> {
 #[async_trait]
 impl KeySource for GithubKeys {
     async fn key(&self, kid: &str) -> AppResult<Option<DecodingKey>> {
-        if let Some((at, set)) = self.cache.read().await.as_ref() {
-            if at.elapsed() < JWKS_TTL {
-                if let Some(key) = key_in(set, kid) {
-                    return Ok(Some(key));
-                }
+        if let Some(key) = self.cached(kid, Some(JWKS_TTL)).await {
+            return Ok(Some(key));
+        }
+        let mut last = self.last_fetch.lock().await;
+        // Quem esperou a trava pode já ter a chave que outro foi buscar.
+        if let Some(key) = self.cached(kid, Some(JWKS_TTL)).await {
+            return Ok(Some(key));
+        }
+        if let Some(recent) = last.filter(|last| last.is_recent(Instant::now())) {
+            let known = self.cached(kid, None).await;
+            // Sem ter conseguido buscar, a central não sabe se a chave existe:
+            // 503, que o workflow repete, e não uma recusa definitiva.
+            if known.is_none() && !recent.ok {
+                return Err(AppError::service_unavailable(
+                    "As chaves do GitHub não puderam ser obtidas agora: tente de novo",
+                ));
             }
+            return Ok(known);
         }
-        if !self.may_refetch() {
-            return Ok(self
-                .cache
-                .read()
-                .await
-                .as_ref()
-                .and_then(|(_, set)| key_in(set, kid)));
-        }
-        let set = self.fetch().await?;
+        let fetched = self.fetch().await;
+        *last = Some(LastFetch {
+            at: Instant::now(),
+            ok: fetched.is_ok(),
+        });
+        let set = match fetched {
+            Ok(set) => set,
+            Err(error) => return self.cached(kid, None).await.map(Some).ok_or(error),
+        };
         let key = key_in(&set, kid);
         *self.cache.write().await = Some((Instant::now(), set));
         Ok(key)
@@ -262,7 +298,7 @@ impl KeySource for GithubKeys {
 #[must_use]
 pub fn github_keys() -> &'static GithubKeys {
     static KEYS: OnceLock<GithubKeys> = OnceLock::new();
-    KEYS.get_or_init(GithubKeys::new)
+    KEYS.get_or_init(|| GithubKeys::new(JWKS_URL))
 }
 
 #[cfg(test)]
@@ -279,7 +315,7 @@ pub(crate) mod testing {
 
     pub const KID: &str = "teste";
     const PRIVATE: &[u8] = include_bytes!("../../tests/fixtures/oidc_test_key.der");
-    const JWKS: &str = include_str!("../../tests/fixtures/oidc_test_jwks.json");
+    pub const JWKS: &str = include_str!("../../tests/fixtures/oidc_test_jwks.json");
 
     pub struct FixtureKeys;
 
@@ -395,6 +431,79 @@ mod tests {
             .await
             .expect_err("hs256");
         assert!(error.to_string().contains("RS256"));
+    }
+
+    /// Um GitHub de mentira que falha enquanto `down` e conta as idas.
+    async fn github(
+        down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        use std::sync::atomic::Ordering;
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(move || {
+                let (down, hits) = (down.clone(), hits.clone());
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if down.load(Ordering::SeqCst) {
+                        (axum::http::StatusCode::BAD_GATEWAY, "")
+                    } else {
+                        (axum::http::StatusCode::OK, JWKS)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("porta");
+        let address = listener.local_addr().expect("endereço");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{address}/jwks")
+    }
+
+    #[tokio::test]
+    async fn busca_que_falhou_nao_vira_chave_desconhecida() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let down = std::sync::Arc::new(AtomicBool::new(true));
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let keys = GithubKeys::new(&github(down.clone(), hits.clone()).await);
+
+        // A que falhou e a que chega logo depois: as duas pedem para repetir.
+        for _ in 0..2 {
+            assert!(matches!(
+                keys.key(KID).await,
+                Err(AppError::ServiceUnavailable(_))
+            ));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "não martela o GitHub");
+
+        down.store(false, Ordering::SeqCst);
+        *keys.last_fetch.lock().await = None;
+        assert!(keys.key(KID).await.expect("busca").is_some());
+        assert!(keys.key("outra").await.expect("sem erro").is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn avisos_simultaneos_fazem_uma_busca_so() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let url = github(std::sync::Arc::new(AtomicBool::new(false)), hits.clone()).await;
+        let keys = GithubKeys::new(&url);
+        let (a, b, c) = tokio::join!(keys.key(KID), keys.key(KID), keys.key(KID));
+        for key in [a, b, c] {
+            assert!(key.expect("busca").is_some());
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn depois_de_falhar_a_espera_e_curta() {
+        let at = Instant::now();
+        let later = at + Duration::from_secs(10);
+        assert!(!LastFetch { at, ok: false }.is_recent(later));
+        assert!(LastFetch { at, ok: true }.is_recent(later));
     }
 
     #[tokio::test]

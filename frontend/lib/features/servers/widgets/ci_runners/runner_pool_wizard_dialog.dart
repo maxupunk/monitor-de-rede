@@ -86,7 +86,6 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   int _repoLoadSeq = 0;
 
   String _repository = '';
-  bool _selectedRepoIsPublic = false;
   bool _nameEditedManually = false;
   bool _resourcesEditedManually = false;
   bool _archLabelSeeded = false;
@@ -98,6 +97,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
 
   RunnerReadinessView? _readiness;
   bool _checkingReadiness = false;
+  int _readinessSeq = 0;
   String? _busyActionKey;
   bool _creating = false;
   RunnerPoolView? _createdPool;
@@ -322,6 +322,29 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     }
   }
 
+  bool get _selectedRepoIsPublic => _repositories.any(
+    (repo) =>
+        !repo.isPrivate &&
+        repo.fullName.toLowerCase() == _repository.toLowerCase(),
+  );
+
+  /// O termo vale para um repositório neste servidor: trocar um dos dois
+  /// exige aceitar e conferir de novo.
+  void _forgetDecision() {
+    _readinessSeq++;
+    _checkingReadiness = false;
+    _readiness = null;
+    _acknowledgePublic = false;
+  }
+
+  void _changeRepository(String repository, List<AgentView> agents) {
+    if (repository.toLowerCase() != _repository.toLowerCase()) {
+      _forgetDecision();
+    }
+    _repository = repository;
+    _syncSuggestedName(agents);
+  }
+
   RunnerPoolInput? _buildInput() {
     final agentId = _agentId;
     final connectionId = _connectionId;
@@ -336,8 +359,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             repo,
             _selectedAgent(ref.read(agentsProvider).agents)?.name ?? 'servidor',
           );
-    final isPublic =
-        (_readiness?.repositoryPublic ?? false) || _selectedRepoIsPublic;
+    final isPublic = _isPublicRepo;
 
     return RunnerPoolInput(
       name: name,
@@ -357,6 +379,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   Future<void> _runReadiness() async {
     final input = _buildInput();
     if (input == null) return;
+    final seq = ++_readinessSeq;
     setState(() {
       _checkingReadiness = true;
       _error = null;
@@ -365,7 +388,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
       final view = await ref
           .read(ciRunnersProvider.notifier)
           .checkReadiness(input);
-      if (!mounted) return;
+      if (!mounted || seq != _readinessSeq) return;
       setState(() {
         _readiness = view;
         _checkingReadiness = false;
@@ -374,7 +397,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
         }
       });
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || seq != _readinessSeq) return;
       setState(() {
         _checkingReadiness = false;
         _error = describeError(
@@ -590,7 +613,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
                 Expanded(
                   child: Text(
                     'Pool "${createdPool.name}" criado! Use '
-                    'runs-on: [self-hosted, netmonitor] nos seus workflows '
+                    '${createdPool.workflowSnippet} nos seus workflows '
                     'Linux e confira o diagnóstico abaixo (ou conclua para '
                     'acompanhar depois pelo card do pool).',
                     style: context.textTheme.bodySmall?.copyWith(
@@ -750,6 +773,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             badgeTone: SemanticTone.success,
             selected: _agentId == agent.id,
             onTap: () => setState(() {
+              if (_agentId != agent.id) _forgetDecision();
               _agentId = agent.id;
               _archLabelSeeded = false;
               _resourcesEditedManually = false;
@@ -837,6 +861,12 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
                 .toList(growable: false),
             onChanged: (value) {
               setState(() {
+                if (_connectionId != value) {
+                  _forgetDecision();
+                  _repository = '';
+                  _repoSearchCtrl.clear();
+                  _showRepoPicker = true;
+                }
                 _connectionId = value;
                 _repositories = const <DeployRepositoryView>[];
               });
@@ -856,10 +886,8 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
           ),
           onChanged: (value) {
             setState(() {
-              _repository = normalizeGithubRepository(value);
+              _changeRepository(normalizeGithubRepository(value), agents);
               _showRepoPicker = true;
-              _readiness = null;
-              _syncSuggestedName(agents);
             });
           },
         ),
@@ -879,15 +907,9 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
                 setState(() => _showRepoPicker = !_showRepoPicker),
             onSelect: (repo) {
               setState(() {
-                _repository = repo.fullName;
+                _changeRepository(repo.fullName, agents);
                 _repoSearchCtrl.text = repo.fullName;
-                _selectedRepoIsPublic = !repo.isPrivate;
-                if (_selectedRepoIsPublic) {
-                  _toolCache = false;
-                }
                 _showRepoPicker = false;
-                _readiness = null;
-                _syncSuggestedName(agents);
               });
             },
           ),
@@ -1117,8 +1139,13 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
                 contentPadding: EdgeInsets.zero,
                 controlAffinity: ListTileControlAffinity.leading,
                 value: _acknowledgePublic,
-                onChanged: (value) =>
-                    setState(() => _acknowledgePublic = value ?? false),
+                onChanged: _creating
+                    ? null
+                    : (value) {
+                        setState(() => _acknowledgePublic = value ?? false);
+                        // Quem libera a criação é a central, com o termo.
+                        _runReadiness();
+                      },
                 title: Text(
                   'Entendo que workflows deste repositório público vão rodar no '
                   'servidor $agentName.',
@@ -1141,7 +1168,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
         const SizedBox(height: 12),
         RunnerWorkflowSnippet(
           title: 'Prévia · Como usar no workflow',
-          recommendedRunsOn: kRecommendedRunnerRunsOn,
+          recommendedRunsOn: recommendedRunnerRunsOn(_customLabels),
           labels: effectiveRunnerLabels(_customLabels),
         ),
       ],

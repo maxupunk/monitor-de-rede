@@ -5,6 +5,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_transfer_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_transfers_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_transfer_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -64,12 +65,7 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
       messenger.showSnackBar(SnackBar(content: Text(done)));
     } catch (err) {
       if (!mounted) return;
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(describeError(err)),
-          backgroundColor: context.colorScheme.error,
-        ),
-      );
+      await showDockerActionError(context, describeError(err));
     }
   }
 
@@ -163,7 +159,7 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
   @override
   Widget build(BuildContext context) {
     final transfer = widget.transfer;
-    final meta = dockerTransferStatusMeta(transfer.status);
+    final meta = dockerTransferMeta(transfer);
     final busy = ref.watch(
       dockerTransfersProvider.select((s) => s.busy.contains(transfer.id)),
     );
@@ -442,12 +438,7 @@ class _FollowersPanelState extends ConsumerState<_FollowersPanel> {
     } catch (err) {
       if (!mounted) return;
       setState(() => _moving = false);
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(describeError(err)),
-          backgroundColor: context.colorScheme.error,
-        ),
-      );
+      await showDockerActionError(context, describeError(err));
     }
   }
 
@@ -544,7 +535,8 @@ class DockerTransferSteps extends StatelessWidget {
       copyMethod: transfer.copyMethod,
     );
     final current = dockerTransferStepIndex(transfer);
-    final failed = transfer.status == 'failed';
+    final failed =
+        transfer.status == 'failed' || isReturningTransferSource(transfer);
     return Wrap(
       spacing: 8,
       runSpacing: 8,
@@ -672,7 +664,13 @@ class _RemoveSourceDialogState extends State<_RemoveSourceDialog> {
   Widget build(BuildContext context) {
     final transfer = widget.transfer;
     final matches = _name.text.trim() == transfer.sourceRef;
-    final volumes = transfer.spec.volumes;
+    final volumes = transfer.spec.volumes
+        .where((volume) => volume.copied ?? false)
+        .toList(growable: false);
+    final kept = transfer.spec.volumes
+        .where((volume) => !(volume.copied ?? false))
+        .map((volume) => volume.source)
+        .join(', ');
     return AlertDialog(
       shape: RoundedRectangleBorder(borderRadius: AppTheme.borderRadius),
       icon: Icon(
@@ -702,8 +700,16 @@ class _RemoveSourceDialogState extends State<_RemoveSourceDialog> {
                   'Remover também ${countNoun(volumes.length, 'volume')}',
                 ),
                 subtitle: Text(
-                  volumes.map((volume) => volume.source).join(', '),
+                  'Só os que foram copiados para o destino: '
+                  '${volumes.map((volume) => volume.source).join(', ')}',
                 ),
+              ),
+            ],
+            if (kept.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 12),
+              Text(
+                'Ficam na origem, porque não há registro de cópia para o '
+                'destino: $kept. Se não precisar deles, apague em Volumes.',
               ),
             ],
             const SizedBox(height: 12),

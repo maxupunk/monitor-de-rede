@@ -15,10 +15,9 @@ use serde_json::json;
 use netmonitor_core::{
     events::EventBus,
     models::{deploy_applications, deploy_runs, deploy_targets},
-    shared::errors::AppResult,
+    shared::errors::{AppError, AppResult},
 };
 
-use super::runs::status_of;
 use crate::views::deploys::DeployRunView;
 
 pub const RUN_EVENT: &str = "deploys:run";
@@ -59,8 +58,12 @@ pub async fn publish_run(ctx: &AppContext, run_id: i64) {
     };
     let run = match super::runs::find(&ctx.db, run_id).await {
         Ok(run) => run,
+        Err(AppError::NotFound(_)) => {
+            bus.forget_snapshots(&snapshot_key(run_id));
+            return;
+        }
         Err(error) => {
-            tracing::warn!(run_id, %error, "deploy sumiu antes de ser publicado");
+            tracing::warn!(run_id, %error, "deploy não pôde ser lido para o SSE");
             return;
         }
     };
@@ -71,9 +74,14 @@ pub async fn publish_run(ctx: &AppContext, run_id: i64) {
             return;
         }
     };
-    let key = snapshot_key(run_id);
+    publish_view(&bus, &view);
+}
+
+/// Publica um estado já montado.
+pub(crate) fn publish_view(bus: &EventBus, view: &DeployRunView) {
+    let key = snapshot_key(view.id);
     bus.publish_snapshot(RUN_EVENT, key.clone(), json!(view));
-    if status_of(&run).is_terminal() {
+    if view.status.is_terminal() {
         bus.forget_snapshots(&key);
     }
 }

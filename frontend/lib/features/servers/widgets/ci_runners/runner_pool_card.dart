@@ -729,7 +729,7 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
           const SizedBox(height: 12),
           Row(
             children: <Widget>[
-              const Text('Quantidade desejada:'),
+              const Flexible(child: Text('Quantidade desejada:')),
               const SizedBox(width: 8),
               IconButton(
                 onPressed: _desired > 0
@@ -765,28 +765,42 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
                 decoration: const InputDecoration(
                   labelText: 'Limite de CPU (vCPUs)',
                   hintText: '2',
+                  errorMaxLines: 3,
                 ),
-                validator: FormValidators.positiveDecimal(
-                  max: hostLimits?.cpus ?? 1024,
-                  maxMessage: hostLimits?.cpus != null
-                      ? 'Não pode ultrapassar o teto do servidor (${formatDecimal(hostLimits!.cpus, maxDigits: 2)} vCPU).'
-                      : null,
-                ),
+                validator: FormValidators.compose(<FormFieldValidator<String>>[
+                  if (widget.pool.cpus != null)
+                    FormValidators.required(
+                      'Informe um valor: vazio não remove o limite atual (${formatDecimal(widget.pool.cpus, maxDigits: 2)} vCPU).',
+                    ),
+                  FormValidators.positiveDecimal(
+                    max: hostLimits?.cpus ?? 1024,
+                    maxMessage: hostLimits?.cpus != null
+                        ? 'Não pode ultrapassar o teto do servidor (${formatDecimal(hostLimits!.cpus, maxDigits: 2)} vCPU).'
+                        : null,
+                  ),
+                ]),
               ),
               TextFormField(
                 controller: _memoryCtrl,
                 decoration: const InputDecoration(
                   labelText: 'Limite de memória',
                   hintText: '4g',
+                  errorMaxLines: 3,
                 ),
-                validator: FormValidators.dockerMemory(
-                  maxBytes: FormValidators.parseDockerMemoryBytes(
-                    hostLimits?.memory,
+                validator: FormValidators.compose(<FormFieldValidator<String>>[
+                  if (widget.pool.memory?.trim().isNotEmpty ?? false)
+                    FormValidators.required(
+                      'Informe um valor: vazio não remove o limite atual (${widget.pool.memory}).',
+                    ),
+                  FormValidators.dockerMemory(
+                    maxBytes: FormValidators.parseDockerMemoryBytes(
+                      hostLimits?.memory,
+                    ),
+                    maxMessage: hostLimits?.memory != null
+                        ? 'Não pode ultrapassar o teto do servidor (${hostLimits!.memory}).'
+                        : null,
                   ),
-                  maxMessage: hostLimits?.memory != null
-                      ? 'Não pode ultrapassar o teto do servidor (${hostLimits!.memory}).'
-                      : null,
-                ),
+                ]),
               ),
             ],
           ),

@@ -7,19 +7,17 @@
 //! 5. abre os deploys dos alvos que acompanham o ref — a mesma fila do
 //!    aviso do GitHub Actions (aprovação, janela, canário).
 //!
+//! O commit que outra compilação já produziu (chegou por outro ref) pula os
+//! passos 2 a 4 e usa as imagens guardadas ([`super::reuse`]).
+//!
 //! Um builder compila uma coisa por vez: as outras esperam na fila
 //! (`queued`), e a que fica velha na espera sai substituída.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
-    time::Instant,
-};
+use std::time::Instant;
 
 use chrono::Utc;
 use loco_rs::app::AppContext;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use agent_protocol::docker::{
@@ -28,21 +26,23 @@ use agent_protocol::docker::{
 };
 use netmonitor_core::{
     agents::HostKey,
-    models::{deploy_applications, deploy_builds, deploy_targets},
+    models::{deploy_applications, deploy_builds},
     shared::errors::{AppError, AppResult},
 };
 
-use super::{publish, publish_lines, secrets, BuildStage, BuildStatus};
+use super::{placement, publish, publish_lines, reuse, secrets, BuildStage, BuildStatus};
 use crate::{
     deploys::{
         access,
         applications::{self, repository_url},
+        backoff,
         console::{human_bytes, Console, ConsoleSink, PUBLISH_EVERY},
         images::{
             image_store, repository_for, tag_for, ImageOrigin, OriginKind, ScanStatus, StoredImage,
         },
+        live::LiveExecutions,
         orchestrator::Revision,
-        refs::{self, GitRef},
+        refs::GitRef,
         short_digest, short_sha, webhook,
     },
     docker::{hosts, DockerError},
@@ -51,37 +51,6 @@ use crate::{
 
 /// Teto de uma compilação inteira.
 pub const BUILD_TIMEOUT_SECS: u32 = 60 * 60;
-
-fn slots() -> &'static Mutex<HashMap<i64, Arc<Semaphore>>> {
-    static SLOTS: OnceLock<Mutex<HashMap<i64, Arc<Semaphore>>>> = OnceLock::new();
-    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn running() -> &'static Mutex<HashMap<i64, CancellationToken>> {
-    static RUNNING: OnceLock<Mutex<HashMap<i64, CancellationToken>>> = OnceLock::new();
-    RUNNING.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Uma vaga por builder.
-fn slot(probe_id: i64) -> Arc<Semaphore> {
-    let mut map = slots()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.entry(probe_id)
-        .or_insert_with(|| Arc::new(Semaphore::new(1)))
-        .clone()
-}
-
-/// Interrompe a compilação em curso (o pedido ao agente é cancelado).
-pub fn cancel(id: i64) {
-    if let Some(token) = running()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&id)
-    {
-        token.cancel();
-    }
-}
 
 /// O ref gravado (`refs/heads/main`, `refs/tags/v1`; nome solto é branch).
 #[must_use]
@@ -93,11 +62,28 @@ pub fn parse_ref(raw: &str) -> Option<GitRef> {
     }
 }
 
-/// Dispara em segundo plano.
+/// Dispara em segundo plano. Quem já está neste processo não dispara de novo.
 pub fn spawn(ctx: &AppContext, id: i64) {
+    let Some((guard, token)) = LiveExecutions::from_context(ctx).begin_build(id) else {
+        return;
+    };
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        execute(ctx, id).await;
+        let _guard = guard;
+        // Tarefa à parte: um pânico na compilação não pode deixá-la `running`
+        // para sempre, com a tela esperando.
+        let work = tokio::spawn(execute(ctx.clone(), id, token));
+        if work.await.is_err() {
+            finish(
+                &ctx,
+                id,
+                &[BuildStatus::Queued, BuildStatus::Running],
+                BuildStatus::Failed,
+                Some("A compilação parou por um erro interno da central: peça de novo".into()),
+                None,
+            )
+            .await;
+        }
     });
 }
 
@@ -132,35 +118,6 @@ impl ConsoleSink for BuildSink {
 }
 
 type BuildConsole = Console<BuildSink>;
-
-/// O agente que compila: o escolhido na aplicação ou o do primeiro alvo
-/// ativo que acompanha o ref.
-async fn builder_of(
-    ctx: &AppContext,
-    application: &deploy_applications::Model,
-    reference: Option<&GitRef>,
-) -> AppResult<i64> {
-    if let Some(probe_id) = application.build_probe_id {
-        return Ok(probe_id);
-    }
-    let targets = deploy_targets::Entity::find()
-        .filter(deploy_targets::Column::ApplicationId.eq(application.id))
-        .order_by_asc(deploy_targets::Column::Position)
-        .order_by_asc(deploy_targets::Column::Id)
-        .all(&ctx.db)
-        .await?;
-    targets
-        .iter()
-        .filter(|target| target.enabled)
-        .find(|target| reference.is_none_or(|reference| refs::matches(&target.reference, reference)))
-        .or_else(|| targets.first())
-        .and_then(|target| target.probe_id)
-        .ok_or_else(|| {
-            AppError::business_rule(
-                "Nenhum servidor para compilar: cadastre um alvo ou escolha onde compilar na aplicação",
-            )
-        })
-}
 
 fn request_of(
     application: &deploy_applications::Model,
@@ -200,7 +157,7 @@ fn request_of(
 }
 
 /// A compilação inteira; o fim (sucesso, falha) é gravado aqui.
-pub async fn execute(ctx: AppContext, id: i64) {
+async fn execute(ctx: AppContext, id: i64, token: CancellationToken) {
     let Ok(build) = super::find(&ctx.db, id).await else {
         return;
     };
@@ -208,7 +165,7 @@ pub async fn execute(ctx: AppContext, id: i64) {
         return;
     };
     let reference = build.reference.as_deref().and_then(parse_ref);
-    let probe_id = match builder_of(&ctx, &application, reference.as_ref()).await {
+    let probe_id = match placement::builder_of(&ctx.db, &application, reference.as_ref()).await {
         Ok(probe_id) => probe_id,
         Err(error) => {
             finish(
@@ -227,21 +184,18 @@ pub async fn execute(ctx: AppContext, id: i64) {
     publish(&ctx, id).await;
 
     // Espera a vez do builder; quem ficou velho na fila sai substituído.
-    let permit = slot(probe_id).acquire_owned().await;
+    let live = LiveExecutions::from_context(&ctx);
+    let _turn = live.commit_turn(application.id, &build.commit_sha).await;
+    let permit = live.builder_slot(probe_id).acquire_owned().await;
     let Ok(current) = super::find(&ctx.db, id).await else {
         return;
     };
-    let token = CancellationToken::new();
-    running()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(id, token.clone());
     let started = Instant::now();
-    if !matches!(super::start_running(&ctx.db, id).await, Ok(true)) {
-        running()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
+    let began = backoff::retry("começar a compilação", id, backoff::PERSISTENT, || {
+        super::start_running(&ctx.db, id)
+    })
+    .await;
+    if !matches!(began, Ok(true)) {
         return;
     }
     publish(&ctx, id).await;
@@ -250,14 +204,10 @@ pub async fn execute(ctx: AppContext, id: i64) {
     // O cancelamento vai até o agente (o `buildx` é encerrado) e `run` só
     // volta depois disso: a vaga do builder não é liberada antes da hora.
     let result = run(&ctx, &application, &current, probe_id, &mut console, &token).await;
-    running()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&id);
     drop(permit);
     let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     match result {
-        Ok(images) => {
+        Ok(produced) => {
             if token.is_cancelled() {
                 console.flush().await;
                 return;
@@ -272,12 +222,19 @@ pub async fn execute(ctx: AppContext, id: i64) {
                 &[BuildStatus::Running],
                 BuildStatus::Succeeded,
                 None,
-                Some((images.clone(), elapsed)),
+                Some((produced.images, elapsed)),
             )
             .await
             {
-                if let Err(error) = open_deploys(&ctx, &application, &current).await {
-                    tracing::warn!(build = id, %error, "deploys da compilação não foram abertos");
+                let opened = backoff::retry(
+                    "abrir os deploys da compilação",
+                    id,
+                    backoff::BRIEF,
+                    || open_deploys(&ctx, &application, &current, produced.build_id),
+                )
+                .await;
+                if let Err(error) = opened {
+                    deploys_not_opened(&ctx, id, &error, &mut console).await;
                 }
             }
         }
@@ -308,6 +265,30 @@ pub async fn execute(ctx: AppContext, id: i64) {
     }
 }
 
+/// Compilou, mas ninguém vai publicar: sem isto a compilação fica verde e o
+/// operador só descobre que nada subiu olhando o servidor.
+async fn deploys_not_opened(
+    ctx: &AppContext,
+    id: i64,
+    error: &AppError,
+    console: &mut BuildConsole,
+) {
+    let message = format!(
+        "A imagem está pronta, mas os deploys não foram abertos: {error}. Publique esta versão à mão"
+    );
+    console.line(format!("✖ {message}")).await;
+    console.flush().await;
+    if let Err(error) = super::set_error(&ctx.db, id, &message).await {
+        tracing::warn!(build = id, %error, "o aviso da compilação não foi gravado");
+    }
+    publish(ctx, id).await;
+    if let Ok(build) = super::find(&ctx.db, id).await {
+        if let Ok(view) = super::view(&ctx.db, &build).await {
+            crate::deploys::notify::send_deploys_not_opened(ctx, &view).await;
+        }
+    }
+}
+
 async fn finish(
     ctx: &AppContext,
     id: i64,
@@ -316,18 +297,65 @@ async fn finish(
     error: Option<String>,
     result: Option<(Vec<StoredImage>, i64)>,
 ) -> bool {
-    let changed = match super::finish_status(&ctx.db, id, from, status, error, result).await {
-        Ok(changed) => changed,
-        Err(error) => {
-            tracing::warn!(build = id, %error, "o fim da compilação não foi gravado");
-            false
-        }
-    };
+    let changed = backoff::retry(
+        "gravar o fim da compilação",
+        id,
+        backoff::PERSISTENT,
+        || super::finish_status(&ctx.db, id, from, status, error.clone(), result.clone()),
+    )
+    .await
+    .unwrap_or(false);
     if changed {
         publish(ctx, id).await;
         super::super::events::publish_updated(ctx);
     }
     changed
+}
+
+/// O que uma compilação entrega.
+struct Produced {
+    images: Vec<StoredImage>,
+    /// Quem compilou: ela mesma ou a anterior do mesmo commit.
+    build_id: i64,
+}
+
+/// As imagens que outra compilação deste commit já guardou, com a tag do ref
+/// desta apontada para elas.
+async fn reuse_finished(
+    ctx: &AppContext,
+    application: &deploy_applications::Model,
+    build: &deploy_builds::Model,
+    console: &mut BuildConsole,
+) -> AppResult<Option<Produced>> {
+    let Some(finished) = reuse::finished_build(ctx, application, build).await? else {
+        return Ok(None);
+    };
+    console
+        .line(format!(
+            "✔ Este commit já foi compilado (compilação #{}): as imagens guardadas serão usadas",
+            finished.build_id
+        ))
+        .await;
+    let store = image_store(ctx)?;
+    let aliases: Vec<String> = ref_tag(build).into_iter().collect();
+    for image in &finished.images {
+        store
+            .retag(ctx, &image.repository, &image.tag, &aliases)
+            .await?;
+    }
+    Ok(Some(Produced {
+        images: finished.images,
+        build_id: finished.build_id,
+    }))
+}
+
+/// A tag móvel do ref compilado (`main`).
+fn ref_tag(build: &deploy_builds::Model) -> Option<String> {
+    build
+        .reference
+        .as_deref()
+        .and_then(parse_ref)
+        .and_then(|reference| tag_for(reference.name()))
 }
 
 async fn run(
@@ -337,9 +365,7 @@ async fn run(
     probe_id: i64,
     console: &mut BuildConsole,
     cancel: &CancellationToken,
-) -> AppResult<Vec<StoredImage>> {
-    let store = image_store(ctx)?;
-    let host = hosts::resolve(ctx, HostKey::agent(probe_id))?;
+) -> AppResult<Produced> {
     console
         .line(format!(
             "▶ {} — commit {}{}",
@@ -352,6 +378,11 @@ async fn run(
                 .unwrap_or_default()
         ))
         .await;
+    if let Some(ready) = reuse_finished(ctx, application, build, console).await? {
+        return Ok(ready);
+    }
+    let store = image_store(ctx)?;
+    let host = hosts::resolve(ctx, HostKey::agent(probe_id))?;
     let request = request_of(
         application,
         build,
@@ -393,14 +424,9 @@ async fn run(
         .and_then(|result| result)
         .map_err(|error| AppError::validation(error.to_string()))?;
 
+    let alias = ref_tag(build);
     let tags: Vec<String> = std::iter::once(build.commit_sha.clone())
-        .chain(
-            build
-                .reference
-                .as_deref()
-                .and_then(parse_ref)
-                .and_then(|reference| tag_for(reference.name())),
-        )
+        .chain(alias.clone())
         .collect();
     let origin = ImageOrigin {
         source: OriginKind::Build,
@@ -420,26 +446,48 @@ async fn run(
         console
             .stage((BuildStage::Store, Some(artifact.image.clone())))
             .await;
-        console
-            .line(format!(
-                "Guardando {} no registry ({})…",
-                artifact.image,
-                human_bytes(artifact.bytes)
-            ))
-            .await;
-        let archive = host
-            .images
-            .open_artifact(artifact.artifact)
-            .await
-            .map_err(|error| AppError::service_unavailable(error.to_string()))?;
         let repository = repository_for(&application.slug, &artifact.image);
-        let digest = store
-            .ingest(ctx, &repository, application.id, &tags, archive, &origin)
-            .await?;
-        let bytes = store
-            .find(ctx, &repository, &build.commit_sha)
-            .await?
-            .map_or(0, |(_, bytes)| bytes);
+        let kept = reuse::stored_by_build(
+            ctx,
+            store.as_ref(),
+            &application.repository,
+            &repository,
+            &build.commit_sha,
+        )
+        .await?;
+        let (digest, bytes) = if let Some(kept) = kept {
+            console
+                .line(format!(
+                    "{} deste commit já estava no registry: a guardada é mantida",
+                    artifact.image
+                ))
+                .await;
+            store
+                .retag(ctx, &repository, &build.commit_sha, alias.as_slice())
+                .await?;
+            kept
+        } else {
+            console
+                .line(format!(
+                    "Guardando {} no registry ({})…",
+                    artifact.image,
+                    human_bytes(artifact.bytes)
+                ))
+                .await;
+            let archive = host
+                .images
+                .open_artifact(artifact.artifact)
+                .await
+                .map_err(|error| AppError::service_unavailable(error.to_string()))?;
+            let digest = store
+                .ingest(ctx, &repository, application.id, &tags, archive, &origin)
+                .await?;
+            let bytes = store
+                .find(ctx, &repository, &build.commit_sha)
+                .await?
+                .map_or(0, |(_, bytes)| bytes);
+            (digest, bytes)
+        };
         console
             .line(format!(
                 "✔ {repository}:{} ({})",
@@ -487,7 +535,10 @@ async fn run(
         };
         console.line(line).await;
     }
-    Ok(stored)
+    Ok(Produced {
+        images: stored,
+        build_id: build.id,
+    })
 }
 
 /// Os deploys dos alvos que acompanham o ref compilado.
@@ -495,6 +546,7 @@ async fn open_deploys(
     ctx: &AppContext,
     application: &deploy_applications::Model,
     build: &deploy_builds::Model,
+    produced_by: i64,
 ) -> AppResult<()> {
     let Some(reference) = build.reference.as_deref().and_then(parse_ref) else {
         return Ok(());
@@ -504,7 +556,7 @@ async fn open_deploys(
         commit_message: build.commit_message.clone(),
         reference: Some(reference.name().to_string()),
         image_tag: build.commit_sha.clone(),
-        build_id: Some(build.id),
+        build_id: Some(produced_by),
     };
     webhook::request_revision(
         ctx,

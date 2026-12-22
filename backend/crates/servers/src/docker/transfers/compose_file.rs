@@ -61,10 +61,13 @@ impl ComposeSummary {
     /// O nome que o volume ganha no host do projeto `project`.
     #[must_use]
     pub fn volume_name(project: &str, volume: &DeclaredVolume) -> String {
-        volume
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("{project}_{}", volume.key))
+        volume.name.clone().unwrap_or_else(|| {
+            if volume.external {
+                volume.key.clone()
+            } else {
+                format!("{project}_{}", volume.key)
+            }
+        })
     }
 }
 
@@ -189,10 +192,16 @@ fn declared(document: &Mapping, section: &str) -> Vec<(String, Option<String>, b
         .filter_map(|(key, value)| {
             let key = text(key)?;
             let (name, external) = match value {
-                Yaml::Mapping(options) => (
-                    get(options, "name").and_then(text),
-                    matches!(get(options, "external"), Some(Yaml::Bool(true))),
-                ),
+                Yaml::Mapping(options) => {
+                    let name = get(options, "name").and_then(text);
+                    match get(options, "external") {
+                        // A forma antiga: `external: { name: x }`.
+                        Some(Yaml::Mapping(external)) => {
+                            (name.or_else(|| get(external, "name").and_then(text)), true)
+                        }
+                        external => (name, matches!(external, Some(Yaml::Bool(true)))),
+                    }
+                }
                 _ => (None, false),
             };
             Some((key, name, external))
