@@ -229,6 +229,7 @@ class SystemBackupCopy {
     required this.name,
     required this.size,
     this.lastModified,
+    this.sameInstallation,
   });
 
   final String key;
@@ -236,26 +237,38 @@ class SystemBackupCopy {
   final int size;
   final String? lastModified;
 
+  /// `false`: feita por outro NetMonitor; `null`: o nome não diz.
+  final bool? sameInstallation;
+
   factory SystemBackupCopy.fromJson(Map<String, dynamic> json) {
     return SystemBackupCopy(
       key: (json['key'] ?? '').toString(),
       name: (json['name'] ?? json['key'] ?? '').toString(),
       size: parseIntOrNull(json['size']) ?? 0,
       lastModified: json['lastModified'] as String?,
+      sameInstallation: json['sameInstallation'] as bool?,
     );
   }
 }
 
 @immutable
 class BackupTableCount {
-  const BackupTableCount({required this.table, required this.rows});
+  const BackupTableCount({
+    required this.table,
+    required this.rows,
+    String? label,
+  }) : label = label ?? table;
 
   final String table;
+
+  /// Nome legível; cai no da tabela quando o servidor não manda.
+  final String label;
   final int rows;
 
   factory BackupTableCount.fromJson(Map<String, dynamic> json) {
     return BackupTableCount(
       table: (json['table'] ?? '').toString(),
+      label: json['label'] as String?,
       rows: parseIntOrNull(json['rows']) ?? 0,
     );
   }

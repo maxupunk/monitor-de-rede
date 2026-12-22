@@ -8,7 +8,9 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/database_models.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/latest_request.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_restore_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -71,6 +73,14 @@ class _DatabaseBackupHistoryBodyState
   bool _loading = true;
   String? _error;
   String _statusFilter = 'all';
+  final LatestRequest _historyRequest = LatestRequest();
+
+  /// O servidor devolve até 500 cópias; a tela as mostra aos poucos.
+  static const int _pageSize = 30;
+  int _visible = _pageSize;
+
+  final Set<int> _downloadingIds = <int>{};
+  String? _downloadError;
 
   // "Importar cópia": envio em curso, falha ou o resultado para restaurar.
   String? _importName;
@@ -90,6 +100,7 @@ class _DatabaseBackupHistoryBodyState
   }
 
   Future<void> _load() async {
+    final ticket = _historyRequest.begin();
     setState(() {
       _loading = true;
       _error = null;
@@ -98,13 +109,13 @@ class _DatabaseBackupHistoryBodyState
       final list = await ref
           .read(databasesProvider.notifier)
           .history(widget.connection.id);
-      if (!mounted) return;
+      if (!mounted || !_historyRequest.isCurrent(ticket)) return;
       setState(() {
         _items = list;
         _loading = false;
       });
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || !_historyRequest.isCurrent(ticket)) return;
       setState(() {
         _error = describeError(
           err,
@@ -117,6 +128,10 @@ class _DatabaseBackupHistoryBodyState
 
   Future<void> _download(DatabaseBackupResponse item) async {
     if (item.storageDestinationId == null || item.objectKey == null) return;
+    setState(() {
+      _downloadingIds.add(item.id);
+      _downloadError = null;
+    });
     try {
       final res = await ref
           .read(storagesProvider.notifier)
@@ -131,9 +146,12 @@ class _DatabaseBackupHistoryBodyState
       );
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Erro ao baixar backup: ${describeError(err)}')),
+      setState(
+        () => _downloadError =
+            'Não foi possível baixar a cópia: ${describeError(err)}',
       );
+    } finally {
+      if (mounted) setState(() => _downloadingIds.remove(item.id));
     }
   }
 
@@ -219,7 +237,9 @@ class _DatabaseBackupHistoryBodyState
       );
 
   Widget _buildImportFeedback(BuildContext context) {
-    if (_importing) {
+    if (_importName != null) {
+      // Enviado não é importado: o servidor ainda confere o arquivo inteiro.
+      final sent = _importTotal > 0 && _importSent >= _importTotal;
       final fraction = _importTotal > 0
           ? (_importSent / _importTotal).clamp(0.0, 1.0)
           : null;
@@ -233,11 +253,12 @@ class _DatabaseBackupHistoryBodyState
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 8),
-            LinearProgressIndicator(value: fraction),
+            LinearProgressIndicator(value: sent ? null : fraction),
             const SizedBox(height: 6),
             Text(
-              '${formatBytes(_importSent)} / ${formatBytes(_importTotal)} · '
-              'o servidor confere o arquivo inteiro antes de guardá-lo',
+              sent
+                  ? 'Enviado. Conferindo o arquivo no servidor...'
+                  : 'Enviando: ${formatBytes(_importSent)} / ${formatBytes(_importTotal)}',
               style: context.textTheme.bodySmall,
             ),
           ],
@@ -316,6 +337,17 @@ class _DatabaseBackupHistoryBodyState
 
   @override
   Widget build(BuildContext context) {
+    // Um backup que começa ou termina com o histórico aberto entra na lista.
+    ref.listen(
+      databasesProvider.select((s) {
+        final job = s.jobFor('backup', widget.connection.id);
+        return (job?.id, job?.status);
+      }),
+      (_, next) {
+        if (next.$1 != null) _load();
+      },
+    );
+
     final filtered = _items
         .where((i) {
           if (_statusFilter == 'success') return i.status == 'success';
@@ -337,7 +369,7 @@ class _DatabaseBackupHistoryBodyState
           crossAxisAlignment: WrapCrossAlignment.center,
           children: <Widget>[
             SemanticChip(
-              label: '$okCount concluídos',
+              label: countNoun(okCount, 'concluída'),
               tone: SemanticTone.success,
               compact: true,
             ),
@@ -348,7 +380,7 @@ class _DatabaseBackupHistoryBodyState
             ),
             if (failCount > 0)
               SemanticChip(
-                label: '$failCount falhas',
+                label: countNoun(failCount, 'falha'),
                 tone: SemanticTone.error,
                 compact: true,
               ),
@@ -375,7 +407,7 @@ class _DatabaseBackupHistoryBodyState
             ),
           ),
         ],
-        if (_importing ||
+        if (_importName != null ||
             _importError != null ||
             _imported != null) ...<Widget>[
           const SizedBox(height: 10),
@@ -403,14 +435,33 @@ class _DatabaseBackupHistoryBodyState
             ),
           ],
           selected: <String>{_statusFilter},
-          onSelectionChanged: (set) =>
-              setState(() => _statusFilter = set.first),
+          onSelectionChanged: (set) => setState(() {
+            _statusFilter = set.first;
+            _visible = _pageSize;
+          }),
         ),
         const SizedBox(height: 12),
-        if (_loading)
+        if (_downloadError != null) ...<Widget>[
+          NestedPanel(tone: SemanticTone.error, child: Text(_downloadError!)),
+          const SizedBox(height: 10),
+        ],
+        if (_error != null) ...<Widget>[
+          InlineErrorPanel(message: _error!, onRetry: _load),
+          const SizedBox(height: 10),
+        ],
+        if (_loading && _items.isEmpty)
           const LoadingStateView(message: 'Carregando histórico...')
-        else if (_error != null)
-          ErrorStateView(message: _error!, onRetry: _load)
+        else if (_items.isEmpty && _error != null)
+          const SizedBox.shrink()
+        else if (_items.isNotEmpty && filtered.isEmpty)
+          EmptyStateView(
+            title: _statusFilter == 'failed'
+                ? 'Nenhuma falha registrada'
+                : 'Nenhuma cópia concluída',
+            icon: _statusFilter == 'failed'
+                ? Icons.check_circle_outline
+                : Icons.inbox_outlined,
+          )
         else if (filtered.isEmpty)
           EmptyStateView(
             title: 'Nenhuma cópia registrada',
@@ -419,94 +470,151 @@ class _DatabaseBackupHistoryBodyState
                       'trazê-lo de volta e restaurar.'
                 : null,
           )
-        else
-          ...filtered.map(
-            (item) => Padding(
+        else ...<Widget>[
+          for (final item in filtered.take(_visible))
+            Padding(
               padding: const EdgeInsets.only(bottom: 8),
-              child: NestedPanel(
-                tone: item.status == 'failed' ? SemanticTone.error : null,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Row(
-                      children: <Widget>[
-                        Expanded(
-                          child: Text(
-                            item.databaseName,
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                          ),
-                        ),
-                        if (item.isImported) ...<Widget>[
-                          const SemanticChip(
-                            label: 'Importada',
-                            tone: SemanticTone.info,
-                            compact: true,
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-                        SemanticChip(
-                          label: item.status == 'success'
-                              ? 'Concluído'
-                              : (item.status == 'failed'
-                                    ? 'Falhou'
-                                    : 'Em andamento'),
-                          tone: item.status == 'success'
-                              ? SemanticTone.success
-                              : (item.status == 'failed'
-                                    ? SemanticTone.error
-                                    : SemanticTone.info),
-                          compact: true,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      item.isImported
-                          ? 'Importada em ${formatDateTime(item.startedAt)} · '
-                                '${formatBytes(item.sizeBytes)} · ${formatInteger(item.tables)} tabelas'
-                          : '${formatDateTime(item.startedAt)} · ${formatBytes(item.sizeBytes)} · '
-                                '${formatInteger(item.tables)} tabelas · ${formatElapsedMs(item.durationMs)}',
-                      style: context.textTheme.bodySmall,
-                    ),
-                    if (item.error != null &&
-                        item.error!.isNotEmpty) ...<Widget>[
-                      const SizedBox(height: 4),
-                      Text(
-                        item.error!,
-                        style: context.textTheme.bodySmall?.copyWith(
-                          color: context.semanticColors.error,
-                        ),
-                      ),
-                    ],
-                    if (item.status == 'success') ...<Widget>[
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        children: <Widget>[
-                          if (item.storageDestinationId != null &&
-                              item.objectKey != null)
-                            OutlinedButton.icon(
-                              onPressed: () => _download(item),
-                              icon: const Icon(Icons.download, size: 16),
-                              label: const Text('Baixar .sql.gz'),
-                            ),
-                          FilledButton.tonalIcon(
-                            onPressed: () => _restore(item),
-                            icon: const Icon(
-                              Icons.settings_backup_restore,
-                              size: 16,
-                            ),
-                            label: const Text('Restaurar'),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ],
-                ),
+              child: _HistoryTile(
+                item: item,
+                downloading: _downloadingIds.contains(item.id),
+                onDownload: () => _download(item),
+                onRestore: () => _restore(item),
               ),
             ),
-          ),
+          if (filtered.length > _visible)
+            OutlinedButton(
+              onPressed: () => setState(() => _visible += _pageSize),
+              child: Text(
+                'Mostrar mais (${filtered.length - _visible} restantes)',
+              ),
+            ),
+        ],
       ],
+    );
+  }
+}
+
+class _HistoryTile extends StatelessWidget {
+  const _HistoryTile({
+    required this.item,
+    required this.downloading,
+    required this.onDownload,
+    required this.onRestore,
+  });
+
+  final DatabaseBackupResponse item;
+  final bool downloading;
+  final VoidCallback onDownload;
+  final VoidCallback onRestore;
+
+  @override
+  Widget build(BuildContext context) {
+    final (String statusLabel, SemanticTone statusTone) = switch (item.status) {
+      'success' => ('Concluído', SemanticTone.success),
+      'failed' => ('Falhou', SemanticTone.error),
+      _ => ('Em andamento', SemanticTone.info),
+    };
+    // Excluir o destino mantém a linha do histórico, mas o arquivo só se
+    // alcança por ele.
+    final reachable =
+        item.storageDestinationId != null && item.objectKey != null;
+
+    return NestedPanel(
+      tone: item.status == 'failed' ? SemanticTone.error : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  item.databaseName,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+              if (item.isImported) ...<Widget>[
+                const SemanticChip(
+                  label: 'Importada',
+                  tone: SemanticTone.info,
+                  compact: true,
+                ),
+                const SizedBox(width: 6),
+              ],
+              SemanticChip(label: statusLabel, tone: statusTone, compact: true),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            <String>[
+              item.isImported
+                  ? 'Importada em ${formatDateTime(item.startedAt)}'
+                  : formatDateTime(item.startedAt),
+              if (item.trigger == 'scheduled') 'automática',
+              if (item.trigger == 'pre_deploy') 'antes de um deploy',
+              if (item.trigger == 'pre_restore') 'antes de uma restauração',
+              if (item.status == 'success') ...<String>[
+                formatBytes(item.sizeBytes),
+                countNoun(item.tables, 'tabela'),
+                if (!item.isImported) formatElapsedMs(item.durationMs),
+              ],
+            ].join(' · '),
+            style: context.textTheme.bodySmall,
+          ),
+          if (item.error != null && item.error!.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(
+              item.error!,
+              style: context.textTheme.bodySmall?.copyWith(
+                color: context.semanticColors.error,
+              ),
+            ),
+          ],
+          if (item.warnings.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            NestedPanel(
+              tone: SemanticTone.warning,
+              padding: const EdgeInsets.all(10),
+              child: Text(
+                item.warnings.join('\n'),
+                style: context.textTheme.bodySmall,
+              ),
+            ),
+          ],
+          if (item.status == 'success' && !reachable) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(
+              'O destino desta cópia foi excluído. Se ainda tiver o arquivo, '
+              'use "Importar cópia" para restaurá-lo.',
+              style: context.textTheme.bodySmall,
+            ),
+          ],
+          if (item.status == 'success' && reachable) ...<Widget>[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                OutlinedButton.icon(
+                  onPressed: downloading ? null : onDownload,
+                  icon: downloading
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.download, size: 16),
+                  label: Text(downloading ? 'Baixando...' : 'Baixar .sql.gz'),
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: onRestore,
+                  icon: const Icon(Icons.settings_backup_restore, size: 16),
+                  label: const Text('Restaurar'),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

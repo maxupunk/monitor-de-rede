@@ -17,8 +17,7 @@ Future<void> showStorageFormSheet(
     title: existing == null
         ? 'Novo destino de armazenamento'
         : 'Editar ${existing.name}',
-    subtitle:
-        'Local, SFTP (TOFU SSH pinning), S3, R2, MinIO, GCS ou Azure Blob',
+    subtitle: 'Onde as cópias de backup ficam guardadas',
     maxWidth: 700,
     builder: (_) => StorageFormBody(existing: existing),
   );
@@ -57,6 +56,7 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
   bool _testing = false;
   bool _testFailed = false;
   String? _testMessage;
+  String? _testedText;
   bool _saving = false;
   String? _error;
 
@@ -100,35 +100,117 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
     _azureContainerCtrl = TextEditingController(
       text: (cfg['container'] as String?) ?? '',
     );
+    for (final c in _connectionFields) {
+      c.addListener(_forgetTest);
+    }
+  }
+
+  /// Tudo o que muda o resultado do teste (o nome do destino, não).
+  List<TextEditingController> get _connectionFields => <TextEditingController>[
+    _basePathCtrl,
+    _hostCtrl,
+    _portCtrl,
+    _usernameCtrl,
+    _passwordCtrl,
+    _privateKeyCtrl,
+    _passphraseCtrl,
+    _endpointCtrl,
+    _bucketCtrl,
+    _regionCtrl,
+    _accessKeyCtrl,
+    _secretKeyCtrl,
+    _prefixCtrl,
+    _gcsJsonCtrl,
+    _azureConnCtrl,
+    _azureContainerCtrl,
+  ];
+
+  String get _connectionText => _connectionFields.map((c) => c.text).join('\n');
+
+  /// O resultado do teste vale para o que foi testado: mudou um campo, sai.
+  void _forgetTest() {
+    // O controlador também avisa quando só o cursor se move.
+    if (_testedText == null || _testedText == _connectionText) return;
+    _testedText = null;
+    setState(() {
+      _testMessage = null;
+      _testFailed = false;
+    });
+  }
+
+  /// O endereço SFTP digitado ainda é o do destino salvo.
+  bool get _sameSftpServer {
+    final saved = widget.existing?.config ?? const <String, dynamic>{};
+    return _hostCtrl.text.trim().toLowerCase() ==
+            (saved['host'] as String?)?.trim().toLowerCase() &&
+        _portCtrl.text.trim() == (saved['port'] ?? 22).toString();
+  }
+
+  /// A identidade fixada é daquele endereço: apontar para outro servidor
+  /// recomeça do zero, e voltar ao original a recupera.
+  void _syncPinnedIdentity() {
+    final saved = widget.existing?.config ?? const <String, dynamic>{};
+    setState(() {
+      _hostKeyFingerprint = _sameSftpServer
+          ? saved['hostKeyFingerprint'] as String?
+          : null;
+    });
+  }
+
+  /// O primeiro campo obrigatório que falta, ou nulo.
+  String? _missingFieldError() {
+    bool blank(TextEditingController c) => c.text.trim().isEmpty;
+    bool noSecret(TextEditingController c, String field) =>
+        blank(c) && _secretHint(field) == null;
+    switch (storageProviderInfo(_provider).configType) {
+      case 'sftp':
+        final port = int.tryParse(_portCtrl.text.trim());
+        if (blank(_hostCtrl)) return 'Informe o host do servidor SFTP.';
+        if (port == null || port < 1 || port > 65535) {
+          return 'A porta deve ficar entre 1 e 65535.';
+        }
+        if (blank(_usernameCtrl)) return 'Informe o usuário SSH.';
+        if (_sftpAuthMode == 'password'
+            ? noSecret(_passwordCtrl, 'password')
+            : noSecret(_privateKeyCtrl, 'privateKey')) {
+          return _sftpAuthMode == 'password'
+              ? 'Informe a senha SSH.'
+              : 'Informe a chave privada SSH.';
+        }
+      case 's3':
+        if (_provider != 'aws_s3' && blank(_endpointCtrl)) {
+          return 'Informe o endpoint do serviço.';
+        }
+        if (blank(_bucketCtrl)) return 'Informe o bucket.';
+        if (blank(_accessKeyCtrl)) return 'Informe a Access Key ID.';
+        if (noSecret(_secretKeyCtrl, 'secretAccessKey')) {
+          return 'Informe a Secret Access Key.';
+        }
+      case 'gcs':
+        if (blank(_bucketCtrl)) return 'Informe o bucket.';
+        if (noSecret(_gcsJsonCtrl, 'credentialsJson')) {
+          return 'Cole o JSON da conta de serviço.';
+        }
+      case 'azure_blob':
+        if (blank(_azureContainerCtrl)) return 'Informe o container.';
+        if (noSecret(_azureConnCtrl, 'connectionString')) {
+          return 'Informe a connection string.';
+        }
+    }
+    return null;
   }
 
   @override
   void dispose() {
-    for (final c in <TextEditingController>[
-      _nameCtrl,
-      _basePathCtrl,
-      _hostCtrl,
-      _portCtrl,
-      _usernameCtrl,
-      _passwordCtrl,
-      _privateKeyCtrl,
-      _passphraseCtrl,
-      _endpointCtrl,
-      _bucketCtrl,
-      _regionCtrl,
-      _accessKeyCtrl,
-      _secretKeyCtrl,
-      _prefixCtrl,
-      _gcsJsonCtrl,
-      _azureConnCtrl,
-      _azureContainerCtrl,
-    ]) {
+    for (final c in <TextEditingController>[_nameCtrl, ..._connectionFields]) {
       c.dispose();
     }
     super.dispose();
   }
 
   Map<String, dynamic> _buildConfig() {
+    // Opções sem campo nesta tela: vão junto, senão editar as apagaria.
+    final saved = widget.existing?.config ?? const <String, dynamic>{};
     final configType = storageProviderInfo(_provider).configType;
     switch (configType) {
       case 'local':
@@ -164,6 +246,7 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
           'accessKeyId': _accessKeyCtrl.text.trim(),
           if (_secretKeyCtrl.text.isNotEmpty)
             'secretAccessKey': _secretKeyCtrl.text,
+          'forcePathStyle': ?saved['forcePathStyle'],
           if (_prefixCtrl.text.trim().isNotEmpty)
             'prefix': _prefixCtrl.text.trim(),
         };
@@ -171,6 +254,7 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
         return <String, dynamic>{
           'type': 'gcs',
           'bucket': _bucketCtrl.text.trim(),
+          'projectId': ?saved['projectId'],
           if (_gcsJsonCtrl.text.trim().isNotEmpty)
             'credentialsJson': _gcsJsonCtrl.text.trim(),
           if (_prefixCtrl.text.trim().isNotEmpty)
@@ -206,8 +290,14 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
       });
       return;
     }
+    final missing = _missingFieldError();
+    if (missing != null) {
+      setState(() => _error = missing);
+      return;
+    }
     setState(() {
       _testing = true;
+      _testedText = _connectionText;
       _testFailed = false;
       _error = null;
       _testMessage = null;
@@ -223,10 +313,12 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
       if (!mounted) return;
       setState(() {
         _testing = false;
+        // Um campo mudou durante o teste: o resultado já não vale.
+        if (_testedText == null) return;
         _testFailed = !resp.ok;
         _testMessage = resp.message;
-        if (resp.hostKeyFingerprint != null &&
-            resp.hostKeyFingerprint!.isNotEmpty) {
+        // Trocar uma identidade já fixada é decisão de quem opera.
+        if ((_hostKeyFingerprint ?? '').isEmpty) {
           _hostKeyFingerprint = resp.hostKeyFingerprint;
         }
       });
@@ -250,6 +342,11 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
       setState(() => _error = null);
       return;
     }
+    final missing = _missingFieldError();
+    if (missing != null) {
+      setState(() => _error = missing);
+      return;
+    }
     setState(() {
       _saving = true;
       _error = null;
@@ -265,7 +362,12 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
               config: _buildConfig(),
             ),
           );
-      if (mounted) Navigator.of(context).pop();
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      Navigator.of(context).pop();
+      messenger.showSnackBar(
+        SnackBar(content: Text('Destino ${_nameCtrl.text.trim()} salvo.')),
+      );
     } catch (err) {
       if (!mounted) return;
       setState(() {
@@ -276,9 +378,15 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
   }
 
   String? _secretHint(String field) {
+    // A senha gravada não é enviada a outro servidor.
+    if (field == 'password' &&
+        widget.existing?.provider == 'sftp' &&
+        !_sameSftpServer) {
+      return null;
+    }
     final secretsSet = widget.existing?.secretsSet ?? const <String>[];
     return secretsSet.contains(field)
-        ? 'definida — deixe em branco para manter'
+        ? 'Já cadastrada — deixe em branco para manter'
         : null;
   }
 
@@ -317,7 +425,7 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
           maxLines: 5,
           decoration: InputDecoration(
             labelText: 'JSON da conta de serviço',
-            hintText: _secretHint('credentialsJson'),
+            helperText: _secretHint('credentialsJson'),
           ),
         ),
         const SizedBox(height: 10),
@@ -337,7 +445,7 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
           obscureText: true,
           decoration: InputDecoration(
             labelText: 'Connection String',
-            hintText: _secretHint('connectionString'),
+            helperText: _secretHint('connectionString'),
           ),
         ),
         const SizedBox(height: 10),
@@ -358,10 +466,12 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
         children: <Widget>[
           TextField(
             controller: _hostCtrl,
+            onChanged: (_) => _syncPinnedIdentity(),
             decoration: const InputDecoration(labelText: 'Host SFTP / SSH'),
           ),
           TextField(
             controller: _portCtrl,
+            onChanged: (_) => _syncPinnedIdentity(),
             keyboardType: TextInputType.number,
             decoration: const InputDecoration(labelText: 'Porta'),
           ),
@@ -399,7 +509,11 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
           obscureText: true,
           decoration: InputDecoration(
             labelText: 'Senha SSH',
-            hintText: _secretHint('password'),
+            helperText:
+                _secretHint('password') ??
+                (widget.existing == null
+                    ? null
+                    : 'O servidor mudou: informe a senha dele'),
           ),
         )
       else ...<Widget>[
@@ -408,7 +522,7 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
           maxLines: 4,
           decoration: InputDecoration(
             labelText: 'Chave privada PEM',
-            hintText: _secretHint('privateKey'),
+            helperText: _secretHint('privateKey'),
           ),
         ),
         const SizedBox(height: 10),
@@ -417,7 +531,7 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
           obscureText: true,
           decoration: InputDecoration(
             labelText: 'Passphrase (opcional)',
-            hintText: _secretHint('passphrase'),
+            helperText: _secretHint('passphrase'),
           ),
         ),
       ],
@@ -437,13 +551,17 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
+              const Text(
+                'Identidade do servidor conferida a cada conexão. Se ela '
+                'mudar, o backup para até você aceitar a nova.',
+              ),
               Text(
-                'Host key SSH fixada (TOFU): $_hostKeyFingerprint',
+                _hostKeyFingerprint!,
                 style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
               ),
               TextButton(
                 onPressed: () => setState(() => _hostKeyFingerprint = null),
-                child: const Text('Aceitar nova'),
+                child: const Text('Aceitar nova identidade'),
               ),
             ],
           ),
@@ -486,7 +604,7 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
         obscureText: true,
         decoration: InputDecoration(
           labelText: 'Secret Access Key',
-          hintText: _secretHint('secretAccessKey'),
+          helperText: _secretHint('secretAccessKey'),
         ),
       ),
       const SizedBox(height: 10),
@@ -522,7 +640,12 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
                     selected: _provider == info.value,
                     avatar: Icon(info.icon, size: 16),
                     label: Text(info.label),
-                    onSelected: (_) => setState(() => _provider = info.value),
+                    onSelected: (_) => setState(() {
+                      _provider = info.value;
+                      _testMessage = null;
+                      _testFailed = false;
+                      _error = null;
+                    }),
                   );
                 })
                 .toList(growable: false),
@@ -568,11 +691,19 @@ class _StorageFormBodyState extends ConsumerState<StorageFormBody> {
             ),
             FilledButton.icon(
               onPressed: _saving ? null : _save,
-              icon: Icon(
-                _testFailed ? Icons.warning_amber_rounded : Icons.save,
-              ),
+              icon: _saving
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      _testFailed ? Icons.warning_amber_rounded : Icons.save,
+                    ),
               label: Text(
-                _testFailed ? 'Salvar mesmo assim' : 'Salvar destino',
+                _saving
+                    ? 'Salvando...'
+                    : (_testFailed ? 'Salvar mesmo assim' : 'Salvar destino'),
               ),
             ),
           ],

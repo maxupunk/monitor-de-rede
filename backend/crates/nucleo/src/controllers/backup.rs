@@ -15,14 +15,18 @@
 //!
 //! Só administrador chega aqui (`users::request_is_allowed`).
 
+use std::time::Duration;
+
 use axum::{
-    body::Body,
+    body::{Body, BodyDataStream},
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use loco_rs::prelude::*;
 
-use netmonitor_core::{memory::IdKeyedMemories, shared::body::stream_reader as body_reader};
+use futures::{stream, StreamExt};
+use netmonitor_core::{agents::hub::AgentHub, memory::IdKeyedMemories};
+use tokio_util::io::StreamReader;
 
 use crate::{
     dtos::backup::{SystemBackupCopiesQuery, SystemBackupCopyInput, SystemBackupPlanInput},
@@ -55,8 +59,17 @@ const RESOURCE: (i64, &str) = (PLAN_ID, "NetMonitor");
 ///
 /// O `Content-Disposition` traz um nome com carimbo de data para o operador não
 /// acumular meia dúzia de `backup.json (3)` na pasta de downloads.
-async fn export(State(ctx): State<AppContext>) -> AppResult<Response> {
+async fn export(State(ctx): State<AppContext>, headers: HeaderMap) -> AppResult<Response> {
     let file = service::export(&ctx.db, crate::app_version()).await?;
+    audit::record(
+        &ctx.db,
+        &headers,
+        AuditAction::Execute,
+        ResourceType::Backup,
+        RESOURCE,
+        "Backup da configuração do NetMonitor baixado",
+    )
+    .await;
     let filename = format!(
         "netmonitor-backup-{}.json",
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
@@ -104,6 +117,106 @@ async fn export_full(State(ctx): State<AppContext>, headers: HeaderMap) -> AppRe
         .map_err(|err| AppError::Internal(err.into()))
 }
 
+/// Quanto o envio pode ficar parado antes de a restauração desistir dele.
+///
+/// Ela lê o corpo com a transação aberta e as tabelas bloqueadas: um celular
+/// que perdeu o sinal no meio do envio pararia o sistema inteiro até o TCP
+/// notar a queda.
+const UPLOAD_STALL: Duration = Duration::from_secs(60);
+
+/// Quanto se espera pelo resto de um envio já recusado.
+const DISCARD_LIMIT: Duration = Duration::from_secs(300);
+
+/// O corpo ainda por ler. Largado no meio (arquivo recusado pelo cabeçalho ou
+/// por uma linha), o resto é lido e jogado fora: sem isso o servidor fechava a
+/// conexão com o navegador ainda enviando, e o operador via "falha de conexão"
+/// em vez do motivo da recusa.
+struct Upload(Option<BodyDataStream>);
+
+impl Upload {
+    /// Nada mais a ler (fim, falha ou envio parado): não há o que descartar.
+    fn finish(&mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let (Some(mut rest), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        runtime.spawn(tokio::time::timeout(DISCARD_LIMIT, async move {
+            while let Some(Ok(_)) = rest.next().await {}
+        }));
+    }
+}
+
+/// O arquivo enviado, lido em fluxo; falha se parar de chegar.
+fn body_reader(body: Body) -> impl tokio::io::AsyncRead + Send + Unpin + 'static {
+    body_reader_within(body, UPLOAD_STALL)
+}
+
+fn body_reader_within(
+    body: Body,
+    stall: Duration,
+) -> impl tokio::io::AsyncRead + Send + Unpin + 'static {
+    let chunks = stream::unfold(
+        Upload(Some(body.into_data_stream())),
+        move |mut upload| async move {
+            // O prazo conta só a espera por este pedaço, não o tempo que o banco
+            // levou para gravar os anteriores.
+            let data = upload.0.as_mut()?;
+            match tokio::time::timeout(stall, data.next()).await {
+                Ok(None) => {
+                    upload.finish();
+                    None
+                }
+                Ok(Some(Ok(chunk))) => Some((Ok(chunk), upload)),
+                Ok(Some(Err(error))) => {
+                    upload.finish();
+                    Some((Err(std::io::Error::other(error)), upload))
+                }
+                Err(_) => {
+                    upload.finish();
+                    Some((
+                        Err(std::io::Error::other("o envio do arquivo parou no meio")),
+                        upload,
+                    ))
+                }
+            }
+        },
+    );
+    StreamReader::new(Box::pin(chunks))
+}
+
+/// O destino que recebe a cópia de segurança antes de restaurar um arquivo
+/// enviado: o do plano, se houver e abrir.
+async fn safety_destination(ctx: &AppContext) -> Option<storage::service::Destination> {
+    let id = plan::get(&ctx.db).await.ok()?.storage_destination_id?;
+    match storage::service::load(&ctx.db, id).await {
+        Ok(destination) => Some(destination),
+        Err(error) => {
+            tracing::warn!(%error, "sem cópia de segurança antes da restauração: o destino do plano não abre");
+            None
+        }
+    }
+}
+
+/// Derruba os canais dos agentes depois de uma restauração.
+///
+/// A sessão é guardada pelo id do agente **antes** dela. Trocados os ids, a
+/// conexão do servidor A responderia pelo B — e um deploy ou uma parada de
+/// container iria para a máquina errada. Cada agente reconecta sozinho em
+/// segundos e é identificado de novo pelo token.
+fn drop_agent_sessions(ctx: &AppContext) {
+    if let Ok(hub) = AgentHub::from_context(ctx) {
+        for session in hub.sessions() {
+            hub.unregister(&session);
+        }
+    }
+}
+
 /// Lê o arquivo e diz o que ele contém, sem escrever nada.
 async fn preview(body: Body) -> AppResult<Response> {
     let preview = file_restore::inspect(body_reader(body)).await?;
@@ -128,8 +241,10 @@ async fn restore(
         &IdKeyedMemories::from_context(&ctx),
         body_reader(body),
         session.as_deref(),
+        safety_destination(&ctx).await.as_ref(),
     )
     .await?;
+    drop_agent_sessions(&ctx);
     let what = match restored.scope {
         BackupScope::Config => "Configuração do NetMonitor restaurada a partir de um arquivo enviado",
         BackupScope::Full => {
@@ -268,6 +383,7 @@ async fn restore_copy(
         &input.key,
     )
     .await?;
+    drop_agent_sessions(&ctx);
     audit::record(
         &ctx.db,
         &headers,
@@ -296,4 +412,30 @@ pub fn routes() -> Routes {
         .add("/system/copies", get(list_copies))
         .add("/system/copies/preview", post(preview_copy))
         .add("/system/copies/restore", post(restore_copy))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn envio_que_para_no_meio_falha_em_vez_de_esperar_para_sempre() {
+        let parado = stream::iter([Ok::<_, std::io::Error>("{\"formatVersion\":1")])
+            .chain(stream::pending());
+        let mut lido = String::new();
+        let erro = body_reader_within(Body::from_stream(parado), Duration::from_millis(50))
+            .read_to_string(&mut lido)
+            .await
+            .unwrap_err();
+        assert!(erro.to_string().contains("parou"), "{erro}");
+
+        let mut inteiro = String::new();
+        body_reader_within(Body::from("{}"), Duration::from_millis(50))
+            .read_to_string(&mut inteiro)
+            .await
+            .unwrap();
+        assert_eq!(inteiro, "{}");
+    }
 }

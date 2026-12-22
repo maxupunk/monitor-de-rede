@@ -61,6 +61,19 @@ pub struct StorageDestinationDetail {
     pub secrets_set: Vec<String>,
 }
 
+impl StorageDestinationDetail {
+    /// O cadastro cuja credencial não pôde ser lida: o formulário abre em
+    /// branco, para ser preenchido de novo.
+    #[must_use]
+    pub fn unreadable(row: &storage_destinations::Model, provider: StorageProvider) -> Self {
+        Self {
+            summary: StorageDestinationResponse::new(row, None),
+            config: provider.blank_config(),
+            secrets_set: Vec::new(),
+        }
+    }
+}
+
 impl From<&Destination> for StorageDestinationDetail {
     fn from(destination: &Destination) -> Self {
         let (config, secrets) = destination.config.redacted();

@@ -300,3 +300,227 @@ async fn falha_no_backup_do_sistema_grava_erro_e_publica_aviso() {
     .await;
     std::env::remove_var("STORAGE_LOCAL_ROOT");
 }
+
+/// Cadastra um destino local em `folder` e devolve o id.
+async fn local_storage(request: &TestServer, folder: &str) -> i64 {
+    let created = request
+        .post("/api/storages")
+        .json(&local_payload(folder))
+        .await;
+    assert_eq!(created.status_code(), 201, "{}", created.text());
+    body(&created.text())["id"].as_i64().unwrap()
+}
+
+fn local_payload(folder: &str) -> Value {
+    json!({
+        "name": "Disco",
+        "provider": "local",
+        "config": { "type": "local", "basePath": folder }
+    })
+}
+
+/// A `ENCRYPTION_KEY` mudou: a lista manda "edite e informe de novo", então o
+/// formulário precisa abrir e salvar.
+#[tokio::test]
+#[serial]
+async fn destino_com_credencial_ilegivel_se_conserta_pela_edicao() {
+    use netmonitor_core::models::storage_destinations;
+
+    let _root = isolated_local_root();
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = local_storage(&request, "copias").await;
+        storage_destinations::ActiveModel {
+            id: Set(id),
+            config_encrypted: Set("cifrado-com-outra-chave".into()),
+            ..Default::default()
+        }
+        .update(&ctx.db)
+        .await
+        .unwrap();
+
+        let detail = request.get(&format!("/api/storages/{id}")).await;
+        assert_eq!(detail.status_code(), 200, "{}", detail.text());
+        let detail = body(&detail.text());
+        assert_eq!(detail["target"], Value::Null);
+        assert_eq!(detail["config"]["type"], json!("local"));
+        assert_eq!(detail["secretsSet"], json!([]));
+
+        let tested = request
+            .post("/api/storages/test")
+            .json(&json!({
+                "id": id,
+                "provider": "local",
+                "config": { "type": "local", "basePath": "copias" }
+            }))
+            .await;
+        assert_eq!(body(&tested.text())["ok"], json!(true), "{}", tested.text());
+
+        let updated = request
+            .put(&format!("/api/storages/{id}"))
+            .json(&local_payload("copias"))
+            .await;
+        assert_eq!(updated.status_code(), 200, "{}", updated.text());
+        assert!(body(&updated.text())["target"].is_string());
+    })
+    .await;
+    std::env::remove_var("STORAGE_LOCAL_ROOT");
+}
+
+/// Trocar a pasta de um destino com cópias as deixaria sem como restaurar.
+#[tokio::test]
+#[serial]
+async fn mudar_a_pasta_exige_que_as_copias_estejam_na_nova() {
+    use netmonitor_core::models::{database_backups, database_connections};
+
+    let root = isolated_local_root();
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = local_storage(&request, "antiga").await;
+        let edit = |folder: &str| {
+            request
+                .put(&format!("/api/storages/{id}"))
+                .json(&local_payload(folder))
+        };
+
+        // Sem cópia nenhuma, mudar de lugar é livre.
+        assert_eq!(edit("outra").await.status_code(), 200);
+        assert_eq!(edit("antiga").await.status_code(), 200);
+
+        let connection = database_connections::ActiveModel {
+            name: Set("ERP".into()),
+            engine: Set("postgres".into()),
+            host: Set("127.0.0.1".into()),
+            port: Set(5432),
+            username: Set("erp".into()),
+            password_encrypted: Set(String::new()),
+            ssl_mode: Set("disable".into()),
+            databases: Set(json!([])),
+            storage_destination_id: Set(Some(id)),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        database_backups::ActiveModel {
+            connection_id: Set(connection.id),
+            database_name: Set("erp".into()),
+            storage_destination_id: Set(Some(id)),
+            object_key: Set(Some("bancos/erp.sql.gz".into())),
+            status: Set("success".into()),
+            trigger: Set("manual".into()),
+            warnings: Set(json!([])),
+            started_at: Set(chrono::Utc::now().into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+
+        let refused = edit("nova").await;
+        assert_eq!(refused.status_code(), 409, "{}", refused.text());
+        let detail = request.get(&format!("/api/storages/{id}")).await;
+        assert_eq!(
+            body(&detail.text())["config"]["basePath"],
+            json!("antiga"),
+            "a recusa não muda nada"
+        );
+
+        // O operador levou os arquivos: agora vale.
+        let moved = root.path().join("nova/bancos");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("erp.sql.gz"), b"dump").unwrap();
+        let accepted = edit("nova").await;
+        assert_eq!(accepted.status_code(), 200, "{}", accepted.text());
+    })
+    .await;
+    std::env::remove_var("STORAGE_LOCAL_ROOT");
+}
+
+#[tokio::test]
+#[serial]
+async fn baixar_informa_o_tamanho_o_nome_e_entra_na_auditoria() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let root = isolated_local_root();
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = local_storage(&request, "copias").await;
+        std::fs::create_dir_all(root.path().join("copias/a b")).unwrap();
+        std::fs::write(root.path().join("copias/a b/cópia 100%.gz"), b"12345").unwrap();
+
+        let download = |key: &str| {
+            request
+                .get(&format!("/api/storages/{id}/download"))
+                .add_query_param("key", key)
+        };
+        let file = download("a b/cópia 100%.gz").await;
+        assert_eq!(file.status_code(), 200, "{}", file.text());
+        assert_eq!(file.as_bytes().as_ref(), b"12345");
+        assert_eq!(file.header("content-length"), "5");
+        assert!(file
+            .header("content-disposition")
+            .to_str()
+            .unwrap()
+            .ends_with("filename*=UTF-8''c%C3%B3pia%20100%25.gz"));
+
+        assert_eq!(download("a b/sumiu.gz").await.status_code(), 404);
+        assert_eq!(download("a b").await.status_code(), 404);
+
+        use netmonitor_core::models::_entities::audit_logs;
+        let audited = audit_logs::Entity::find()
+            .filter(audit_logs::Column::Description.contains("baixado do destino"))
+            .all(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(audited.len(), 1, "{audited:?}");
+    })
+    .await;
+    std::env::remove_var("STORAGE_LOCAL_ROOT");
+}
+
+/// Apontar o SFTP para outro endereço não entrega a ele a senha gravada — nem
+/// pelo "Testar", que conecta antes de salvar.
+#[tokio::test]
+#[serial]
+async fn trocar_o_servidor_sftp_pede_a_senha_de_novo() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let payload = |host: &str, password: Option<&str>| {
+            json!({
+                "name": "NAS",
+                "provider": "sftp",
+                "config": {
+                    "type": "sftp", "host": host, "port": 22,
+                    "username": "backup", "password": password
+                }
+            })
+        };
+        let created = request
+            .post("/api/storages")
+            .json(&payload("127.0.0.1", Some("s3nh4")))
+            .await;
+        assert_eq!(created.status_code(), 201, "{}", created.text());
+        let id = body(&created.text())["id"].as_i64().unwrap();
+
+        let mut draft = payload("localhost", None);
+        draft["id"] = json!(id);
+        let tested = request.post("/api/storages/test").json(&draft).await;
+        let tested = body(&tested.text());
+        assert_eq!(tested["ok"], json!(false));
+        assert!(
+            tested["message"]
+                .as_str()
+                .unwrap()
+                .contains("senha de novo"),
+            "{tested}"
+        );
+
+        let url = format!("/api/storages/{id}");
+        let moved = request.put(&url).json(&payload("localhost", None)).await;
+        assert_eq!(moved.status_code(), 422, "{}", moved.text());
+        let same = request.put(&url).json(&payload("127.0.0.1", None)).await;
+        assert_eq!(same.status_code(), 200, "{}", same.text());
+    })
+    .await;
+}

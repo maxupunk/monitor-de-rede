@@ -1,4 +1,3 @@
-import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -8,9 +7,14 @@ import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/file_download.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/core/models/admin_models.dart';
+import 'package:netmonitor_app/features/core/presentation/backup/backup_copies_sheet.dart';
+import 'package:netmonitor_app/features/core/presentation/backup/backup_file_restore_card.dart';
+import 'package:netmonitor_app/features/core/presentation/backup/backup_plan_sheet.dart';
 import 'package:netmonitor_app/features/core/providers/backup_provider.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
+
+export 'package:netmonitor_app/features/core/presentation/backup/backup_file_restore_card.dart';
 
 /// Tela de Backup e Restauração com composição dinâmica via `BackupTabRegistry`
 /// (paridade com `BackupPage.vue`: Sistema + abas plugadas por `servers-dev`).
@@ -148,163 +152,73 @@ class _BackupPageState extends ConsumerState<BackupPage>
   }
 }
 
-class _SystemBackupTab extends ConsumerWidget {
+class _SystemBackupTab extends ConsumerStatefulWidget {
   const _SystemBackupTab();
 
-  Future<void> _openPlanSheet(
-    BuildContext context,
-    WidgetRef ref,
-    BackupState state,
-  ) async {
-    await showAdaptiveFormSheet<void>(
+  @override
+  ConsumerState<_SystemBackupTab> createState() => _SystemBackupTabState();
+}
+
+class _SystemBackupTabState extends ConsumerState<_SystemBackupTab> {
+  Future<void> _openPlanSheet(SystemBackupPlan plan) {
+    return showAdaptiveFormSheet<void>(
       context: context,
       title: 'Plano de backup automático',
-      subtitle:
-          'Escolha o destino, frequência (horas) e retenção (1 a 365 cópias).',
-      builder: (_) =>
-          _BackupPlanSheetBody(plan: state.plan, storages: state.storages),
+      subtitle: 'Onde guardar, de quanto em quanto tempo e quantas cópias.',
+      builder: (_) => BackupPlanSheetBody(plan: plan),
     );
   }
 
-  Future<void> _openRestoreCopySheet(
-    BuildContext context,
-    WidgetRef ref,
-    SystemBackupPlan plan,
-  ) async {
-    final storageId = plan.storageDestinationId;
-    if (storageId == null) return;
-
-    final copiesFuture = ref
-        .read(backupProvider.notifier)
-        .listCopies(storageId: storageId);
-    final messenger = ScaffoldMessenger.of(context);
-
-    await showAdaptiveFormSheet<void>(
+  Future<void> _openCopiesSheet(SystemBackupPlan plan, int storageId) {
+    return showAdaptiveFormSheet<void>(
       context: context,
       title: 'Restaurar cópia do destino',
       subtitle: plan.storageDestinationName ?? 'Destino configurado',
       maxWidth: 640,
-      builder: (sheetCtx) {
-        var acting = false;
-        String? sheetError;
-        return StatefulBuilder(
-          builder: (modalCtx, setModalState) {
-            return FutureBuilder<List<SystemBackupCopy>>(
-              future: copiesFuture,
-              builder: (context, snapshot) {
-                if (snapshot.connectionState == ConnectionState.waiting) {
-                  return const LoadingStateView(
-                    message: 'Listando cópias disponíveis...',
-                  );
-                }
-                if (snapshot.hasError) {
-                  return ErrorStateView(
-                    message: describeError(
-                      snapshot.error!,
-                      fallback: 'Erro ao listar cópias no destino.',
-                    ),
-                  );
-                }
-                final copies = snapshot.data ?? const <SystemBackupCopy>[];
-                if (copies.isEmpty) {
-                  return const EmptyStateView(
-                    title: 'Nenhuma cópia encontrada',
-                    icon: Icons.cloud_off_outlined,
-                  );
-                }
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    if (sheetError != null) ...<Widget>[
-                      NestedPanel(
-                        tone: SemanticTone.error,
-                        child: Text(sheetError!),
-                      ),
-                      const SizedBox(height: 10),
-                    ],
-                    for (final copy in copies) ...<Widget>[
-                      ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: const Icon(Icons.inventory_2_outlined),
-                        title: Text(
-                          copy.name,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                        subtitle: Text(
-                          '${formatBytes(copy.size)} · ${formatDateTime(copy.lastModified)}',
-                        ),
-                        trailing: FilledButton.tonal(
-                          onPressed: acting
-                              ? null
-                              : () async {
-                                  setModalState(() {
-                                    acting = true;
-                                    sheetError = null;
-                                  });
-                                  try {
-                                    final counts = await ref
-                                        .read(backupProvider.notifier)
-                                        .previewCopy(storageId, copy.key);
-                                    if (!modalCtx.mounted) return;
-                                    final confirmed = await showConfirmActionDialog(
-                                      context: modalCtx,
-                                      title: 'Confirmar restauração da cópia?',
-                                      message:
-                                          'Serão restauradas ${formatInteger(counts.totalRows)} linhas em ${counts.tables.length} tabela(s).',
-                                      confirmLabel: 'Restaurar agora',
-                                      details: BackupCountsSummaryWidget(
-                                        counts: counts,
-                                      ),
-                                    );
-                                    if (!confirmed || !modalCtx.mounted) {
-                                      if (modalCtx.mounted) {
-                                        setModalState(() => acting = false);
-                                      }
-                                      return;
-                                    }
-                                    await ref
-                                        .read(backupProvider.notifier)
-                                        .restoreCopy(storageId, copy.key);
-                                    if (sheetCtx.mounted) {
-                                      Navigator.of(sheetCtx).pop();
-                                    }
-                                    messenger.showSnackBar(
-                                      const SnackBar(
-                                        content: Text(
-                                          'Cópia restaurada com sucesso.',
-                                        ),
-                                      ),
-                                    );
-                                  } catch (err) {
-                                    if (modalCtx.mounted) {
-                                      setModalState(() {
-                                        acting = false;
-                                        sheetError = describeError(err);
-                                      });
-                                    }
-                                  }
-                                },
-                          child: const Text('Restaurar'),
-                        ),
-                      ),
-                      const Divider(height: 1),
-                    ],
-                  ],
-                );
-              },
-            );
-          },
-        );
-      },
+      builder: (_) => BackupCopiesSheetBody(storageId: storageId),
     );
   }
 
+  Future<void> _runNow() async {
+    final messenger = ScaffoldMessenger.of(context);
+    String message;
+    try {
+      await ref.read(backupProvider.notifier).runNow();
+      message = 'Backup do sistema concluído.';
+    } catch (err) {
+      message = describeActionError(err);
+    }
+    messenger.showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  static String _lastRunText(SystemBackupPlan plan) {
+    if (plan.lastBackupAt == null) return 'Nunca executado';
+    final result = switch (plan.lastBackupStatus) {
+      'success' => ' (concluído)',
+      'failed' => ' (falhou)',
+      _ => '',
+    };
+    return '${formatDateTime(plan.lastBackupAt)}$result';
+  }
+
+  static String _nextRunText(SystemBackupPlan plan) {
+    if (plan.storageDestinationId == null) return 'Sem destino configurado';
+    if (!plan.backupEnabled) return 'Backup automático desligado';
+    final next = DateTime.tryParse(plan.nextBackupAt ?? '');
+    if (next == null) return '—';
+    // Vencido conta como "agora": o próximo ciclo do servidor o pega.
+    return next.isBefore(DateTime.now().add(const Duration(minutes: 1)))
+        ? 'Nos próximos minutos'
+        : formatDateTime(plan.nextBackupAt);
+  }
+
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final state = ref.watch(backupProvider);
     final plan = state.plan;
+    final running = state.backupRunning;
+    final storageId = plan?.storageDestinationId;
+    final active = plan?.backupEnabled == true && storageId != null;
 
     return RefreshIndicator(
       onRefresh: () => ref.read(backupProvider.notifier).fetchPlan(),
@@ -313,29 +227,82 @@ class _SystemBackupTab extends ConsumerWidget {
         physics: const AlwaysScrollableScrollPhysics(),
         children: <Widget>[
           if (state.error != null) ...<Widget>[
-            NestedPanel(tone: SemanticTone.error, child: Text(state.error!)),
+            NestedPanel(
+              tone: SemanticTone.error,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(
+                    'Não foi possível carregar o plano de backup: ${state.error}',
+                  ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: OutlinedButton.icon(
+                      onPressed: () =>
+                          ref.read(backupProvider.notifier).fetchPlan(),
+                      icon: const Icon(Icons.refresh, size: 16),
+                      label: const Text('Tentar novamente'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (state.restoreNotes.isNotEmpty) ...<Widget>[
+            NestedPanel(
+              tone: SemanticTone.info,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  const Text(
+                    'Sobre a última restauração',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  for (final note in state.restoreNotes)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(note),
+                    ),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton(
+                      onPressed: () => ref
+                          .read(backupProvider.notifier)
+                          .dismissRestoreNotes(),
+                      child: const Text('Entendi'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
             const SizedBox(height: 12),
           ],
           SectionCard(
             title: 'Backup automático do NetMonitor',
             subtitle: plan?.storageDestinationName != null
-                ? 'Destino: ${plan!.storageDestinationName} · a cada ${plan.backupIntervalHours}h (retém ${plan.backupRetention})'
+                ? 'Destino: ${plan!.storageDestinationName} · a cada ${plan.backupIntervalHours} h · guarda ${plan.backupRetention} cópias'
                 : 'Configure um destino para ativar cópias periódicas automáticas',
             icon: Icons.backup_outlined,
-            iconTone: state.running
+            iconTone: running
                 ? SemanticTone.info
                 : (plan?.lastBackupStatus == 'failed'
                       ? SemanticTone.error
-                      : (plan?.backupEnabled == true
-                            ? SemanticTone.success
-                            : SemanticTone.info)),
-            trailing: SemanticChip(
-              label: plan?.backupEnabled == true ? 'Ativo' : 'Desativado',
-              tone: plan?.backupEnabled == true
-                  ? SemanticTone.success
-                  : SemanticTone.secondary,
-              compact: true,
-            ),
+                      : (active ? SemanticTone.success : SemanticTone.info)),
+            trailing: plan == null
+                ? null
+                : SemanticChip(
+                    label: running
+                        ? 'Em andamento'
+                        : (active ? 'Ativo' : 'Desativado'),
+                    tone: running
+                        ? SemanticTone.info
+                        : (active
+                              ? SemanticTone.success
+                              : SemanticTone.warning),
+                    compact: true,
+                  ),
             child: state.loading && plan == null
                 ? const LoadingStateView(
                     message: 'Carregando plano de backup...',
@@ -346,22 +313,13 @@ class _SystemBackupTab extends ConsumerWidget {
                       if (plan != null) ...<Widget>[
                         KeyValueRow(
                           label: 'Último backup',
-                          value: plan.lastBackupAt != null
-                              ? '${formatDateTime(plan.lastBackupAt)} (${switch (plan.lastBackupStatus) {
-                                  'success' || 'succeeded' || 'ok' => 'concluído',
-                                  'failed' || 'error' => 'falhou',
-                                  'running' => 'em andamento',
-                                  _ => plan.lastBackupStatus ?? '—',
-                                }})'
-                              : 'Nunca executado',
+                          value: _lastRunText(plan),
                         ),
                         KeyValueRow(
                           label: 'Próximo agendado',
-                          value: plan.nextBackupAt != null
-                              ? formatDateTime(plan.nextBackupAt)
-                              : '—',
+                          value: _nextRunText(plan),
                         ),
-                        if (!state.running &&
+                        if (!running &&
                             plan.lastBackupError != null &&
                             plan.lastBackupError!.isNotEmpty) ...<Widget>[
                           const SizedBox(height: 8),
@@ -378,37 +336,10 @@ class _SystemBackupTab extends ConsumerWidget {
                         primaryFullWidthWhenOdd: true,
                         children: <Widget>[
                           FilledButton.icon(
-                            onPressed:
-                                plan?.storageDestinationId == null ||
-                                    state.running
+                            onPressed: storageId == null || running
                                 ? null
-                                : () async {
-                                    try {
-                                      await ref
-                                          .read(backupProvider.notifier)
-                                          .runNow();
-                                      if (!context.mounted) return;
-                                      ScaffoldMessenger.of(
-                                        context,
-                                      ).showSnackBar(
-                                        const SnackBar(
-                                          content: Text(
-                                            'Backup do sistema concluído.',
-                                          ),
-                                        ),
-                                      );
-                                    } catch (err) {
-                                      if (!context.mounted) return;
-                                      ScaffoldMessenger.of(
-                                        context,
-                                      ).showSnackBar(
-                                        SnackBar(
-                                          content: Text(describeError(err)),
-                                        ),
-                                      );
-                                    }
-                                  },
-                            icon: state.running
+                                : _runNow,
+                            icon: running
                                 ? const SizedBox(
                                     width: 16,
                                     height: 16,
@@ -417,7 +348,11 @@ class _SystemBackupTab extends ConsumerWidget {
                                     ),
                                   )
                                 : const Icon(Icons.play_arrow, size: 18),
-                            label: const Text('Fazer backup agora'),
+                            label: Text(
+                              running
+                                  ? 'Fazendo backup...'
+                                  : 'Fazer backup agora',
+                            ),
                           ),
                           OutlinedButton.icon(
                             style: OutlinedButton.styleFrom(
@@ -426,8 +361,11 @@ class _SystemBackupTab extends ConsumerWidget {
                                 vertical: 10,
                               ),
                             ),
-                            onPressed: () =>
-                                _openPlanSheet(context, ref, state),
+                            // Sem o plano lido, salvar gravaria padrões por
+                            // cima do que está configurado.
+                            onPressed: plan == null
+                                ? null
+                                : () => _openPlanSheet(plan),
                             icon: const Icon(Icons.tune, size: 17),
                             label: const Text(
                               'Configurar plano',
@@ -435,7 +373,7 @@ class _SystemBackupTab extends ConsumerWidget {
                               overflow: TextOverflow.ellipsis,
                             ),
                           ),
-                          if (plan?.storageDestinationId != null)
+                          if (plan != null && storageId != null)
                             OutlinedButton.icon(
                               style: OutlinedButton.styleFrom(
                                 padding: const EdgeInsets.symmetric(
@@ -444,7 +382,7 @@ class _SystemBackupTab extends ConsumerWidget {
                                 ),
                               ),
                               onPressed: () =>
-                                  _openRestoreCopySheet(context, ref, plan!),
+                                  _openCopiesSheet(plan, storageId),
                               icon: const Icon(Icons.restore, size: 17),
                               label: const Text(
                                 'Restaurar cópia',
@@ -467,6 +405,13 @@ class _SystemBackupTab extends ConsumerWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                if (state.exportError != null) ...<Widget>[
+                  NestedPanel(
+                    tone: SemanticTone.error,
+                    child: Text(state.exportError!),
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 SymmetricalActionBar(
                   spacing: 10,
                   runSpacing: 10,
@@ -584,362 +529,6 @@ class _SystemBackupTab extends ConsumerWidget {
           const SizedBox(height: 24),
         ],
       ),
-    );
-  }
-}
-
-/// Componente reutilizável de restauração por arquivo (usado em `BackupPage` e no Onboarding).
-class BackupFileRestoreCard extends ConsumerWidget {
-  const BackupFileRestoreCard({super.key, required this.onRestored});
-
-  final ValueChanged<BackupRestoreResponse> onRestored;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(backupProvider);
-
-    return SectionCard(
-      title: 'Restaurar a partir de arquivo',
-      subtitle:
-          'Envio binário direto (.json ou .json.gz) com prévia obrigatória antes de aplicar',
-      icon: Icons.upload_file_outlined,
-      iconTone: SemanticTone.warning,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          if (state.error != null) ...<Widget>[
-            NestedPanel(tone: SemanticTone.error, child: Text(state.error!)),
-            const SizedBox(height: 10),
-          ],
-          if (state.upload != null) ...<Widget>[
-            LinearProgressIndicator(value: state.upload!.fraction),
-            const SizedBox(height: 6),
-            Text(
-              '${state.upload!.phase == 'preview' ? 'Analisando' : 'Restaurando'}: '
-              '${formatBytes(state.upload!.sentBytes)} / ${formatBytes(state.upload!.totalBytes)}',
-              style: context.textTheme.bodySmall,
-            ),
-            const SizedBox(height: 10),
-          ],
-          if (state.pendingCounts == null)
-            FilledButton.tonalIcon(
-              onPressed: state.upload != null
-                  ? null
-                  : () async {
-                      final file = await FilePicker.pickFile(
-                        type: FileType.custom,
-                        allowedExtensions: <String>['json', 'gz'],
-                      );
-                      if (file == null) return;
-                      final bytes = await file.readAsBytes();
-                      if (!context.mounted) return;
-                      await ref
-                          .read(backupProvider.notifier)
-                          .previewUploadedFile(bytes, file.name);
-                    },
-              icon: const Icon(Icons.folder_open_outlined, size: 18),
-              label: const Text('Escolher arquivo de backup'),
-            )
-          else ...<Widget>[
-            NestedPanel(
-              tone: state.pendingCounts!.isFull
-                  ? SemanticTone.warning
-                  : SemanticTone.info,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    'Prévia de ${state.pendingName ?? 'arquivo'}',
-                    style: const TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  const SizedBox(height: 6),
-                  BackupCountsSummaryWidget(counts: state.pendingCounts!),
-                  if (state.pendingCounts!.isFull) ...<Widget>[
-                    const SizedBox(height: 8),
-                    const Text(
-                      'Atenção: backup completo substitui usuários, senhas e histórico. '
-                      'Segredos cifrados exigem a mesma ENCRYPTION_KEY.',
-                      style: TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                FilledButton.icon(
-                  onPressed: state.restoring
-                      ? null
-                      : () async {
-                          final ok = await showConfirmActionDialog(
-                            context: context,
-                            title: 'Aplicar restauração agora?',
-                            message:
-                                'Os dados atuais serão substituídos pelos registros listados na prévia.',
-                            confirmLabel: 'Confirmar restauração',
-                          );
-                          if (!ok) return;
-                          final res = await ref
-                              .read(backupProvider.notifier)
-                              .restorePendingFile();
-                          if (res != null) onRestored(res);
-                        },
-                  icon: const Icon(Icons.settings_backup_restore, size: 18),
-                  label: Text(
-                    state.restoring
-                        ? 'Restaurando...'
-                        : 'Confirmar restauração',
-                  ),
-                ),
-                TextButton(
-                  onPressed: state.restoring
-                      ? null
-                      : () => ref
-                            .read(backupProvider.notifier)
-                            .clearPendingFile(),
-                  child: const Text('Cancelar arquivo'),
-                ),
-              ],
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class BackupCountsSummaryWidget extends StatelessWidget {
-  const BackupCountsSummaryWidget({super.key, required this.counts});
-
-  final BackupCountsResponse counts;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Wrap(
-          spacing: 8,
-          runSpacing: 6,
-          children: <Widget>[
-            SemanticChip(
-              label: counts.isFull
-                  ? 'Escopo: Completo'
-                  : 'Escopo: Configuração',
-              tone: counts.isFull ? SemanticTone.warning : SemanticTone.info,
-              compact: true,
-            ),
-            SemanticChip(
-              label: '${formatInteger(counts.totalRows)} registros',
-              tone: SemanticTone.primary,
-              compact: true,
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        for (final t in counts.tables.take(10))
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 2),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: <Widget>[
-                Expanded(
-                  child: Text(
-                    t.table,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: 12,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  formatInteger(t.rows),
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-              ],
-            ),
-          ),
-        if (counts.tables.length > 10)
-          Text(
-            '+ ${counts.tables.length - 10} tabela(s) adicional(is)',
-            style: context.textTheme.bodySmall,
-          ),
-      ],
-    );
-  }
-}
-
-class _BackupPlanSheetBody extends ConsumerStatefulWidget {
-  const _BackupPlanSheetBody({required this.plan, required this.storages});
-
-  final SystemBackupPlan? plan;
-  final List<StorageOptionRef> storages;
-
-  @override
-  ConsumerState<_BackupPlanSheetBody> createState() =>
-      _BackupPlanSheetBodyState();
-}
-
-class _BackupPlanSheetBodyState extends ConsumerState<_BackupPlanSheetBody> {
-  int? _storageId;
-  bool _enabled = true;
-  bool _enabledTouched = false;
-  late final TextEditingController _intervalCtrl;
-  late final TextEditingController _retentionCtrl;
-  bool _saving = false;
-
-  @override
-  void initState() {
-    super.initState();
-    final existingStorageId = widget.plan?.storageDestinationId;
-    final hasExistingStorage =
-        existingStorageId != null &&
-        widget.storages.any((s) => s.id == existingStorageId);
-    if (hasExistingStorage) {
-      _storageId = existingStorageId;
-      _enabled = widget.plan?.backupEnabled ?? true;
-    } else if (widget.storages.isNotEmpty) {
-      _storageId = widget.storages.first.id;
-      _enabled = true;
-    } else {
-      _storageId = null;
-      _enabled = false;
-    }
-    _intervalCtrl = TextEditingController(
-      text: '${widget.plan?.backupIntervalHours ?? 24}',
-    );
-    _retentionCtrl = TextEditingController(
-      text: '${widget.plan?.backupRetention ?? 7}',
-    );
-  }
-
-  @override
-  void dispose() {
-    _intervalCtrl.dispose();
-    _retentionCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _save() async {
-    final resolvedStorageId = widget.storages.any((s) => s.id == _storageId)
-        ? _storageId
-        : null;
-    final interval = (int.tryParse(_intervalCtrl.text.trim()) ?? 24).clamp(
-      1,
-      720,
-    );
-    final retention = (int.tryParse(_retentionCtrl.text.trim()) ?? 7).clamp(
-      1,
-      365,
-    );
-    setState(() => _saving = true);
-    try {
-      await ref
-          .read(backupProvider.notifier)
-          .savePlan(
-            storageDestinationId: resolvedStorageId,
-            backupEnabled: resolvedStorageId != null && _enabled,
-            backupIntervalHours: interval,
-            backupRetention: retention,
-          );
-      if (mounted) Navigator.of(context).pop();
-    } catch (err) {
-      if (!mounted) return;
-      setState(() => _saving = false);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(describeError(err))));
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final resolvedStorageId = widget.storages.any((s) => s.id == _storageId)
-        ? _storageId
-        : null;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        AppDropdownFormField<int?>(
-          key: ValueKey<int?>(resolvedStorageId),
-          initialValue: resolvedStorageId,
-          decoration: InputDecoration(
-            labelText: 'Destino de armazenamento',
-            helperText: widget.storages.isEmpty
-                ? 'Nenhum destino cadastrado — crie um na aba Destinos.'
-                : null,
-          ),
-          items: <DropdownMenuItem<int?>>[
-            const DropdownMenuItem<int?>(
-              value: null,
-              child: Text('Nenhum destino', overflow: TextOverflow.ellipsis),
-            ),
-            for (final s in widget.storages)
-              DropdownMenuItem<int?>(
-                value: s.id,
-                child: Text(
-                  '${s.name} (${s.kind})',
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-          ],
-          onChanged: (v) => setState(() {
-            final wasNull = _storageId == null;
-            _storageId = v;
-            if (v != null && wasNull && !_enabledTouched) {
-              _enabled = true;
-            }
-          }),
-        ),
-        const SizedBox(height: 12),
-        ResponsiveFieldRow(
-          breakpoint: 480,
-          children: <Widget>[
-            TextField(
-              controller: _intervalCtrl,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Intervalo (horas)'),
-            ),
-            TextField(
-              controller: _retentionCtrl,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Retenção (1–365)'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          value: resolvedStorageId != null && _enabled,
-          onChanged: resolvedStorageId == null
-              ? null
-              : (v) => setState(() {
-                  _enabledTouched = true;
-                  _enabled = v;
-                }),
-          title: const Text('Backup automático habilitado'),
-          subtitle: resolvedStorageId == null
-              ? Text(
-                  widget.storages.isEmpty
-                      ? 'Cadastre um destino na aba Destinos para ativar o agendamento.'
-                      : 'Selecione um destino de armazenamento acima para ativar o agendamento.',
-                )
-              : null,
-        ),
-        const SizedBox(height: 14),
-        FilledButton.icon(
-          onPressed: _saving ? null : _save,
-          icon: const Icon(Icons.save_outlined),
-          label: const Text('Salvar plano'),
-        ),
-      ],
     );
   }
 }

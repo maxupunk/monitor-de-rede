@@ -25,17 +25,17 @@ use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
 use tokio::io::{AsyncRead, AsyncWriteExt};
 
 use super::{
-    backups::{destination_of, object_key, open_local, STATUS_SUCCESS},
+    backups::{destination_of, object_key_with, open_local, STATUS_SUCCESS},
     dump::{create_private, TempFile},
     restore::LineReader,
     service,
-    sql::validate_database_name,
+    sql::validate_existing_name,
     DatabaseEngine, DatabaseError,
 };
 use netmonitor_core::{
     models::database_backups,
     shared::errors::{AppError, AppResult},
-    storage::ObjectReader,
+    storage::{self, ObjectReader},
 };
 
 /// `trigger` da linha de uma cópia importada.
@@ -164,7 +164,7 @@ pub fn ensure_compatible(
         return Ok(());
     }
     Err(AppError::validation(format!(
-        "Esta cópia é de {} e a conexão \"{connection_name}\" é {} — importe-a numa conexão de {}",
+        "Esta cópia é de {} e a conexão \"{connection_name}\" é {} — use uma conexão de {}",
         file.label(),
         connection.label(),
         file.label()
@@ -180,9 +180,7 @@ fn imported_key(
     at: DateTime<Utc>,
     unique: &str,
 ) -> String {
-    let key = object_key(connection, database, at);
-    let stem = key.strip_suffix(".sql.gz").unwrap_or(&key);
-    format!("{stem}-importado-{unique}.sql.gz")
+    object_key_with(connection, database, at, &format!("importado-{unique}"))
 }
 
 /// O que a importação gravou, e a conexão onde entrou.
@@ -222,17 +220,15 @@ pub async fn import_copy(
         connection.engine,
         &connection.row.name,
     )?;
-    let database = validate_database_name(inspected.header.database.trim())
-        .map_err(AppError::from)?
-        .to_string();
+    let database =
+        validate_existing_name(connection.engine.family(), inspected.header.database.trim())
+            .map_err(AppError::from)?
+            .to_string();
 
     let unique = uuid::Uuid::new_v4().simple().to_string();
     let key = imported_key(&connection.row, &database, now, &unique[..8]);
     let explorer = destination.explorer()?;
-    explorer
-        .put_file(&key, &temp.0)
-        .await
-        .map_err(AppError::from)?;
+    storage::service::put_and_remember(db, &destination, explorer.as_ref(), &key, &temp.0).await?;
 
     let row = database_backups::ActiveModel {
         connection_id: Set(connection.row.id),

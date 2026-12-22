@@ -10,6 +10,8 @@
 //! * identificadores citados (`"..."` no PostgreSQL, `` `...` `` no MySQL);
 //! * comentários (`--`, `/* */` — aninhados no PostgreSQL —, `#` no MySQL);
 //! * corpos `$tag$ ... $tag$` do PostgreSQL (funções);
+//! * corpos `BEGIN ATOMIC ... END` do PostgreSQL 14+, sem citação nenhuma
+//!   ([`AtomicBody`]);
 //! * blocos `DELIMITER ;;` do MySQL (procedures e triggers, cujo corpo tem `;`).
 //!
 //! É o mesmo formato que `psql` e `mysql` leem: um dump daqui restaura à mão,
@@ -36,6 +38,70 @@ enum State {
     Dollar(String),
 }
 
+/// Onde o comando em curso está em relação a um corpo `BEGIN ATOMIC`.
+///
+/// É a regra do `psql`: num `CREATE [OR REPLACE] FUNCTION|PROCEDURE`, fora de
+/// parênteses, `BEGIN ATOMIC` abre, `CASE` aninha e `END` fecha. As duas
+/// palavras juntas, porque `begin` sozinho pode ser o nome da função.
+#[derive(Debug, Default)]
+struct AtomicBody {
+    /// As primeiras palavras do comando — bastam quatro para saber o que é.
+    head: Vec<String>,
+    parens: i32,
+    depth: u32,
+    after_begin: bool,
+}
+
+impl AtomicBody {
+    fn scan(&mut self, chunk: &str) {
+        let mut word_start = None;
+        for (index, c) in chunk.char_indices() {
+            if c.is_alphanumeric() || c == '_' {
+                word_start.get_or_insert(index);
+                continue;
+            }
+            if let Some(start) = word_start.take() {
+                self.word(&chunk[start..index]);
+            }
+            match c {
+                '(' => self.parens += 1,
+                ')' => self.parens -= 1,
+                _ => {}
+            }
+        }
+        if let Some(start) = word_start {
+            self.word(&chunk[start..]);
+        }
+    }
+
+    fn word(&mut self, word: &str) {
+        if self.head.len() < 4 {
+            self.head.push(word.to_ascii_lowercase());
+        }
+        if self.parens != 0 || !self.creates_routine() {
+            return;
+        }
+        let after_begin =
+            std::mem::replace(&mut self.after_begin, word.eq_ignore_ascii_case("begin"));
+        if self.depth == 0 {
+            self.depth = u32::from(after_begin && word.eq_ignore_ascii_case("atomic"));
+        } else if word.eq_ignore_ascii_case("case") {
+            self.depth += 1;
+        } else if word.eq_ignore_ascii_case("end") {
+            self.depth -= 1;
+        }
+    }
+
+    fn creates_routine(&self) -> bool {
+        let head: Vec<&str> = self.head.iter().map(String::as_str).collect();
+        matches!(
+            head.as_slice(),
+            ["create", "function" | "procedure", ..]
+                | ["create", "or", "replace", "function" | "procedure"]
+        )
+    }
+}
+
 /// Divisor incremental. Alimente linha a linha com [`push_line`](Self::push_line).
 #[derive(Debug)]
 pub struct StatementSplitter {
@@ -45,6 +111,7 @@ pub struct StatementSplitter {
     state: State,
     /// O comando em curso tem algo além de espaço e comentário?
     has_content: bool,
+    atomic: AtomicBody,
 }
 
 impl StatementSplitter {
@@ -56,6 +123,7 @@ impl StatementSplitter {
             buffer: String::new(),
             state: State::Normal,
             has_content: false,
+            atomic: AtomicBody::default(),
         }
     }
 
@@ -155,7 +223,8 @@ impl StatementSplitter {
     }
 
     fn normal(&mut self, rest: &str, done: &mut Vec<String>) -> usize {
-        if rest.starts_with(self.delimiter.as_str()) {
+        if self.atomic.depth == 0 && rest.starts_with(self.delimiter.as_str()) {
+            self.atomic = AtomicBody::default();
             let statement = std::mem::take(&mut self.buffer);
             if std::mem::replace(&mut self.has_content, false) {
                 let statement = statement.trim();
@@ -221,6 +290,9 @@ impl StatementSplitter {
                 let chunk = &rest[..run];
                 if !self.has_content && chunk.chars().any(|ch| !ch.is_whitespace()) {
                     self.has_content = true;
+                }
+                if !mysql {
+                    self.atomic.scan(chunk);
                 }
                 return self.take(rest, run);
             }
@@ -393,6 +465,24 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         assert!(out[0].ends_with("$function$"));
         assert_eq!(out[1], "SELECT 2");
+    }
+
+    /// Corpo SQL padrão do PostgreSQL 14+: o servidor o devolve sem citação,
+    /// com `;` entre os comandos. Cortado ali, a restauração inteira falhava.
+    #[test]
+    fn corpo_begin_atomic_fica_inteiro() {
+        let script = "CREATE OR REPLACE FUNCTION app.f(x integer)\n RETURNS bigint\n LANGUAGE sql\n\
+                      BEGIN ATOMIC\n SELECT 1;\n SELECT CASE WHEN (x > 0) THEN 2 ELSE 0 END;\nEND;\n\
+                      CREATE PROCEDURE p() BEGIN ATOMIC SELECT 1; END;\nBEGIN; SELECT 2; COMMIT;";
+        let out = split(PG, script);
+        assert_eq!(out.len(), 5, "{out:?}");
+        assert!(out[0].ends_with("END") && out[0].contains("SELECT CASE"));
+        assert!(out[1].starts_with("CREATE PROCEDURE"));
+        assert_eq!(out[2..], ["BEGIN", "SELECT 2", "COMMIT"]);
+
+        let named_begin = "CREATE OR REPLACE FUNCTION app.begin() RETURNS int LANGUAGE sql \
+                           AS $$ SELECT 1; $$;\nSELECT 2;";
+        assert_eq!(split(PG, named_begin).len(), 2);
     }
 
     #[test]

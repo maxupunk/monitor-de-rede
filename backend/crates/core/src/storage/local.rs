@@ -12,11 +12,14 @@
 //! simbólicos nem isso basta — daí a canonicalização de verdade quando o alvo
 //! existe.
 
+use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 
 use super::config::LocalConfig;
+use super::partial::{ensure_complete, is_abandoned, partial_name};
 use super::{
     BucketObject, ListOptions, ListPage, ObjectMetadata, ObjectReader, StorageError,
     StorageExplorer,
@@ -141,6 +144,91 @@ impl LocalExplorer {
     }
 }
 
+/// O erro do disco na língua de quem opera, com a ação quando há uma.
+fn disk_error(action: &str, error: &io::Error) -> StorageError {
+    let reason = match error.kind() {
+        io::ErrorKind::PermissionDenied => "sem permissão na pasta do destino".to_string(),
+        io::ErrorKind::StorageFull => "o disco do destino está cheio".to_string(),
+        io::ErrorKind::QuotaExceeded => "a cota de disco do destino acabou".to_string(),
+        io::ErrorKind::ReadOnlyFilesystem => {
+            "o disco do destino está montado só para leitura".to_string()
+        }
+        _ => error.to_string(),
+    };
+    StorageError::Backend(format!("{action}: {reason}"))
+}
+
+/// Só a ausência do arquivo é "não encontrado". Uma falha do disco passada
+/// como ausência faria a retenção esquecer uma cópia que continua lá.
+fn missing_or(what: String, action: &str, error: &io::Error) -> StorageError {
+    if error.kind() == io::ErrorKind::NotFound {
+        StorageError::NotFound(what)
+    } else {
+        disk_error(action, error)
+    }
+}
+
+/// Copia `source` para `destination` sem que o nome final jamais aponte para
+/// um arquivo incompleto, nem depois de uma queda de energia: os bytes vão ao
+/// disco antes da troca de nome.
+fn store(source: &Path, destination: &Path) -> Result<(), StorageError> {
+    let failed = |error: io::Error| disk_error("Não foi possível gravar no destino", &error);
+    let folder = destination.parent().unwrap_or(destination);
+    std::fs::create_dir_all(folder).map_err(failed)?;
+    remove_abandoned(folder);
+
+    let partial = destination.with_file_name(partial_name());
+    let written = copy_durably(source, &partial)
+        .map_err(failed)
+        .and_then(|(expected, stored)| ensure_complete(expected, stored))
+        .and_then(|()| std::fs::rename(&partial, destination).map_err(failed));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+        return written;
+    }
+    // A própria troca de nome também precisa chegar ao disco. Nem todo sistema
+    // de arquivos aceita sincronizar uma pasta (e o Windows não abre uma): o
+    // conteúdo já está garantido, então isso não falha o envio.
+    if let Ok(folder) = std::fs::File::open(folder) {
+        let _ = folder.sync_all();
+    }
+    Ok(())
+}
+
+/// Copia e sincroniza; devolve o tamanho da origem e o que ficou no destino.
+fn copy_durably(source: &Path, partial: &Path) -> io::Result<(u64, u64)> {
+    let mut from = std::fs::File::open(source)?;
+    let origin = from.metadata()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut to = options.open(partial)?;
+    io::copy(&mut from, &mut to)?;
+    // As permissões da origem, onde o destino as entende (um compartilhamento
+    // de rede pode recusar).
+    let _ = to.set_permissions(origin.permissions());
+    to.sync_all()?;
+    Ok((origin.len(), to.metadata()?.len()))
+}
+
+/// Apaga o que envios interrompidos deixaram na pasta.
+fn remove_abandoned(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+        if is_abandoned(&entry.file_name().to_string_lossy(), modified, now) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[async_trait]
 impl StorageExplorer for LocalExplorer {
     async fn list_objects(
@@ -151,15 +239,25 @@ impl StorageExplorer for LocalExplorer {
         let target = self.resolve_async(path).await?;
         let limit = options.effective_limit();
 
-        let Ok(mut entries) = tokio::fs::read_dir(&target).await else {
+        let mut entries = match tokio::fs::read_dir(&target).await {
+            Ok(entries) => entries,
             // Diretório ausente devolve página vazia, e não erro: a interface
             // trata "pasta vazia" e "pasta que não existe" da mesma forma.
-            return Ok(ListPage::default());
+            // Qualquer outra falha aparece: uma pasta sem permissão mostrada
+            // como vazia diria que não há cópia nenhuma.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ListPage::default());
+            }
+            Err(error) => return Err(disk_error("Não foi possível listar a pasta", &error)),
         };
 
         let mut objects = Vec::new();
 
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| disk_error("Não foi possível listar a pasta", &error))?
+        {
             let name = entry.file_name().to_string_lossy().into_owned();
 
             if let Some(filter) = options.prefix.as_deref().map(str::trim) {
@@ -220,9 +318,13 @@ impl StorageExplorer for LocalExplorer {
     async fn object_metadata(&self, key: &str) -> Result<ObjectMetadata, StorageError> {
         let path = self.resolve_async(key).await?;
 
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .map_err(|_| StorageError::NotFound(format!("Arquivo \"{key}\"")))?;
+        let metadata = tokio::fs::metadata(&path).await.map_err(|error| {
+            missing_or(
+                format!("Arquivo \"{key}\""),
+                "Não foi possível consultar o arquivo",
+                &error,
+            )
+        })?;
 
         Ok(ObjectMetadata {
             key: key.to_string(),
@@ -245,24 +347,33 @@ impl StorageExplorer for LocalExplorer {
             return Err(StorageError::RootDeletion);
         }
 
-        if tokio::fs::metadata(&path).await.is_err() {
-            let label = if is_directory {
-                "Diretório"
-            } else {
-                "Arquivo"
-            };
-            return Err(StorageError::NotFound(format!("{label} \"{key}\"")));
+        let action = "Não foi possível excluir";
+        let label = if is_directory {
+            "Diretório"
+        } else {
+            "Arquivo"
+        };
+        // `symlink_metadata`: o que se apaga é a entrada, exista ou não o alvo
+        // de um link.
+        if let Err(error) = tokio::fs::symlink_metadata(&path).await {
+            // Sem a pasta do destino não se sabe se o arquivo existe: é o
+            // disco que não está montado, e a cópia volta com ele.
+            if !tokio::fs::try_exists(&self.base).await.unwrap_or(false) {
+                return Err(StorageError::Backend(format!(
+                    "{action}: a pasta do destino ({}) não está acessível — confira se o disco \
+                     está montado",
+                    self.base.display()
+                )));
+            }
+            return Err(missing_or(format!("{label} \"{key}\""), action, &error));
         }
 
-        if is_directory {
-            tokio::fs::remove_dir_all(&path)
-                .await
-                .map_err(StorageError::backend)
+        let removed = if is_directory {
+            tokio::fs::remove_dir_all(&path).await
         } else {
-            tokio::fs::remove_file(&path)
-                .await
-                .map_err(StorageError::backend)
-        }
+            tokio::fs::remove_file(&path).await
+        };
+        removed.map_err(|error| missing_or(format!("{label} \"{key}\""), action, &error))
     }
 
     async fn test_connection(&self) -> Result<(), StorageError> {
@@ -290,43 +401,30 @@ impl StorageExplorer for LocalExplorer {
     async fn put_file(&self, key: &str, source: &Path) -> Result<(), StorageError> {
         let destination = self.resolve_async(key).await?;
 
-        if let Some(parent) = destination.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(StorageError::backend)?;
-        }
-
-        // Copia para arquivo temporário na mesma pasta e renomeia
-        // atomicamente: evita arquivo truncado/corrompido em queda ou ENOSPC
-        // e ainda funciona entre sistemas de arquivos diferentes (`EXDEV`).
-        let file_name = destination.file_name().map_or_else(
-            || "backup".to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let temp_path = destination.with_file_name(format!(
-            ".{file_name}.{}.tmp",
-            uuid::Uuid::new_v4().simple()
-        ));
-
-        if let Err(err) = tokio::fs::copy(source, &temp_path).await {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(StorageError::backend(err));
-        }
-
-        if let Err(err) = tokio::fs::rename(&temp_path, &destination).await {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(StorageError::backend(err));
-        }
-
-        Ok(())
+        let source = source.to_path_buf();
+        // Uma tarefa bloqueante vai até o fim mesmo que quem pediu desista: o
+        // provisório é sempre concluído ou apagado.
+        tokio::task::spawn_blocking(move || store(&source, &destination))
+            .await
+            .map_err(StorageError::backend)?
     }
 
     async fn read_object(&self, key: &str) -> Result<ObjectReader, StorageError> {
         let path = self.resolve_async(key).await?;
 
+        let action = "Não foi possível abrir o arquivo";
+        let missing = || format!("Arquivo \"{key}\"");
+        // No Linux, abrir uma pasta dá certo e só a leitura falha: o download
+        // começaria e morreria no meio.
+        let metadata = tokio::fs::metadata(&path)
+            .await
+            .map_err(|error| missing_or(missing(), action, &error))?;
+        if metadata.is_dir() {
+            return Err(StorageError::NotFound(missing()));
+        }
         let file = tokio::fs::File::open(&path)
             .await
-            .map_err(|_| StorageError::NotFound(format!("Arquivo \"{key}\"")))?;
+            .map_err(|error| missing_or(missing(), action, &error))?;
 
         Ok(Box::pin(file))
     }
@@ -514,6 +612,102 @@ mod tests {
         reader.read_to_end(&mut content).await.expect("le tudo");
 
         assert_eq!(content, b"CREATE TABLE t;");
+    }
+
+    #[tokio::test]
+    async fn um_envio_deixa_so_o_arquivo_final_e_limpa_os_abandonados() {
+        let (dir, explorer) = explorer_with_tree().await;
+        let source = dir.path().join("raiz.txt");
+        let abandoned = dir.path().join("12").join(partial_name());
+        let ongoing = dir.path().join("12").join(partial_name());
+        for path in [&abandoned, &ongoing] {
+            std::fs::write(path, b"metade").expect("provisório");
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&abandoned)
+            .and_then(|file| {
+                file.set_modified(SystemTime::now() - std::time::Duration::from_secs(172_800))
+            })
+            .expect("envelhece");
+
+        // Regravar a mesma chave troca o conteúdo.
+        explorer
+            .put_file("12/vendas.sql.gz", &source)
+            .await
+            .expect("envia");
+
+        assert_eq!(
+            std::fs::read(dir.path().join("12/vendas.sql.gz")).unwrap(),
+            b"x"
+        );
+        assert!(!abandoned.exists(), "o provisório morto ficou");
+        assert!(ongoing.exists(), "apagou um envio em andamento");
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("12")).unwrap().count(),
+            2,
+            "o envio deixou um provisório"
+        );
+    }
+
+    #[tokio::test]
+    async fn um_envio_que_falha_nao_deixa_provisorio() {
+        let (dir, explorer) = explorer_with_tree().await;
+        // O nome final já é uma pasta: a troca de nome falha.
+        std::fs::create_dir_all(dir.path().join("12/ocupado/x")).unwrap();
+        explorer
+            .put_file("12/ocupado", &dir.path().join("raiz.txt"))
+            .await
+            .expect_err("não substitui uma pasta");
+        assert_eq!(std::fs::read_dir(dir.path().join("12")).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn pasta_ilegivel_nao_e_pasta_vazia() {
+        // Um arquivo no lugar da pasta: o `read_dir` falha sem ser "ausente".
+        let dir = tempfile::tempdir().expect("diretorio temporario");
+        std::fs::write(dir.path().join("ocupado"), b"x").unwrap();
+        let explorer = LocalExplorer::new(
+            &LocalConfig {
+                base_path: Some("ocupado".to_string()),
+            },
+            dir.path(),
+        )
+        .expect("adapter");
+
+        assert!(matches!(
+            explorer.list_objects("", &ListOptions::default()).await,
+            Err(StorageError::Backend(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn disco_desmontado_nao_vira_copia_ja_apagada() {
+        // `NotFound` faz a retenção esquecer a linha da cópia.
+        let dir = tempfile::tempdir().expect("diretorio temporario");
+        let explorer = LocalExplorer::new(
+            &LocalConfig {
+                base_path: Some("nas".to_string()),
+            },
+            dir.path(),
+        )
+        .expect("adapter");
+
+        let error = explorer
+            .delete_object("12/vendas.sql.gz", false)
+            .await
+            .expect_err("a pasta do destino não existe");
+        assert!(matches!(error, StorageError::Backend(_)), "{error}");
+        assert!(error.message().contains("montado"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn uma_pasta_nao_abre_como_arquivo() {
+        let (_dir, explorer) = explorer_with_tree().await;
+        assert!(matches!(
+            explorer.read_object("12").await,
+            Err(StorageError::NotFound(_))
+        ));
     }
 
     #[tokio::test]

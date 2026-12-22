@@ -4,6 +4,8 @@ import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/database_models.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/database_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -21,7 +23,8 @@ class DatabaseJobProgressBanner extends StatelessWidget {
       _ => SemanticTone.info,
     };
     final kindLabel = job.kind == 'restore' ? 'Restauração' : 'Backup';
-    final progressValue = (job.databasesTotal > 0 && job.isRunning)
+    // Com um banco só, "0 de 1" pareceria parado até o fim.
+    final progressValue = (job.databasesTotal > 1 && job.databasesDone > 0)
         ? (job.databasesDone / job.databasesTotal).clamp(0.0, 1.0)
         : null;
 
@@ -72,7 +75,7 @@ class DatabaseJobProgressBanner extends StatelessWidget {
           Text(
             job.message ??
                 'Etapa: ${job.stage} · ${formatInteger(job.rows)} linhas · ${formatBytes(job.bytes)}'
-                    '${job.databasesTotal > 0 ? ' · ${job.databasesDone}/${job.databasesTotal} bancos' : ''}',
+                    '${job.databasesTotal > 1 ? ' · ${job.databasesDone}/${job.databasesTotal} bancos' : ''}',
             style: context.textTheme.bodySmall,
           ),
         ],
@@ -93,7 +96,7 @@ Future<void> showDatabaseRestoreDialog(
   return showAdaptiveFormSheet<void>(
     context: context,
     title: 'Restaurar banco $sourceDatabaseName',
-    subtitle: 'Backup #$backupId · progresso ao vivo por SSE',
+    subtitle: 'Cópia #$backupId',
     maxWidth: 620,
     builder: (_) => _DatabaseRestoreBody(
       backupId: backupId,
@@ -134,14 +137,11 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
   @override
   void initState() {
     super.initState();
-    final today = formatFileTimestamp().substring(0, 8);
-    final baseSlug = sanitizeFileSlug(
-      widget.sourceDatabaseName,
-      fallback: 'banco',
-    ).replaceAll(RegExp(r'[^a-z0-9_]'), '_');
-    final sanitized = '${baseSlug}_restaurado_$today';
     _targetDbController = TextEditingController(
-      text: sanitized.length > 63 ? sanitized.substring(0, 63) : sanitized,
+      text: suggestRestoredDatabaseName(
+        widget.sourceDatabaseName,
+        DateTime.now(),
+      ),
     );
     _targetConnectionId = widget.sourceConnectionId;
     Future<void>.microtask(() async {
@@ -159,40 +159,51 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
     super.dispose();
   }
 
-  int? _resolveEffectiveTargetId(List<DatabaseConnectionResponse> connections) {
-    DatabaseConnectionResponse? sourceConn;
+  /// PostgreSQL ou MySQL/MariaDB; nulo quando não dá para saber.
+  String? _family(List<DatabaseConnectionResponse> connections) {
     for (final c in connections) {
-      if (c.id == widget.sourceConnectionId) {
-        sourceConn = c;
-        break;
-      }
+      if (c.id == widget.sourceConnectionId) return c.protocolFamily;
     }
-    final family =
-        sourceConn?.protocolFamily ??
-        (widget.sourceEngine == 'postgres' ? 'postgres' : 'mysql');
-    final compatible = connections
-        .where((c) => c.protocolFamily == family)
+    final engine = widget.sourceEngine;
+    if (engine == null) return null;
+    return engine == 'postgres' ? 'postgres' : 'mysql';
+  }
+
+  List<DatabaseConnectionResponse> _compatible(
+    List<DatabaseConnectionResponse> connections,
+  ) {
+    final family = _family(connections);
+    return connections
+        .where((c) => family == null || c.protocolFamily == family)
         .toList(growable: false);
-    if (compatible.any((c) => c.id == _targetConnectionId)) {
-      return _targetConnectionId;
+  }
+
+  /// A conexão que vai receber os dados. Nunca escolhe outra no lugar da que
+  /// sumiu da lista: substituir o banco do servidor errado não tem volta.
+  DatabaseConnectionResponse? _target(
+    List<DatabaseConnectionResponse> connections,
+  ) {
+    for (final c in _compatible(connections)) {
+      if (c.id == _targetConnectionId) return c;
     }
-    return compatible.isNotEmpty ? compatible.first.id : null;
+    return null;
   }
 
   Future<void> _submit() async {
     if (_submitting) return;
-    final targetConnId = _resolveEffectiveTargetId(
-      ref.read(databasesProvider).connections,
-    );
-    if (targetConnId == null) {
-      setState(() => _error = 'Nenhuma conexão compatível selecionada.');
+    final target = _target(ref.read(databasesProvider).connections);
+    if (target == null) {
+      setState(() => _error = 'Escolha a conexão de destino.');
       return;
     }
     final dbName = _mode == 'new_database'
         ? _targetDbController.text.trim()
         : widget.sourceDatabaseName;
-    if (dbName.isEmpty) {
-      setState(() => _error = 'Informe o nome do banco de destino.');
+    final nameError = _mode == 'new_database'
+        ? validateDatabaseName(dbName)
+        : null;
+    if (nameError != null) {
+      setState(() => _error = nameError);
       return;
     }
     if (_mode == 'replace' && _confirmController.text.trim() != dbName) {
@@ -213,7 +224,7 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
           .restore(
             widget.backupId,
             DatabaseRestoreInput(
-              targetConnectionId: targetConnId,
+              targetConnectionId: target.id,
               database: dbName,
               mode: _mode,
               confirmDatabase: _mode == 'replace'
@@ -230,7 +241,7 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
       if (!mounted) return;
       setState(() {
         _submitting = false;
-        _error = describeError(
+        _error = describeActionError(
           err,
           fallback: 'Falha ao iniciar a restauração do banco.',
         );
@@ -238,53 +249,105 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final dbState = ref.watch(databasesProvider);
-    DatabaseConnectionResponse? sourceConn;
-    for (final c in dbState.connections) {
-      if (c.id == widget.sourceConnectionId) {
-        sourceConn = c;
-        break;
-      }
-    }
-    final family =
-        sourceConn?.protocolFamily ??
-        (widget.sourceEngine == 'postgres' ? 'postgres' : 'mysql');
-    final compatible = dbState.connections
-        .where((c) => c.protocolFamily == family)
-        .toList(growable: false);
-
-    final effectiveTargetId = compatible.any((c) => c.id == _targetConnectionId)
-        ? _targetConnectionId
-        : (compatible.isNotEmpty ? compatible.first.id : null);
-    final activeJob = effectiveTargetId != null
-        ? dbState.jobFor('restore', effectiveTargetId)
-        : null;
-
-    if (_started && activeJob != null) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          DatabaseJobProgressBanner(job: activeJob),
-          const SizedBox(height: 16),
-          Align(
-            alignment: Alignment.centerRight,
-            child: FilledButton(
+  Widget _buildProgress(DatabaseJobSnapshot? job, {required bool rollsBack}) {
+    final (SemanticTone tone, String hint) = switch (job?.status) {
+      null => (
+        SemanticTone.warning,
+        'O servidor não informa mais esta restauração (pode ter reiniciado). '
+            'Confira o banco antes de tentar de novo.',
+      ),
+      'success' => (
+        SemanticTone.success,
+        'O banco ${job!.database ?? ''} está pronto. Confira os dados antes de '
+            'apontar o sistema para ele.',
+      ),
+      'failed' => (
+        SemanticTone.warning,
+        _mode == 'new_database'
+            ? 'O banco atual não foi alterado. Corrija o motivo acima e tente '
+                  'de novo.'
+            : rollsBack
+            ? 'O banco continua como estava. Corrija o motivo acima e tente '
+                  'de novo.'
+            : 'O motivo acima diz como o banco ficou. Se algo se perdeu, a '
+                  'cópia feita antes da troca está no histórico da conexão.',
+      ),
+      _ => (
+        SemanticTone.info,
+        'Pode fechar esta janela: a restauração continua no servidor e o '
+            'andamento aparece no card do banco.',
+      ),
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (job != null) ...<Widget>[
+          DatabaseJobProgressBanner(job: job),
+          const SizedBox(height: 10),
+        ],
+        NestedPanel(tone: tone, child: Text(hint)),
+        const SizedBox(height: 16),
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[
+            if (job?.status == 'failed')
+              OutlinedButton.icon(
+                onPressed: () => setState(() {
+                  _started = false;
+                  _confirmController.clear();
+                }),
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('Tentar de novo'),
+              ),
+            FilledButton(
               onPressed: () => Navigator.of(context).pop(),
               child: const Text('Fechar'),
             ),
-          ),
-        ],
+          ],
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dbState = ref.watch(databasesProvider);
+    final compatible = _compatible(dbState.connections);
+    final target = _target(dbState.connections);
+    if (_started) {
+      return _buildProgress(
+        target == null ? null : dbState.jobFor('restore', target.id),
+        rollsBack: target?.protocolFamily == 'postgres',
       );
     }
 
-    final isPostgres = family == 'postgres';
+    if (dbState.connections.isEmpty) {
+      return dbState.error != null
+          ? InlineErrorPanel(
+              message: dbState.error!,
+              onRetry: () =>
+                  ref.read(databasesProvider.notifier).fetchConnections(),
+            )
+          : dbState.loaded
+          ? const NestedPanel(
+              tone: SemanticTone.warning,
+              child: Text(
+                'Nenhuma conexão de banco cadastrada para receber esta cópia. '
+                'Cadastre uma na aba Bancos de dados.',
+              ),
+            )
+          : const LoadingStateView(message: 'Carregando conexões...');
+    }
+
+    final nameError = validateDatabaseName(_targetDbController.text);
     final canSubmit =
         !_submitting &&
-        effectiveTargetId != null &&
-        (_mode == 'new_database' ||
-            _confirmController.text.trim() == widget.sourceDatabaseName);
+        target != null &&
+        (_mode == 'new_database'
+            ? nameError == null
+            : _confirmController.text.trim() == widget.sourceDatabaseName);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -293,16 +356,19 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
           const NestedPanel(
             tone: SemanticTone.warning,
             child: Text(
-              'Nenhuma conexão compatível cadastrada para restaurar este backup.',
+              'Nenhuma conexão do mesmo tipo de banco para receber esta cópia. '
+              'Cadastre uma na aba Bancos de dados.',
             ),
           )
         else
           AppDropdownFormField<int>(
-            initialValue: effectiveTargetId,
+            key: ValueKey<int?>(target?.id),
+            initialValue: target?.id,
+            hint: const Text('Escolha onde restaurar'),
             decoration: const InputDecoration(
               labelText: 'Conexão de destino',
-              helperText:
-                  'Somente conexões do mesmo protocolo (PostgreSQL ou MySQL/MariaDB).',
+              helperText: 'Só aparecem conexões do mesmo tipo de banco.',
+              helperMaxLines: 2,
             ),
             items: compatible
                 .map(
@@ -315,7 +381,12 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
                   ),
                 )
                 .toList(growable: false),
-            onChanged: (v) => setState(() => _targetConnectionId = v),
+            // Outro alvo pede outra confirmação.
+            onChanged: (v) => setState(() {
+              _targetConnectionId = v;
+              _confirmController.clear();
+              _error = null;
+            }),
           ),
         const SizedBox(height: 14),
         SegmentedButton<String>(
@@ -341,31 +412,32 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
             ),
           ],
           selected: <String>{_mode},
-          onSelectionChanged: (set) => setState(() => _mode = set.first),
+          onSelectionChanged: (set) => setState(() {
+            _mode = set.first;
+            _confirmController.clear();
+            _error = null;
+          }),
         ),
         const SizedBox(height: 14),
         if (_mode == 'new_database') ...<Widget>[
           TextField(
             controller: _targetDbController,
-            decoration: const InputDecoration(
+            autocorrect: false,
+            onChanged: (_) => setState(() => _error = null),
+            decoration: InputDecoration(
               labelText: 'Nome do novo banco',
               helperText:
-                  'Se a restauração falhar, o banco recém-criado é removido automaticamente.',
+                  'O banco atual não é tocado. Se a restauração falhar, o novo é removido.',
+              helperMaxLines: 2,
+              errorText: nameError,
             ),
           ),
         ] else ...<Widget>[
-          NestedPanel(
-            tone: SemanticTone.error,
-            child: Text(
-              isPostgres
-                  ? 'Atenção: o PostgreSQL fará substituição transacional do banco "${widget.sourceDatabaseName}". '
-                        'Dados criados após o backup serão sobrescritos.'
-                  : 'Atenção: no MySQL/MariaDB o banco "${widget.sourceDatabaseName}" será apagado antes de aplicar o dump!',
-            ),
-          ),
+          _ReplaceWarning(database: widget.sourceDatabaseName, target: target),
           const SizedBox(height: 12),
           TextField(
             controller: _confirmController,
+            autocorrect: false,
             onChanged: (_) => setState(() {}),
             decoration: InputDecoration(
               labelText: 'Digite "${widget.sourceDatabaseName}" para confirmar',
@@ -389,11 +461,57 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
                   )
                 : const Icon(Icons.settings_backup_restore),
             label: Text(
-              _mode == 'replace' ? 'Substituir banco' : 'Restaurar agora',
+              _submitting
+                  ? 'Iniciando...'
+                  : (_mode == 'replace'
+                        ? 'Substituir banco'
+                        : 'Restaurar agora'),
             ),
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Em qual banco se grava, o que se perde e o que acontece se falhar no meio.
+class _ReplaceWarning extends StatelessWidget {
+  const _ReplaceWarning({required this.database, required this.target});
+
+  final String database;
+  final DatabaseConnectionResponse? target;
+
+  @override
+  Widget build(BuildContext context) {
+    final conn = target;
+    return NestedPanel(
+      tone: SemanticTone.error,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            conn == null
+                ? 'O banco $database será apagado e trocado pela cópia.'
+                : 'O banco $database em ${conn.name} (${conn.host}:${conn.port}) '
+                      'será apagado e trocado pela cópia.',
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          const Text('Tudo o que mudou depois da cópia se perde.'),
+          if (conn != null) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(
+              conn.protocolFamily == 'postgres'
+                  ? 'O conteúdo atual não é guardado antes: se puder precisar '
+                        'dele, feche e faça um backup primeiro. Se a '
+                        'restauração falhar, o banco volta a ficar como estava.'
+                  : 'Antes de apagar, o servidor guarda o conteúdo atual no '
+                        'histórico da conexão e o devolve se a restauração '
+                        'falhar. Sem conseguir guardar, nada é alterado.',
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

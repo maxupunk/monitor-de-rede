@@ -137,12 +137,12 @@ pub static SYSTEM_DOCS: &[DocTopic] = &[
             "retencao", "sha256", "checksum",
         ],
         content: "O NetMonitor possui dois subsistemas de backup e uma camada unificada de Storage:
-- Backup de Configuração do NetMonitor (services::backup): exporta e restaura o cadastro do sistema (dispositivos, monitores, credenciais cifradas, regras de alerta, topologia, destinos de storage) com simulação prévia (plan), agendamento e retenção automática (retention_count). Durante o restore, o coletor de monitores é pausado automaticamente.
+- Backup de Configuração do NetMonitor (services::backup): exporta e restaura o cadastro do sistema (dispositivos, monitores, credenciais cifradas, regras de alerta, topologia, destinos de storage) com prévia do conteúdo e dos avisos antes de aplicar, agendamento e retenção automática (retention_count). A configuração atual é copiada para o destino do plano antes de ser substituída.
 - Backup de Bancos de Dados Externos (services::databases): realiza dumps lógicos nativos em Rust comprimidos em .sql.gz com hash SHA-256 sem depender de binários externos (não usa pg_dump nem mysqldump):
   * PostgreSQL (porta 5432): usa protocolo nativo e COPY TO STDOUT.
   * MySQL e MariaDB (porta 3306): usa SHOW CREATE TABLE e streaming binário de linhas.
   * Ponte via Agente Remoto (ADR 013, campo 'via'): quando o banco fica em rede privada sem rota direta do servidor central, o agente remoto abre o túnel TCP até o banco enquanto o servidor central executa o dump e grava no storage.
-  * Modos de Restore: NewDatabase (cria banco novo) ou Replace (substitui o banco existente).
+  * Modos de Restore: NewDatabase (cria banco novo) ou Replace (substitui o banco existente; no MySQL/MariaDB o conteúdo atual é copiado antes e devolvido se a restauração falhar, no PostgreSQL tudo é uma transação só).
 - Destinos de Storage (services::storage): suporta 'local' (diretório controlado por STORAGE_LOCAL_ROOT, padrão /data/storage no container), 'aws_s3', 'minio' (requer force_path_style), 'cloudflare_r2', 's3_compatible', 'google_gcs', 'azure_blob' e 'sftp' (SSH nativo via russh na porta 22).",
     },
     DocTopic {

@@ -76,8 +76,10 @@ class _DatabaseInfoCardState extends ConsumerState<DatabaseInfoCard> {
       context: context,
       title: 'Apagar todos os itens do inventário?',
       message:
-          'Remove dispositivos, monitores e redes cadastradas, recria o servidor local '
-          'e o monitor de saúde. Sua conta de administrador e sessão são preservadas.',
+          'Apaga de vez equipamentos, monitores, redes, sites, VPN, alertas, tarefas '
+          'agendadas e todo o histórico. Ficam os usuários e as configurações do '
+          'sistema.\n\nNenhuma cópia é feita antes: se puder precisar dos dados, '
+          'exporte um arquivo na aba "O que está protegido" primeiro.',
       confirmLabel: 'Apagar todos os itens',
       tone: SemanticTone.error,
     );
@@ -441,12 +443,15 @@ class _DatabaseUsageDialogBodyState
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: <Widget>[
-                Text(
-                  '${section.title} (${section.name})',
-                  style: context.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w800,
+                Expanded(
+                  child: Text(
+                    '${section.title} (${section.name})',
+                    style: context.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
                 ),
+                const SizedBox(width: 8),
                 Text(
                   formatBytes(section.sizeBytes),
                   style: context.textTheme.titleSmall?.copyWith(

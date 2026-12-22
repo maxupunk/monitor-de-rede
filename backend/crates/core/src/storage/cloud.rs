@@ -15,20 +15,35 @@
 //!   campo `credential`, mas em **base64**. Passar o JSON cru faz a autenticação
 //!   falhar com uma mensagem que não menciona codificação nenhuma.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
-use futures::TryStreamExt;
-use opendal::{EntryMode, Operator};
+use futures::{StreamExt, TryStreamExt};
+use opendal::layers::{RetryEvent, RetryLayer};
+use opendal::{EntryMode, HttpTransporter, OperationContext, Operator};
+use regex::Regex;
 
 use super::config::{join_key, StorageConfig};
+use super::http_deadline::DeadlineTransport;
+use super::partial::ensure_complete;
 use super::provider::StorageProvider;
 use super::{
     BucketObject, ListOptions, ListPage, ObjectMetadata, ObjectReader, StorageError,
     StorageExplorer,
 };
+
+/// Teto do teste de conexão, com as repetições: quem testa está olhando a tela.
+const TEST_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Tamanho de cada parte do envio, e o mínimo que o S3 aceita.
+const MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
+
+/// O S3 aceita até 10.000 partes por objeto. A folga cobre o arredondamento.
+const MAX_PARTS: u64 = 9_000;
 
 pub struct CloudExplorer {
     operator: Operator,
@@ -73,7 +88,7 @@ impl CloudExplorer {
         };
 
         Ok(Self {
-            operator,
+            operator: resilient(operator),
             prefix: config.prefix(),
             label,
         })
@@ -112,11 +127,22 @@ impl CloudExplorer {
     }
 
     fn describe(&self, error: &opendal::Error) -> StorageError {
-        match error.kind() {
-            opendal::ErrorKind::NotFound => {
-                StorageError::NotFound(format!("Objeto em {}", self.label))
+        describe(self.label, error)
+    }
+
+    /// Confere o que ficou no destino. Uma credencial que só grava não pode
+    /// consultar o objeto: aí vale a confirmação do próprio envio.
+    async fn verify(&self, key: &str, expected: u64) -> Result<(), StorageError> {
+        match self.object_metadata(key).await {
+            Ok(stored) => ensure_complete(expected, stored.size.unsigned_abs()),
+            Err(StorageError::NotFound(_)) => Err(StorageError::Backend(format!(
+                "{}: o serviço confirmou o envio, mas o arquivo não está lá",
+                self.label
+            ))),
+            Err(error) => {
+                tracing::warn!(%error, "não foi possível conferir o arquivo enviado");
+                Ok(())
             }
-            _ => StorageError::Backend(format!("{}: {}", self.label, friendly(error))),
         }
     }
 }
@@ -132,12 +158,14 @@ impl StorageExplorer for CloudExplorer {
         let target = self.absolute(path, true);
         let normalized_target = super::normalize_path(&target);
 
-        // `lister_with` transmite página a página: o corte de `limit + 1`
-        // acontece **depois** de pular o próprio diretório e aplicar o filtro
-        // de prefixo, evitando falsos `is_truncated = false`.
         let mut request = self.operator.lister_with(&target).recursive(false);
+        let cursor = options.cursor.as_deref().filter(|value| !value.is_empty());
 
-        if let Some(cursor) = options.cursor.as_deref().filter(|value| !value.is_empty()) {
+        // O cursor é a chave crua do último item. Onde o serviço sabe começar
+        // dela, começa; o filtro abaixo vale para todos, porque o GCS devolve
+        // de novo o próprio item e o Azure ignora o ponto de partida.
+        let resumes = self.operator.info().capability().list_with_start_after;
+        if let Some(cursor) = cursor.filter(|_| resumes) {
             request = request.start_after(cursor);
         }
 
@@ -148,35 +176,28 @@ impl StorageExplorer for CloudExplorer {
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty());
-        let mut objects = Vec::with_capacity(limit + 1);
-        let mut raw_paths = Vec::with_capacity(limit + 1);
+        let mut page = SmallestKeys::new(limit);
 
         while let Some(entry) = lister.try_next().await.map_err(|err| self.describe(&err))? {
-            let raw_path = entry.path().to_string();
-            let normalized_entry = super::normalize_path(&raw_path);
+            let raw_path = entry.path();
+            let normalized_entry = super::normalize_path(raw_path);
+            let is_file = entry.metadata().mode() != EntryMode::DIR;
 
             // O próprio diretório consultado volta na lista em alguns
             // backends; incluí-lo faria a interface exibir uma pasta dentro
             // dela mesma.
-            if normalized_entry.is_empty() || normalized_entry == normalized_target {
+            if normalized_entry.is_empty()
+                || normalized_entry == normalized_target
+                || cursor.is_some_and(|cursor| raw_path <= cursor)
+            {
                 continue;
             }
 
             let key = self.to_key(&normalized_entry);
-            if key.is_empty() {
-                continue;
-            }
-
             let name = super::leaf_name(&key);
-            if filter.is_some_and(|value| !name.starts_with(value)) {
-                continue;
-            }
-
-            let metadata = entry.metadata();
-
-            objects.push(match metadata.mode() {
-                EntryMode::DIR => BucketObject::directory(key),
-                _ => {
+            if !key.is_empty() && filter.is_none_or(|value| name.starts_with(value)) {
+                let metadata = entry.metadata();
+                let object = if is_file {
                     let mut file = BucketObject::file(
                         key,
                         i64::try_from(metadata.content_length()).unwrap_or(i64::MAX),
@@ -184,26 +205,18 @@ impl StorageExplorer for CloudExplorer {
                     );
                     file.etag = metadata.etag().map(ToString::to_string);
                     file
-                }
-            });
-            raw_paths.push(raw_path);
+                } else {
+                    BucketObject::directory(key)
+                };
+                page.insert(raw_path.to_string(), object);
+            }
 
-            if objects.len() > limit {
+            if is_file && page.is_settled_at(raw_path) {
                 break;
             }
         }
 
-        let is_truncated = objects.len() > limit;
-        objects.truncate(limit);
-        raw_paths.truncate(limit);
-
-        let next_cursor = is_truncated.then(|| raw_paths.pop()).flatten();
-
-        Ok(ListPage {
-            objects,
-            next_cursor,
-            is_truncated,
-        })
+        Ok(page.into_page())
     }
 
     async fn object_metadata(&self, key: &str) -> Result<ObjectMetadata, StorageError> {
@@ -244,26 +257,20 @@ impl StorageExplorer for CloudExplorer {
     }
 
     async fn test_connection(&self) -> Result<(), StorageError> {
-        self.operator
-            .check()
+        tokio::time::timeout(TEST_TIMEOUT, self.operator.check())
             .await
+            .map_err(|_| StorageError::Backend(format!("{}: {UNREACHABLE}", self.label)))?
             .map_err(|err| self.describe(&err))
     }
 
     async fn put_file(&self, key: &str, source: &Path) -> Result<(), StorageError> {
         use tokio::io::AsyncReadExt;
 
-        const CHUNK_SIZE: usize = 5 * 1024 * 1024;
-
         let mut file = tokio::fs::File::open(source)
             .await
             .map_err(StorageError::backend)?;
-        let file_len = file
-            .metadata()
-            .await
-            .ok()
-            .and_then(|meta| usize::try_from(meta.len()).ok());
-        let buf_cap = file_len.map_or(CHUNK_SIZE, |len| len.clamp(4096, CHUNK_SIZE));
+        let file_len = file.metadata().await.map_err(StorageError::backend)?.len();
+        let buf_cap = part_bytes(file_len);
 
         let mut writer = self
             .operator
@@ -308,7 +315,12 @@ impl StorageExplorer for CloudExplorer {
             return Err(err);
         }
 
-        Ok(())
+        let verified = self.verify(key, file_len).await;
+        if verified.is_err() {
+            // Truncado e com o nome de uma cópia, seria tomado por uma.
+            let _ = self.delete_object(key, false).await;
+        }
+        verified
     }
 
     async fn read_object(&self, key: &str) -> Result<ObjectReader, StorageError> {
@@ -318,10 +330,18 @@ impl StorageExplorer for CloudExplorer {
             .await
             .map_err(|err| self.describe(&err))?;
 
-        let stream = reader
-            .into_bytes_stream(..)
+        let label = self.label;
+        let mut stream = reader
+            .into_stream(..)
             .await
-            .map_err(|err| self.describe(&err))?;
+            .map_err(|err| self.describe(&err))?
+            .map_err(move |err| describe(label, &err));
+        // A requisição só sai na primeira leitura. Fazê-la aqui devolve o
+        // "não encontrado" como erro da abertura, e não no meio do download.
+        let first = stream.try_next().await?;
+        let stream = futures::stream::iter(first.map(Ok))
+            .chain(stream)
+            .map_err(std::io::Error::other);
 
         Ok(Box::pin(tokio_util::io::StreamReader::new(stream)))
     }
@@ -346,6 +366,170 @@ fn install_http_transport() {
     opendal::install_default();
 }
 
+/// Prazo em cada requisição e nova tentativa no que é passageiro.
+///
+/// Sem repetir, um soluço da rede na última parte joga fora horas de envio.
+fn resilient(operator: Operator) -> Operator {
+    let transport = DeadlineTransport::new(HttpTransporter::default());
+    operator
+        .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(transport)))
+        .layer(
+            RetryLayer::new()
+                .with_max_times(3)
+                .with_max_delay(Duration::from_secs(5))
+                .with_jitter()
+                .with_notify(|event: RetryEvent<'_>| {
+                    tracing::debug!(
+                        error = %without_queries(&event.err.to_string()),
+                        "repetindo a operação no armazenamento de objetos"
+                    );
+                }),
+        )
+}
+
+/// Tamanho de cada parte de um envio de `file_len` bytes.
+///
+/// Todas têm o mesmo tamanho (o R2 exige), e ele cresce com o arquivo: com
+/// partes fixas de 5 MiB, um dump de 50 GB passaria do limite de partes depois
+/// de enviar quase tudo.
+fn part_bytes(file_len: u64) -> usize {
+    let size = file_len
+        .clamp(4096, MIN_PART_BYTES)
+        .max(file_len.div_ceil(MAX_PARTS));
+    usize::try_from(size).unwrap_or(usize::MAX)
+}
+
+/// As menores chaves de uma listagem, em ordem.
+///
+/// Os serviços paginam em ordem de chave, mas **dentro** de cada página o
+/// `opendal` entrega primeiro as pastas e depois os arquivos. Cortar no meio
+/// dela e continuar da última chave vista escondia os arquivos que vinham
+/// antes, na ordem, das pastas já mostradas — e repetia as pastas que vinham
+/// depois.
+struct SmallestKeys {
+    limit: usize,
+    /// Até `limit + 1` itens: o excedente é o que prova que há mais.
+    items: BTreeMap<String, BucketObject>,
+}
+
+impl SmallestKeys {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            items: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, path: String, object: BucketObject) {
+        self.items.insert(path, object);
+        if self.items.len() > self.limit + 1 {
+            self.items.pop_last();
+        }
+    }
+
+    /// Lido o arquivo `path`, nada do que falta ler pode entrar nesta página?
+    ///
+    /// Depois de um arquivo só vêm arquivos maiores que ele ou páginas
+    /// seguintes, cujas chaves são todas maiores. Depois de uma pasta ainda
+    /// podem vir arquivos menores, e por isso só arquivo decide.
+    fn is_settled_at(&self, path: &str) -> bool {
+        self.items.len() > self.limit
+            && self
+                .items
+                .last_key_value()
+                .is_some_and(|(last, _)| last.as_str() <= path)
+    }
+
+    fn into_page(mut self) -> ListPage {
+        let is_truncated = self.items.len() > self.limit;
+        if is_truncated {
+            self.items.pop_last();
+        }
+        ListPage {
+            next_cursor: self
+                .items
+                .last_key_value()
+                .filter(|_| is_truncated)
+                .map(|(path, _)| path.clone()),
+            objects: self.items.into_values().collect(),
+            is_truncated,
+        }
+    }
+}
+
+fn describe(label: &str, error: &opendal::Error) -> StorageError {
+    let text = without_queries(&error.to_string());
+    let reason = known_reason(&text);
+    // Um bucket que não existe também responde 404. Tratá-lo como "o
+    // objeto não existe" faria a retenção dar por apagado o que ela não
+    // alcançou.
+    if error.kind() == opendal::ErrorKind::NotFound && reason.is_none() {
+        return StorageError::NotFound(format!("Arquivo em {label}"));
+    }
+    tracing::warn!(error = %text, "falha no armazenamento de objetos");
+    let message = reason.map_or_else(|| friendly(error, &text), ToString::to_string);
+    StorageError::Backend(format!("{label}: {message}"))
+}
+
+static URL_QUERY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(https?://[^\s?"',]+)\?[^\s"',]*"#).expect("regex de URL"));
+
+/// O texto sem a query das URLs: é nela que viaja a assinatura SAS do Azure, e
+/// o erro do `opendal` traz a URL inteira.
+fn without_queries(text: &str) -> String {
+    URL_QUERY.replace_all(text, "$1").into_owned()
+}
+
+const UNREACHABLE: &str = "não foi possível falar com o serviço — confira o endpoint e se este \
+                           servidor alcança a internet";
+
+/// O que o próprio serviço disse, pelo código do erro. A primeira que aparecer
+/// no texto vale: são respostas que o `opendal` junta num mesmo tipo e que
+/// pedem ações diferentes de quem opera.
+const REASONS: [(&str, &str); 14] = [
+    (
+        "NoSuchBucket",
+        "o bucket não existe — confira o nome e a região",
+    ),
+    (
+        "The specified bucket does not exist",
+        "o bucket não existe — confira o nome",
+    ),
+    (
+        "ContainerNotFound",
+        "o container não existe — confira o nome",
+    ),
+    (
+        "InvalidAccessKeyId",
+        "o serviço não reconhece o Access Key ID informado",
+    ),
+    (
+        "SignatureDoesNotMatch",
+        "a Secret Access Key não confere com o Access Key ID",
+    ),
+    ("RequestTimeTooSkewed", CLOCK),
+    ("RequestExpired", CLOCK),
+    ("invalid_grant", CLOCK_OR_KEY),
+    ("AuthorizationHeaderMalformed", REGION),
+    ("PermanentRedirect", REGION),
+    ("IllegalLocationConstraintException", REGION),
+    ("XMinioStorageFull", FULL),
+    ("QuotaExceeded", FULL),
+    ("InsufficientStorage", FULL),
+];
+const CLOCK: &str = "o relógio deste servidor está errado — acerte a data e a hora dele";
+const CLOCK_OR_KEY: &str =
+    "a conta de serviço foi recusada — confira o JSON e a data e a hora deste servidor";
+const REGION: &str = "o bucket fica em outra região — corrija a região do destino";
+const FULL: &str = "o armazenamento está sem espaço";
+
+fn known_reason(text: &str) -> Option<&'static str> {
+    REASONS
+        .iter()
+        .find(|(code, _)| text.contains(code))
+        .map(|(_, reason)| *reason)
+}
+
 /// O que dizer ao operador sobre uma falha do `opendal`.
 ///
 /// O texto cru do `opendal` carrega a operação, a URL inteira (duas vezes) e a
@@ -353,8 +537,7 @@ fn install_http_transport() {
 /// que interessa. Os casos que o operador resolve sozinho viram uma frase com
 /// a ação; o resto mantém o começo da mensagem original, que é onde o serviço
 /// diz o que recusou. O texto completo vai para o log.
-fn friendly(error: &opendal::Error) -> String {
-    tracing::warn!(%error, "falha no armazenamento de objetos");
+fn friendly(error: &opendal::Error, text: &str) -> String {
     match error.kind() {
         opendal::ErrorKind::PermissionDenied => {
             "acesso negado — confira a chave de acesso e as permissões do bucket".to_string()
@@ -366,20 +549,8 @@ fn friendly(error: &opendal::Error) -> String {
             "o serviço pediu para esperar (limite de requisições); tente de novo em instantes"
                 .to_string()
         }
-        opendal::ErrorKind::Unexpected if error.is_temporary() => {
-            "não foi possível falar com o serviço — confira o endpoint e se este servidor \
-             alcança a internet"
-                .to_string()
-        }
-        _ => {
-            let text = error.to_string();
-            let head: String = text.chars().take(160).collect();
-            if head.len() < text.len() {
-                format!("{head}…")
-            } else {
-                head
-            }
-        }
+        opendal::ErrorKind::Unexpected if error.is_temporary() => UNREACHABLE.to_string(),
+        _ => crate::shared::text::truncate_chars(text, 160),
     }
 }
 
@@ -408,7 +579,14 @@ fn s3_map(
         ),
         (
             "secret_access_key".to_string(),
-            config.secret_access_key.clone().unwrap_or_default(),
+            // Colada com uma quebra de linha no fim, a chave assina errado e
+            // o serviço responde como se ela não conferisse.
+            config
+                .secret_access_key
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
         ),
     ]);
 
@@ -779,6 +957,80 @@ mod tests {
         .expect("adapter");
 
         assert_eq!(explorer.absolute("", true), "/");
+    }
+
+    fn page_of(limit: usize, order: &[&str]) -> (ListPage, usize) {
+        let mut page = SmallestKeys::new(limit);
+        for (read, path) in order.iter().enumerate() {
+            let is_file = !path.ends_with('/');
+            let object = if is_file {
+                BucketObject::file(*path, 1, None)
+            } else {
+                BucketObject::directory(*path)
+            };
+            page.insert((*path).to_string(), object);
+            if is_file && page.is_settled_at(path) {
+                return (page.into_page(), read + 1);
+            }
+        }
+        (page.into_page(), order.len())
+    }
+
+    #[test]
+    fn a_pagina_sai_em_ordem_mesmo_com_as_pastas_na_frente() {
+        // A ordem em que o `opendal` entrega uma página do S3.
+        let (page, _) = page_of(2, &["m/", "z/", "a", "b", "n"]);
+        let keys: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(keys, vec!["a", "b"]);
+        assert_eq!(page.next_cursor.as_deref(), Some("b"));
+
+        // Só arquivos: para de ler assim que a página está decidida.
+        let (page, read) = page_of(2, &["a", "b", "c", "d", "e"]);
+        assert_eq!(page.objects.len(), 2);
+        assert_eq!(read, 3);
+
+        let (page, _) = page_of(5, &["m/", "a"]);
+        assert_eq!(page.objects.len(), 2);
+        assert!(!page.is_truncated && page.next_cursor.is_none());
+    }
+
+    #[test]
+    fn as_partes_crescem_com_o_arquivo() {
+        assert_eq!(part_bytes(0), 4096);
+        assert_eq!(part_bytes(MIN_PART_BYTES * 3), MIN_PART_BYTES as usize);
+        let huge = 2 * 1024 * 1024 * 1024 * 1024_u64;
+        assert!(huge.div_ceil(part_bytes(huge) as u64) <= 10_000);
+    }
+
+    #[test]
+    fn a_assinatura_da_url_nao_vai_para_o_log_nem_para_a_tela() {
+        let raw = "send http request, context: { url: https://c.blob.core.windows.net/x?sv=1&sig=SEGREDO, called: y }";
+        let clean = without_queries(raw);
+        assert!(!clean.contains("SEGREDO"), "{clean}");
+        assert!(clean.contains("windows.net/x, called: y"), "{clean}");
+    }
+
+    #[test]
+    fn o_bucket_que_nao_existe_nao_e_um_arquivo_ausente() {
+        let explorer = CloudExplorer::new(
+            &StorageConfig::S3(S3Config {
+                bucket: "backups".to_string(),
+                ..S3Config::default()
+            }),
+            None,
+        )
+        .expect("adapter");
+        let not_found = |text: &str| {
+            explorer.describe(&opendal::Error::new(opendal::ErrorKind::NotFound, text))
+        };
+
+        assert!(matches!(not_found("NoSuchKey"), StorageError::NotFound(_)));
+        for code in ["ContainerNotFound", "The specified bucket does not exist."] {
+            assert!(
+                matches!(not_found(code), StorageError::Backend(_)),
+                "a retenção daria a cópia por apagada: {code}"
+            );
+        }
     }
 
     #[test]

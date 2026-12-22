@@ -5,6 +5,14 @@ import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/storage_models.dart';
 import 'package:netmonitor_app/features/servers/utils/collection_helpers.dart';
+import 'package:netmonitor_app/features/servers/utils/latest_request.dart';
+
+/// Testar e listar falam com o destino, que pode estar numa rede lenta: mais
+/// que o limite padrão de 15 s, e a tela precisa esperar a resposta dele.
+const Duration _remoteTimeout = Duration(minutes: 2);
+
+/// Apagar uma pasta remove arquivo por arquivo no destino.
+const Duration _deleteTimeout = Duration(minutes: 10);
 
 @immutable
 class StoragesState {
@@ -43,15 +51,19 @@ class StoragesState {
 /// Estado de destinos de armazenamento de backup (`GET /api/storages`).
 /// Recarregado por SSE via `storages:updated` quando já aberto.
 class StoragesNotifier extends Notifier<StoragesState> {
+  final LatestRequest _storagesRequest = LatestRequest();
+
   @override
   StoragesState build() => const StoragesState();
 
   ApiClient get _api => ref.read(apiClientProvider);
 
   Future<bool> fetchStorages() async {
+    final ticket = _storagesRequest.begin();
     state = state.copyWith(loading: true, clearError: true);
     try {
       final raw = await _api.get<List<dynamic>>('/storages');
+      if (!_storagesRequest.isCurrent(ticket)) return true;
       final parsed = asJsonList(raw, StorageDestinationResponse.fromJson);
       state = state.copyWith(
         storages: List<StorageDestinationResponse>.unmodifiable(parsed),
@@ -60,6 +72,7 @@ class StoragesNotifier extends Notifier<StoragesState> {
       );
       return true;
     } catch (err) {
+      if (!_storagesRequest.isCurrent(ticket)) return false;
       state = state.copyWith(
         loading: false,
         error: describeError(
@@ -106,6 +119,8 @@ class StoragesNotifier extends Notifier<StoragesState> {
         : await _api.put<Map<String, dynamic>>(
             '/storages/$id',
             data: input.toJson(),
+            // Mudar de lugar confere no destino novo se as cópias estão lá.
+            timeout: _remoteTimeout,
           );
     final saved = StorageDestinationDetail.fromJson(raw);
     final summary = saved.toSummary();
@@ -120,22 +135,13 @@ class StoragesNotifier extends Notifier<StoragesState> {
     return saved;
   }
 
-  Future<bool> remove(int id) async {
-    state = state.copyWith(clearError: true);
-    try {
-      await _api.delete<dynamic>('/storages/$id');
-      state = state.copyWith(
-        storages: List<StorageDestinationResponse>.unmodifiable(
-          state.storages.where((s) => s.id != id),
-        ),
-      );
-      return true;
-    } catch (err) {
-      state = state.copyWith(
-        error: describeError(err, fallback: 'Erro ao excluir o destino'),
-      );
-      return false;
-    }
+  Future<void> remove(int id) async {
+    await _api.delete<dynamic>('/storages/$id');
+    state = state.copyWith(
+      storages: List<StorageDestinationResponse>.unmodifiable(
+        state.storages.where((s) => s.id != id),
+      ),
+    );
   }
 
   Future<StorageTestResponse> testDraft({
@@ -150,12 +156,16 @@ class StoragesNotifier extends Notifier<StoragesState> {
         'provider': provider,
         'config': config,
       },
+      timeout: _remoteTimeout,
     );
     return StorageTestResponse.fromJson(raw);
   }
 
   Future<StorageTestResponse> testSaved(int id) async {
-    final raw = await _api.post<Map<String, dynamic>>('/storages/$id/test');
+    final raw = await _api.post<Map<String, dynamic>>(
+      '/storages/$id/test',
+      timeout: _remoteTimeout,
+    );
     return StorageTestResponse.fromJson(raw);
   }
 
@@ -170,6 +180,7 @@ class StoragesNotifier extends Notifier<StoragesState> {
         'path': path,
         if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
       },
+      timeout: _remoteTimeout,
     );
     return StorageBrowseResponse.fromJson(raw);
   }
@@ -192,6 +203,7 @@ class StoragesNotifier extends Notifier<StoragesState> {
         'key': key,
         'directory': directory.toString(),
       },
+      timeout: _deleteTimeout,
     );
   }
 }

@@ -54,8 +54,13 @@ bool _isBackupJobCurrent(
   DatabaseConnectionResponse conn,
   DatabaseJobSnapshot job,
 ) {
-  if (job.isRunning) return true;
   final lastAt = DateTime.tryParse(conn.lastBackupAt ?? '');
+  if (job.isRunning) {
+    // `lastBackupAt` é gravado no fim: resultado mais novo que o começo deste
+    // job quer dizer que ele já acabou e o aviso do fim se perdeu.
+    final startedAt = DateTime.tryParse(job.startedAt);
+    return lastAt == null || startedAt == null || !lastAt.isAfter(startedAt);
+  }
   final finishedAt = DateTime.tryParse(job.finishedAt ?? '');
   final jobAt = finishedAt ?? DateTime.tryParse(job.startedAt);
   if (job.status == 'failed' && jobAt != null) {
@@ -132,6 +137,57 @@ DatabaseBackupCardPresentation resolveDatabaseBackupCardPresentation(
     showLastBackupError: showLastBackupError,
     showBackupJobBanner: jobIsCurrent,
   );
+}
+
+/// Quando sai o próximo backup automático, ou por que não vai sair nenhum.
+String describeNextDatabaseBackup(
+  DatabaseConnectionResponse conn, {
+  required DateTime now,
+}) {
+  if (conn.storageDestinationId == null) return 'Sem destino, não há backup';
+  if (!conn.backupEnabled) return 'Só manual (automático desligado)';
+  final next = DateTime.tryParse(conn.nextBackupAt ?? '');
+  if (next == null) return 'A cada ${conn.backupIntervalHours} h';
+  // Vencido conta como "agora": o próximo ciclo do servidor o pega.
+  return next.isBefore(now.add(const Duration(minutes: 1)))
+      ? 'Nos próximos minutos'
+      : formatDateTime(conn.nextBackupAt);
+}
+
+/// O job terminou há pouco e ainda é novidade para quem olha o card.
+bool isRecentDatabaseJob(DatabaseJobSnapshot job, {required DateTime now}) {
+  if (job.isRunning) return true;
+  final finishedAt = DateTime.tryParse(job.finishedAt ?? job.startedAt);
+  return finishedAt == null ||
+      now.difference(finishedAt) < const Duration(hours: 24);
+}
+
+/// Nome de banco que o servidor aceita na restauração (`validate_database_name`).
+final RegExp _databaseNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_-]{0,62}$');
+
+/// Motivo de o nome não servir, ou nulo quando serve.
+String? validateDatabaseName(String raw) {
+  final name = raw.trim();
+  if (name.isEmpty) return 'Informe o nome do banco.';
+  if (_databaseNamePattern.hasMatch(name)) return null;
+  if (name.length > 63) return 'Use no máximo 63 caracteres.';
+  return RegExp(r'^[A-Za-z_]').hasMatch(name)
+      ? 'Use só letras sem acento, números, "_" e "-".'
+      : 'Comece com uma letra ou "_".';
+}
+
+/// Sugestão de nome para restaurar ao lado do original: válida e com a data
+/// inteira, mesmo quando o nome de origem é comprido.
+String suggestRestoredDatabaseName(String source, DateTime today) {
+  var base = sanitizeFileSlug(
+    source,
+    fallback: 'banco',
+  ).replaceAll(RegExp(r'[^a-z0-9_]'), '_');
+  if (!RegExp(r'^[a-z_]').hasMatch(base)) base = '_$base';
+  final suffix = '_restaurado_${formatFileTimestamp(today).substring(0, 8)}';
+  final room = 63 - suffix.length;
+  if (base.length > room) base = base.substring(0, room);
+  return '$base$suffix';
 }
 
 /// O que o card sugere quando o backup não alcançou o banco.

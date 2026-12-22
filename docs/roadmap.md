@@ -835,6 +835,14 @@ Cada item carrega severidade, esforço, responsável sugerido e critério de ace
     - Telas: editar aplicação e alvo, erro visível em cada ação, ações por estado do container, migração com cancelar e estado certo ao devolver a origem.
   - **Migrations:** `m20261222_000001_ci_runner_memory_unit` e `m20261222_000003_image_update_labels`.
 
+- [x] **Vistoria do backup (bancos, NetMonitor e destinos)** 🟢 Concluído (2026-12-22; adendo no ADR [013](adr/013-ponte-de-banco-pelo-agente.md))
+  - **Arquivos:** `backend/crates/servers/src/databases/`, `backend/crates/nucleo/src/services/backup/`, `backend/crates/core/src/storage/`, `frontend/lib/features/core/presentation/backup/`, `frontend/lib/features/servers/widgets/{database,storage}*.dart`
+  - **Implementado:**
+    - Bancos: dump completo em esquemas difíceis dos três SGBDs, cópia parcial recusada, conteúdo atual guardado antes de substituir no MySQL/MariaDB, donos e permissões mantidos no PostgreSQL.
+    - NetMonitor: restaurar a configuração não leva mais runners, políticas de imagem, janelas e senhas de equipamento; cópia de segurança antes; avisos na prévia; guarda que falha com tabela ou FK nova sem destino no backup.
+    - Destinos: gravação que só ganha o nome final depois de conferida, prazos, nova tentativa na nuvem, teste que grava, lê e apaga, senha não reaproveitada em outro servidor.
+    - Telas: falha de carga que não apaga configuração, confirmação proporcional ao risco, jobs que não ficam presos, próximo passo em cada erro.
+
 ---
 
 ## 7. Matriz obrigatória de validação

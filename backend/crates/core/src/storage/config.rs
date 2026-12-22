@@ -167,7 +167,12 @@ impl StorageConfig {
             .into_iter()
             .map(|(name, slot)| (name, slot.take()))
             .collect();
-        let replaced = self.replaced_auth_method();
+        let mut replaced = self.replaced_auth_method().to_vec();
+        // A senha é entregue ao servidor em que se entra: mandar a gravada a
+        // outro endereço a revelaria a ele. A chave privada só assina.
+        if self.moved_server(&previous) {
+            replaced.push("password");
+        }
         for (name, slot) in self.secret_slots() {
             if replaced.contains(&name) {
                 continue;
@@ -181,12 +186,64 @@ impl StorageConfig {
             }
         }
         // A identidade do servidor vale para aquele endereço. Apontar o
-        // destino para outro host exige conhecer a chave dele de novo.
+        // destino para outro host exige conhecer a chave dele de novo — a que
+        // chega diferente da gravada já é a dele, vista no teste do formulário.
+        let moved = self.moved_server(&previous);
         if let (Self::Sftp(new), Self::Sftp(old)) = (self, &previous) {
-            if new.host.trim() != old.host.trim() || new.port != old.port {
+            if moved && new.host_key_fingerprint == old.host_key_fingerprint {
                 new.host_key_fingerprint = None;
             }
         }
+    }
+
+    /// O destino passou a falar com outro servidor SFTP?
+    #[must_use]
+    pub fn moved_server(&self, previous: &Self) -> bool {
+        let (Self::Sftp(new), Self::Sftp(old)) = (self, previous) else {
+            return false;
+        };
+        let port = |config: &SftpConfig| config.port.unwrap_or(DEFAULT_SFTP_PORT);
+        !new.host.trim().eq_ignore_ascii_case(old.host.trim()) || port(new) != port(old)
+    }
+
+    /// Onde os arquivos ficam, sem o que não muda o lugar (credencial, região,
+    /// identidade do servidor). Duas configs com o mesmo lugar enxergam os
+    /// mesmos arquivos.
+    #[must_use]
+    pub fn location(&self) -> Vec<String> {
+        let place = |value: Option<&str>| {
+            value
+                .unwrap_or_default()
+                .trim()
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        };
+        let mut parts = match self {
+            Self::Local(_) => vec!["local".to_string()],
+            Self::S3(config) => vec![
+                "s3".to_string(),
+                place(config.endpoint.as_deref()),
+                config.bucket.trim().to_string(),
+            ],
+            Self::Gcs(config) => vec!["gcs".to_string(), config.bucket.trim().to_string()],
+            Self::AzureBlob(config) => {
+                let account = super::cloud::parse_azure_connection_string(
+                    config.connection_string.as_deref().unwrap_or_default(),
+                );
+                vec![
+                    "azure".to_string(),
+                    place(account.account_name.as_deref()),
+                    config.container.trim().to_string(),
+                ]
+            }
+            Self::Sftp(config) => vec![
+                "sftp".to_string(),
+                place(Some(&config.host)),
+                config.port.unwrap_or(DEFAULT_SFTP_PORT).to_string(),
+            ],
+        };
+        parts.push(self.prefix());
+        parts
     }
 
     /// Segredos que **não** devem ser herdados porque o operador trocou o
@@ -476,6 +533,72 @@ mod tests {
             panic!("mudou de variante");
         };
         assert_eq!(moved.host_key_fingerprint, None);
+    }
+
+    #[test]
+    fn a_senha_gravada_nao_vai_para_outro_servidor() {
+        let sftp = |host: &str, port: Option<u16>, password: Option<&str>| {
+            StorageConfig::Sftp(SftpConfig {
+                host: host.into(),
+                port,
+                username: "u".into(),
+                password: password.map(Into::into),
+                ..SftpConfig::default()
+            })
+        };
+        let password_after = |mut edited: StorageConfig| {
+            edited.keep_secrets_from(&sftp("nas", None, Some("s3nh4")));
+            let StorageConfig::Sftp(sftp) = edited else {
+                panic!("mudou de variante");
+            };
+            sftp.password
+        };
+
+        assert_eq!(password_after(sftp("outro", None, None)), None);
+        assert_eq!(password_after(sftp("nas", Some(2222), None)), None);
+        // A porta padrão escrita por extenso é a mesma porta.
+        assert_eq!(
+            password_after(sftp("NAS", Some(22), None)).as_deref(),
+            Some("s3nh4")
+        );
+    }
+
+    #[test]
+    fn a_identidade_vista_no_teste_do_novo_servidor_fica() {
+        let stored = StorageConfig::Sftp(SftpConfig {
+            host: "nas-antigo".into(),
+            username: "u".into(),
+            host_key_fingerprint: Some("SHA256:abc".into()),
+            ..SftpConfig::default()
+        });
+        let mut moved = StorageConfig::Sftp(SftpConfig {
+            host: "nas-novo".into(),
+            username: "u".into(),
+            host_key_fingerprint: Some("SHA256:nova".into()),
+            ..SftpConfig::default()
+        });
+        moved.keep_secrets_from(&stored);
+        let StorageConfig::Sftp(moved) = moved else {
+            panic!("mudou de variante");
+        };
+        assert_eq!(moved.host_key_fingerprint.as_deref(), Some("SHA256:nova"));
+    }
+
+    #[test]
+    fn o_lugar_ignora_a_credencial_e_nota_a_pasta() {
+        let s3 = |bucket: &str, prefix: &str, key: &str| {
+            StorageConfig::S3(S3Config {
+                bucket: bucket.into(),
+                endpoint: Some("https://S3.exemplo.com/".into()),
+                access_key_id: key.into(),
+                prefix: Some(prefix.into()),
+                ..S3Config::default()
+            })
+            .location()
+        };
+        assert_eq!(s3("b", "/copias/", "k1"), s3("b", "copias", "k2"));
+        assert_ne!(s3("b", "copias", "k"), s3("b", "outra", "k"));
+        assert_ne!(s3("b", "copias", "k"), s3("c", "copias", "k"));
     }
 
     #[test]

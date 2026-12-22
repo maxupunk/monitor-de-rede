@@ -161,6 +161,8 @@ impl DumpWriter {
         ))
         .await?;
         self.line(&format!("-- Servidor: {version}")).await?;
+        // Nome de banco aceita até quebra de linha, e ela sairia do comentário.
+        let database = database.replace(char::is_control, " ");
         self.line(&format!("-- Banco: {database}")).await?;
         self.line(&format!(
             "-- Gerado em: {}",

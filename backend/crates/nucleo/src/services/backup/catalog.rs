@@ -16,15 +16,18 @@
 
 use futures::{future::BoxFuture, StreamExt};
 use sea_orm::{
-    ActiveModelTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, Iterable,
-    PrimaryKeyToColumn, QueryOrder,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, Iterable,
+    PrimaryKeyToColumn, QueryOrder, Select, TryIntoModel,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::archive::Chunker;
 use crate::{
-    models::{_entities, logs},
+    models::{
+        _entities, logs,
+        tables::{CREATION_ORDER, LOG_TABLES},
+    },
     services::shared::errors::{AppError, AppResult},
 };
 
@@ -51,6 +54,7 @@ pub enum Store {
 pub type Rows = Vec<serde_json::Value>;
 
 type DumpFn = for<'a> fn(&'a DatabaseTransaction, &'a mut Chunker) -> BoxFuture<'a, AppResult<u64>>;
+type FetchFn = for<'a> fn(&'a DatabaseTransaction) -> BoxFuture<'a, AppResult<Rows>>;
 type InsertFn =
     for<'a> fn(&'a DatabaseTransaction, &'static str, Rows) -> BoxFuture<'a, AppResult<()>>;
 
@@ -59,6 +63,7 @@ pub struct TableIo {
     pub name: &'static str,
     pub store: Store,
     dump: DumpFn,
+    fetch: FetchFn,
     insert: InsertFn,
 }
 
@@ -66,6 +71,13 @@ impl TableIo {
     /// Escreve as linhas da tabela no arquivo, em ordem de chave primária.
     pub async fn dump(&self, txn: &DatabaseTransaction, out: &mut Chunker) -> AppResult<u64> {
         (self.dump)(txn, out).await
+    }
+
+    /// Todas as linhas, no formato do arquivo. Carrega a tabela na memória: só
+    /// para as pequenas, que a restauração segura e devolve
+    /// ([`super::carryover`]).
+    pub async fn fetch(&self, txn: &DatabaseTransaction) -> AppResult<Rows> {
+        (self.fetch)(txn).await
     }
 
     /// Grava as linhas com os ids do arquivo.
@@ -103,6 +115,10 @@ macro_rules! table_io {
             dump: {
                 use $module as m;
                 dump_boxed::<m::Entity>
+            },
+            fetch: {
+                use $module as m;
+                fetch_boxed::<m::Entity>
             },
             insert: {
                 use $module as m;
@@ -331,6 +347,16 @@ pub fn accepts(scope: BackupScope, store: Store, table: &str) -> bool {
     }
 }
 
+/// A tabela é deste esquema (mesmo que o backup não a leve)? As que não são
+/// vêm de uma versão mais nova.
+#[must_use]
+pub fn is_known(store: Store, table: &str) -> bool {
+    match store {
+        Store::Main => CREATION_ORDER.contains(&table),
+        Store::Logs => LOG_TABLES.contains(&table),
+    }
+}
+
 fn dump_boxed<'a, E>(
     txn: &'a DatabaseTransaction,
     out: &'a mut Chunker,
@@ -348,11 +374,7 @@ where
     E: EntityTrait,
     E::Model: Serialize + Send + Sync,
 {
-    let mut query = E::find();
-    for key in E::PrimaryKey::iter() {
-        query = query.order_by_asc(key.into_column());
-    }
-    let mut rows = query.stream(txn).await?;
+    let mut rows = by_primary_key::<E>().stream(txn).await?;
     let mut written = 0;
     while let Some(row) = rows.next().await {
         out.element(&row?)?;
@@ -362,6 +384,30 @@ where
     Ok(written)
 }
 
+fn by_primary_key<E: EntityTrait>() -> Select<E> {
+    E::PrimaryKey::iter().fold(E::find(), |query, key| {
+        query.order_by_asc(key.into_column())
+    })
+}
+
+fn fetch_boxed<'a, E>(txn: &'a DatabaseTransaction) -> BoxFuture<'a, AppResult<Rows>>
+where
+    E: EntityTrait,
+    E::Model: Serialize + Send + Sync,
+{
+    Box::pin(async move {
+        by_primary_key::<E>()
+            .all(txn)
+            .await?
+            .iter()
+            .map(|row| {
+                serde_json::to_value(row)
+                    .map_err(|err| AppError::Internal(anyhow::anyhow!("serializar linha: {err}")))
+            })
+            .collect()
+    })
+}
+
 fn insert_boxed<'a, E>(
     txn: &'a DatabaseTransaction,
     table: &'static str,
@@ -369,8 +415,8 @@ fn insert_boxed<'a, E>(
 ) -> BoxFuture<'a, AppResult<()>>
 where
     E: EntityTrait,
-    E::Model: DeserializeOwned + IntoActiveModel<E::ActiveModel>,
-    E::ActiveModel: ActiveModelTrait<Entity = E> + Send,
+    E::Model: DeserializeOwned + Serialize + IntoActiveModel<E::ActiveModel>,
+    E::ActiveModel: ActiveModelTrait<Entity = E> + TryIntoModel<E::Model> + Send,
 {
     Box::pin(insert_rows::<E>(txn, table, rows))
 }
@@ -382,34 +428,72 @@ where
 async fn insert_rows<E>(txn: &DatabaseTransaction, table: &'static str, rows: Rows) -> AppResult<()>
 where
     E: EntityTrait,
-    E::Model: DeserializeOwned + IntoActiveModel<E::ActiveModel>,
-    E::ActiveModel: ActiveModelTrait<Entity = E> + Send,
+    E::Model: DeserializeOwned + Serialize + IntoActiveModel<E::ActiveModel>,
+    E::ActiveModel: ActiveModelTrait<Entity = E> + TryIntoModel<E::Model> + Send,
 {
     let columns = E::Column::iter().count().max(1);
     let batch = (30_000 / columns).clamp(1, 500);
     let mut models = Vec::with_capacity(rows.len());
+    let mut from_older_version = false;
     for value in rows {
-        let model: E::Model = serde_json::from_value(value).map_err(|err| {
-            AppError::validation(format!(
-                "A tabela '{table}' do backup não casa com o esquema atual: {err}"
-            ))
-        })?;
-        // `reset_all` troca todo campo de `Unchanged` para `Set`: sem isso o
-        // `insert` sairia sem colunas, e é também o que preserva o `id`.
-        models.push(model.into_active_model().reset_all());
+        let complete = E::Column::iter().all(|column| value.get(column.json_key()).is_some());
+        from_older_version |= !complete;
+        let model = if complete {
+            // `reset_all` troca todo campo de `Unchanged` para `Set`: sem isso
+            // o `insert` sairia sem colunas, e é também o que preserva o `id`.
+            serde_json::from_value::<E::Model>(value)
+                .map(|model| model.into_active_model().reset_all())
+                .map_err(|err| mismatch(table, &err.to_string()))?
+        } else {
+            older_row::<E>(table, value)?
+        };
+        models.push(model);
     }
     let mut pending = models.into_iter().peekable();
     while pending.peek().is_some() {
         let chunk: Vec<E::ActiveModel> = pending.by_ref().take(batch).collect();
-        E::insert_many(chunk).exec_without_returning(txn).await?;
+        let inserted = E::insert_many(chunk).exec_without_returning(txn).await;
+        if from_older_version {
+            // A coluna que falta não tem padrão no banco: o arquivo é que não
+            // serve, e quem restaura precisa saber qual tabela.
+            inserted.map_err(|err| mismatch(table, &err.to_string()))?;
+        } else {
+            inserted?;
+        }
     }
     Ok(())
+}
+
+/// A linha de um backup feito antes de a tabela ganhar uma coluna: o que falta
+/// fica com o padrão do banco — o mesmo valor que a migration deu às linhas
+/// que já existiam. A chave primária nunca é inventada.
+fn older_row<E>(table: &str, value: serde_json::Value) -> AppResult<E::ActiveModel>
+where
+    E: EntityTrait,
+    E::Model: DeserializeOwned + Serialize + IntoActiveModel<E::ActiveModel>,
+    E::ActiveModel: ActiveModelTrait<Entity = E> + TryIntoModel<E::Model>,
+{
+    for key in E::PrimaryKey::iter() {
+        let key = key.into_column();
+        if value.get(key.json_key()).is_none() {
+            return Err(mismatch(
+                table,
+                &format!("há linha sem '{}'", key.json_key()),
+            ));
+        }
+    }
+    E::ActiveModel::from_json(value).map_err(|err| mismatch(table, &err.to_string()))
+}
+
+fn mismatch(table: &str, detail: &str) -> AppError {
+    AppError::validation(format!(
+        "A tabela '{table}' do backup não casa com o esquema atual: {detail}"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::tables::{CREATION_ORDER, LOG_TABLES};
 
     #[test]
     fn o_completo_leva_todo_o_esquema_menos_as_excecoes_e_na_ordem() {

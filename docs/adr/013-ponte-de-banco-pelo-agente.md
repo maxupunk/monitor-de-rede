@@ -274,3 +274,20 @@ diferente.
   recusados com a razão; ponte cheia não atrasa outros pedidos; vaga liberada
   ao fechar; a mesma ponte local segue o agente depois de ele reconectar; API
   com "Acessar a partir de".
+
+## Adendo — vistoria do backup (2026-12-22)
+
+- **Nada toca no banco antes de a cópia estar inteira na central e conferida**
+  (gzip, SHA-256 e SGBD).
+- **Substituir no MySQL/MariaDB** guarda antes o conteúdo atual (cópia
+  `pre_restore`, no histórico) e o devolve se a restauração falhar: lá o DDL não
+  é transacional. No PostgreSQL a troca é uma transação só, e donos e permissões
+  são refeitos nela.
+- **Substituir exige conferir o contêiner** da conexão: sem isso o endereço
+  salvo pode já ser de outro banco, e a operação é recusada.
+- **Cópia parcial é falha, não sucesso:** segurança de linha sem `BYPASSRLS`
+  recusa o backup; o que fica fora do dump é dito em aviso.
+- **O destino só recebe o nome final depois de conferido** (provisório, fsync e
+  tamanho no local e no SFTP; tamanho no S3 e na nuvem).
+- **Limite conhecido:** a exclusão entre backup e restauração da mesma conexão
+  vale por processo. Com várias instâncias da API, ela precisa ir para o banco.

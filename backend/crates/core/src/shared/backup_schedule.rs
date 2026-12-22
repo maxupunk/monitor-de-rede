@@ -47,6 +47,10 @@ pub struct BackupPolicy {
     pub last_run_failed: bool,
 }
 
+/// Quanto a última execução pode parecer "do futuro" sem ser suspeita (o
+/// relógio de dois processos nunca é idêntico).
+const CLOCK_TOLERANCE_MINUTES: i64 = 5;
+
 impl BackupPolicy {
     /// Instante em que vence; `None` com o backup automático desligado.
     ///
@@ -69,17 +73,33 @@ impl BackupPolicy {
         Some(last + chrono::Duration::hours(wait))
     }
 
+    /// A última execução foi gravada com o relógio adiantado?
+    ///
+    /// Acertado o relógio, ela fica no futuro — e o backup automático ficaria
+    /// parado até lá, por meses se o ano estava errado.
+    fn last_run_is_in_the_future(&self, now: DateTime<Utc>) -> bool {
+        self.last_run_at
+            .is_some_and(|last| last > now + chrono::Duration::minutes(CLOCK_TOLERANCE_MINUTES))
+    }
+
     /// Deve rodar agora?
     #[must_use]
     pub fn is_due(&self, now: DateTime<Utc>) -> bool {
-        self.due_at().is_some_and(|due| due <= now)
+        self.due_at()
+            .is_some_and(|due| due <= now || self.last_run_is_in_the_future(now))
     }
 
     /// Próxima execução, para a tela. Vencido conta como "agora": o próximo
     /// ciclo o pega.
     #[must_use]
     pub fn next_run(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.due_at().map(|due| due.max(now))
+        self.due_at().map(|due| {
+            if self.last_run_is_in_the_future(now) {
+                now
+            } else {
+                due.max(now)
+            }
+        })
     }
 }
 
@@ -128,6 +148,20 @@ mod tests {
         let done = policy(true, Some(at(0)), false);
         assert!(!done.is_due(at(23)));
         assert!(done.is_due(Utc.with_ymd_and_hms(2026, 10, 7, 0, 0, 0).unwrap()));
+    }
+
+    #[test]
+    fn ultima_execucao_no_futuro_nao_para_o_backup() {
+        let relogio_adiantado = Utc.with_ymd_and_hms(2031, 1, 1, 0, 0, 0).unwrap();
+        for failed in [false, true] {
+            let stuck = policy(true, Some(relogio_adiantado), failed);
+            assert!(stuck.is_due(at(12)));
+            assert_eq!(stuck.next_run(at(12)), Some(at(12)));
+        }
+        assert!(!policy(false, Some(relogio_adiantado), false).is_due(at(12)));
+        // Segundos de diferença entre dois processos não são o caso.
+        let recente = policy(true, Some(at(12) + chrono::Duration::seconds(30)), false);
+        assert!(!recente.is_due(at(12)));
     }
 
     #[test]

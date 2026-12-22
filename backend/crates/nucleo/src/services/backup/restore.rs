@@ -10,8 +10,9 @@
 //!   arquivo, a restauração é recusada antes do `COMMIT`: ninguém conseguiria
 //!   entrar depois.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
+use chrono::Utc;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
     EntityTrait, PaginatorTrait, QueryFilter, Statement,
@@ -22,14 +23,18 @@ use netmonitor_core::memory::IdKeyedMemories;
 
 use super::{
     archive::{self, Event, FULL_EXPORT_SCOPE},
+    carryover::Carryover,
     catalog::{self, BackupScope, Rows, Store, KEPT_ON_FULL_RESTORE},
-    copies::RUN_SCOPE,
+    copies::{self, RUN_SCOPE},
+    in_flight,
     plan::PLAN_ID,
+    review::Review,
     service::{BACKED_UP_TABLES, DEPENDENT_HISTORY},
 };
 use crate::{
     models::{_entities::users, tables},
     services::{
+        agents::local as local_agent,
         devices::system_device::{self, SystemDeviceService},
         monitoring::managed::ensure_system_health_monitor,
         shared::{
@@ -37,6 +42,7 @@ use crate::{
             run_guard::RunGuard,
             transaction::begin_write,
         },
+        storage::service::Destination,
         syslog,
     },
 };
@@ -86,6 +92,11 @@ pub type TableCounts = Vec<(String, usize)>;
 pub struct Preview {
     pub scope: BackupScope,
     pub counts: TableCounts,
+    /// O que quem vai restaurar precisa saber antes ([`Review::warnings`]).
+    pub warnings: Vec<String>,
+    /// A versão e o instante em que o backup foi feito, como o arquivo diz.
+    pub app_version: Option<String>,
+    pub generated_at: Option<String>,
 }
 
 /// O resultado de uma restauração.
@@ -97,6 +108,11 @@ pub struct Restored {
     /// um completo vindo de outra instalação: é preciso entrar de novo, com
     /// uma conta do backup.
     pub session_kept: bool,
+    /// O que pede atenção depois da restauração.
+    pub warnings: Vec<String>,
+    /// Nome da cópia da configuração anterior, guardada no destino antes de
+    /// apagar.
+    pub safety_copy: Option<String>,
 }
 
 /// Lê o arquivo inteiro e conta as linhas do que a restauração gravaria.
@@ -111,8 +127,10 @@ where
     let mut reading = archive::read(reader, false).await?;
     let mut scope = None;
     let mut counts = Vec::new();
+    let mut review = Review::default();
     let mut outcome = Ok(());
     while let Some(event) = reading.events.recv().await {
+        review.observe(&event);
         match event {
             Event::Meta(meta) => {
                 if let Err(error) = meta.validate() {
@@ -127,22 +145,28 @@ where
                 accepted: true,
                 ..
             } => counts.push((table, rows)),
-            Event::TableEnd { .. } | Event::Rows { .. } => {}
+            Event::TableEnd { .. } | Event::Rows { .. } | Event::Secret(_) => {}
         }
     }
     let parsed = reading.finish().await;
     outcome?;
     parsed?;
+    let scope = scope.ok_or_else(not_a_backup)?;
+    review.ensure_has_content()?;
     Ok(Preview {
-        scope: scope.ok_or_else(not_a_backup)?,
+        scope,
         counts,
+        warnings: review.warnings(&crate::app_version()),
+        app_version: review.meta.app_version,
+        generated_at: review.meta.generated_at,
     })
 }
 
 /// Restaura a partir do arquivo em fluxo.
 ///
 /// `session_pid` é quem pediu: depois do completo, a resposta diz se a conta
-/// dele ainda vale.
+/// dele ainda vale. Com `safety`, a configuração de agora vai antes para esse
+/// destino: é por ela que se desfaz a restauração do arquivo errado.
 ///
 /// # Errors
 ///
@@ -155,6 +179,7 @@ pub async fn restore<R>(
     memories: &IdKeyedMemories,
     reader: R,
     session_pid: Option<&str>,
+    safety: Option<&Destination>,
 ) -> AppResult<Restored>
 where
     R: AsyncRead + Send + Unpin + 'static,
@@ -162,15 +187,24 @@ where
     let guard = RestoreGuard::acquire()?;
     let mut reading = archive::read(reader, true).await?;
     let mut loader: Option<Loader> = None;
+    let mut review = Review::default();
+    let mut safety_copy = SafetyCopy::NotNeeded;
     let mut outcome = Ok(());
     while let Some(event) = reading.events.recv().await {
+        review.observe(&event);
         let step = match event {
             Event::Meta(meta) => match meta.validate() {
-                Ok(()) => Loader::begin(db, logs, meta.scope).await.map(|started| {
-                    loader = Some(started);
-                }),
+                Ok(()) => {
+                    if let Some(destination) = safety {
+                        safety_copy = SafetyCopy::take(db, destination).await;
+                    }
+                    Loader::begin(db, logs, meta.scope).await.map(|started| {
+                        loader = Some(started);
+                    })
+                }
                 Err(error) => Err(error),
             },
+            Event::Secret(_) => Ok(()),
             Event::Rows { store, table, rows } => match loader.as_mut() {
                 Some(loader) => loader.rows(store, &table, rows).await,
                 None => Err(not_a_backup()),
@@ -194,10 +228,77 @@ where
     let parsed = reading.finish().await;
     outcome?;
     parsed?;
-    loader
-        .ok_or_else(not_a_backup)?
-        .finish(db, logs, memories, session_pid, guard)
-        .await
+    let loader = loader.ok_or_else(not_a_backup)?;
+    review.ensure_has_content()?;
+
+    // Daqui em diante a restauração não depende mais de quem a pediu: se o
+    // navegador desistir da resposta, o axum descarta este futuro — e um
+    // descarte entre o `COMMIT` e o que vem depois deixaria os ids antigos nas
+    // memórias do processo, ou só um dos bancos confirmado.
+    let (db, logs, memories) = (db.clone(), logs.cloned(), memories.clone());
+    let session_pid = session_pid.map(str::to_owned);
+    let mut restored = tokio::spawn(async move {
+        loader
+            .finish(&db, logs.as_ref(), &memories, session_pid.as_deref(), guard)
+            .await
+    })
+    .await
+    .map_err(|join| AppError::Internal(anyhow::anyhow!("concluir a restauração: {join}")))??;
+
+    let mut warnings = review.warnings(&crate::app_version());
+    warnings.append(&mut restored.warnings);
+    match safety_copy {
+        SafetyCopy::Stored(name) => restored.safety_copy = Some(name),
+        SafetyCopy::Failed(error) => warnings.push(format!(
+            "Não foi possível guardar uma cópia da configuração anterior antes de restaurar: {error}"
+        )),
+        SafetyCopy::NotNeeded => {}
+    }
+    restored.warnings = warnings;
+    Ok(restored)
+}
+
+/// A cópia da configuração tirada antes de apagá-la.
+enum SafetyCopy {
+    /// Sem destino, ou sem nada cadastrado para guardar.
+    NotNeeded,
+    Stored(String),
+    /// Não impede a restauração: quem restaura costuma estar justamente com
+    /// algo quebrado. Vira aviso.
+    Failed(String),
+}
+
+impl SafetyCopy {
+    /// Um destino que não responde não pode prender a restauração.
+    const TIMEOUT: Duration = Duration::from_secs(60);
+
+    async fn take(db: &DatabaseConnection, destination: &Destination) -> Self {
+        let attempt = copies::safety_copy(db, destination, crate::app_version());
+        match tokio::time::timeout(Self::TIMEOUT, attempt).await {
+            Ok(Ok(Some(name))) => Self::Stored(name),
+            Ok(Ok(None)) => Self::NotNeeded,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "cópia de segurança antes da restauração falhou");
+                Self::Failed(error.to_string())
+            }
+            Err(_) => Self::Failed("o destino não respondeu a tempo".to_owned()),
+        }
+    }
+}
+
+/// Desliga, só nesta transação, o `idle_in_transaction_session_timeout` do
+/// servidor (5 min no `docker-compose.yml`).
+///
+/// O completo abre uma transação por banco e grava um de cada vez: a dos logs
+/// fica parada enquanto o histórico entra, e a do principal enquanto os logs
+/// entram. Num banco grande, o PostgreSQL derrubava a que esperava e a
+/// restauração inteira falhava no fim, sempre.
+async fn keep_while_idle(txn: &DatabaseTransaction) -> AppResult<()> {
+    if txn.get_database_backend() == DatabaseBackend::Postgres {
+        txn.execute_unprepared("SET LOCAL idle_in_transaction_session_timeout = 0")
+            .await?;
+    }
+    Ok(())
 }
 
 /// Quanto o escopo deixa esperar na memória por uma tabela adiantada.
@@ -326,6 +427,8 @@ pub struct Loader {
     /// `devices.parent_id` aponta para a própria tabela: as linhas esperam o
     /// fim dela para entrar com o pai antes do filho.
     held_devices: Rows,
+    /// O que não está no arquivo e volta no fim (só na configuração).
+    carryover: Option<Carryover>,
 }
 
 impl Loader {
@@ -340,8 +443,11 @@ impl Loader {
         scope: BackupScope,
     ) -> AppResult<Self> {
         let main = begin_write(db).await?;
+        keep_while_idle(&main).await?;
+        let mut carryover = None;
         let logs = match scope {
             BackupScope::Config => {
+                carryover = Some(Carryover::collect(&main, &existing(&main).await?).await?);
                 wipe_config(&main).await?;
                 LogsTarget::None
             }
@@ -360,6 +466,7 @@ impl Loader {
                             LogsTarget::SharedMain
                         } else {
                             let txn = begin_write(logs_db).await?;
+                            keep_while_idle(&txn).await?;
                             clear(&txn, &tables::LOG_TABLES).await?;
                             LogsTarget::Separate(txn)
                         }
@@ -380,6 +487,7 @@ impl Loader {
             waiting: Vec::new(),
             waiting_bytes: 0,
             held_devices: Vec::new(),
+            carryover,
         })
     }
 
@@ -607,9 +715,23 @@ impl Loader {
         for waiting in left {
             self.flush(waiting).await?;
         }
+        let mut warnings = Vec::new();
         match self.scope {
-            BackupScope::Config => realign_sequences(&self.main, &BACKED_UP_TABLES).await?,
+            BackupScope::Config => {
+                if let Some(carryover) = self.carryover.take() {
+                    warnings = carryover.give_back(&self.main).await?;
+                }
+                realign_sequences(&self.main, &BACKED_UP_TABLES).await?;
+            }
             BackupScope::Full => {
+                let settled =
+                    in_flight::settle(&self.main, &existing(&self.main).await?, Utc::now()).await?;
+                if settled > 0 {
+                    warnings.push(format!(
+                        "Operações que estavam em andamento quando o backup foi feito foram \
+                         encerradas, sem retomar: {settled}. Peça de novo as que ainda valem."
+                    ));
+                }
                 let restored: Vec<&str> =
                     catalog::full_tables(Store::Main).map(|t| t.name).collect();
                 realign_sequences(&self.main, &restored).await?;
@@ -659,6 +781,8 @@ impl Loader {
             scope: self.scope,
             counts: self.counts,
             session_kept,
+            warnings,
+            safety_copy: None,
         })
     }
 }
@@ -768,11 +892,16 @@ async fn realign_sequences(txn: &DatabaseTransaction, names: &[&str]) -> AppResu
         .collect();
     for table in names.iter().filter(|table| with_id.contains(**table)) {
         // `is_called = false` faz o próximo `nextval` devolver o próprio valor
-        // passado, o que dá o comportamento certo na tabela vazia (começa em
-        // 1). Tabela de `id` sem sequência devolve `NULL` e nada muda.
+        // passado. Tabela de `id` sem sequência devolve `NULL` e nada muda.
+        //
+        // A sequência nunca **volta**: o id de um equipamento cadastrado
+        // depois do backup, e perdido nele, seria dado ao próximo — e os logs,
+        // as métricas e as tarefas que ainda o citam passariam a ser dele.
         let sql = format!(
-            "SELECT setval(pg_get_serial_sequence('{table}', 'id'), \
-             COALESCE((SELECT MAX(id) FROM \"{table}\"), 0) + 1, false)"
+            "SELECT setval(seq, GREATEST(nextval(seq), \
+             COALESCE((SELECT MAX(id) FROM \"{table}\"), 0) + 1), false) \
+             FROM (SELECT pg_get_serial_sequence('{table}', 'id')::regclass AS seq) AS s \
+             WHERE seq IS NOT NULL"
         );
         txn.execute_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
             .await?;
@@ -840,6 +969,15 @@ async fn after_restore(
         }
         Err(error) => {
             tracing::warn!(%error, "não foi possível regarantir o dispositivo do sistema após restore");
+        }
+    }
+
+    // O agente local entra com o token que está no arquivo dele; o do backup é
+    // de outro momento, ou de outro servidor. Sem isto ele ficaria recusado até
+    // alguém reiniciar a central.
+    if let Some(path) = local_agent::token_file() {
+        if let Err(error) = local_agent::ensure(db, &path).await {
+            tracing::warn!(%error, "não foi possível preparar o agente local após restore");
         }
     }
 
@@ -942,6 +1080,7 @@ mod tests {
             &memoria,
             std::io::Cursor::new(bytes.clone()),
             None,
+            None,
         )
         .await
         .expect("o export do próprio sistema tem de voltar");
@@ -960,9 +1099,16 @@ mod tests {
         // um editor) também volta: no escopo de configuração a espera cabe.
         let valor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let alfabetico = serde_json::to_vec(&valor).unwrap();
-        restore(&db, None, &memoria, std::io::Cursor::new(alfabetico), None)
-            .await
-            .expect("arquivo reordenado");
+        restore(
+            &db,
+            None,
+            &memoria,
+            std::io::Cursor::new(alfabetico),
+            None,
+            None,
+        )
+        .await
+        .expect("arquivo reordenado");
         assert_eq!(sites::Entity::find().count(&db).await.unwrap(), 3_000);
     }
 

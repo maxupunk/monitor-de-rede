@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::config::StorageConfig;
+use super::config::{AzureConfig, GcsConfig, LocalConfig, S3Config, SftpConfig, StorageConfig};
 use crate::shared::errors::{AppError, AppResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -80,6 +80,21 @@ impl StorageProvider {
         }
     }
 
+    /// Config em branco deste provider: o que o formulário mostra quando a
+    /// gravada não pode mais ser lida.
+    #[must_use]
+    pub fn blank_config(self) -> StorageConfig {
+        match self {
+            Self::Local => StorageConfig::Local(LocalConfig::default()),
+            Self::AwsS3 | Self::Minio | Self::CloudflareR2 | Self::S3Compatible => {
+                StorageConfig::S3(S3Config::default())
+            }
+            Self::GoogleGcs => StorageConfig::Gcs(GcsConfig::default()),
+            Self::AzureBlob => StorageConfig::AzureBlob(AzureConfig::default()),
+            Self::Sftp => StorageConfig::Sftp(SftpConfig::default()),
+        }
+    }
+
     /// A config tem o formato que este provider espera?
     ///
     /// Uma credencial de SFTP gravada num destino marcado como S3 não teria
@@ -104,12 +119,18 @@ impl StorageProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::config::{LocalConfig, S3Config, SftpConfig};
 
     #[test]
     fn o_valor_da_coluna_volta_ao_mesmo_provider() {
         for provider in StorageProvider::ALL {
             assert_eq!(StorageProvider::parse(provider.as_str()).unwrap(), provider);
+        }
+    }
+
+    #[test]
+    fn a_config_em_branco_e_do_proprio_provider() {
+        for provider in StorageProvider::ALL {
+            assert!(provider.accepts(&provider.blank_config()), "{provider:?}");
         }
     }
 

@@ -14,8 +14,7 @@ use crate::{
         catalog::BackupScope,
         copies::{BackupEntry, RunOutcome},
         plan,
-        restore::{Preview, Restored},
-        service::TableCounts,
+        restore::{Preview, Restored, TableCounts},
     },
 };
 
@@ -73,6 +72,9 @@ pub struct SystemBackupCopyResponse {
     #[ts(type = "number | null")]
     pub size: Option<i64>,
     pub last_modified: Option<String>,
+    /// Feita por esta instalação? `null` quando o nome não diz (versões
+    /// anteriores); `false` é de outro NetMonitor no mesmo destino.
+    pub same_installation: Option<bool>,
 }
 
 impl From<BackupEntry> for SystemBackupCopyResponse {
@@ -82,6 +84,7 @@ impl From<BackupEntry> for SystemBackupCopyResponse {
             name: entry.name,
             size: entry.size,
             last_modified: entry.last_modified,
+            same_installation: entry.same_installation,
         }
     }
 }
@@ -119,6 +122,15 @@ pub struct BackupCountsResponse {
     pub tables: Vec<BackupTableCount>,
     #[ts(type = "number")]
     pub total_rows: usize,
+    /// O que pede atenção: segredos de outra `ENCRYPTION_KEY`, versão mais
+    /// nova, o que ficou de fora.
+    pub warnings: Vec<String>,
+    /// A versão que fez o backup e quando, como o arquivo diz (só na prévia).
+    pub app_version: Option<String>,
+    pub generated_at: Option<String>,
+    /// Nome da cópia da configuração anterior, guardada no destino antes de
+    /// restaurar.
+    pub safety_copy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -146,20 +158,32 @@ impl BackupCountsResponse {
                     rows,
                 })
                 .collect(),
+            warnings: Vec::new(),
+            app_version: None,
+            generated_at: None,
+            safety_copy: None,
         }
-    }
-}
-
-/// As cópias dos destinos são sempre de configuração.
-impl From<TableCounts> for BackupCountsResponse {
-    fn from(counts: TableCounts) -> Self {
-        Self::new(BackupScope::Config, counts)
     }
 }
 
 impl From<Preview> for BackupCountsResponse {
     fn from(preview: Preview) -> Self {
-        Self::new(preview.scope, preview.counts)
+        Self {
+            warnings: preview.warnings,
+            app_version: preview.app_version,
+            generated_at: preview.generated_at,
+            ..Self::new(preview.scope, preview.counts)
+        }
+    }
+}
+
+impl From<Restored> for BackupCountsResponse {
+    fn from(restored: Restored) -> Self {
+        Self {
+            warnings: restored.warnings,
+            safety_copy: restored.safety_copy,
+            ..Self::new(restored.scope, restored.counts)
+        }
     }
 }
 
@@ -178,7 +202,7 @@ impl From<Restored> for BackupRestoreResponse {
     fn from(restored: Restored) -> Self {
         Self {
             sign_in_again: !restored.session_kept,
-            counts: BackupCountsResponse::new(restored.scope, restored.counts),
+            counts: BackupCountsResponse::from(restored),
         }
     }
 }

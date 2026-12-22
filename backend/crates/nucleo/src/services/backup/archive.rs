@@ -54,6 +54,8 @@ pub(super) const FULL_EXPORT_SCOPE: &str = "system-backup-full-export";
 
 /// Quanto o escritor junta antes de entregar um pedaço ao corpo da resposta.
 const CHUNK_BYTES: usize = 64 * 1024;
+/// Coluna com este sufixo guarda um valor cifrado com a `ENCRYPTION_KEY`.
+const ENCRYPTED_SUFFIX: &str = "_encrypted";
 /// Linhas por lote entre a leitura e a gravação.
 const ROWS_PER_BATCH: usize = 500;
 
@@ -254,6 +256,7 @@ pub(super) async fn begin_snapshot(db: &DatabaseConnection) -> AppResult<Databas
 pub struct Meta {
     pub format_version: Option<u32>,
     pub app_version: Option<String>,
+    pub generated_at: Option<String>,
     pub scope: BackupScope,
 }
 
@@ -282,6 +285,8 @@ impl Meta {
 pub enum Event {
     /// O cabeçalho; vem antes de qualquer tabela.
     Meta(Meta),
+    /// O primeiro segredo cifrado do arquivo, para conferir a chave daqui.
+    Secret(String),
     /// Um lote de linhas de uma tabela que a restauração grava.
     Rows {
         store: Store,
@@ -355,6 +360,7 @@ where
             load,
             meta: Meta::default(),
             meta_sent: false,
+            secret_sent: false,
         };
         let outcome = Envelope { state: &mut state }
             .deserialize(&mut deserializer)
@@ -363,11 +369,29 @@ where
             if err.to_string().contains(CANCELLED) {
                 ParseFailure::Cancelled
             } else {
-                ParseFailure::Invalid(err.to_string())
+                ParseFailure::Invalid(explain(&err))
             }
         })
     });
     Ok(Reading { events, parser })
+}
+
+/// O defeito do arquivo em português; o `serde_json` só fala inglês.
+fn explain(err: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    match err.classify() {
+        Category::Eof => "ele está incompleto — o download ou a cópia foi interrompido".into(),
+        Category::Io if err.io_error_kind() == Some(io::ErrorKind::UnexpectedEof) => {
+            "ele está incompleto — o download ou a cópia foi interrompido".into()
+        }
+        Category::Io => format!("não foi possível lê-lo até o fim ({err})"),
+        Category::Syntax => format!(
+            "ele não é um JSON válido (linha {}, coluna {})",
+            err.line(),
+            err.column()
+        ),
+        Category::Data => err.to_string(),
+    }
 }
 
 type BoxedReader = Pin<Box<dyn AsyncRead + Send>>;
@@ -396,6 +420,7 @@ struct ParseState {
     load: bool,
     meta: Meta,
     meta_sent: bool,
+    secret_sent: bool,
 }
 
 impl ParseState {
@@ -411,6 +436,27 @@ impl ParseState {
         }
         self.meta_sent = true;
         self.send(Event::Meta(self.meta.clone()))
+    }
+}
+
+impl ParseState {
+    /// Entrega o primeiro segredo cifrado que aparecer: um basta para saber se
+    /// a `ENCRYPTION_KEY` daqui abre os do arquivo.
+    fn sample_secret<E: de::Error>(&mut self, row: &serde_json::Value) -> Result<(), E> {
+        if self.secret_sent {
+            return Ok(());
+        }
+        let secret = row.as_object().and_then(|fields| {
+            fields
+                .iter()
+                .filter(|(name, _)| name.ends_with(ENCRYPTED_SUFFIX))
+                .find_map(|(_, value)| value.as_str().filter(|text| !text.is_empty()))
+        });
+        if let Some(secret) = secret {
+            self.secret_sent = true;
+            self.send(Event::Secret(secret.to_owned()))?;
+        }
+        Ok(())
     }
 }
 
@@ -444,7 +490,8 @@ impl<'de> Visitor<'de> for Envelope<'_> {
                     }
                     self.state.meta.format_version = Some(map.next_value()?);
                 }
-                "appVersion" => self.state.meta.app_version = Some(map.next_value()?),
+                "appVersion" => self.state.meta.app_version = map.next_value()?,
+                "generatedAt" => self.state.meta.generated_at = map.next_value()?,
                 "scope" => {
                     if self.state.meta_sent {
                         return Err(de::Error::custom(
@@ -541,6 +588,11 @@ impl<'de> Visitor<'de> for RowsSeed<'_, '_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
         let mut count = 0;
         if !self.keep {
+            // A prévia só abre a primeira linha: é o que basta para o segredo.
+            if let Some(row) = seq.next_element::<serde_json::Value>()? {
+                self.state.sample_secret(&row)?;
+                count += 1;
+            }
             while seq.next_element::<IgnoredAny>()?.is_some() {
                 count += 1;
             }
@@ -548,6 +600,7 @@ impl<'de> Visitor<'de> for RowsSeed<'_, '_> {
         }
         let mut batch = Vec::with_capacity(ROWS_PER_BATCH);
         while let Some(row) = seq.next_element::<serde_json::Value>()? {
+            self.state.sample_secret(&row)?;
             batch.push(row);
             count += 1;
             if batch.len() == ROWS_PER_BATCH {

@@ -28,8 +28,12 @@
 
 pub mod cloud;
 pub mod config;
+mod http_deadline;
 pub mod local;
+mod partial;
 pub mod provider;
+#[cfg(test)]
+mod real_tests;
 pub mod service;
 pub mod sftp;
 

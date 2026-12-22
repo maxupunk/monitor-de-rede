@@ -21,7 +21,7 @@
 //! Senha nunca sai daqui: só o usuário e o banco que as variáveis do
 //! contêiner sugerem.
 
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use futures::future::join_all;
 use loco_rs::app::AppContext;
@@ -612,12 +612,12 @@ async fn attempt_all(
     addresses: &[CandidateAddress],
 ) -> Vec<AddressAttempt> {
     if via_probe_id.is_none() {
-        return join_all(
-            addresses
-                .iter()
-                .cloned()
-                .map(|address| attempt(hub, None, address, BRIDGE_TIMEOUT)),
-        )
+        return join_all(addresses.iter().map(|address| async move {
+            if let Some(refused) = name_of_another(address, addresses).await {
+                return refused;
+            }
+            attempt(hub, None, address.clone(), BRIDGE_TIMEOUT).await
+        }))
         .await;
     }
     let deadline = tokio::time::Instant::now() + BRIDGE_BUDGET;
@@ -911,6 +911,44 @@ pub async fn resolve(
     })
 }
 
+/// O nome responde, mas por outro contêiner.
+///
+/// Alias de compose se repete: `postgres` resolvido **aqui** pode ser o banco
+/// da própria central, se o contêiner procurado não divide rede com ela. A
+/// porta abriria, e o backup (ou a restauração) iria para o banco errado.
+async fn name_of_another(
+    address: &CandidateAddress,
+    addresses: &[CandidateAddress],
+) -> Option<AddressAttempt> {
+    if address.kind != AddressKind::Dns {
+        return None;
+    }
+    let resolved: Vec<IpAddr> = tokio::time::timeout(
+        DIRECT_TIMEOUT,
+        tokio::net::lookup_host((address.host.as_str(), address.port)),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .map(|socket| socket.ip())
+    .collect();
+    belongs_to_another(&resolved, addresses).then(|| AddressAttempt {
+        address: address.clone(),
+        reachable: false,
+        message: Some("Este nome aponta para outro contêiner na rede da central".to_string()),
+    })
+}
+
+/// Nenhum dos IPs resolvidos é do contêiner (cujos IPs são conhecidos)?
+fn belongs_to_another(resolved: &[IpAddr], addresses: &[CandidateAddress]) -> bool {
+    let own: Vec<IpAddr> = addresses
+        .iter()
+        .filter(|address| address.kind == AddressKind::ContainerIp)
+        .filter_map(|address| address.host.parse().ok())
+        .collect();
+    !own.is_empty() && !resolved.is_empty() && !resolved.iter().any(|ip| own.contains(ip))
+}
+
 #[cfg(test)]
 mod tests {
     use agent_protocol::docker::views::{
@@ -921,6 +959,26 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn alias_que_resolve_para_outro_conteiner_nao_serve() {
+        let ip = CandidateAddress {
+            kind: AddressKind::ContainerIp,
+            host: "172.20.0.5".into(),
+            port: 5432,
+            network: None,
+        };
+        let own: IpAddr = "172.20.0.5".parse().unwrap();
+        let other: IpAddr = "172.18.0.2".parse().unwrap();
+        let known = std::slice::from_ref(&ip);
+        assert!(belongs_to_another(&[other], known));
+        assert!(!belongs_to_another(&[other, own], known));
+        assert!(
+            !belongs_to_another(&[], known),
+            "não resolveu: o teste TCP decide"
+        );
+        assert!(!belongs_to_another(&[other], &[]), "sem IP para comparar");
+    }
 
     fn port(private: u16, public: Option<u16>, ip: Option<&str>) -> DockerContainerPort {
         DockerContainerPort {

@@ -26,14 +26,15 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use russh::client;
-use russh_sftp::client::SftpSession;
+use russh_sftp::client::{error::Error as SftpError, SftpSession};
 use russh_sftp::protocol::FileType;
 
 use super::config::{join_key, SftpConfig, DEFAULT_SFTP_PORT};
+use super::partial::{ensure_complete, is_abandoned, partial_name};
 use super::{
     BucketObject, ListOptions, ListPage, ObjectMetadata, ObjectReader, StorageError,
     StorageExplorer,
@@ -46,6 +47,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Sessão parada por mais que isso é encerrada.
 const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Sinal de vida da conexão. Mantém aberta a sessão que espera o servidor
+/// gravar um arquivo grande, e derruba a que não tem mais ninguém do outro
+/// lado.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Espera por cada resposta do servidor. Os 10 s da biblioteca são pouco para
+/// um NAS acordando os discos.
+const REQUEST_TIMEOUT_SECS: u64 = 60;
+
+/// Espera pelo servidor levar o arquivo inteiro ao disco, no fim do envio.
+const FLUSH_TIMEOUT_SECS: u64 = 600;
 
 pub struct SftpExplorer {
     config: SftpConfig,
@@ -108,6 +121,7 @@ impl SftpExplorer {
     async fn connect_inner(&self, host: &str, port: u16) -> Result<SftpSession, StorageError> {
         let config = Arc::new(client::Config {
             inactivity_timeout: Some(INACTIVITY_TIMEOUT),
+            keepalive_interval: Some(KEEPALIVE_INTERVAL),
             ..client::Config::default()
         });
         let address = (host, port);
@@ -153,7 +167,11 @@ impl SftpExplorer {
                 StorageError::Backend(format!("O servidor não expôs o subsistema SFTP: {err}"))
             })?;
 
-        SftpSession::new(channel.into_stream())
+        let config = russh_sftp::client::Config {
+            request_timeout_secs: REQUEST_TIMEOUT_SECS,
+            ..russh_sftp::client::Config::default()
+        };
+        SftpSession::new_with_config(channel.into_stream(), config)
             .await
             .map_err(|err| StorageError::Backend(format!("Falha ao iniciar o SFTP: {err}")))
     }
@@ -225,10 +243,10 @@ impl SftpExplorer {
     }
 }
 
-fn is_sftp_not_found(err: &russh_sftp::client::error::Error) -> bool {
+fn is_sftp_not_found(err: &SftpError) -> bool {
     matches!(
         err,
-        russh_sftp::client::error::Error::Status(status)
+        SftpError::Status(status)
             if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile
     )
 }
@@ -237,13 +255,28 @@ fn is_sftp_not_found(err: &russh_sftp::client::error::Error) -> bool {
 /// (OpenSSH antigo, appliances) respondem o genérico `Failure` ao `opendir`
 /// de uma pasta inexistente. Só a listagem aceita o `Failure`: numa remoção
 /// ou leitura ele continua sendo erro.
-fn is_sftp_missing_dir(err: &russh_sftp::client::error::Error) -> bool {
+fn is_sftp_missing_dir(err: &SftpError) -> bool {
     is_sftp_not_found(err)
         || matches!(
             err,
-            russh_sftp::client::error::Error::Status(status)
+            SftpError::Status(status)
                 if status.status_code == russh_sftp::protocol::StatusCode::Failure
         )
+}
+
+/// O erro do servidor na língua de quem opera.
+fn describe(err: &SftpError) -> String {
+    use russh_sftp::protocol::StatusCode;
+
+    match err {
+        SftpError::Timeout => "o servidor parou de responder".to_string(),
+        SftpError::Status(status) => match status.status_code {
+            StatusCode::PermissionDenied => "o usuário não tem permissão".to_string(),
+            StatusCode::NoSuchFile => "o caminho não existe no servidor".to_string(),
+            _ => err.to_string(),
+        },
+        _ => err.to_string(),
+    }
 }
 
 #[async_trait]
@@ -266,7 +299,8 @@ impl StorageExplorer for SftpExplorer {
             }
             Err(err) => {
                 return Err(StorageError::Backend(format!(
-                    "Erro ao listar \"{path}\": {err}"
+                    "Erro ao listar \"{path}\": {}",
+                    describe(&err)
                 )));
             }
         };
@@ -340,7 +374,10 @@ impl StorageExplorer for SftpExplorer {
             if is_sftp_not_found(&err) {
                 StorageError::NotFound(format!("Arquivo \"{key}\""))
             } else {
-                StorageError::Backend(format!("Erro ao ler metadados de \"{key}\": {err}"))
+                StorageError::Backend(format!(
+                    "Erro ao ler metadados de \"{key}\": {}",
+                    describe(&err)
+                ))
             }
         })?;
 
@@ -371,7 +408,7 @@ impl StorageExplorer for SftpExplorer {
                 if is_sftp_not_found(&err) {
                     StorageError::NotFound(format!("Arquivo \"{key}\""))
                 } else {
-                    StorageError::Backend(format!("Erro ao excluir \"{key}\": {err}"))
+                    StorageError::Backend(format!("Erro ao excluir \"{key}\": {}", describe(&err)))
                 }
             })
         }
@@ -381,51 +418,41 @@ impl StorageExplorer for SftpExplorer {
         let target = self.absolute("")?;
         let session = self.connect().await?;
 
+        // A pasta do destino nasce no teste, como no adapter local: é o que o
+        // primeiro envio faria.
+        create_dir_all(&session, &target).await?;
         session.read_dir(&target).await.map_err(|err| {
-            StorageError::Backend(format!("Diretório \"{target}\" não acessível: {err}"))
+            StorageError::Backend(format!(
+                "Diretório \"{target}\" não acessível: {}",
+                describe(&err)
+            ))
         })?;
 
         Ok(())
     }
 
     async fn put_file(&self, key: &str, source: &Path) -> Result<(), StorageError> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let target = self.absolute(key)?;
+        let mut file = tokio::fs::File::open(source)
+            .await
+            .map_err(StorageError::backend)?;
         let session = self.connect().await?;
 
         // O SFTP não cria diretório intermediário sozinho, e o destino de um
         // backup é sempre `<id da conexão>/arquivo`.
-        if let Some(parent) = target.rsplit_once('/').map(|(head, _)| head) {
-            create_dir_all(&session, parent).await?;
+        let folder = target.rsplit_once('/').map_or("", |(head, _)| head);
+        create_dir_all(&session, folder).await?;
+        remove_abandoned(&session, folder).await;
+
+        let partial = format!("{folder}/{}", partial_name());
+        let outcome = match upload(&session, &mut file, &partial).await {
+            Ok(()) => promote(&session, &partial, &target).await,
+            Err(error) => Err(error),
+        };
+        if outcome.is_err() {
+            let _ = session.remove_file(&partial).await;
         }
-
-        let mut file = tokio::fs::File::open(source)
-            .await
-            .map_err(StorageError::backend)?;
-
-        let mut remote = session
-            .create(&target)
-            .await
-            .map_err(|err| StorageError::Backend(format!("Erro ao criar \"{key}\": {err}")))?;
-
-        let mut chunk = vec![0_u8; 1024 * 1024];
-        loop {
-            let read = file.read(&mut chunk).await.map_err(StorageError::backend)?;
-            if read == 0 {
-                break;
-            }
-
-            remote
-                .write_all(&chunk[..read])
-                .await
-                .map_err(StorageError::backend)?;
-        }
-
-        remote.flush().await.map_err(StorageError::backend)?;
-        remote.shutdown().await.map_err(StorageError::backend)?;
-
-        Ok(())
+        outcome
     }
 
     async fn read_object(&self, key: &str) -> Result<ObjectReader, StorageError> {
@@ -436,7 +463,7 @@ impl StorageExplorer for SftpExplorer {
             if is_sftp_not_found(&err) {
                 StorageError::NotFound(format!("Arquivo \"{key}\""))
             } else {
-                StorageError::Backend(format!("Erro ao abrir \"{key}\": {err}"))
+                StorageError::Backend(format!("Erro ao abrir \"{key}\": {}", describe(&err)))
             }
         })?;
 
@@ -448,9 +475,109 @@ impl StorageExplorer for SftpExplorer {
     }
 }
 
+/// Envia o conteúdo de `file` para `partial` e confere o que chegou.
+async fn upload(
+    session: &SftpSession,
+    file: &mut tokio::fs::File,
+    partial: &str,
+) -> Result<(), StorageError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // O servidor não diz por que recusou uma escrita: responde um "Failure"
+    // sem mais nada, e disco cheio é a causa de sempre.
+    let refused = |err: std::io::Error| {
+        StorageError::Backend(format!(
+            "O envio foi interrompido ({err}) — confira a conexão e o espaço em disco do servidor"
+        ))
+    };
+    let expected = file.metadata().await.map_err(StorageError::backend)?.len();
+    let mut remote = session.create(partial).await.map_err(|err| {
+        StorageError::Backend(format!(
+            "Não foi possível gravar na pasta do destino: {}",
+            describe(&err)
+        ))
+    })?;
+
+    let mut chunk = vec![0_u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut chunk).await.map_err(StorageError::backend)?;
+        if read == 0 {
+            break;
+        }
+        remote.write_all(&chunk[..read]).await.map_err(refused)?;
+    }
+
+    // O `flush` pede ao servidor que leve tudo ao disco, onde ele sabe fazer
+    // isso (`fsync@openssh.com`).
+    session.set_timeout(FLUSH_TIMEOUT_SECS);
+    remote.flush().await.map_err(refused)?;
+    remote.shutdown().await.map_err(refused)?;
+    session.set_timeout(REQUEST_TIMEOUT_SECS);
+
+    let stored = session.metadata(partial).await.map_err(|err| {
+        StorageError::Backend(format!(
+            "Não foi possível conferir o arquivo enviado: {}",
+            describe(&err)
+        ))
+    })?;
+    // O tamanho é opcional no protocolo; sem ele, vale a confirmação de cada
+    // escrita.
+    stored
+        .size
+        .map_or(Ok(()), |stored| ensure_complete(expected, stored))
+}
+
+/// Dá ao provisório o nome final, substituindo o que houver nele.
+async fn promote(session: &SftpSession, partial: &str, target: &str) -> Result<(), StorageError> {
+    let failed = |err: SftpError| {
+        StorageError::Backend(format!(
+            "O arquivo foi enviado, mas não pôde receber o nome final: {}",
+            describe(&err)
+        ))
+    };
+    if session
+        .posix_rename(partial, target)
+        .await
+        .map_err(failed)?
+    {
+        return Ok(());
+    }
+    // Sem a extensão do OpenSSH, o `rename` do protocolo recusa um nome que já
+    // existe. O arquivo antigo sai da frente sem ser apagado: se a troca
+    // falhar, ele volta.
+    let Err(refusal) = session.rename(partial, target).await else {
+        return Ok(());
+    };
+    let replaced = format!("{partial}.anterior");
+    if session.rename(target, &replaced).await.is_err() {
+        return Err(failed(refusal));
+    }
+    if let Err(err) = session.rename(partial, target).await {
+        let _ = session.rename(&replaced, target).await;
+        return Err(failed(err));
+    }
+    let _ = session.remove_file(&replaced).await;
+    Ok(())
+}
+
+/// Apaga o que envios interrompidos deixaram na pasta.
+async fn remove_abandoned(session: &SftpSession, folder: &str) {
+    let Ok(entries) = session.read_dir(folder).await else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries {
+        let name = entry.file_name();
+        if is_abandoned(&name, entry.metadata().modified().ok(), now) {
+            let _ = session.remove_file(format!("{folder}/{name}")).await;
+        }
+    }
+}
+
 /// Cria a árvore de diretórios, ignorando os que já existem.
 async fn create_dir_all(session: &SftpSession, path: &str) -> Result<(), StorageError> {
     let mut current = String::new();
+    let mut refusal = None;
 
     for segment in path.split('/').filter(|value| !value.is_empty()) {
         current.push('/');
@@ -458,10 +585,24 @@ async fn create_dir_all(session: &SftpSession, path: &str) -> Result<(), Storage
 
         // Um diretório que já existe faz o `create_dir` falhar; a alternativa
         // seria consultar antes, o que custa uma ida ao servidor por segmento.
-        let _ = session.create_dir(&current).await;
+        refusal = session.create_dir(&current).await.err();
     }
 
-    Ok(())
+    // Recusado e ausente é que é falha: sem dizer isso aqui, o operador veria
+    // "arquivo não existe" ao gravar, com a causa (permissão) perdida.
+    let Some(refusal) = refusal else {
+        return Ok(());
+    };
+    match session.metadata(&current).await {
+        Ok(found) if found.is_dir() => Ok(()),
+        Ok(_) => Err(StorageError::Backend(format!(
+            "\"{current}\" existe no servidor e não é uma pasta"
+        ))),
+        Err(_) => Err(StorageError::Backend(format!(
+            "Não foi possível criar a pasta \"{current}\": {}",
+            describe(&refusal)
+        ))),
+    }
 }
 
 /// Remove um diretório e tudo dentro dele.
@@ -475,10 +616,13 @@ async fn remove_tree(session: &SftpSession, root: &str) -> Result<(), StorageErr
     let mut directories = Vec::new();
 
     while let Some(current) = to_visit.pop() {
-        let entries = session
-            .read_dir(&current)
-            .await
-            .map_err(|err| StorageError::Backend(format!("Erro ao ler \"{current}\": {err}")))?;
+        let entries = session.read_dir(&current).await.map_err(|err| {
+            if current == root && is_sftp_not_found(&err) {
+                StorageError::NotFound(format!("Diretório \"{root}\""))
+            } else {
+                StorageError::Backend(format!("Erro ao ler \"{current}\": {}", describe(&err)))
+            }
+        })?;
 
         directories.push(current.clone());
 
@@ -494,7 +638,10 @@ async fn remove_tree(session: &SftpSession, root: &str) -> Result<(), StorageErr
                 to_visit.push(child);
             } else {
                 session.remove_file(&child).await.map_err(|err| {
-                    StorageError::Backend(format!("Erro ao excluir \"{child}\": {err}"))
+                    StorageError::Backend(format!(
+                        "Erro ao excluir \"{child}\": {}",
+                        describe(&err)
+                    ))
                 })?;
             }
         }
@@ -503,7 +650,10 @@ async fn remove_tree(session: &SftpSession, root: &str) -> Result<(), StorageErr
     // Do mais fundo para o mais raso: `rmdir` falha em diretório não vazio.
     for directory in directories.into_iter().rev() {
         session.remove_dir(&directory).await.map_err(|err| {
-            StorageError::Backend(format!("Erro ao excluir \"{directory}\": {err}"))
+            StorageError::Backend(format!(
+                "Erro ao excluir \"{directory}\": {}",
+                describe(&err)
+            ))
         })?;
     }
 

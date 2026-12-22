@@ -36,13 +36,7 @@
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 use serde::Serialize;
 
-use super::{
-    archive::begin_snapshot,
-    catalog::{BackupScope, Store},
-    restore::{Loader, RestoreGuard},
-};
-use netmonitor_core::memory::IdKeyedMemories;
-
+use super::{archive::begin_snapshot, catalog::BackupScope};
 use crate::{
     models::_entities::{
         alert_rules, device_interfaces, device_links, devices, dns_servers, monitors, networks,
@@ -50,8 +44,6 @@ use crate::{
     },
     services::shared::errors::{AppError, AppResult},
 };
-
-pub use super::restore::TableCounts;
 
 /// Versão do formato do arquivo.
 ///
@@ -88,24 +80,22 @@ pub const BACKED_UP_TABLES: [&str; 13] = [
 /// id que passou a ser de outro equipamento — um gráfico de tráfego com os
 /// dados do vizinho. As FKs `CASCADE` resolveriam isso no PostgreSQL, mas o
 /// SQLite só as aplica com `foreign_keys=ON`; limpar à mão vale nos dois.
-pub(super) const DEPENDENT_HISTORY: [&str; 19] = [
-    // Teste de enlace: pernas, testes e agendamentos citam ids de
-    // equipamentos e de enlaces que a restauração substitui.
+///
+/// O que o operador **cadastrou** e o arquivo não leva (senhas de equipamento,
+/// pools de runners, tarefas agendadas…) não é histórico: fica ou volta, ver
+/// [`super::carryover`].
+pub const DEPENDENT_HISTORY: [&str; 15] = [
+    // Teste de enlace: pernas e testes citam ids de equipamentos e de enlaces
+    // que a restauração substitui.
     "link_test_legs",
     "link_tests",
-    "link_test_schedules",
-    // Tarefas agendadas: os argumentos citam ids de equipamentos, monitores
-    // e alertas que a restauração substitui — rodar a de antes no
-    // equipamento de outro id seria pior que recriá-la.
-    "scheduled_task_runs",
-    "scheduled_tasks",
-    // Plugins de dispositivo: credenciais, execuções e aceites do modo
-    // automático pertencem a um equipamento que a restauração substitui.
+    // Plugins de dispositivo: execuções e aceites do modo automático
+    // pertencem a um equipamento que a restauração substitui.
     "plugin_batches",
-    "device_plugin_installs",
     "plugin_auto_accept",
     "plugin_runs",
-    "device_credentials",
+    // Tabela MAC observada: a próxima coleta a refaz.
+    "device_fdb_entries",
     "alert_events",
     "notification_outbox",
     "monitor_results_hourly",
@@ -197,78 +187,6 @@ pub async fn export(db: &DatabaseConnection, app_version: String) -> AppResult<B
         scope: BackupScope::Config,
         tables,
     })
-}
-
-/// Contagem de linhas por tabela de um arquivo já carregado, sem tocar no banco.
-///
-/// É o que alimenta a pré-visualização: o operador vê o que vai entrar antes de
-/// mandar apagar o que está lá.
-///
-/// # Errors
-///
-/// Falha quando a versão do formato é desconhecida ou alguma entrada de
-/// `tables` não é um array.
-pub fn inspect(file: &BackupFile) -> AppResult<TableCounts> {
-    validate_version(file)?;
-    let mut counts = Vec::new();
-    for table in BACKED_UP_TABLES {
-        let rows = match file.tables.get(table) {
-            Some(value) => value.as_array().ok_or_else(|| {
-                AppError::validation(format!("A tabela '{table}' do backup não é uma lista"))
-            })?,
-            // Tabela ausente é backup mais antigo, não arquivo corrompido: a
-            // restauração simplesmente a deixa vazia.
-            None => continue,
-        };
-        counts.push((table.to_string(), rows.len()));
-    }
-    Ok(counts)
-}
-
-/// Substitui a configuração atual pela do arquivo.
-///
-/// Tudo acontece em **uma transação**: ou o sistema fica inteiro com a
-/// configuração do backup, ou continua exatamente como estava. Uma restauração
-/// que falhasse no meio deixaria o monitoramento com metade dos dispositivos —
-/// pior do que não ter restaurado.
-///
-/// # Errors
-///
-/// Falha quando o formato é desconhecido, quando alguma linha do arquivo não
-/// casa com o esquema atual, ou em qualquer erro do banco. Em todos os casos o
-/// banco fica intocado.
-pub async fn restore(
-    db: &DatabaseConnection,
-    memories: &IdKeyedMemories,
-    file: &BackupFile,
-) -> AppResult<TableCounts> {
-    let guard = RestoreGuard::acquire()?;
-    validate_version(file)?;
-    // Falha cedo, fora da transação: um arquivo ilegível não merece o custo de
-    // apagar tudo primeiro para só então descobrir que não dava.
-    inspect(file)?;
-
-    let mut loader = Loader::begin(db, None, BackupScope::Config).await?;
-    for table in BACKED_UP_TABLES {
-        let Some(value) = file.tables.get(table) else {
-            continue;
-        };
-        let rows = value.as_array().cloned().unwrap_or_default();
-        loader.rows(Store::Main, table, rows).await?;
-        loader.table_end(Store::Main, table).await?;
-    }
-    Ok(loader.finish(db, None, memories, None, guard).await?.counts)
-}
-
-fn validate_version(file: &BackupFile) -> AppResult<()> {
-    if file.format_version == FORMAT_VERSION {
-        Ok(())
-    } else {
-        Err(AppError::validation(format!(
-            "Arquivo de backup na versão {} — este sistema lê a versão {FORMAT_VERSION}",
-            file.format_version
-        )))
-    }
 }
 
 async fn dump<E, C>(
@@ -372,50 +290,5 @@ mod tests {
     fn usuarios_ficam_de_fora() {
         assert!(!BACKED_UP_TABLES.contains(&"users"));
         assert!(!DEPENDENT_HISTORY.contains(&"users"));
-    }
-
-    #[test]
-    fn versao_diferente_e_recusada_antes_de_tocar_no_banco() {
-        let arquivo = BackupFile {
-            format_version: FORMAT_VERSION + 1,
-            app_version: "teste".into(),
-            generated_at: "2026-08-12T00:00:00Z".into(),
-            scope: BackupScope::Config,
-            tables: serde_json::Map::new(),
-        };
-        let erro = validate_version(&arquivo).unwrap_err();
-        assert_eq!(erro.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    #[test]
-    fn inspect_conta_as_linhas_e_tolera_tabela_ausente() {
-        let mut tables = serde_json::Map::new();
-        tables.insert(
-            "sites".into(),
-            serde_json::json!([{ "id": 1 }, { "id": 2 }]),
-        );
-        let arquivo = BackupFile {
-            format_version: FORMAT_VERSION,
-            app_version: "teste".into(),
-            generated_at: "2026-08-12T00:00:00Z".into(),
-            scope: BackupScope::Config,
-            tables,
-        };
-        let contagem = inspect(&arquivo).unwrap();
-        assert_eq!(contagem, vec![("sites".to_string(), 2)]);
-    }
-
-    #[test]
-    fn inspect_recusa_tabela_que_nao_e_lista() {
-        let mut tables = serde_json::Map::new();
-        tables.insert("sites".into(), serde_json::json!({ "id": 1 }));
-        let arquivo = BackupFile {
-            format_version: FORMAT_VERSION,
-            app_version: "teste".into(),
-            generated_at: "2026-08-12T00:00:00Z".into(),
-            scope: BackupScope::Config,
-            tables,
-        };
-        assert!(inspect(&arquivo).is_err());
     }
 }

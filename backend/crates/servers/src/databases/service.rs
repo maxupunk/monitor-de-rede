@@ -11,7 +11,7 @@ use sea_orm::{
 
 use super::{follow::ContainerLink, reach::reach, DatabaseEngine, DatabaseTarget, Probe, SslMode};
 use netmonitor_core::{
-    models::{database_connections, probes, storage_destinations},
+    models::{database_backups, database_connections, probes, storage_destinations},
     shared::{
         backup_schedule::validate_policy,
         crypto,
@@ -189,6 +189,20 @@ pub async fn update<C: ConnectionTrait>(
 ) -> AppResult<database_connections::Model> {
     let current = find(db, id).await?;
     let input = normalize(db, input, Some(id)).await?;
+    if DatabaseEngine::parse(&current.engine)?.family() != input.engine.family() {
+        // O histórico não guarda o SGBD: as cópias passariam a valer para o novo.
+        let copies = database_backups::Entity::find()
+            .filter(database_backups::Column::ConnectionId.eq(id))
+            .count(db)
+            .await?;
+        if copies > 0 {
+            return Err(AppError::conflict(format!(
+                "Esta conexão tem cópias de {} no histórico — cadastre outra conexão para o {}",
+                DatabaseEngine::parse(&current.engine)?.label(),
+                input.engine.label()
+            )));
+        }
+    }
     let mut row: database_connections::ActiveModel = current.into();
     row.name = Set(input.name);
     row.engine = Set(input.engine.as_str().to_string());
@@ -359,8 +373,8 @@ fn validate_port(port: i32) -> AppResult<u16> {
 
 /// Bancos escolhidos, sem repetição nem vazio.
 ///
-/// O nome vem da listagem do próprio servidor — pode ter espaço ou acento no
-/// PostgreSQL —, então a regra aqui é só a que protege o caminho do arquivo.
+/// O nome vem da listagem do próprio servidor — pode ter espaço, acento ou
+/// barra. O caminho do arquivo não depende dele ([`super::backups::slug`]).
 fn normalize_databases(databases: Vec<String>) -> AppResult<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for name in databases {
@@ -368,11 +382,7 @@ fn normalize_databases(databases: Vec<String>) -> AppResult<Vec<String>> {
         if name.is_empty() || out.contains(&name) {
             continue;
         }
-        if name.len() > 128
-            || name
-                .chars()
-                .any(|c| c.is_control() || c == '/' || c == '\\')
-        {
+        if name.len() > 128 || name.chars().any(char::is_control) {
             return Err(AppError::validation(format!(
                 "Nome de banco inválido: \"{name}\""
             )));
@@ -401,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn bancos_sem_repeticao_e_sem_barra() {
+    fn bancos_sem_repeticao_nem_caractere_de_controle() {
         assert_eq!(
             normalize_databases(vec![
                 "vendas".into(),
@@ -412,6 +422,7 @@ mod tests {
             .unwrap(),
             vec!["vendas", "Estoque Central"]
         );
-        assert!(normalize_databases(vec!["../etc".into()]).is_err());
+        assert!(normalize_databases(vec!["erp/2026".into()]).is_ok());
+        assert!(normalize_databases(vec!["a\nb".into()]).is_err());
     }
 }

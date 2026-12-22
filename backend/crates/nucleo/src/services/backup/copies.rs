@@ -5,24 +5,36 @@
 //! ser posto no NAS à mão e restaurado daqui.
 //!
 //! Tudo o que o sistema grava fica em [`BACKUP_DIR`], dentro do prefixo do
-//! destino, com nome que carrega o instante (`netmonitor-backup-AAAAMMDD-HHMMSS.json`).
-//! É o que torna a retenção segura: ela só apaga o que casa com esse padrão,
-//! naquela pasta — nunca um arquivo que o operador guardou no mesmo bucket.
+//! destino, com nome que carrega o instante e a instalação
+//! (`netmonitor-backup-AAAAMMDD-HHMMSS-1a2b3c4d.json`). É o que torna a retenção
+//! segura: ela só apaga o que casa com esse padrão, naquela pasta e **desta**
+//! instalação — nunca um arquivo que o operador guardou no mesmo bucket, nem as
+//! cópias de outro NetMonitor que usa o mesmo destino.
 
+use axum::body::Bytes;
 use chrono::{DateTime, Utc};
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    Set,
+};
 use tokio::io::AsyncReadExt;
 
 use super::{
+    catalog::BackupScope,
     plan::PLAN_ID,
-    service::{self as backup, BackupFile, TableCounts},
+    restore::{self as file_restore, Preview, Restored},
+    service as backup,
 };
 use netmonitor_core::memory::IdKeyedMemories;
 
 use crate::{
-    models::system_backup_plan,
+    models::{
+        _entities::{devices, sites},
+        system_backup_plan,
+    },
     services::{
         shared::{
+            crypto::{encryption_key, sha256_hex},
             errors::{AppError, AppResult},
             run_guard::RunGuard,
         },
@@ -39,6 +51,10 @@ pub const BACKUP_DIR: &str = "netmonitor-backups";
 
 const FILE_PREFIX: &str = "netmonitor-backup-";
 const FILE_SUFFIX: &str = ".json";
+/// `AAAAMMDD-HHMMSS`.
+const STAMP_LEN: usize = 15;
+/// Dígitos hexadecimais que identificam a instalação no nome.
+const TAG_LEN: usize = 8;
 
 /// Teto de leitura de um arquivo de backup. Configuração de milhares de
 /// dispositivos ainda cabe com folga; um arquivo maior que isso não é backup
@@ -58,6 +74,8 @@ pub struct BackupEntry {
     pub name: String,
     pub size: Option<i64>,
     pub last_modified: Option<String>,
+    /// É desta instalação? `None` numa cópia de antes de o nome dizer.
+    pub same_installation: Option<bool>,
 }
 
 /// O que uma execução fez.
@@ -68,13 +86,30 @@ pub struct RunOutcome {
     pub pruned: usize,
 }
 
-/// Nome do arquivo para um instante.
+/// Identifica esta instalação no nome das cópias.
+///
+/// Sai da `ENCRYPTION_KEY`, que é única por instalação e a acompanha numa
+/// mudança de servidor. Um id guardado no banco viajaria dentro do próprio
+/// backup, e a instalação que o restaurasse passaria a se dizer a outra.
 #[must_use]
-pub fn file_name_for(at: DateTime<Utc>) -> String {
-    format!("{FILE_PREFIX}{}{FILE_SUFFIX}", at.format("%Y%m%d-%H%M%S"))
+pub fn installation_tag() -> String {
+    let digest = sha256_hex(&format!(
+        "netmonitor-backup:{}",
+        hex::encode(encryption_key())
+    ));
+    digest[..TAG_LEN].to_owned()
 }
 
-/// A chave é de uma cópia feita por este sistema, na pasta dele?
+/// Nome do arquivo para um instante.
+#[must_use]
+pub fn file_name_for(at: DateTime<Utc>, tag: &str) -> String {
+    format!(
+        "{FILE_PREFIX}{}-{tag}{FILE_SUFFIX}",
+        at.format("%Y%m%d-%H%M%S")
+    )
+}
+
+/// A chave é de uma cópia feita por um NetMonitor, na pasta dele?
 ///
 /// É a barreira da retenção **e** da restauração: o explorador navega o bucket
 /// inteiro, mas restaurar só aceita o que tem forma de backup.
@@ -84,22 +119,33 @@ pub fn is_backup_key(key: &str) -> bool {
     let Some((dir, name)) = key.rsplit_once('/') else {
         return false;
     };
-    dir == BACKUP_DIR && is_backup_name(name)
+    dir == BACKUP_DIR && parse_name(name).is_some()
 }
 
-fn is_backup_name(name: &str) -> bool {
-    name.strip_prefix(FILE_PREFIX)
-        .and_then(|rest| rest.strip_suffix(FILE_SUFFIX))
-        .is_some_and(|stamp| {
-            stamp.len() == 15
-                && stamp.chars().enumerate().all(|(index, c)| {
-                    if index == 8 {
-                        c == '-'
-                    } else {
-                        c.is_ascii_digit()
-                    }
-                })
-        })
+/// O que o nome de uma cópia diz: o instante e a instalação (as de versões
+/// anteriores não a traziam).
+fn parse_name(name: &str) -> Option<(&str, Option<&str>)> {
+    let rest = name.strip_prefix(FILE_PREFIX)?.strip_suffix(FILE_SUFFIX)?;
+    let (stamp, tail) = rest.split_at_checked(STAMP_LEN)?;
+    let dated = stamp.bytes().enumerate().all(|(index, byte)| {
+        if index == 8 {
+            byte == b'-'
+        } else {
+            byte.is_ascii_digit()
+        }
+    });
+    if !dated {
+        return None;
+    }
+    if tail.is_empty() {
+        return Some((stamp, None));
+    }
+    let tag = tail.strip_prefix('-')?;
+    let valid = tag.len() == TAG_LEN
+        && tag
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    valid.then_some((stamp, Some(tag)))
 }
 
 /// Envia uma cópia da configuração atual ao destino do plano e aplica a
@@ -209,6 +255,47 @@ async fn upload(
     at: DateTime<Utc>,
 ) -> AppResult<RunOutcome> {
     let explorer = destination.explorer()?;
+    let entry = send(db, destination, explorer.as_ref(), app_version, at).await?;
+    let pruned =
+        confirm_and_prune(explorer.as_ref(), destination.row.id, &entry, retention).await?;
+    Ok(RunOutcome { entry, pruned })
+}
+
+/// Guarda a configuração de agora no destino, antes de uma restauração a
+/// apagar. Não aplica retenção: nada pode sumir do destino neste momento.
+/// `None` quando ainda não há nada cadastrado (instalação nova).
+///
+/// Quem chama já segura a trava de [`RUN_SCOPE`].
+///
+/// # Errors
+///
+/// Falha da exportação ou do envio.
+pub async fn safety_copy(
+    db: &DatabaseConnection,
+    destination: &Destination,
+    app_version: String,
+) -> AppResult<Option<String>> {
+    let registered = sites::Entity::find().count(db).await?
+        + devices::Entity::find()
+            .filter(devices::Column::SystemKey.is_null())
+            .count(db)
+            .await?;
+    if registered == 0 {
+        return Ok(None);
+    }
+    let explorer = destination.explorer()?;
+    let entry = send(db, destination, explorer.as_ref(), app_version, Utc::now()).await?;
+    Ok(Some(entry.name))
+}
+
+/// Exporta a configuração e a envia.
+async fn send(
+    db: &DatabaseConnection,
+    destination: &Destination,
+    explorer: &dyn StorageExplorer,
+    app_version: String,
+    at: DateTime<Utc>,
+) -> AppResult<BackupEntry> {
     let file = backup::export(db, app_version).await?;
     let body = tokio::task::spawn_blocking(move || serde_json::to_vec(&file))
         .await
@@ -216,7 +303,7 @@ async fn upload(
         .map_err(|err| AppError::Internal(anyhow::anyhow!("serializar backup: {err}")))?;
     let body_len = body.len();
 
-    let name = file_name_for(at);
+    let name = file_name_for(at, &installation_tag());
     let key = format!("{BACKUP_DIR}/{name}");
     // O adapter envia a partir de um arquivo (o SFTP e o `opendal` fazem
     // streaming dele). O temporário leva o id do destino e um sufixo aleatório:
@@ -227,33 +314,59 @@ async fn upload(
         uuid::Uuid::new_v4()
     ));
     let temp = write_private_temp(temp_path, body).await?;
-    explorer.put_file(&key, temp.path()).await?;
+    service::put_and_remember(db, destination, explorer, &key, temp.path()).await?;
     drop(temp);
 
-    // Primeiro uso de um SFTP: a identidade vista no envio passa a valer.
-    service::remember_identity(db, destination, explorer.as_ref()).await?;
+    Ok(BackupEntry {
+        key,
+        name,
+        size: i64::try_from(body_len).ok(),
+        last_modified: Some(at.to_rfc3339()),
+        same_installation: Some(true),
+    })
+}
 
-    let pruned = match prune(explorer.as_ref(), retention).await {
-        Ok(pruned) => pruned,
+/// Confere no destino a cópia que acabou de subir e só então apaga as antigas.
+///
+/// # Errors
+///
+/// A cópia chegou com outro tamanho: um envio cortado que o destino aceitou.
+/// As antigas ficam — a boa mais recente pode ser uma delas. Não conseguir
+/// listar ou apagar não falha o backup: a cópia nova está lá.
+async fn confirm_and_prune(
+    explorer: &dyn StorageExplorer,
+    destination_id: i64,
+    sent: &BackupEntry,
+    retention: i32,
+) -> AppResult<usize> {
+    let entries = match list_with(explorer).await {
+        Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(
-                destination = destination.row.id,
+                destination = destination_id,
                 %error,
                 "backup enviado, mas a retenção das cópias antigas falhou"
             );
-            0
+            return Ok(0);
         }
     };
-
-    Ok(RunOutcome {
-        entry: BackupEntry {
-            key,
-            name,
-            size: i64::try_from(body_len).ok(),
-            last_modified: Some(at.to_rfc3339()),
-        },
-        pruned,
-    })
+    let Some(stored) = entries.iter().find(|entry| entry.name == sent.name) else {
+        tracing::warn!(
+            destination = destination_id,
+            name = %sent.name,
+            "a cópia enviada não apareceu na listagem do destino; as antigas foram mantidas"
+        );
+        return Ok(0);
+    };
+    if let (Some(stored), Some(expected)) = (stored.size, sent.size) {
+        if stored != expected {
+            return Err(AppError::business_rule(format!(
+                "A cópia chegou incompleta ao destino ({stored} de {expected} bytes). As cópias \
+                 anteriores foram mantidas."
+            )));
+        }
+    }
+    Ok(prune(explorer, &entries, retention, &sent.name).await)
 }
 
 /// As cópias guardadas no destino, da mais recente para a mais antiga.
@@ -267,6 +380,7 @@ pub async fn list(destination: &Destination) -> AppResult<Vec<BackupEntry>> {
 }
 
 async fn list_with(explorer: &dyn StorageExplorer) -> Result<Vec<BackupEntry>, StorageError> {
+    let own_tag = installation_tag();
     let mut entries = Vec::new();
     let mut cursor = None;
     loop {
@@ -285,6 +399,9 @@ async fn list_with(explorer: &dyn StorageExplorer) -> Result<Vec<BackupEntry>, S
                 .into_iter()
                 .filter(|object| !object.is_directory && is_backup_key(&object.key))
                 .map(|object| BackupEntry {
+                    same_installation: parse_name(&object.name)
+                        .and_then(|(_, tag)| tag)
+                        .map(|tag| tag == own_tag),
                     key: object.key,
                     name: object.name,
                     size: object.size,
@@ -302,12 +419,52 @@ async fn list_with(explorer: &dyn StorageExplorer) -> Result<Vec<BackupEntry>, S
     Ok(entries)
 }
 
-/// Apaga as cópias além das `retention` mais recentes.
-async fn prune(explorer: &dyn StorageExplorer, retention: i32) -> Result<usize, StorageError> {
+/// As cópias que a retenção pode apagar: as desta instalação além das
+/// `retention` mais recentes. `entries` vem da mais recente para a mais antiga.
+///
+/// `just_sent` nunca entra: com um relógio que já esteve adiantado, o nome dela
+/// perde para o de cópias "do futuro", e a retenção apagaria justamente a nova.
+fn expired<'a>(
+    entries: &'a [BackupEntry],
+    retention: i32,
+    just_sent: &str,
+) -> Vec<&'a BackupEntry> {
     let keep = usize::try_from(retention.max(1)).unwrap_or(1);
-    let entries = list_with(explorer).await?;
+    let unnamed_are_ours = unnamed_are_ours(entries);
+    entries
+        .iter()
+        .filter(|entry| entry.same_installation.unwrap_or(unnamed_are_ours))
+        .skip(keep)
+        .filter(|entry| entry.name != just_sent)
+        .collect()
+}
+
+/// As cópias sem instalação no nome (de versões anteriores) são daqui?
+///
+/// Só quando nada indica outro NetMonitor no mesmo destino: uma cópia de outra
+/// instalação, ou uma sem nome mais nova que a nossa primeira com nome — esta
+/// instalação já não as faz.
+fn unnamed_are_ours(entries: &[BackupEntry]) -> bool {
+    let first_named = entries
+        .iter()
+        .filter(|entry| entry.same_installation == Some(true))
+        .map(|entry| entry.name.as_str())
+        .min();
+    entries.iter().all(|entry| match entry.same_installation {
+        Some(ours) => ours,
+        None => first_named.is_none_or(|first| entry.name.as_str() < first),
+    })
+}
+
+/// Apaga as cópias vencidas desta instalação e devolve quantas saíram.
+async fn prune(
+    explorer: &dyn StorageExplorer,
+    entries: &[BackupEntry],
+    retention: i32,
+    just_sent: &str,
+) -> usize {
     let mut pruned = 0;
-    for old in entries.iter().skip(keep) {
+    for old in expired(entries, retention, just_sent) {
         match explorer.delete_object(&old.key, false).await {
             Ok(()) => pruned += 1,
             Err(error) => {
@@ -315,16 +472,19 @@ async fn prune(explorer: &dyn StorageExplorer, retention: i32) -> Result<usize, 
             }
         }
     }
-    Ok(pruned)
+    pruned
 }
 
-/// Lê uma cópia do destino.
+/// Baixa uma cópia do destino e confere que é da configuração.
+///
+/// O arquivo vem inteiro para a memória antes de tocar no banco: um destino
+/// lento não segura a transação que já apagou tudo.
 ///
 /// # Errors
 ///
-/// Chave que não é de backup, arquivo grande demais, ausente ou que não é um
-/// JSON de backup.
-pub async fn read(destination: &Destination, key: &str) -> AppResult<BackupFile> {
+/// Chave que não é de backup, arquivo grande demais, ausente, incompleto ou que
+/// não é um backup da configuração.
+async fn read(destination: &Destination, key: &str) -> AppResult<(Bytes, Preview)> {
     let key = normalize_path(key);
     if !is_backup_key(&key) {
         return Err(AppError::validation(
@@ -344,34 +504,48 @@ pub async fn read(destination: &Destination, key: &str) -> AppResult<BackupFile>
             "O arquivo passa de 256 MB — não é um backup deste sistema",
         ));
     }
-    tokio::task::spawn_blocking(move || serde_json::from_slice(&body))
-        .await
-        .map_err(|err| AppError::Internal(anyhow::anyhow!("ler backup: {err}")))?
-        .map_err(|err| AppError::validation(format!("O arquivo não é um backup válido: {err}")))
+    let body = Bytes::from(body);
+    let preview = file_restore::inspect(std::io::Cursor::new(body.clone())).await?;
+    if preview.scope != BackupScope::Config {
+        return Err(AppError::validation(
+            "Este arquivo é um backup completo: baixe-o e restaure pelo envio de arquivo",
+        ));
+    }
+    Ok((body, preview))
 }
 
 /// O que uma cópia contém, sem tocar no banco.
 ///
 /// # Errors
 ///
-/// Ver [`read`] e [`backup::inspect`].
-pub async fn preview(destination: &Destination, key: &str) -> AppResult<TableCounts> {
-    backup::inspect(&read(destination, key).await?)
+/// Cópia que não pode ser lida ou restaurada.
+pub async fn preview(destination: &Destination, key: &str) -> AppResult<Preview> {
+    Ok(read(destination, key).await?.1)
 }
 
-/// Substitui a configuração atual pela da cópia.
+/// Substitui a configuração atual pela da cópia, guardando antes a atual no
+/// mesmo destino.
 ///
 /// # Errors
 ///
-/// Ver [`read`] e [`backup::restore`]; o banco fica intocado em qualquer falha.
+/// Ver [`preview`] e [`file_restore::restore`]; o banco fica intocado em
+/// qualquer falha.
 pub async fn restore(
     db: &DatabaseConnection,
     memories: &IdKeyedMemories,
     destination: &Destination,
     key: &str,
-) -> AppResult<TableCounts> {
-    let file = read(destination, key).await?;
-    backup::restore(db, memories, &file).await
+) -> AppResult<Restored> {
+    let (body, _) = read(destination, key).await?;
+    file_restore::restore(
+        db,
+        None,
+        memories,
+        std::io::Cursor::new(body),
+        None,
+        Some(destination),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -384,7 +558,12 @@ mod tests {
     #[test]
     fn o_nome_carrega_o_instante_em_largura_fixa() {
         let at = Utc.with_ymd_and_hms(2026, 3, 7, 4, 5, 6).unwrap();
-        assert_eq!(file_name_for(at), "netmonitor-backup-20260307-040506.json");
+        let name = file_name_for(at, "1a2b3c4d");
+        assert_eq!(name, "netmonitor-backup-20260307-040506-1a2b3c4d.json");
+        assert_eq!(
+            parse_name(&name),
+            Some(("20260307-040506", Some("1a2b3c4d")))
+        );
     }
 
     #[test]
@@ -399,6 +578,8 @@ mod tests {
             "netmonitor-backup-20260307-040506.json",
             "outra/netmonitor-backups/netmonitor-backup-20260307-040506.json",
             "netmonitor-backups/netmonitor-backup-20260307-040506.json.bak",
+            "netmonitor-backups/netmonitor-backup-20260307-040506-antigo.json",
+            "netmonitor-backups/netmonitor-backup-20260307-é40506.json",
         ] {
             assert!(!is_backup_key(other), "aceitou {other}");
         }
@@ -451,7 +632,8 @@ mod tests {
         ])
         .await;
 
-        assert_eq!(prune(&explorer, 2).await.unwrap(), 1);
+        let entries = list_with(&explorer).await.unwrap();
+        assert_eq!(prune(&explorer, &entries, 2, "").await, 1);
 
         let folder = dir.path().join(BACKUP_DIR);
         assert!(!folder
@@ -472,5 +654,105 @@ mod tests {
         let explorer = LocalExplorer::new(&LocalConfig::default(), dir.path()).unwrap();
         assert!(list_with(&explorer).await.unwrap().is_empty());
         assert!(Path::new(dir.path()).exists());
+    }
+
+    fn copia(stamp: &str, tag: Option<&str>) -> BackupEntry {
+        let name = match tag {
+            Some(tag) => format!("{FILE_PREFIX}{stamp}-{tag}{FILE_SUFFIX}"),
+            None => format!("{FILE_PREFIX}{stamp}{FILE_SUFFIX}"),
+        };
+        BackupEntry {
+            key: format!("{BACKUP_DIR}/{name}"),
+            name,
+            size: Some(2),
+            last_modified: None,
+            same_installation: tag.map(|tag| tag == "aaaaaaaa"),
+        }
+    }
+
+    fn vencidas(entries: &[BackupEntry], retention: i32, nova: &str) -> Vec<String> {
+        expired(entries, retention, nova)
+            .into_iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    /// Dois NetMonitor no mesmo bucket: reter uma cópia aqui não pode apagar
+    /// as de lá, nem as antigas de que não se sabe o dono.
+    #[test]
+    fn a_retencao_nao_toca_nas_copias_de_outra_instalacao() {
+        let entries = [
+            copia("20260305-000000", Some("aaaaaaaa")),
+            copia("20260304-000000", Some("bbbbbbbb")),
+            copia("20260303-000000", Some("aaaaaaaa")),
+            copia("20260302-000000", None),
+        ];
+        assert_eq!(
+            vencidas(&entries, 1, &entries[0].name),
+            vec![entries[2].name.clone()]
+        );
+    }
+
+    #[test]
+    fn as_copias_antigas_sem_instalacao_seguem_na_retencao_quando_sao_daqui() {
+        let entries = [
+            copia("20260305-000000", Some("aaaaaaaa")),
+            copia("20260304-000000", None),
+            copia("20260303-000000", None),
+        ];
+        assert_eq!(
+            vencidas(&entries, 2, &entries[0].name),
+            vec![entries[2].name.clone()]
+        );
+        // Uma sem nome mais nova que a nossa: outro NetMonitor, ainda na
+        // versão anterior, grava no mesmo destino.
+        let dividido = [
+            copia("20260306-000000", None),
+            copia("20260305-000000", Some("aaaaaaaa")),
+            copia("20260304-000000", None),
+        ];
+        assert!(vencidas(&dividido, 1, &dividido[1].name).is_empty());
+    }
+
+    /// O relógio esteve adiantado: a cópia de agora é a "mais antiga" no nome.
+    #[test]
+    fn a_retencao_nunca_apaga_a_copia_que_acabou_de_subir() {
+        let entries = [
+            copia("20350101-000000", Some("aaaaaaaa")),
+            copia("20260305-000000", Some("aaaaaaaa")),
+        ];
+        assert!(vencidas(&entries, 1, &entries[1].name).is_empty());
+    }
+
+    /// O destino aceitou um envio cortado: não é sucesso, e as boas ficam.
+    #[tokio::test]
+    async fn copia_que_chega_cortada_falha_e_preserva_as_anteriores() {
+        let nova = file_name_for(Utc::now(), &installation_tag());
+        let (dir, explorer) =
+            explorer_with(&["netmonitor-backup-20260101-000000.json", &nova]).await;
+        let sent = BackupEntry {
+            key: format!("{BACKUP_DIR}/{nova}"),
+            name: nova.clone(),
+            size: Some(9_999),
+            last_modified: None,
+            same_installation: Some(true),
+        };
+        let erro = confirm_and_prune(&explorer, 1, &sent, 1).await.unwrap_err();
+        assert!(erro.to_string().contains("incompleta"), "{erro}");
+        assert!(dir
+            .path()
+            .join(BACKUP_DIR)
+            .join("netmonitor-backup-20260101-000000.json")
+            .exists());
+
+        // Com o tamanho certo, a retenção segue.
+        let inteira = BackupEntry {
+            size: Some(2),
+            ..sent
+        };
+        assert_eq!(
+            confirm_and_prune(&explorer, 1, &inteira, 1).await.unwrap(),
+            1
+        );
     }
 }

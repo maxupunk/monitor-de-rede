@@ -33,7 +33,28 @@ pub fn quote_literal(family: EngineFamily, value: &str) -> String {
     }
 }
 
-/// Valida um nome de banco que **o operador** digitou (criar, restaurar).
+/// Valida o nome de um banco que **já existe** (ou existiu: o do cabeçalho de
+/// uma cópia). O SGBD já o aceitou, então espaço, acento, ponto ou número no
+/// começo valem — recusá-los deixaria uma cópia sem poder voltar ao banco de
+/// onde saiu. Vai sempre citado por [`quote_ident`].
+///
+/// # Errors
+///
+/// [`DatabaseError::InvalidName`] para vazio, com NUL ou acima do limite do
+/// SGBD (63 bytes no PostgreSQL, 64 caracteres no MySQL).
+pub fn validate_existing_name(family: EngineFamily, name: &str) -> Result<&str, DatabaseError> {
+    let fits = match family {
+        EngineFamily::Postgres => name.len() <= 63,
+        EngineFamily::Mysql => name.chars().count() <= 64,
+    };
+    if fits && !name.is_empty() && !name.contains('\0') {
+        Ok(name)
+    } else {
+        Err(DatabaseError::InvalidName(format!("\"{name}\"")))
+    }
+}
+
+/// Valida o nome que **o operador** digitou para um banco **novo**.
 ///
 /// Mais estrito que [`quote_ident`] de propósito: este nome vai num `CREATE
 /// DATABASE`, e um nome com espaço ou ponto e vírgula seria, na melhor das
@@ -85,6 +106,25 @@ mod tests {
     fn literal_dobra_aspas_e_no_mysql_a_barra() {
         assert_eq!(quote_literal(EngineFamily::Postgres, "d'água"), "'d''água'");
         assert_eq!(quote_literal(EngineFamily::Mysql, "a\\b'c"), "'a\\\\b''c'");
+    }
+
+    #[test]
+    fn banco_que_ja_existe_aceita_o_nome_que_o_sgbd_aceitou() {
+        for family in [EngineFamily::Postgres, EngineFamily::Mysql] {
+            for ok in ["1app", "Estoque Central", "produção", "erp.2026", "a\"b`c;"] {
+                assert!(validate_existing_name(family, ok).is_ok(), "recusou {ok:?}");
+            }
+            for bad in ["", "a\0b", &"a".repeat(65)] {
+                assert!(
+                    validate_existing_name(family, bad).is_err(),
+                    "aceitou {bad:?}"
+                );
+            }
+        }
+        // O PostgreSQL conta bytes; o MySQL, caracteres.
+        let accents = "ã".repeat(40);
+        assert!(validate_existing_name(EngineFamily::Postgres, &accents).is_err());
+        assert!(validate_existing_name(EngineFamily::Mysql, &accents).is_ok());
     }
 
     #[test]

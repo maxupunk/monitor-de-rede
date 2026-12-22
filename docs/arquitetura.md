@@ -551,7 +551,7 @@ POST     /api/vpn/peers/{id}/rotate | /firewall-hints
 
 ### Backup de configuração
 
-`GET /api/backup/export` devolve um JSON com as 12 tabelas de configuração
+`GET /api/backup/export` devolve um JSON com as 13 tabelas de configuração
 (`services::backup::service::BACKED_UP_TABLES`). Ficam de fora a telemetria — é
 histórico, cresce sem limite e volta a ser produzida no ciclo seguinte — e
 `users`, porque conta de acesso não é configuração e restaurá-la trocaria as

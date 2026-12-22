@@ -762,6 +762,10 @@ void main() {
           find.widgetWithText(TextField, 'Host / IP'),
           '10.0.0.20',
         );
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Usuário'),
+          'backup',
+        );
         final saveBtn = find.text('Salvar conexão');
         await tester.ensureVisible(saveBtn);
         await tester.tap(saveBtn);

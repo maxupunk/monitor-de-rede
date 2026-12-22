@@ -105,11 +105,57 @@ pub struct Job {
 struct JobState {
     snapshot: DatabaseJobSnapshot,
     last_publish: Option<Instant>,
+    last_activity: Instant,
 }
 
 struct Inner {
     state: Mutex<JobState>,
     bus: Option<EventBus>,
+}
+
+impl Inner {
+    fn publish(&self, snapshot: &DatabaseJobSnapshot) {
+        let Some(bus) = &self.bus else {
+            return;
+        };
+        let key = snapshot_key(snapshot.kind, snapshot.connection_id);
+        bus.publish_snapshot(EVENT, key, serde_json::json!(snapshot));
+    }
+}
+
+/// Uma execução que some sem dizer como terminou (pânico, rotina interrompida
+/// porque este processo deixou de ser o líder) deixaria a tela "em andamento"
+/// para sempre: o snapshot fica no barramento.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let snapshot = {
+            let state = self
+                .state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.snapshot.status != DatabaseJobStatus::Running {
+                return;
+            }
+            finish_snapshot(
+                &mut state.snapshot,
+                false,
+                "Interrompido antes de concluir".to_string(),
+            );
+            state.snapshot.clone()
+        };
+        self.publish(&snapshot);
+    }
+}
+
+fn finish_snapshot(state: &mut DatabaseJobSnapshot, ok: bool, message: String) {
+    state.status = if ok {
+        DatabaseJobStatus::Success
+    } else {
+        DatabaseJobStatus::Failed
+    };
+    state.stage = if ok { "Concluído" } else { "Falhou" }.to_string();
+    state.message = Some(message);
+    state.finished_at = Some(Utc::now().to_rfc3339());
 }
 
 impl Job {
@@ -140,11 +186,12 @@ impl Job {
                         finished_at: None,
                     },
                     last_publish: None,
+                    last_activity: Instant::now(),
                 }),
                 bus,
             }),
         };
-        job.publish_snapshot(job.snapshot());
+        job.inner.publish(&job.snapshot());
         job
     }
 
@@ -164,6 +211,7 @@ impl Job {
         let to_publish = {
             let mut guard = self.lock();
             change(&mut guard.snapshot);
+            guard.last_activity = Instant::now();
             if self.inner.bus.is_none() {
                 None
             } else if force
@@ -178,8 +226,14 @@ impl Job {
             }
         };
         if let Some(snapshot) = to_publish {
-            self.publish_snapshot(snapshot);
+            self.inner.publish(&snapshot);
         }
+    }
+
+    /// Há quanto tempo nada avança.
+    #[must_use]
+    pub fn idle_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.lock().last_activity)
     }
 
     /// Passou para o banco `database`; zera os contadores do anterior.
@@ -224,27 +278,7 @@ impl Job {
     /// Fim, com a mensagem que a tela mostra.
     pub fn finish(&self, ok: bool, message: impl Into<String>) {
         let message = message.into();
-        self.update(
-            |state| {
-                state.status = if ok {
-                    DatabaseJobStatus::Success
-                } else {
-                    DatabaseJobStatus::Failed
-                };
-                state.stage = if ok { "Concluído" } else { "Falhou" }.to_string();
-                state.message = Some(message);
-                state.finished_at = Some(Utc::now().to_rfc3339());
-            },
-            true,
-        );
-    }
-
-    fn publish_snapshot(&self, snapshot: DatabaseJobSnapshot) {
-        let Some(bus) = &self.inner.bus else {
-            return;
-        };
-        let key = snapshot_key(snapshot.kind, snapshot.connection_id);
-        bus.publish_snapshot(EVENT, key, serde_json::json!(snapshot));
+        self.update(|state| finish_snapshot(state, ok, message), true);
     }
 }
 
@@ -331,6 +365,27 @@ mod tests {
         assert_eq!(drain(&mut rx), 1);
         job.finish(true, "ok");
         assert_eq!(drain(&mut rx), 1);
+    }
+
+    /// Pânico ou troca de líder no meio: a tela não fica "em andamento".
+    #[test]
+    fn execucao_abandonada_sai_como_falha_no_barramento() {
+        let bus = EventBus::create();
+        let mut rx = bus.subscribe();
+        let job = Job::start(Some(bus.clone()), DatabaseJobKind::Backup, 12, 1);
+        drop(job.clone());
+        drain(&mut rx);
+        drop(job);
+        let event = rx.try_recv().expect("o fim é publicado");
+        assert!(serde_json::to_string(&event)
+            .unwrap()
+            .contains("\"failed\""));
+
+        let job = Job::start(Some(bus.clone()), DatabaseJobKind::Backup, 12, 1);
+        job.finish(true, "ok");
+        drain(&mut rx);
+        drop(job);
+        assert_eq!(drain(&mut rx), 0, "quem terminou não é republicado");
     }
 
     #[test]

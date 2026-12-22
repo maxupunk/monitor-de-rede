@@ -11,12 +11,15 @@ use chrono::{DateTime, Utc};
 use loco_rs::app::AppContext;
 
 use super::{copies, notify, plan};
-use crate::services::{
-    shared::{
-        errors::{AppError, AppResult},
-        run_guard::RunGuard,
+use crate::{
+    models::system_backup_plan,
+    services::{
+        shared::{
+            errors::{AppError, AppResult},
+            run_guard::RunGuard,
+        },
+        storage,
     },
-    storage,
 };
 
 #[cfg(doc)]
@@ -53,7 +56,7 @@ pub async fn run(ctx: AppContext) {
 /// Propaga a falha de [`copies::run`].
 pub async fn run_plan(
     ctx: &AppContext,
-    current: &crate::models::system_backup_plan::Model,
+    current: &system_backup_plan::Model,
     destination: &storage::service::Destination,
     trigger: &'static str,
 ) -> AppResult<copies::RunOutcome> {
@@ -79,6 +82,33 @@ pub async fn run_plan(
     result
 }
 
+/// O que fica no plano ligado cujo destino foi excluído.
+const DESTINATION_REMOVED: &str =
+    "O destino do backup automático foi excluído: nenhuma cópia está sendo feita. Escolha outro destino.";
+
+/// O plano está ligado, mas o destino dele foi excluído (a FK o anula)?
+///
+/// A tela não deixa ligar sem destino; então é só assim que se chega aqui — e,
+/// para a agenda, o plano parecia desligado: as cópias paravam em silêncio.
+fn lost_destination(plan: &system_backup_plan::Model) -> bool {
+    plan.backup_enabled && plan.storage_destination_id.is_none()
+}
+
+/// Avisa, uma vez, que o plano ficou sem destino.
+async fn report_lost_destination(
+    ctx: &AppContext,
+    current: &system_backup_plan::Model,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    if current.last_backup_error.as_deref() == Some(DESTINATION_REMOVED) {
+        return Ok(());
+    }
+    copies::record_failure(&ctx.db, current, now, DESTINATION_REMOVED).await?;
+    notify::notify_system_backup_failed(ctx, None, "scheduled", DESTINATION_REMOVED).await;
+    plan::publish_updated(ctx).await;
+    Ok(())
+}
+
 /// Faz a cópia do sistema se o plano venceu. Devolve se rodou.
 ///
 /// A falha fica gravada no plano (ou só no log, quando nem o destino abre) e
@@ -89,6 +119,10 @@ pub async fn run_plan(
 /// Só a falha da leitura do plano.
 pub async fn run_due(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<bool> {
     let current = plan::get(&ctx.db).await?;
+    if lost_destination(&current) {
+        report_lost_destination(ctx, &current, now).await?;
+        return Ok(false);
+    }
     if !plan::policy(&current).is_due(now) {
         return Ok(false);
     }

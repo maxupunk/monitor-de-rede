@@ -10,6 +10,7 @@ use axum::{
     response::IntoResponse,
 };
 use loco_rs::prelude::*;
+use tokio_util::io::ReaderStream;
 
 use crate::{
     dtos::storages::{
@@ -17,8 +18,10 @@ use crate::{
     },
     services::{
         audit::{AuditAction, ResourceType},
-        shared::errors::AppResult,
-        storage::{assert_deletable, normalize_path, service},
+        shared::errors::{AppError, AppResult},
+        storage::{
+            assert_deletable, leaf_name, normalize_path, service, StorageError, StorageProvider,
+        },
     },
     views::storages::{
         StorageBrowseResponse, StorageDestinationDetail, StorageDestinationResponse,
@@ -64,8 +67,14 @@ async fn meta() -> AppResult<Response> {
 }
 
 async fn show(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
-    let destination = service::load(&ctx.db, id).await?;
-    Ok(format::json(StorageDestinationDetail::from(&destination))?)
+    let row = service::find(&ctx.db, id).await?;
+    let provider = StorageProvider::parse(&row.provider)?;
+    let detail = match service::open(row.clone()) {
+        Ok(destination) => StorageDestinationDetail::from(&destination),
+        // O formulário precisa abrir: é nele que a credencial é reinformada.
+        Err(_) => StorageDestinationDetail::unreadable(&row, provider),
+    };
+    Ok(format::json(detail)?)
 }
 
 async fn store(
@@ -165,34 +174,66 @@ async fn browse(
 
 async fn download(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Query(query): Query<StorageObjectQuery>,
 ) -> AppResult<Response> {
     let destination = service::load(&ctx.db, id).await?;
     let key = normalize_path(&query.key);
-    let reader = destination.explorer()?.read_object(&key).await?;
-    // Aspas e quebras de linha no nome quebrariam o cabeçalho.
-    let filename: String = crate::services::storage::leaf_name(&key)
-        .chars()
-        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n'))
-        .collect();
-    let filename = if filename.is_empty() {
-        "download".to_string()
-    } else {
-        filename
-    };
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!(r#"attachment; filename="{filename}""#),
-            ),
-        ],
-        Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+    let explorer = destination.explorer()?;
+    // O tamanho vai no cabeçalho para o navegador recusar um download cortado
+    // no meio. Sem ele (credencial que não consulta metadados), só baixa.
+    let size = explorer.object_metadata(&key).await.map(|meta| meta.size);
+    if let Err(error @ StorageError::NotFound(_)) = size {
+        return Err(error.into());
+    }
+    let reader = explorer.read_object(&key).await?;
+    audit(
+        &ctx,
+        &headers,
+        AuditAction::Execute,
+        (destination.row.id, &destination.row.name),
+        format!(
+            "Arquivo '{key}' baixado do destino '{}'",
+            destination.row.name
+        ),
     )
-        .into_response())
+    .await;
+
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_DISPOSITION, attachment(&leaf_name(&key)));
+    if let Ok(size) = size {
+        response = response.header(header::CONTENT_LENGTH, size);
+    }
+    response
+        .body(Body::from_stream(ReaderStream::new(reader)))
+        .map_err(|error| AppError::Internal(error.into()))
+}
+
+/// `Content-Disposition` de um nome qualquer (RFC 6266): o nome em UTF-8 vai
+/// codificado em `filename*`, e `filename` leva a versão ASCII para quem não o
+/// entende. Um caractere de controle no nome não derruba a resposta.
+fn attachment(name: &str) -> String {
+    let ascii: String = name
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            c if c.is_ascii_graphic() || c == ' ' => c,
+            _ => '_',
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect();
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
 async fn delete_object(
@@ -233,4 +274,17 @@ pub fn routes() -> Routes {
         .add("/{id}/browse", get(browse))
         .add("/{id}/download", get(download))
         .add("/{id}/objects", delete(delete_object))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attachment;
+
+    #[test]
+    fn o_nome_do_anexo_sobrevive_a_acento_aspas_e_controle() {
+        assert_eq!(
+            attachment("cópia \"1\"\n.gz"),
+            "attachment; filename=\"c_pia _1__.gz\"; filename*=UTF-8''c%C3%B3pia%20%221%22%0A.gz"
+        );
+    }
 }

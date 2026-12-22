@@ -83,6 +83,9 @@ pub fn failure_message(
 }
 
 /// Publica `backup:failed` no SSE e envia pelos canais da central + Web Push.
+///
+/// Os canais externos seguem à parte: um Telegram que não responde não pode
+/// segurar a vez da conexão nem o próximo backup da fila.
 pub async fn send_failure(
     ctx: &AppContext,
     kind: FailureKind,
@@ -118,7 +121,8 @@ pub async fn send_failure(
         trigger,
         error,
     );
-    central.notify(ctx, &message).await;
+    let ctx = ctx.clone();
+    tokio::spawn(async move { central.notify(&ctx, &message).await });
 }
 
 #[cfg(test)]

@@ -5,10 +5,11 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/database_models.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
-/// Abre o formulário modal de criação/edição de conexão de banco de dados (ADR 013).
+/// Abre o formulário modal de criação/edição de conexão de banco de dados.
 Future<void> showDatabaseConnectionFormSheet(
   BuildContext context, {
   DatabaseConnectionResponse? existing,
@@ -16,8 +17,7 @@ Future<void> showDatabaseConnectionFormSheet(
   return showAdaptiveFormSheet<void>(
     context: context,
     title: existing == null ? 'Novo banco de dados' : 'Editar ${existing.name}',
-    subtitle:
-        'Backup consistente via central ou ponte segura do agente (ADR 013)',
+    subtitle: 'Onde o banco está, o que copiar e de quanto em quanto tempo.',
     maxWidth: 740,
     builder: (_) => DatabaseConnectionFormBody(existing: existing),
   );
@@ -59,6 +59,11 @@ class _DatabaseConnectionFormBodyState
   bool _probing = false;
   bool _probeFailed = false;
   String? _probeInfo;
+  SemanticTone _probeTone = SemanticTone.success;
+
+  /// Só depois do teste se sabe quais bancos existem de verdade.
+  bool _probedDatabases = false;
+  bool _showAllContainers = false;
   bool _saving = false;
   String? _error;
 
@@ -124,9 +129,40 @@ class _DatabaseConnectionFormBodyState
     super.dispose();
   }
 
+  int get _defaultPort => _engine == 'postgres' ? 5432 : 3306;
+
+  static String? _rangeError(String text, int max, String unit) {
+    final value = int.tryParse(text.trim());
+    return value == null || value < 1 || value > max
+        ? 'De 1 a $max$unit'
+        : null;
+  }
+
+  String? get _portError => _rangeError(_portCtrl.text, 65535, '');
+  String? get _intervalError => _rangeError(_intervalCtrl.text, 720, ' horas');
+  String? get _retentionError =>
+      _rangeError(_retentionCtrl.text, 365, ' cópias');
+
+  /// O que falta para alcançar o banco, ou nulo.
+  String? _addressError() {
+    if (_hostCtrl.text.trim().isEmpty) return 'Informe o host do banco.';
+    if (_portError != null) return 'A porta deve ficar entre 1 e 65535.';
+    if (_userCtrl.text.trim().isEmpty) return 'Informe o usuário do banco.';
+    return null;
+  }
+
+  /// O resultado do teste vale para o que foi testado: mudou o endereço ou a
+  /// credencial, sai da tela.
+  void _forgetProbe() => setState(() {
+    _probeInfo = null;
+    _probeFailed = false;
+    _error = null;
+  });
+
   Future<void> _pickContainer(DatabaseContainer container) async {
     setState(() {
       _probing = true;
+      _probeInfo = null;
       _error = null;
     });
     try {
@@ -153,23 +189,37 @@ class _DatabaseConnectionFormBodyState
           _selectedDatabases = <String>{res.database!};
           _discoveredDatabases = <String>[res.database!];
         }
-        _probeInfo = chosen != null
-            ? 'Endereço resolvido (${chosen.kind}): ${chosen.host}:${chosen.port}. Informe a senha para testar.'
-            : 'Contêiner selecionado. Confira host/porta e informe a senha.';
+        _probedDatabases = false;
+        _probeFailed = false;
+        final reached = res.chosen;
+        _probeTone = reached != null
+            ? SemanticTone.success
+            : SemanticTone.warning;
+        _probeInfo = reached != null
+            ? 'O banco respondeu em ${reached.host}:${reached.port}. Informe a senha e teste.'
+            : 'O banco não respondeu em nenhum endereço do contêiner'
+                  '${res.attempts.isEmpty ? '' : ' (${res.attempts.map((a) => a.summary).join('; ')})'}. '
+                  'Confira o host e a porta, ou escolha o agente desse servidor.';
         _probing = false;
       });
     } catch (err) {
       if (!mounted) return;
       setState(() {
-        _error = describeError(err, fallback: 'Erro ao resolver container.');
+        _error = describeError(err, fallback: 'Erro ao consultar o contêiner.');
         _probing = false;
       });
     }
   }
 
   Future<bool> _runProbe() async {
+    final addressError = _addressError();
+    if (addressError != null) {
+      setState(() => _error = addressError);
+      return false;
+    }
     setState(() {
       _probing = true;
+      _probeInfo = null;
       _probeFailed = false;
       _error = null;
     });
@@ -180,9 +230,7 @@ class _DatabaseConnectionFormBodyState
             id: widget.existing?.id,
             engine: _engine,
             host: _hostCtrl.text.trim(),
-            port:
-                int.tryParse(_portCtrl.text.trim()) ??
-                (_engine == 'postgres' ? 5432 : 3306),
+            port: int.parse(_portCtrl.text.trim()),
             username: _userCtrl.text.trim(),
             password: _passCtrl.text,
             sslMode: _sslMode,
@@ -191,6 +239,8 @@ class _DatabaseConnectionFormBodyState
       if (!mounted) return false;
       setState(() {
         _discoveredDatabases = resp.databases;
+        _probedDatabases = true;
+        _probeTone = SemanticTone.success;
         _probeInfo =
             'Conectado (${formatLatency(resp.latencyMs)}) · ${resp.version} · ${countNoun(resp.databases.length, 'banco')}';
         _probing = false;
@@ -208,14 +258,21 @@ class _DatabaseConnectionFormBodyState
   }
 
   Future<void> _save() async {
-    if (_nameCtrl.text.trim().isEmpty || _hostCtrl.text.trim().isEmpty) {
-      setState(() => _error = 'Preencha nome e host do banco.');
+    final problem = _nameCtrl.text.trim().isEmpty
+        ? 'Informe um nome para a conexão.'
+        : _addressError() ??
+              (_intervalError != null || _retentionError != null
+                  ? 'Confira o intervalo e a quantidade de cópias.'
+                  : null) ??
+              // Lista vazia quer dizer "todos" para o servidor.
+              (!_allDatabases && _selectedDatabases.isEmpty
+                  ? 'Escolha ao menos um banco, ou ligue "Fazer backup de todos os bancos".'
+                  : null);
+    if (problem != null) {
+      setState(() => _error = problem);
       return;
     }
-    final storages = ref.read(storagesProvider).storages;
-    final resolvedStorageId = storages.any((s) => s.id == _storageDestinationId)
-        ? _storageDestinationId
-        : null;
+    final storageId = _storageDestinationId;
     setState(() {
       _saving = true;
       _error = null;
@@ -229,25 +286,27 @@ class _DatabaseConnectionFormBodyState
               name: _nameCtrl.text.trim(),
               engine: _engine,
               host: _hostCtrl.text.trim(),
-              port:
-                  int.tryParse(_portCtrl.text.trim()) ??
-                  (_engine == 'postgres' ? 5432 : 3306),
+              port: int.parse(_portCtrl.text.trim()),
               username: _userCtrl.text.trim(),
               password: _passCtrl.text.isEmpty ? null : _passCtrl.text,
               sslMode: _sslMode,
               databases: _allDatabases
                   ? const <String>[]
                   : _selectedDatabases.toList(),
-              storageDestinationId: resolvedStorageId,
+              storageDestinationId: storageId,
               viaProbeId: _viaProbeId,
-              backupEnabled: resolvedStorageId != null && _backupEnabled,
-              backupIntervalHours:
-                  int.tryParse(_intervalCtrl.text.trim()) ?? 24,
-              backupRetention: int.tryParse(_retentionCtrl.text.trim()) ?? 7,
+              backupEnabled: storageId != null && _backupEnabled,
+              backupIntervalHours: int.parse(_intervalCtrl.text.trim()),
+              backupRetention: int.parse(_retentionCtrl.text.trim()),
               container: _container,
             ),
           );
-      if (mounted) Navigator.of(context).pop();
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      Navigator.of(context).pop();
+      messenger.showSnackBar(
+        SnackBar(content: Text('Banco ${_nameCtrl.text.trim()} salvo.')),
+      );
     } catch (err) {
       if (!mounted) return;
       setState(() {
@@ -260,15 +319,54 @@ class _DatabaseConnectionFormBodyState
   @override
   Widget build(BuildContext context) {
     final dbState = ref.watch(databasesProvider);
-    final storages = ref.watch(storagesProvider).storages;
+    final storagesState = ref.watch(storagesProvider);
+    final storages = storagesState.storages;
     final discoveredContainers = dbState.containers.containers;
-    final resolvedStorageId = storages.any((s) => s.id == _storageDestinationId)
-        ? _storageDestinationId
-        : null;
+    // O destino salvo fica no formulário mesmo que a lista não tenha
+    // carregado: trocá-lo por "nenhum" desligaria o backup ao salvar.
+    final storageId = _storageDestinationId;
+    final storageListed = storages.any((s) => s.id == storageId);
+    final agentListed = dbState.agents.any((a) => a.id == _viaProbeId);
+    final databaseChoices = <String>{
+      ..._discoveredDatabases,
+      ..._selectedDatabases,
+    }.toList(growable: false);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        if (widget.existing == null &&
+            dbState.containersLoading &&
+            discoveredContainers.isEmpty) ...<Widget>[
+          const LinearProgressIndicator(),
+          const SizedBox(height: 6),
+          Text(
+            'Procurando bancos nos contêineres...',
+            style: context.textTheme.bodySmall,
+          ),
+          const SizedBox(height: 14),
+        ],
+        if (widget.existing == null &&
+            dbState.containersError != null) ...<Widget>[
+          InlineErrorPanel(
+            message:
+                '${dbState.containersError} Você ainda pode digitar o endereço abaixo.',
+            onRetry: () =>
+                ref.read(databasesProvider.notifier).fetchContainers(),
+          ),
+          const SizedBox(height: 14),
+        ],
+        if (widget.existing == null)
+          for (final issue in dbState.containers.issues) ...<Widget>[
+            NestedPanel(
+              tone: SemanticTone.warning,
+              child: Text(
+                '${issue.hostName}: ${issue.reason}',
+                style: context.textTheme.bodySmall,
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
         if (widget.existing == null &&
             discoveredContainers.isNotEmpty) ...<Widget>[
           NestedPanel(
@@ -312,16 +410,38 @@ class _DatabaseConnectionFormBodyState
                   spacing: 8,
                   runSpacing: 8,
                   children: discoveredContainers
-                      .take(10)
+                      .take(
+                        _showAllContainers ? discoveredContainers.length : 10,
+                      )
                       .map((c) {
+                        final linked = c.existingConnectionId != null;
                         return ActionChip(
                           avatar: const Icon(Icons.storage_outlined, size: 16),
-                          label: Text('${c.containerName} (${c.hostName})'),
-                          onPressed: () => _pickContainer(c),
+                          label: Text(
+                            '${c.containerName} (${c.hostName})'
+                            '${linked ? ' · já cadastrado' : (c.running ? '' : ' · parado')}',
+                          ),
+                          tooltip: linked
+                              ? 'Já protegido pela conexão ${c.existingConnectionName ?? 'cadastrada'}'
+                              : null,
+                          onPressed: linked || _probing
+                              ? null
+                              : () => _pickContainer(c),
                         );
                       })
                       .toList(growable: false),
                 ),
+                if (!_showAllContainers && discoveredContainers.length > 10)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton(
+                      onPressed: () =>
+                          setState(() => _showAllContainers = true),
+                      child: Text(
+                        'Mostrar todos (${discoveredContainers.length})',
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -354,9 +474,10 @@ class _DatabaseConnectionFormBodyState
             setState(() {
               _engine = next;
               if (_portCtrl.text == '5432' || _portCtrl.text == '3306') {
-                _portCtrl.text = next == 'postgres' ? '5432' : '3306';
+                _portCtrl.text = '$_defaultPort';
               }
             });
+            _forgetProbe();
           },
         ),
         const SizedBox(height: 12),
@@ -368,13 +489,13 @@ class _DatabaseConnectionFormBodyState
         const SizedBox(height: 12),
 
         AppDropdownFormField<int?>(
-          initialValue: dbState.agents.any((a) => a.id == _viaProbeId)
-              ? _viaProbeId
-              : null,
+          key: ValueKey<(int?, bool)>((_viaProbeId, agentListed)),
+          initialValue: _viaProbeId,
           decoration: const InputDecoration(
-            labelText: 'Rota de acesso (ADR 013)',
+            labelText: 'Como chegar ao banco',
             helperText:
-                'Agentes precisam da permissão "database" em AGENT_ALLOW.',
+                'Use um agente quando esta central não alcança a rede do banco.',
+            helperMaxLines: 2,
           ),
           items: <DropdownMenuItem<int?>>[
             const DropdownMenuItem<int?>(
@@ -384,6 +505,14 @@ class _DatabaseConnectionFormBodyState
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+            if (_viaProbeId != null && !agentListed)
+              DropdownMenuItem<int?>(
+                value: _viaProbeId,
+                child: Text(
+                  'Agente ${widget.existing?.viaProbeName ?? _viaProbeId}',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ...dbState.agents.map(
               (a) => DropdownMenuItem<int?>(
                 value: a.id,
@@ -395,12 +524,15 @@ class _DatabaseConnectionFormBodyState
               ),
             ),
           ],
-          onChanged: (v) => setState(() => _viaProbeId = v),
+          onChanged: (v) {
+            _viaProbeId = v;
+            _forgetProbe();
+          },
         ),
         if (_viaProbeId != null) ...<Widget>[
           const SizedBox(height: 10),
           CodeViewer(
-            title: 'Permissão obrigatória no agente remoto (ADR 013)',
+            title: 'O agente precisa desta permissão na configuração dele',
             code:
                 'AGENT_ALLOW=read,database\n'
                 'AGENT_DATABASE_TARGETS=${_hostCtrl.text.trim().isEmpty ? '172.16.0.0/12' : _hostCtrl.text.trim()}:${_portCtrl.text.trim()}',
@@ -438,6 +570,8 @@ class _DatabaseConnectionFormBodyState
           children: <Widget>[
             TextField(
               controller: _hostCtrl,
+              autocorrect: false,
+              onChanged: (_) => _forgetProbe(),
               decoration: InputDecoration(
                 labelText: 'Host / IP',
                 helperText: _container == null
@@ -449,7 +583,11 @@ class _DatabaseConnectionFormBodyState
             TextField(
               controller: _portCtrl,
               keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Porta'),
+              onChanged: (_) => _forgetProbe(),
+              decoration: InputDecoration(
+                labelText: 'Porta',
+                errorText: _portError,
+              ),
             ),
           ],
         ),
@@ -462,15 +600,18 @@ class _DatabaseConnectionFormBodyState
           children: <Widget>[
             TextField(
               controller: _userCtrl,
+              autocorrect: false,
+              onChanged: (_) => _forgetProbe(),
               decoration: const InputDecoration(labelText: 'Usuário'),
             ),
             TextField(
               controller: _passCtrl,
+              onChanged: (_) => _forgetProbe(),
               obscureText: true,
               decoration: InputDecoration(
                 labelText: 'Senha',
-                hintText: widget.existing?.passwordSet == true
-                    ? 'definida — deixe em branco para manter'
+                helperText: widget.existing?.passwordSet == true
+                    ? 'Já cadastrada — deixe em branco para manter'
                     : null,
               ),
             ),
@@ -529,7 +670,7 @@ class _DatabaseConnectionFormBodyState
         ),
         if (_probeInfo != null) ...<Widget>[
           const SizedBox(height: 10),
-          NestedPanel(tone: SemanticTone.success, child: Text(_probeInfo!)),
+          NestedPanel(tone: _probeTone, child: Text(_probeInfo!)),
         ],
         const SizedBox(height: 12),
 
@@ -539,16 +680,26 @@ class _DatabaseConnectionFormBodyState
           title: const Text('Fazer backup de todos os bancos'),
           onChanged: (v) => setState(() => _allDatabases = v),
         ),
-        if (!_allDatabases && _discoveredDatabases.isNotEmpty)
+        if (!_allDatabases && databaseChoices.isEmpty)
+          const NestedPanel(
+            tone: SemanticTone.info,
+            child: Text(
+              'Use "Testar e listar bancos" para escolher quais copiar.',
+            ),
+          )
+        else if (!_allDatabases)
           Wrap(
             spacing: 8,
             runSpacing: 8,
-            children: _discoveredDatabases
+            children: databaseChoices
                 .map((db) {
-                  final selected = _selectedDatabases.contains(db);
+                  // Marcado antes e sumido do servidor: continua à vista, para
+                  // poder ser desmarcado.
+                  final missing =
+                      _probedDatabases && !_discoveredDatabases.contains(db);
                   return FilterChip(
-                    selected: selected,
-                    label: Text(db),
+                    selected: _selectedDatabases.contains(db),
+                    label: Text(missing ? '$db (não encontrado)' : db),
                     onSelected: (checked) => setState(() {
                       if (checked) {
                         _selectedDatabases.add(db);
@@ -562,12 +713,20 @@ class _DatabaseConnectionFormBodyState
           ),
 
         const Divider(height: 24),
+        if (storagesState.error != null) ...<Widget>[
+          InlineErrorPanel(
+            message: 'Destinos não carregados: ${storagesState.error}',
+            onRetry: () => ref.read(storagesProvider.notifier).fetchStorages(),
+          ),
+          const SizedBox(height: 12),
+        ],
         AppDropdownFormField<int?>(
-          key: ValueKey<int?>(resolvedStorageId),
-          initialValue: resolvedStorageId,
+          key: ValueKey<(int?, bool)>((storageId, storageListed)),
+          initialValue: storageId,
           decoration: InputDecoration(
             labelText: 'Destino de armazenamento',
-            helperText: storages.isEmpty
+            helperMaxLines: 2,
+            helperText: storages.isEmpty && storagesState.loaded
                 ? 'Nenhum destino cadastrado — crie um na aba Destinos para habilitar backups.'
                 : null,
           ),
@@ -576,6 +735,14 @@ class _DatabaseConnectionFormBodyState
               value: null,
               child: Text('Nenhum destino', overflow: TextOverflow.ellipsis),
             ),
+            if (storageId != null && !storageListed)
+              DropdownMenuItem<int?>(
+                value: storageId,
+                child: Text(
+                  widget.existing?.storageDestinationName ?? 'Destino atual',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ...storages.map(
               (s) => DropdownMenuItem<int?>(
                 value: s.id,
@@ -599,16 +766,16 @@ class _DatabaseConnectionFormBodyState
 
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          value: resolvedStorageId != null && _backupEnabled,
+          value: storageId != null && _backupEnabled,
           title: const Text('Backup automático agendado'),
           subtitle: Text(
-            resolvedStorageId == null
+            storageId == null
                 ? (storages.isEmpty
                       ? 'Cadastre um destino na aba Destinos para ativar o agendamento.'
                       : 'Selecione um destino de armazenamento acima para ativar o agendamento.')
-                : 'Snapshot consistente sem travar escrita no banco.',
+                : 'A cópia não trava o uso do banco.',
           ),
-          onChanged: resolvedStorageId == null
+          onChanged: storageId == null
               ? null
               : (v) => setState(() {
                   _backupEnabledTouched = true;
@@ -623,12 +790,23 @@ class _DatabaseConnectionFormBodyState
             TextField(
               controller: _intervalCtrl,
               keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Intervalo (horas)'),
+              onChanged: (_) => setState(() => _error = null),
+              decoration: InputDecoration(
+                labelText: 'Fazer a cada (horas)',
+                helperText: '24 = uma vez por dia',
+                errorText: _intervalError,
+              ),
             ),
             TextField(
               controller: _retentionCtrl,
               keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Retenção (cópias)'),
+              onChanged: (_) => setState(() => _error = null),
+              decoration: InputDecoration(
+                labelText: 'Cópias guardadas de cada banco',
+                helperText: 'As mais antigas são apagadas do destino',
+                helperMaxLines: 2,
+                errorText: _retentionError,
+              ),
             ),
           ],
         ),
@@ -642,8 +820,18 @@ class _DatabaseConnectionFormBodyState
           alignment: Alignment.centerRight,
           child: FilledButton.icon(
             onPressed: _saving ? null : _save,
-            icon: Icon(_probeFailed ? Icons.warning_amber_rounded : Icons.save),
-            label: Text(_probeFailed ? 'Salvar mesmo assim' : 'Salvar conexão'),
+            icon: _saving
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Icon(_probeFailed ? Icons.warning_amber_rounded : Icons.save),
+            label: Text(
+              _saving
+                  ? 'Salvando...'
+                  : (_probeFailed ? 'Salvar mesmo assim' : 'Salvar conexão'),
+            ),
           ),
         ),
       ],

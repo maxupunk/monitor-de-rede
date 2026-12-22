@@ -27,6 +27,8 @@ use netmonitor_core::storage::ObjectReader;
 pub struct RestoreStats {
     pub statements: u64,
     pub rows: u64,
+    /// O que não voltou como era e o operador precisa conferir.
+    pub warnings: Vec<String>,
 }
 
 /// Linhas de um dump compactado, com a soma calculada no caminho.
@@ -319,7 +321,8 @@ mod tests {
             stats,
             RestoreStats {
                 statements: 3,
-                rows: 2
+                rows: 2,
+                warnings: Vec::new(),
             }
         );
     }

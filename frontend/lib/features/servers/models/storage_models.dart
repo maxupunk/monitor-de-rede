@@ -137,14 +137,16 @@ class StorageObject {
   const StorageObject({
     required this.key,
     required this.name,
-    required this.size,
+    this.size,
     this.lastModified,
     required this.isDirectory,
   });
 
   final String key;
   final String name;
-  final int size;
+
+  /// Nulo quando o destino não informa o tamanho.
+  final int? size;
   final String? lastModified;
   final bool isDirectory;
 
@@ -152,7 +154,7 @@ class StorageObject {
     return StorageObject(
       key: (json['key'] as String?) ?? '',
       name: (json['name'] as String?) ?? '',
-      size: parseIntOrNull(json['size']) ?? 0,
+      size: parseIntOrNull(json['size']),
       lastModified: json['lastModified'] as String?,
       isDirectory: parseBool(json['isDirectory']),
     );

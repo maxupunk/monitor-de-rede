@@ -370,13 +370,16 @@ class AddressAttempt {
   final bool ok;
   final String? error;
 
+  /// Endereço e, quando não respondeu, o motivo.
+  String get summary => error == null ? '$host:$port' : '$host:$port: $error';
+
   factory AddressAttempt.fromJson(Map<String, dynamic> json) {
     final addrMap = json['address'] is Map ? asJsonMap(json['address']) : json;
     return AddressAttempt(
       host: (addrMap['host'] as String?) ?? '',
       port: parseIntOrNull(addrMap['port']) ?? 0,
       ok: parseBool(json['ok']) || parseBool(json['reachable']),
-      error: json['error'] as String? ?? json['reason'] as String?,
+      error: json['message'] as String?,
     );
   }
 }

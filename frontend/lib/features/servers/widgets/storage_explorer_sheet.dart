@@ -5,7 +5,9 @@ import 'package:netmonitor_app/core/utils/file_download.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/storage_models.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/latest_request.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -39,6 +41,13 @@ class _StorageExplorerBodyState extends ConsumerState<StorageExplorerBody> {
   bool _loading = true;
   String? _error;
 
+  /// Repete o que falhou, e não a pasta em que a tela já estava.
+  VoidCallback? _retry;
+  final LatestRequest _browseRequest = LatestRequest();
+
+  /// Itens com download ou exclusão em curso.
+  final Set<String> _busyKeys = <String>{};
+
   @override
   void initState() {
     super.initState();
@@ -50,6 +59,7 @@ class _StorageExplorerBodyState extends ConsumerState<StorageExplorerBody> {
     String? cursor,
     bool append = false,
   }) async {
+    final ticket = _browseRequest.begin();
     setState(() {
       _loading = true;
       _error = null;
@@ -58,7 +68,7 @@ class _StorageExplorerBodyState extends ConsumerState<StorageExplorerBody> {
       final resp = await ref
           .read(storagesProvider.notifier)
           .browse(widget.storage.id, path, cursor: cursor);
-      if (!mounted) return;
+      if (!mounted || !_browseRequest.isCurrent(ticket)) return;
       setState(() {
         _path = resp.path;
         _objects = append
@@ -68,8 +78,9 @@ class _StorageExplorerBodyState extends ConsumerState<StorageExplorerBody> {
         _loading = false;
       });
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || !_browseRequest.isCurrent(ticket)) return;
       setState(() {
+        _retry = () => _browse(path, cursor: cursor, append: append);
         _error = describeError(err, fallback: 'Erro ao explorar destino.');
         _loading = false;
       });
@@ -77,6 +88,10 @@ class _StorageExplorerBodyState extends ConsumerState<StorageExplorerBody> {
   }
 
   Future<void> _download(StorageObject obj) async {
+    setState(() {
+      _busyKeys.add(obj.key);
+      _error = null;
+    });
     try {
       final res = await ref
           .read(storagesProvider.notifier)
@@ -85,15 +100,16 @@ class _StorageExplorerBodyState extends ConsumerState<StorageExplorerBody> {
       await saveOrShareBytes(
         context: context,
         bytes: res.bytes,
-        filename: res.filename ?? obj.name,
+        filename: obj.name,
       );
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Erro ao baixar arquivo: ${describeError(err)}'),
-        ),
-      );
+      setState(() {
+        _retry = () => _download(obj);
+        _error = 'Não foi possível baixar ${obj.name}: ${describeError(err)}';
+      });
+    } finally {
+      if (mounted) setState(() => _busyKeys.remove(obj.key));
     }
   }
 
@@ -102,16 +118,32 @@ class _StorageExplorerBodyState extends ConsumerState<StorageExplorerBody> {
       context: context,
       title: 'Apagar ${obj.isDirectory ? 'pasta' : 'arquivo'} ${obj.name}?',
       message: obj.isDirectory
-          ? 'Todos os arquivos dentro desta pasta serão removidos recursivamente.'
-          : 'Este arquivo será apagado permanentemente do destino.',
+          ? 'Todos os arquivos desta pasta, inclusive cópias de backup, são '
+                'apagados do destino e não podem ser recuperados.'
+          : 'O arquivo é apagado do destino e não pode ser recuperado. Se for '
+                'uma cópia de backup, ela não poderá mais ser restaurada.',
       confirmLabel: 'Apagar',
       tone: SemanticTone.error,
     );
     if (!confirmed || !mounted) return;
-    await ref
-        .read(storagesProvider.notifier)
-        .deleteObject(widget.storage.id, obj.key, directory: obj.isDirectory);
-    if (mounted) await _browse(_path);
+    setState(() {
+      _busyKeys.add(obj.key);
+      _error = null;
+    });
+    try {
+      await ref
+          .read(storagesProvider.notifier)
+          .deleteObject(widget.storage.id, obj.key, directory: obj.isDirectory);
+      if (mounted) await _browse(_path);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _retry = () => _browse(_path);
+        _error = '${obj.name} não foi apagado: ${describeActionError(err)}';
+      });
+    } finally {
+      if (mounted) setState(() => _busyKeys.remove(obj.key));
+    }
   }
 
   @override
@@ -140,10 +172,18 @@ class _StorageExplorerBodyState extends ConsumerState<StorageExplorerBody> {
           ],
         ),
         const SizedBox(height: 12),
+        if (_error != null) ...<Widget>[
+          InlineErrorPanel(message: _error!, onRetry: () => _retry?.call()),
+          const SizedBox(height: 10),
+        ],
+        if (_loading && _objects.isNotEmpty) ...<Widget>[
+          const LinearProgressIndicator(),
+          const SizedBox(height: 10),
+        ],
         if (_loading && _objects.isEmpty)
-          const LoadingStateView(message: 'Listando objetos...')
-        else if (_error != null)
-          ErrorStateView(message: _error!, onRetry: () => _browse(_path))
+          const LoadingStateView(message: 'Listando arquivos...')
+        else if (_objects.isEmpty && _error != null)
+          const SizedBox.shrink()
         else if (_objects.isEmpty)
           const EmptyStateView(title: 'Pasta vazia', icon: Icons.folder_open)
         else ...<Widget>[
@@ -162,25 +202,35 @@ class _StorageExplorerBodyState extends ConsumerState<StorageExplorerBody> {
               subtitle: Text(
                 obj.isDirectory
                     ? 'Pasta'
-                    : '${formatBytes(obj.size)}${obj.lastModified != null ? ' · ${formatDateTime(obj.lastModified)}' : ''}',
+                    : <String>[
+                        if (obj.size != null) formatBytes(obj.size),
+                        if (obj.lastModified != null)
+                          formatDateTime(obj.lastModified),
+                      ].join(' · '),
               ),
               onTap: obj.isDirectory ? () => _browse(obj.key) : null,
-              trailing: Wrap(
-                spacing: 4,
-                children: <Widget>[
-                  if (!obj.isDirectory)
-                    IconButton(
-                      tooltip: 'Baixar',
-                      icon: const Icon(Icons.download_outlined),
-                      onPressed: () => _download(obj),
+              trailing: _busyKeys.contains(obj.key)
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Wrap(
+                      spacing: 4,
+                      children: <Widget>[
+                        if (!obj.isDirectory)
+                          IconButton(
+                            tooltip: 'Baixar',
+                            icon: const Icon(Icons.download_outlined),
+                            onPressed: () => _download(obj),
+                          ),
+                        IconButton(
+                          tooltip: 'Apagar',
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () => _delete(obj),
+                        ),
+                      ],
                     ),
-                  IconButton(
-                    tooltip: 'Apagar',
-                    icon: const Icon(Icons.delete_outline),
-                    onPressed: () => _delete(obj),
-                  ),
-                ],
-              ),
             ),
           ),
           if (_nextCursor != null)

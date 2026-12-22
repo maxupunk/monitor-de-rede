@@ -49,6 +49,9 @@ pub mod schedule;
 pub mod service;
 pub mod sql;
 
+#[cfg(test)]
+mod roundtrip_tests;
+
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -321,6 +324,16 @@ impl DatabaseError {
     #[must_use]
     pub const fn is_transient(&self) -> bool {
         matches!(self, Self::Unreachable(_) | Self::Dropped(_))
+    }
+
+    /// A restauração parou antes de mexer no banco: não conectou, o nome não
+    /// serve, ou o banco não está no estado que o modo pede.
+    #[must_use]
+    pub const fn before_changes(&self) -> bool {
+        matches!(
+            self,
+            Self::Unreachable(_) | Self::Connection(_) | Self::Conflict(_) | Self::InvalidName(_)
+        )
     }
 
     pub(crate) fn io(error: impl std::fmt::Display) -> Self {

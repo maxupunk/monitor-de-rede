@@ -5,6 +5,9 @@ import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/features/servers/models/system_database_models.dart';
 
 /// Estado do banco de dados interno do NetMonitor (`Settings -> Sistema -> DatabaseInfoCard`).
+/// Apagar um histórico grande passa fácil do prazo padrão da API.
+const Duration _eraseTimeout = Duration(minutes: 10);
+
 @immutable
 class SystemDatabaseState {
   const SystemDatabaseState({
@@ -95,6 +98,7 @@ class SystemDatabaseNotifier extends Notifier<SystemDatabaseState> {
       final raw = await _api.post<Map<String, dynamic>>(
         '/settings/clear-history',
         data: const <String, dynamic>{},
+        timeout: _eraseTimeout,
       );
       await fetchInfo();
       state = state.copyWith(actionLoading: false);
@@ -114,6 +118,7 @@ class SystemDatabaseNotifier extends Notifier<SystemDatabaseState> {
       final raw = await _api.post<Map<String, dynamic>>(
         '/settings/clear-all-items',
         data: const <String, dynamic>{},
+        timeout: _eraseTimeout,
       );
       await fetchInfo();
       state = state.copyWith(actionLoading: false);

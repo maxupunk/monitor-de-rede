@@ -6,6 +6,7 @@ import 'package:netmonitor_app/features/servers/models/storage_models.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/features/servers/widgets/storage_explorer_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/storage_form_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -23,6 +24,9 @@ class StoragesBackupTab extends ConsumerStatefulWidget {
 }
 
 class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
+  final Set<int> _testingIds = <int>{};
+  final Set<int> _openingIds = <int>{};
+
   @override
   void initState() {
     super.initState();
@@ -35,19 +39,26 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
     });
   }
 
+  void _notify(String message) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
   Future<void> _openForm({int? editId}) async {
     StorageDestinationDetail? detail;
     if (editId != null) {
+      if (!_openingIds.add(editId)) return;
+      setState(() {});
       try {
         detail = await ref.read(storagesProvider.notifier).fetchDetail(editId);
       } catch (err) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Erro ao abrir destino: ${describeError(err)}'),
-          ),
-        );
+        if (mounted) {
+          _notify('Não foi possível abrir o destino: ${describeError(err)}');
+        }
         return;
+      } finally {
+        if (mounted) setState(() => _openingIds.remove(editId));
       }
     }
     if (!mounted) return;
@@ -55,27 +66,23 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
   }
 
   Future<void> _testSaved(StorageDestinationResponse storage) async {
+    if (!_testingIds.add(storage.id)) return;
+    setState(() {});
     try {
       final result = await ref
           .read(storagesProvider.notifier)
           .testSaved(storage.id);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            result.ok
-                ? 'Conexão OK: ${result.message}'
-                : 'Falha: ${result.message}',
-          ),
-        ),
+      _notify(
+        result.ok
+            ? '${storage.name}: ${result.message}'
+            : '${storage.name} falhou no teste: ${result.message}',
       );
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Erro ao testar destino: ${describeError(err)}'),
-        ),
-      );
+      _notify('${storage.name} não respondeu: ${describeError(err)}');
+    } finally {
+      if (mounted) setState(() => _testingIds.remove(storage.id));
     }
   }
 
@@ -89,19 +96,27 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
     final confirmed = await showConfirmActionDialog(
       context: context,
       title: 'Excluir destino ${storage.name}?',
-      message: linkedDbCount > 0
-          ? '$linkedDbCount conexão(ões) de banco usam este destino e ficarão sem destino configurado. Os arquivos no servidor remoto não são apagados.'
-          : 'Os arquivos já armazenados no destino não são apagados.',
+      message:
+          '${linkedDbCount > 0 ? '${countNoun(linkedDbCount, 'banco fica', 'bancos ficam')} sem destino e sem backup automático até você escolher outro. ' : ''}'
+          'Se o backup do NetMonitor usa este destino, ele também para.\n\n'
+          'Os arquivos guardados não são apagados, mas as cópias dele deixam de '
+          'poder ser baixadas ou restauradas pelo histórico: será preciso '
+          'buscar o arquivo no destino e usar "Importar cópia".',
       confirmLabel: 'Excluir destino',
       tone: SemanticTone.error,
     );
     if (!confirmed || !mounted) return;
-    final ok = await ref.read(storagesProvider.notifier).remove(storage.id);
-    if (ok && mounted) {
+    try {
+      await ref.read(storagesProvider.notifier).remove(storage.id);
+      if (!mounted) return;
       ref.read(databasesProvider.notifier).fetchConnections();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Destino ${storage.name} excluído.')),
-      );
+      _notify('Destino ${storage.name} excluído.');
+    } catch (err) {
+      if (mounted) {
+        _notify(
+          '${storage.name} não foi excluído: ${describeActionError(err)}',
+        );
+      }
     }
   }
 
@@ -168,12 +183,19 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
           const SizedBox(height: 12),
 
           if (state.error != null) ...<Widget>[
-            NestedPanel(tone: SemanticTone.error, child: Text(state.error!)),
+            InlineErrorPanel(
+              message: state.error!,
+              onRetry: () =>
+                  ref.read(storagesProvider.notifier).fetchStorages(),
+            ),
             const SizedBox(height: 12),
           ],
 
           if (state.loading && !state.loaded)
             const LoadingStateView(message: 'Carregando destinos...')
+          else if (state.storages.isEmpty && state.error != null)
+            // Não carregou: dizer "nenhum destino" seria falso.
+            const SizedBox.shrink()
           else if (state.storages.isEmpty)
             EmptyStateView(
               title: 'Nenhum destino configurado',
@@ -223,12 +245,28 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
                             label: const Text('Explorar'),
                           ),
                           OutlinedButton.icon(
-                            onPressed: () => _testSaved(storage),
-                            icon: const Icon(Icons.network_check, size: 16),
-                            label: const Text('Testar'),
+                            onPressed: _testingIds.contains(storage.id)
+                                ? null
+                                : () => _testSaved(storage),
+                            icon: _testingIds.contains(storage.id)
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.network_check, size: 16),
+                            label: Text(
+                              _testingIds.contains(storage.id)
+                                  ? 'Testando...'
+                                  : 'Testar',
+                            ),
                           ),
                           OutlinedButton.icon(
-                            onPressed: () => _openForm(editId: storage.id),
+                            onPressed: _openingIds.contains(storage.id)
+                                ? null
+                                : () => _openForm(editId: storage.id),
                             icon: const Icon(Icons.edit_outlined, size: 16),
                             label: const Text('Editar'),
                           ),

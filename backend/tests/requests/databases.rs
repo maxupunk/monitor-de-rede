@@ -579,6 +579,300 @@ async fn backup_e_restauracao_pela_api() {
     std::env::remove_var("STORAGE_LOCAL_ROOT");
 }
 
+async fn local_storage(request: &TestServer) -> i64 {
+    let storage = request
+        .post("/api/storages")
+        .json(&json!({
+            "name": "Disco", "provider": "local",
+            "config": { "type": "local", "basePath": "copias" }
+        }))
+        .await;
+    assert_eq!(storage.status_code(), 201, "{}", storage.text());
+    body(&storage.text())["id"].as_i64().unwrap()
+}
+
+/// Remover no meio de um backup deixaria um arquivo sem histórico; e trocar o
+/// SGBD de quem já tem cópias faria uma cópia de PostgreSQL passar por MySQL.
+#[tokio::test]
+#[serial]
+async fn conexao_em_uso_nao_sai_e_a_com_copias_nao_troca_de_sgbd() {
+    use netmonitor_servers::databases::{
+        backups::acquire_exclusive, jobs::DatabaseJobKind, DatabaseEngine,
+    };
+    let root = tempfile::tempdir().unwrap();
+    std::env::set_var("STORAGE_LOCAL_ROOT", root.path());
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let storage = local_storage(&request).await;
+        let input = connection("ERP", 5432, "x", Some(storage));
+        let created = request.post("/api/databases").json(&input).await;
+        let id = body(&created.text())["id"].as_i64().unwrap();
+        let url = format!("/api/databases/{id}");
+
+        let mut other_engine = input.clone();
+        other_engine["engine"] = json!("mysql");
+        let free = request.put(&url).json(&other_engine).await;
+        assert_eq!(
+            free.status_code(),
+            200,
+            "sem cópias, troca: {}",
+            free.text()
+        );
+        assert_eq!(request.put(&url).json(&input).await.status_code(), 200);
+
+        let file = dump_file(DatabaseEngine::Postgres, "vendas").await;
+        let imported = request
+            .post(&format!("{url}/backups/import"))
+            .bytes(file.into())
+            .await;
+        assert_eq!(imported.status_code(), 201, "{}", imported.text());
+        let refused = request.put(&url).json(&other_engine).await;
+        assert_eq!(refused.status_code(), 409, "{}", refused.text());
+        assert!(refused.text().contains("PostgreSQL"), "{}", refused.text());
+
+        for kind in [DatabaseJobKind::Backup, DatabaseJobKind::Restore] {
+            let running = acquire_exclusive(kind, id).unwrap();
+            let busy = request.delete(&url).await;
+            assert_eq!(busy.status_code(), 409, "{}", busy.text());
+            assert!(busy.text().contains("removê-la"), "{}", busy.text());
+            drop(running);
+        }
+        assert_eq!(request.delete(&url).await.status_code(), 204);
+    })
+    .await;
+    std::env::remove_var("STORAGE_LOCAL_ROOT");
+}
+
+/// Enquanto o primeiro backup da volta roda, o operador desliga o segundo: a
+/// volta usa o cadastro de agora, não o que leu no começo.
+#[tokio::test]
+#[serial]
+async fn ciclo_automatico_rele_a_conexao_antes_de_cada_backup() {
+    use netmonitor_core::models::database_connections;
+    let root = tempfile::tempdir().unwrap();
+    std::env::set_var("STORAGE_LOCAL_ROOT", root.path());
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let storage = local_storage(&request).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = i32::from(listener.local_addr().unwrap().port());
+        let mut ids = Vec::new();
+        for name in ["A", "B"] {
+            let mut input = connection(name, port, "x", Some(storage));
+            input["databases"] = json!(["erp"]);
+            let created = request.post("/api/databases").json(&input).await;
+            ids.push(body(&created.text())["id"].as_i64().unwrap());
+        }
+        let db = ctx.db.clone();
+        let turned_off = tokio::spawn(async move {
+            // Quem conectar primeiro está em backup; o outro é desligado.
+            let (socket, _) = listener.accept().await.unwrap();
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+            let running = netmonitor_core::models::database_backups::Entity::find()
+                .filter(netmonitor_core::models::database_backups::Column::Status.eq("running"))
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .connection_id;
+            let other = ids.into_iter().find(|id| *id != running).unwrap();
+            let row = database_connections::Entity::find_by_id(other)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut active = row.into_active_model();
+            active.backup_enabled = Set(false);
+            active.update(&db).await.unwrap();
+            drop(socket);
+            // Daqui em diante ninguém mais escuta.
+        });
+        let ran = netmonitor_servers::databases::schedule::run_due(&ctx, chrono::Utc::now())
+            .await
+            .unwrap();
+        turned_off.await.unwrap();
+        assert_eq!(ran, 1);
+    })
+    .await;
+    std::env::remove_var("STORAGE_LOCAL_ROOT");
+}
+
+/// Queda do processo no meio do backup: a linha e a conexão ficam como falha,
+/// e a agenda espera a janela de nova tentativa em vez de repetir a cada boot.
+#[tokio::test]
+#[serial]
+async fn backup_interrompido_marca_a_conexao_e_nao_recomeca_na_hora() {
+    use netmonitor_core::models::{database_backups, database_connections};
+    use netmonitor_servers::databases::{backups, schedule};
+    use sea_orm::EntityTrait;
+    let root = tempfile::tempdir().unwrap();
+    std::env::set_var("STORAGE_LOCAL_ROOT", root.path());
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let storage = local_storage(&request).await;
+        let created = request
+            .post("/api/databases")
+            .json(&connection("ERP", 5432, "x", Some(storage)))
+            .await;
+        let id = body(&created.text())["id"].as_i64().unwrap();
+        let now = chrono::Utc::now();
+        database_backups::ActiveModel {
+            connection_id: Set(id),
+            database_name: Set("erp".into()),
+            status: Set("running".into()),
+            warnings: Set(json!([])),
+            trigger: Set("scheduled".into()),
+            started_at: Set((now - chrono::Duration::minutes(5)).into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+
+        assert_eq!(backups::recover_stuck_running(&ctx.db).await.unwrap(), 1);
+        let row = database_connections::Entity::find_by_id(id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.last_backup_status.as_deref(), Some("failed"));
+        assert!(!schedule::policy(&row).is_due(now));
+        assert!(schedule::policy(&row).is_due(now + chrono::Duration::hours(2)));
+    })
+    .await;
+    std::env::remove_var("STORAGE_LOCAL_ROOT");
+}
+
+/// No MySQL o `DROP DATABASE` não volta atrás: a restauração que falha no meio
+/// devolve o conteúdo anterior, e a cópia dele fica no histórico. Precisa de
+/// `NETMONITOR_TEST_MYSQL`.
+#[tokio::test]
+#[serial]
+async fn substituir_no_mysql_que_falha_no_meio_devolve_o_banco() {
+    use netmonitor_core::shared::run_guard::RunGuard;
+    use netmonitor_servers::databases::{backups::RESTORE_SCOPE, dump::DumpWriter, DatabaseEngine};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use sqlx::Connection as _;
+    let Ok(raw) = std::env::var("NETMONITOR_TEST_MYSQL") else {
+        return;
+    };
+    let parts: Vec<String> = raw.splitn(4, ':').map(str::to_string).collect();
+    let root = tempfile::tempdir().unwrap();
+    std::env::set_var("STORAGE_LOCAL_ROOT", root.path());
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let storage = local_storage(&request).await;
+        let (port, user, password) = (&parts[1], &parts[2], &parts[3]);
+        // Nome que só um banco já existente pode ter: a cópia dele também
+        // precisa entrar pela importação e voltar ao lugar.
+        let name = format!(
+            "1 volta.ação {}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let mut conn =
+            sqlx::MySqlConnection::connect(&format!("mysql://{user}:{password}@127.0.0.1:{port}"))
+                .await
+                .unwrap();
+        for sql in [
+            format!("CREATE DATABASE `{name}`"),
+            format!("CREATE TABLE `{name}`.valioso (id int)"),
+            format!("INSERT INTO `{name}`.valioso VALUES (1), (2), (3)"),
+        ] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+
+        let mut input = connection("Loja", port.parse().unwrap(), password, Some(storage));
+        input["engine"] = json!("mysql");
+        input["username"] = json!(user);
+        let created = request.post("/api/databases").json(&input).await;
+        let id = body(&created.text())["id"].as_i64().unwrap();
+
+        // Uma cópia íntegra que o servidor recusa no segundo comando.
+        let path = root_file();
+        let mut writer = DumpWriter::create(&path).await.unwrap();
+        writer
+            .header(DatabaseEngine::Mysql, "8.4", &name)
+            .await
+            .unwrap();
+        writer
+            .statement("CREATE TABLE novo (id int)")
+            .await
+            .unwrap();
+        writer
+            .statement("INSERT INTO nao_existe VALUES (1)")
+            .await
+            .unwrap();
+        writer.finish().await.unwrap();
+        let imported = request
+            .post(&format!("/api/databases/{id}/backups/import"))
+            .bytes(std::fs::read(&path).unwrap().into())
+            .await;
+        let _ = std::fs::remove_file(&path);
+        let copy = body(&imported.text())["backup"]["id"].as_i64().unwrap();
+
+        let started = request
+            .post(&format!("/api/databases/backups/{copy}/restore"))
+            .json(&json!({
+                "targetConnectionId": id, "database": name,
+                "mode": "replace", "confirmDatabase": name
+            }))
+            .await;
+        assert_eq!(started.status_code(), 202, "{}", started.text());
+        for _ in 0..300 {
+            if !RunGuard::is_running(RESTORE_SCOPE, id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM `{name}`.valioso"
+        )))
+        .fetch_one(&mut conn)
+        .await
+        .expect("a tabela de antes voltou");
+        assert_eq!(rows, 3);
+        let history = body(
+            &request
+                .get(&format!("/api/databases/{id}/backups"))
+                .await
+                .text(),
+        );
+        assert_eq!(history[0]["trigger"], json!("pre_restore"), "{history}");
+        assert_eq!(history[0]["status"], json!("success"), "{history}");
+        let event = netmonitor_core::models::_entities::event_outbox::Entity::find()
+            .filter(
+                netmonitor_core::models::_entities::event_outbox::Column::Type.eq("backup:failed"),
+            )
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let message = event.payload["data"]["message"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            message.contains("devolvido ao conteúdo anterior"),
+            "{message}"
+        );
+        assert!(message.contains("nao_existe"), "{message}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE `{name}`")))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    })
+    .await;
+    std::env::remove_var("STORAGE_LOCAL_ROOT");
+}
+
+fn root_file() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("nm-teste-{}.sql.gz", uuid::Uuid::new_v4()))
+}
+
 /// "Reencontrar endereço" confirma conectividade mesmo sem mudar host/porta,
 /// persiste `addressVerifiedAt`, muda `addressAdvice` para `"verified"` e
 /// publica `database_connections:updated` no SSE.

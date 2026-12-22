@@ -10,6 +10,7 @@ import 'package:netmonitor_app/features/servers/widgets/database_backup_history_
 import 'package:netmonitor_app/features/servers/widgets/database_connection_form_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_container_link_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_restore_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -27,6 +28,8 @@ class DatabasesBackupTab extends ConsumerStatefulWidget {
 class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
   final TextEditingController _searchController = TextEditingController();
   final Set<int> _followingIds = <int>{};
+  final Set<int> _startingIds = <int>{};
+  final Set<int> _testingIds = <int>{};
   String _search = '';
   String _originFilter = 'all';
   String _healthFilter = 'all'; // 'all' | 'failed' | 'no_storage'
@@ -66,23 +69,23 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
       );
       return;
     }
+    if (!_startingIds.add(conn.id)) return;
+    setState(() {});
     try {
       await ref.read(databasesProvider.notifier).runBackup(conn.id);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Backup de ${conn.name} iniciado.')),
-      );
+      _notify('Backup de ${conn.name} iniciado.');
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Falha ao iniciar backup: ${describeError(err)}'),
-        ),
-      );
+      _notify('Backup não iniciado: ${describeActionError(err)}');
+    } finally {
+      if (mounted) setState(() => _startingIds.remove(conn.id));
     }
   }
 
   Future<void> _testConnection(DatabaseConnectionResponse conn) async {
+    if (!_testingIds.add(conn.id)) return;
+    setState(() {});
     try {
       final result = await ref
           .read(databasesProvider.notifier)
@@ -96,20 +99,16 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
             viaProbeId: conn.viaProbeId,
           );
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Conexão OK (${formatLatency(result.latencyMs)}) · ${countNoun(result.databases.length, 'banco')} encontrado(s).',
-          ),
-        ),
+      _notify(
+        'Conexão com ${conn.name} funcionando '
+        '(${formatLatency(result.latencyMs)}) · '
+        '${countNoun(result.databases.length, 'banco encontrado', 'bancos encontrados')}.',
       );
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Falha no teste de conexão: ${describeError(err)}'),
-        ),
-      );
+      _notify('${conn.name} não respondeu ao teste: ${describeError(err)}');
+    } finally {
+      if (mounted) setState(() => _testingIds.remove(conn.id));
     }
   }
 
@@ -183,16 +182,22 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
       context: context,
       title: 'Excluir conexão ${conn.name}?',
       message:
-          'Os arquivos de backup já gravados no destino de armazenamento serão mantidos.',
+          'O backup automático deste banco para e o histórico de cópias some da '
+          'tela. O banco em si não é alterado.\n\n'
+          'Os arquivos já gravados em ${conn.storageDestinationName ?? 'destinos'} '
+          'continuam lá: para restaurar um deles depois, cadastre o banco de '
+          'novo e use "Importar cópia" no histórico.',
       confirmLabel: 'Excluir conexão',
       tone: SemanticTone.error,
     );
     if (!confirmed || !mounted) return;
-    final ok = await ref.read(databasesProvider.notifier).remove(conn.id);
-    if (ok && mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Conexão ${conn.name} excluída.')));
+    try {
+      await ref.read(databasesProvider.notifier).remove(conn.id);
+      if (mounted) _notify('Conexão ${conn.name} excluída.');
+    } catch (err) {
+      if (mounted) {
+        _notify('${conn.name} não foi excluída: ${describeActionError(err)}');
+      }
     }
   }
 
@@ -213,10 +218,16 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
       origins[_originKey(c)] = _originLabel(c);
     }
 
+    // A origem escolhida pode ter saído da lista (última conexão excluída):
+    // sem isto a tela ficaria vazia e sem nada para limpar.
+    final originFilter = origins.containsKey(_originFilter)
+        ? _originFilter
+        : 'all';
+
     final term = _search.trim().toLowerCase();
     final filtered = connections
         .where((c) {
-          if (_originFilter != 'all' && _originKey(c) != _originFilter) {
+          if (originFilter != 'all' && _originKey(c) != originFilter) {
             return false;
           }
           if (_healthFilter == 'failed' &&
@@ -242,7 +253,7 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
         .where((c) => c.storageDestinationId == null)
         .length;
     final isCompact = MediaQuery.sizeOf(context).width < 680;
-    final activeSecondaryCount = _originFilter != 'all' ? 1 : 0;
+    final activeSecondaryCount = originFilter != 'all' ? 1 : 0;
 
     return RefreshIndicator(
       onRefresh: () => ref.read(databasesProvider.notifier).fetchConnections(),
@@ -313,9 +324,7 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
                       AppDropdownFormField<String>(
-                        initialValue: origins.containsKey(_originFilter)
-                            ? _originFilter
-                            : 'all',
+                        initialValue: originFilter,
                         decoration: const InputDecoration(
                           labelText: 'Filtrar por origem',
                           isDense: true,
@@ -383,9 +392,9 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
               ),
             ],
             activeChips: <ActiveFilterChipData>[
-              if (_originFilter != 'all' && origins.containsKey(_originFilter))
+              if (originFilter != 'all')
                 ActiveFilterChipData(
-                  label: origins[_originFilter]!,
+                  label: origins[originFilter]!,
                   icon: Icons.dns_outlined,
                   onDeleted: () => setState(() => _originFilter = 'all'),
                 ),
@@ -394,12 +403,19 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
           const SizedBox(height: 14),
 
           if (dbState.error != null) ...<Widget>[
-            NestedPanel(tone: SemanticTone.error, child: Text(dbState.error!)),
+            InlineErrorPanel(
+              message: dbState.error!,
+              onRetry: () =>
+                  ref.read(databasesProvider.notifier).fetchConnections(),
+            ),
             const SizedBox(height: 12),
           ],
 
           if (dbState.loading && !dbState.loaded)
             const LoadingStateView(message: 'Carregando bancos de dados...')
+          else if (connections.isEmpty && dbState.error != null)
+            // Não carregou: dizer "nenhum banco" seria falso.
+            const SizedBox.shrink()
           else if (filtered.isEmpty)
             EmptyStateView(
               title: connections.isEmpty
@@ -415,7 +431,16 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
                       icon: const Icon(Icons.add),
                       label: const Text('Cadastrar primeiro banco'),
                     )
-                  : null,
+                  : OutlinedButton.icon(
+                      onPressed: () => setState(() {
+                        _searchController.clear();
+                        _search = '';
+                        _originFilter = 'all';
+                        _healthFilter = 'all';
+                      }),
+                      icon: const Icon(Icons.filter_alt_off_outlined),
+                      label: const Text('Limpar filtros'),
+                    ),
             )
           else if (_groupByOrigin && origins.length > 1)
             ..._buildGrouped(filtered, dbState)
@@ -495,6 +520,10 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
     final isAddressResolved =
         showAdvice && advice == DatabaseAddressAdvice.addressResolved;
     final isFollowing = _followingIds.contains(conn.id);
+    final isStarting = _startingIds.contains(conn.id);
+    final isRestoring = activeRestoreJob?.isRunning == true;
+    // O servidor não deixa backup e restauração do mesmo banco se cruzarem.
+    final canRunBackup = !isStarting && !isRestoring && !presentation.isRunning;
     final link = conn.container;
 
     return SectionCard(
@@ -522,12 +551,16 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
                       vertical: 10,
                     ),
                   ),
-                  onPressed: activeBackupJob?.isRunning == true
-                      ? null
-                      : () => _runBackupNow(conn),
-                  icon: const Icon(Icons.backup_outlined, size: 16),
-                  label: const Text(
-                    'Backup agora',
+                  onPressed: canRunBackup ? () => _runBackupNow(conn) : null,
+                  icon: isStarting
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.backup_outlined, size: 16),
+                  label: Text(
+                    isStarting ? 'Iniciando...' : 'Backup agora',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -652,10 +685,51 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
                 : conn.databases.join(', '),
           ),
           KeyValueRow(
-            label: 'Retenção',
-            value:
-                '${countNoun(conn.backupRetention, 'cópia')} · Último: ${formatRelativeTime(conn.lastBackupAt)}',
+            label: 'Último backup',
+            value: conn.lastBackupAt == null
+                ? 'Nunca executado'
+                : formatRelativeTime(conn.lastBackupAt),
           ),
+          KeyValueRow(
+            label: 'Próximo backup',
+            value: describeNextDatabaseBackup(conn, now: DateTime.now()),
+          ),
+          KeyValueRow(
+            label: 'Guarda',
+            value:
+                'As ${countNoun(conn.backupRetention, 'cópia mais recente', 'cópias mais recentes')} de cada banco',
+          ),
+          if (conn.storageDestinationId == null) ...<Widget>[
+            const SizedBox(height: 8),
+            NestedPanel(
+              tone: SemanticTone.warning,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(
+                    'Este banco não está protegido: falta escolher onde '
+                    'guardar as cópias.',
+                    style: context.textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: FilledButton.tonalIcon(
+                      onPressed: () => _openForm(existing: conn),
+                      icon: const Icon(Icons.cloud_upload_outlined, size: 16),
+                      label: const Text('Escolher destino'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (_testingIds.contains(conn.id)) ...<Widget>[
+            const SizedBox(height: 8),
+            const LinearProgressIndicator(),
+            const SizedBox(height: 6),
+            Text('Testando a conexão...', style: context.textTheme.bodySmall),
+          ],
           if (presentation.showLastBackupError &&
               !isAddressResolved) ...<Widget>[
             const SizedBox(height: 8),
@@ -673,9 +747,7 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
               advice: advice,
               verifiedMessage: formatDatabaseAddressVerifiedMessage(conn),
               isFollowing: isFollowing,
-              canRunBackup:
-                  conn.storageDestinationId != null &&
-                  activeBackupJob?.isRunning != true,
+              canRunBackup: conn.storageDestinationId != null && canRunBackup,
               onLink: () => _linkContainer(conn),
               onFollow: () => _followContainer(conn),
               onRunBackup: () => _runBackupNow(conn),
@@ -691,7 +763,11 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
             const SizedBox(height: 10),
             DatabaseJobProgressBanner(job: activeBackupJob),
           ],
-          if (activeRestoreJob != null) ...<Widget>[
+          if (activeRestoreJob != null &&
+              isRecentDatabaseJob(
+                activeRestoreJob,
+                now: DateTime.now(),
+              )) ...<Widget>[
             const SizedBox(height: 10),
             DatabaseJobProgressBanner(job: activeRestoreJob),
           ],

@@ -200,7 +200,10 @@ async fn destroy(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
-    let row = service::delete(&ctx.db, id).await?;
+    let row = backups::delete_connection(&ctx.db, id).await?;
+    // O último andamento dela não pode chegar a quem abrir a tela depois.
+    jobs::forget_idle_snapshot(&ctx, DatabaseJobKind::Backup, id);
+    jobs::forget_idle_snapshot(&ctx, DatabaseJobKind::Restore, id);
     service::publish_updated(&ctx).await;
     audit(
         &ctx,

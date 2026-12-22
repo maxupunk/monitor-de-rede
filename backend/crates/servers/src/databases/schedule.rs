@@ -54,6 +54,13 @@ pub async fn run(ctx: AppContext) {
             "falha ao reconciliar backups de banco presos em 'running'"
         ),
     }
+    let removed = backups::sweep_temp_files(&std::env::temp_dir(), std::time::SystemTime::now());
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            "dumps temporários de um processo anterior apagados"
+        );
+    }
     tokio::time::sleep(FIRST_TICK_DELAY).await;
     loop {
         if let Err(error) = run_due(&ctx, Utc::now()).await {
@@ -75,11 +82,22 @@ pub async fn run_due(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> {
         .filter(database_connections::Column::BackupEnabled.eq(true))
         .all(&ctx.db)
         .await?;
+    let started = std::time::Instant::now();
     let mut ran = 0;
     for row in rows.into_iter().filter(|row| policy(row).is_due(now)) {
         let id = row.id;
         let name = row.name.clone();
         let Ok(_guard) = backups::acquire_exclusive(DatabaseJobKind::Backup, id) else {
+            continue;
+        };
+        // Os backups anteriores desta volta podem ter levado horas: a conexão
+        // pode ter sido editada, desligada, removida ou já copiada à mão.
+        let now = now + started.elapsed();
+        let Some(row) = database_connections::Entity::find_by_id(id)
+            .one(&ctx.db)
+            .await?
+            .filter(|row| policy(row).is_due(now))
+        else {
             continue;
         };
         let row_for_error = row.clone();
@@ -107,6 +125,7 @@ pub async fn run_due(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> {
                 active.last_backup_status = Set(Some(STATUS_FAILED.to_string()));
                 active.last_backup_error = Set(Some(message.clone()));
                 let _ = active.update(&ctx.db).await;
+                service::publish_updated(ctx).await;
                 notify::send_failure(
                     ctx,
                     FailureKind::Backup,
@@ -120,7 +139,6 @@ pub async fn run_due(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> {
             }
         }
         ran += 1;
-        service::publish_updated(ctx).await;
     }
     Ok(ran)
 }
