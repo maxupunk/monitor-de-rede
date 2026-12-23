@@ -27,7 +27,11 @@ Future<ImageUpdatePolicyView?> showImageUpdatePolicyDialog(
     context: context,
     title: 'Política de atualização · $targetLabel',
     subtitle:
-        'Escopo: $scope · escolha como o NetMonitor reage a novas imagens',
+        'Vale para ${switch (scope) {
+          'host' => 'o servidor inteiro',
+          'project' => 'o projeto',
+          _ => 'o container',
+        }} · escolha como o NetMonitor reage a novas imagens',
     maxWidth: 680,
     builder: (_) => ImageUpdatePolicyDialogBody(
       agentId: agentId,

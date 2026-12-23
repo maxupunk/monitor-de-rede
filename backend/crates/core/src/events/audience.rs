@@ -1,15 +1,37 @@
 //! Quem recebe cada evento do SSE (ADR 019).
 //!
 //! O barramento é global; cada conexão filtra o que entrega: evento de área
-//! só a quem tem acesso a ela e evento `user:*` só ao próprio usuário. O
-//! acesso acompanha a sessão — quando chega o `user:access_updated` deste
-//! usuário, o filtro passa a valer o novo acesso sem reconectar.
+//! só a quem tem acesso a ela, evento `user:*` e pedido de aprovação da IA só
+//! ao próprio usuário. O acesso acompanha a sessão — quando chega o
+//! `user:access_updated` deste usuário, o filtro passa a valer o novo acesso
+//! sem reconectar. Sessão encerrada é definitiva: esta conexão não recebe mais
+//! nada, e quem a serve a fecha ([`EventAudience::is_revoked`]).
 
 use crate::{
-    areas::AreaPolicies,
+    areas::{Area, AreaPolicies},
     events::DomainEvent,
     roles::{AreaAccess, ACCESS_UPDATED_EVENT, USER_EVENT_PREFIX},
 };
+
+/// Prefixos dos eventos de um usuário só, dono do `userId` do payload. O pedido
+/// de aprovação da IA leva o resumo da ação que ela propôs numa conversa: é
+/// tão pessoal quanto a conversa.
+const PERSONAL_PREFIXES: [&str; 2] = [USER_EVENT_PREFIX, "ai:approval_"];
+
+/// O acesso novo que o evento traz para o usuário; `None` quando ele trata de
+/// outra coisa ou de outra pessoa.
+#[must_use]
+pub fn access_change_for(event: &DomainEvent, user_id: i64) -> Option<AreaAccess> {
+    if event.event_type != ACCESS_UPDATED_EVENT || owner_of(event) != Some(user_id) {
+        return None;
+    }
+    let role = event.payload.get("role")?.as_str()?;
+    AreaAccess::from_stored(role, event.payload.get("areaRoles")).ok()
+}
+
+fn owner_of(event: &DomainEvent) -> Option<i64> {
+    event.payload.get("userId")?.as_i64()
+}
 
 pub struct EventAudience {
     user_id: Option<i64>,
@@ -28,42 +50,50 @@ impl EventAudience {
     }
 
     /// Troca o acesso pelo do banco — para quem pode ter perdido um
-    /// `user:access_updated` no caminho.
+    /// `user:access_updated` no caminho. Sessão encerrada não volta: o acesso
+    /// da conta segue valendo para quem entrar de novo, não para esta conexão.
     pub fn set_access(&mut self, access: AreaAccess) {
-        self.access = access;
+        if !self.is_revoked() {
+            self.access = access;
+        }
     }
 
+    /// A sessão desta conexão acabou: feche-a.
     #[must_use]
-    pub const fn user_id(&self) -> Option<i64> {
-        self.user_id
+    pub const fn is_revoked(&self) -> bool {
+        self.access.is_revoked()
     }
 
     /// O evento pode ir a esta conexão? Atualiza o acesso quando o evento é a
     /// mudança de acesso deste usuário.
     pub fn admits(&mut self, event: &DomainEvent) -> bool {
-        if event.event_type.starts_with(USER_EVENT_PREFIX) {
-            let own = self.user_id.is_some()
-                && event
-                    .payload
-                    .get("userId")
-                    .and_then(serde_json::Value::as_i64)
-                    == self.user_id;
-            if own && event.event_type == ACCESS_UPDATED_EVENT {
-                if let Some(access) = event
-                    .payload
-                    .get("role")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|role| {
-                        AreaAccess::from_stored(role, event.payload.get("areaRoles")).ok()
-                    })
-                {
-                    self.access = access;
-                }
+        if self.is_revoked() {
+            return false;
+        }
+        if PERSONAL_PREFIXES
+            .iter()
+            .any(|prefix| event.event_type.starts_with(prefix))
+        {
+            let Some(user_id) = self.user_id else {
+                return false;
+            };
+            if let Some(access) = access_change_for(event, user_id) {
+                self.access = access;
             }
-            return own;
+            return owner_of(event) == Some(user_id);
         }
         let area = self.policies.area_of_event(&event.event_type);
-        self.access.role_in(area).is_some()
+        // Um evento do Núcleo pode tratar de outra área (a tarefa agendada de
+        // uma ferramenta dela): o `area` do payload também precisa valer.
+        let about = event
+            .payload
+            .get("area")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| Area::ALL.into_iter().find(|area| area.id() == id));
+        [Some(area), about]
+            .into_iter()
+            .flatten()
+            .all(|area| self.access.role_in(area).is_some())
     }
 }
 
@@ -75,8 +105,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        areas::{Area, AreaPolicy, Consequence, Evidence},
-        roles::Role,
+        areas::{AreaPolicy, Consequence, Evidence},
+        roles::{Role, REVOKED_ROLE},
         shared::errors::AppResult,
     };
 
@@ -126,6 +156,29 @@ mod tests {
     }
 
     #[test]
+    fn evento_do_nucleo_sobre_outra_area_pede_acesso_a_ela() {
+        let tarefa = evento("scheduled_task:updated", json!({ "area": "servers" }));
+        assert!(!plateia(&[]).admits(&tarefa));
+        assert!(plateia(&[(Area::Servers, Role::Viewer)]).admits(&tarefa));
+        assert!(plateia(&[]).admits(&evento("scheduled_task:updated", json!({ "area": "core" }))));
+    }
+
+    #[test]
+    fn pedido_de_aprovacao_da_ia_so_chega_ao_dono() {
+        for tipo in ["ai:approval_pending", "ai:approval_resolved"] {
+            assert!(plateia(&[]).admits(&evento(tipo, json!({ "userId": 7 }))));
+            assert!(!plateia(&[]).admits(&evento(tipo, json!({ "userId": 8 }))));
+            assert!(!plateia(&[]).admits(&evento(tipo, json!({}))), "sem dono");
+            let mut anonima = EventAudience::new(
+                None,
+                AreaAccess::new(Role::Viewer, [].into()),
+                AreaPolicies::new(vec![]),
+            );
+            assert!(!anonima.admits(&evento(tipo, json!({}))));
+        }
+    }
+
+    #[test]
     fn evento_de_usuario_so_chega_a_ele_e_atualiza_o_acesso() {
         let mut minha = plateia(&[]);
         let outro = evento(
@@ -142,5 +195,31 @@ mod tests {
             minha.admits(&evento("docker:snapshot", json!({}))),
             "o acesso novo vale na mesma conexão"
         );
+        assert!(!minha.is_revoked(), "mudar de papel não encerra a sessão");
+    }
+
+    #[test]
+    fn sessao_encerrada_nao_volta_a_receber_nada() {
+        let mut minha = plateia(&[(Area::Servers, Role::Viewer)]);
+        let acesso = |role: &str| {
+            evento(
+                ACCESS_UPDATED_EVENT,
+                json!({ "userId": 7, "role": role, "areaRoles": {} }),
+            )
+        };
+        assert!(minha.admits(&acesso(REVOKED_ROLE)), "o aviso chega à tela");
+        assert!(minha.is_revoked());
+
+        // O cadastro editado depois, a releitura do banco e o que é pessoal:
+        // nada devolve a conexão antiga.
+        assert!(!minha.admits(&acesso("admin")));
+        minha.set_access(AreaAccess::new(Role::Admin, [].into()));
+        assert!(minha.is_revoked());
+        for tipo in ["monitor:result", "docker:snapshot"] {
+            assert!(!minha.admits(&evento(tipo, json!({}))));
+        }
+        for tipo in ["user:menu_updated", "ai:approval_pending"] {
+            assert!(!minha.admits(&evento(tipo, json!({ "userId": 7 }))));
+        }
     }
 }

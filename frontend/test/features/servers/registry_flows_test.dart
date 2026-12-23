@@ -39,6 +39,7 @@ class _Registry extends RegistryNotifier {
   final List<int> removed = <int>[];
   final List<RegistrySettings> saved = <RegistrySettings>[];
   bool failing = false;
+  String scan = 'done';
 
   @override
   RegistryState build() => RegistryState(
@@ -46,7 +47,12 @@ class _Registry extends RegistryNotifier {
       settings: const RegistrySettings(keepVersions: 7, quotaGib: 30),
       usedBytes: 0,
       quotaBytes: 1,
-      repositories: const <RegistryRepositoryView>[],
+      repositories: <RegistryRepositoryView>[
+        RegistryRepositoryView.fromJson(const <String, dynamic>{
+          'id': 1,
+          'name': 'loja/api',
+        }),
+      ],
       feeds: const <RegistryFeedView>[],
     ),
     tokensLoaded: true,
@@ -92,15 +98,26 @@ class _Registry extends RegistryNotifier {
   Future<int> collectGarbage() async => throw StateError('fora do ar');
 
   @override
+  Future<List<RegistryFindingView>> versionFindings(int versionId) async =>
+      const <RegistryFindingView>[];
+
+  @override
+  Future<List<RegistryFindingView>> rescanVersion(int versionId) async {
+    scan = 'done';
+    return const <RegistryFindingView>[];
+  }
+
+  @override
   Future<RegistryRepositoryDetail> repositoryDetail(int repositoryId) async {
     if (failing) throw StateError('fora do ar');
-    return RegistryRepositoryDetail.fromJson(const <String, dynamic>{
-      'repository': <String, dynamic>{'id': 1, 'name': 'loja/api'},
+    return RegistryRepositoryDetail.fromJson(<String, dynamic>{
+      'repository': const <String, dynamic>{'id': 1, 'name': 'loja/api'},
       'versions': <Map<String, dynamic>>[
         <String, dynamic>{
           'id': 1,
           'digest': 'sha256:abc',
-          'tags': <String>['v1'],
+          'tags': const <String>['v1'],
+          'scan': <String, dynamic>{'status': scan},
         },
       ],
     });
@@ -238,5 +255,29 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('v1'), findsOneWidget);
     expect(find.text('Tentar novamente'), findsOneWidget);
+  });
+
+  testWidgets('atualizar a página não reabre a imagem do link', (tester) async {
+    await _pump(tester, _Registry(), const RegistryPage(repositoryId: 1));
+    const sheet = 'Versões, tags imutáveis e varredura SBOM/OSV';
+    expect(find.text(sheet), findsOneWidget);
+    await _tap(tester, find.byTooltip('Fechar'));
+    await _tap(tester, find.byTooltip('Atualizar'));
+    expect(find.text(sheet), findsNothing);
+  });
+
+  testWidgets('analisar de novo atualiza o resultado mostrado', (tester) async {
+    final registry = _Registry()..scan = 'failed';
+    await _pump(
+      tester,
+      registry,
+      const SingleChildScrollView(
+        child: RegistryRepositoryDetailBody(repositoryId: 1, canAdmin: true),
+      ),
+    );
+    await _tap(tester, find.text('Vulnerabilidades'));
+    expect(find.text('A base de vulnerabilidades não respondeu'), findsWidgets);
+    await _tap(tester, find.text('Analisar de novo'));
+    expect(find.text('Nenhuma vulnerabilidade conhecida'), findsWidgets);
   });
 }

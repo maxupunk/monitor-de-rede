@@ -5,16 +5,19 @@
 
 use super::{
     contract::{
-        artifact_summary, ArtifactAgentInstall, ArtifactDelivery, ArtifactVariant,
+        artifact_summary, ascii_safe, ArtifactAgentInstall, ArtifactDelivery, ArtifactVariant,
         GeneratedArtifact, PeerConfigContext, VpnProfileGenerator, PERSISTENT_KEEPALIVE_SECONDS,
         WG_TUNNEL_NAME,
     },
     variants::{linux_bash_variant, windows_winget_variant},
 };
-use crate::shell_escape::{escape_wg_value, sanitize_file_name};
+use crate::shell_escape::{escape_wg_value, strip_controls};
 
 /// Constrói os scripts de terminal a partir do `.conf` já renderizado.
 type VariantBuilder = fn(&PeerConfigContext, &str) -> ArtifactVariant;
+
+/// Regras de firewall no dialeto do sistema do cliente.
+type FirewallHints = fn(&PeerConfigContext) -> String;
 
 pub struct WgConfProfileGenerator {
     profile: &'static str,
@@ -24,6 +27,7 @@ pub struct WgConfProfileGenerator {
     instructions: Vec<String>,
     supports_qr_code: bool,
     variant_builders: Vec<VariantBuilder>,
+    firewall_hints: FirewallHints,
 }
 
 impl VpnProfileGenerator for WgConfProfileGenerator {
@@ -40,13 +44,8 @@ impl VpnProfileGenerator for WgConfProfileGenerator {
         self.supports_qr_code
     }
 
-    fn firewall_hints(&self, _context: &PeerConfigContext) -> String {
-        [
-            "# Libera ICMP e SNMP vindos do NetMonitor pela interface WireGuard",
-            "iptables -A INPUT -i wg0 -p icmp -j ACCEPT",
-            "iptables -A INPUT -i wg0 -p udp --dport 161 -j ACCEPT",
-        ]
-        .join("\n")
+    fn firewall_hints(&self, context: &PeerConfigContext) -> String {
+        (self.firewall_hints)(context)
     }
 
     fn generate(&self, context: &PeerConfigContext) -> GeneratedArtifact {
@@ -101,7 +100,7 @@ impl VpnProfileGenerator for WgConfProfileGenerator {
             profile: self.profile.to_string(),
             label: self.label.to_string(),
             delivery: self.delivery,
-            file_name: format!("netmonitor-{}.conf", sanitize_file_name(&context.peer_name)),
+            file_name: format!("{}.conf", tunnel_file_stem(&context.peer_name)),
             language: "ini".to_string(),
             content,
             instructions: self.instructions.clone(),
@@ -111,6 +110,78 @@ impl VpnProfileGenerator for WgConfProfileGenerator {
             agent_install,
         }
     }
+}
+
+/// Teto do nome de um túnel no Android e no Linux (o Windows aceita 32).
+const TUNNEL_NAME_LIMIT: usize = 15;
+
+/// Nome do arquivo `.conf` sem a extensão.
+///
+/// Os aplicativos do WireGuard usam o nome do arquivo como nome do túnel e
+/// recusam a importação quando ele tem espaço, acento ou passa do limite: o
+/// nome do dispositivo não pode ir como o operador o escreveu.
+fn tunnel_file_stem(peer_name: &str) -> String {
+    let slug = ascii_safe(peer_name)
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() {
+        return WG_TUNNEL_NAME.to_string();
+    }
+    let stem: String = format!("nm-{slug}")
+        .chars()
+        .take(TUNNEL_NAME_LIMIT)
+        .collect();
+    stem.trim_end_matches('-').to_string()
+}
+
+/// O túnel do cliente Linux chama-se [`WG_TUNNEL_NAME`], não `wg0`: uma regra
+/// com o nome do servidor nunca casaria. Entram no topo da chain, porque no fim
+/// ficariam depois do bloqueio que se quer contornar.
+fn linux_firewall_hints(_context: &PeerConfigContext) -> String {
+    let allow = |rule: &str| {
+        format!(
+            "iptables -C INPUT -i {WG_TUNNEL_NAME} {rule} -j ACCEPT 2>/dev/null || iptables -I INPUT -i {WG_TUNNEL_NAME} {rule} -j ACCEPT"
+        )
+    };
+    [
+        "# Libera ICMP e SNMP vindos do NetMonitor pela interface WireGuard (execute como root)"
+            .to_string(),
+        allow("-p icmp"),
+        allow("-p udp --dport 161"),
+        "# Vale até o próximo reinício: grave a regra no firewall da distribuição (ufw, firewalld ou nftables)."
+            .to_string(),
+    ]
+    .join("\n")
+}
+
+fn windows_firewall_hints(context: &PeerConfigContext) -> String {
+    let server = strip_controls(&context.server_vpn_address).replace('\'', "''");
+    let rule = |name: &str, filter: &str| {
+        [
+            format!("Remove-NetFirewallRule -DisplayName '{name}' -ErrorAction SilentlyContinue"),
+            format!(
+                "New-NetFirewallRule -DisplayName '{name}' -Direction Inbound {filter} -RemoteAddress '{server}' -Action Allow"
+            ),
+        ]
+    };
+    let mut lines = vec![
+        "# Libera ICMP e SNMP vindos do NetMonitor (PowerShell como administrador)".to_string(),
+    ];
+    lines.extend(rule("NetMonitor ICMP", "-Protocol ICMPv4 -IcmpType 8"));
+    lines.extend(rule("NetMonitor SNMP", "-Protocol UDP -LocalPort 161"));
+    lines.join("\n")
+}
+
+fn mobile_firewall_hints(_context: &PeerConfigContext) -> String {
+    [
+        "# O celular não tem regra de firewall para aplicar. Confira no aparelho:",
+        "# 1. o túnel está ativo no aplicativo WireGuard;",
+        "# 2. a economia de bateria está desligada para o WireGuard;",
+        "# 3. nenhum antivírus ou aplicativo de firewall bloqueia o ping.",
+    ]
+    .join("\n")
 }
 
 #[must_use]
@@ -129,6 +200,7 @@ pub fn linux_generator() -> WgConfProfileGenerator {
         ],
         supports_qr_code: false,
         variant_builders: vec![linux_bash_variant],
+        firewall_hints: linux_firewall_hints,
     }
 }
 
@@ -146,6 +218,7 @@ pub fn windows_generator() -> WgConfProfileGenerator {
         ],
         supports_qr_code: false,
         variant_builders: vec![windows_winget_variant],
+        firewall_hints: windows_firewall_hints,
     }
 }
 
@@ -163,6 +236,7 @@ pub fn mobile_generator() -> WgConfProfileGenerator {
         ],
         supports_qr_code: true,
         variant_builders: Vec::new(),
+        firewall_hints: mobile_firewall_hints,
     }
 }
 
@@ -196,6 +270,45 @@ mod tests {
         let com = linux_generator().generate(&context).content;
         assert!(com.contains("DNS = 10.8.0.1"));
         assert!(com.contains("PresharedKey = PSK"));
+    }
+
+    #[test]
+    fn o_arquivo_baixado_tem_nome_que_o_app_wireguard_importa() {
+        for nome in [
+            "Roteador São João",
+            "filial-01",
+            "../etc/passwd",
+            "um nome de dispositivo bem comprido",
+            "— —",
+        ] {
+            let stem = tunnel_file_stem(nome);
+            assert!((1..=15).contains(&stem.len()), "{nome:?} -> {stem}");
+            assert!(
+                stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+                "{nome:?} -> {stem}"
+            );
+        }
+        assert_eq!(tunnel_file_stem("filial-01"), "nm-filial-01");
+        assert_eq!(tunnel_file_stem("— —"), "netmonitor");
+    }
+
+    #[test]
+    fn as_dicas_de_firewall_falam_o_dialeto_de_cada_sistema() {
+        let context = contexto();
+        let linux = linux_generator().firewall_hints(&context);
+        assert!(linux.contains("-I INPUT -i netmonitor -p icmp"));
+        assert!(
+            !linux.contains("wg0"),
+            "a interface do cliente não é a do servidor"
+        );
+
+        let windows = windows_generator().firewall_hints(&context);
+        assert!(windows.contains("New-NetFirewallRule"));
+        assert!(windows.contains("-RemoteAddress '10.8.0.1'"));
+
+        for perfil in [windows_generator(), mobile_generator()] {
+            assert!(!perfil.firewall_hints(&context).contains("iptables"));
+        }
     }
 
     #[test]

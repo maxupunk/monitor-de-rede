@@ -186,6 +186,71 @@ void main() {
     expect(container.read(alertsProvider).activeAlerts, isEmpty);
   });
 
+  test(
+    'alerta desconhecido que fecha durante a busca não fica aberto',
+    () async {
+      final gate = Completer<Object>();
+      var calls = 0;
+      final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+        'GET /alerts': (_) => calls++ == 0
+            ? gate.future
+            : <Object>[_alert(1, status: 'resolved')],
+      });
+      final container = coreContainer(api);
+      final fetch = container.read(alertsProvider.notifier).fetchActiveAlerts();
+      await Future<void>.delayed(Duration.zero);
+      emitSse(container, 'alert:resolved', <String, dynamic>{
+        'id': 1,
+        'resolvedAt': '2026-12-01T10:00:00Z',
+      });
+      gate.complete(<Object>[_alert(1)]);
+      await fetch;
+      expect(container.read(alertsProvider).activeAlerts, isEmpty);
+      expect(calls, 2, reason: 'relê uma vez, e não em laço');
+    },
+  );
+
+  test('regra excluída em outra aba leva os alertas dela', () async {
+    final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+      'GET /alerts': (_) => <Object>[
+        <String, dynamic>{..._alert(1), 'alertRuleId': 3},
+        <String, dynamic>{..._alert(2), 'alertRuleId': 4},
+      ],
+    });
+    final container = coreContainer(api);
+    await container.read(alertsProvider.notifier).fetchActiveAlerts();
+    emitSse(container, 'alert_rule:deleted', _rule());
+    expect(container.read(alertsProvider).activeAlerts.map((a) => a.id), <int>[
+      2,
+    ]);
+  });
+
+  test('falha ao reler os dispositivos não esvazia a lista', () async {
+    var fail = false;
+    final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+      'GET /devices': (_) => fail
+          ? const FakeFailure('fora')
+          : <Object>[
+              <String, dynamic>{'id': 2, 'name': 'Roteador'},
+            ],
+    });
+    final container = coreContainer(api);
+    final notifier = container.read(monitorsProvider.notifier);
+    await notifier.fetchReferenceCatalogs();
+    fail = true;
+    await notifier.fetchReferenceCatalogs();
+    expect(container.read(monitorsProvider).devices.single.name, 'Roteador');
+  });
+
+  test('dispositivos que nunca foram lidos não contam como zero', () async {
+    final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+      'GET /devices': (_) => const FakeFailure('fora'),
+    });
+    final container = coreContainer(api);
+    await container.read(monitorsProvider.notifier).fetchReferenceCatalogs();
+    expect(container.read(monitorsProvider).catalogsLoaded, isFalse);
+  });
+
   test('falha ao listar alertas não é apagada por outra busca', () async {
     final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
       'GET /alerts': (_) => const FakeFailure('central indisponível'),

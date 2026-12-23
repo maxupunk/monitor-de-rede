@@ -12,6 +12,7 @@ pub mod formatter;
 pub mod http_channel;
 pub mod outbox;
 pub mod policy;
+pub mod redelivery;
 pub mod revival;
 pub mod service;
 

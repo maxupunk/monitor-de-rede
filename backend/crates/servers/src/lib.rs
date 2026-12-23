@@ -26,6 +26,7 @@
 pub mod agent_host;
 pub mod ai_tools;
 pub mod area_policy;
+pub mod backoff;
 pub mod central;
 pub mod ci_runners;
 pub mod container_monitor;

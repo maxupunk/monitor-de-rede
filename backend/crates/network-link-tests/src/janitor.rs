@@ -61,6 +61,7 @@ async fn stop_one(env: &LinkTestEnv, cleanup: &PendingCleanup, test_id: i64) -> 
         )),
         progress: None,
         cancel: Some(CancellationToken::new()),
+        cancel_in_queue: None,
     };
     match env.plugins.execute(request, None).await {
         Ok(run) => {
@@ -96,13 +97,17 @@ pub async fn recover(env: &LinkTestEnv) -> AppResult<RecoverStats> {
 ///
 /// Erro do banco.
 pub async fn retry_cleanups(env: &LinkTestEnv) -> AppResult<RecoverStats> {
+    // As pendências vêm antes dos testes em curso: na ordem contrária, o teste
+    // que começasse entre as duas consultas (em outro processo, onde a reserva
+    // daqui não vale) teria o servidor derrubado no meio da medida.
+    let pending = repository::pending_cleanups(&env.db).await?;
     let running: BTreeSet<i64> = repository::active(&env.db)
         .await?
         .into_iter()
         .map(|test| test.id)
         .collect();
     let mut stats = RecoverStats::default();
-    for leg in repository::pending_cleanups(&env.db).await? {
+    for leg in pending {
         if !running.contains(&leg.test_id) {
             clean(env, leg.id, &mut stats).await?;
         }

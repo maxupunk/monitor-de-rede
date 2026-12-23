@@ -126,7 +126,8 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
       _showMessage(
         result.runs.length == 1
             ? 'Atualização de 1 container enfileirada.'
-            : 'Lote com ${result.runs.length} container(s) iniciado.',
+            : 'Lote com ${countNoun(result.runs.length, 'container')} '
+                  'iniciado.',
       );
     } catch (err) {
       await _showFailure(err, 'Erro ao iniciar atualização de imagens.');
@@ -514,7 +515,11 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
           ),
           const SizedBox(height: 10),
         ],
-        if (hostView == null ||
+        if ((hostView?.checking ?? false) && containers.isEmpty)
+          const LoadingStateView(
+            message: 'Verificando as imagens deste servidor…',
+          )
+        else if (hostView == null ||
             (hostView.checkedAt == null && containers.isEmpty))
           EmptyStateView(
             title: 'Ainda não verificado',
@@ -524,7 +529,9 @@ class _DockerUpdatesPageState extends ConsumerState<DockerUpdatesPage> {
             icon: Icons.system_update_alt,
             action: canAdmin
                 ? FilledButton.icon(
-                    onPressed: _acting ? null : () => _checkNow(hostKey),
+                    onPressed: _acting || !selectedHost.online
+                        ? null
+                        : () => _checkNow(hostKey),
                     icon: const Icon(Icons.refresh, size: 18),
                     label: const Text('Verificar agora'),
                   )

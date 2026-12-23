@@ -14,8 +14,7 @@
 use axum::body::Bytes;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    Set,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Select, Set,
 };
 use tokio::io::AsyncReadExt;
 
@@ -25,14 +24,18 @@ use super::{
     restore::{self as file_restore, Preview, Restored},
     service as backup,
 };
-use netmonitor_core::memory::IdKeyedMemories;
+use netmonitor_core::{agents::identity, memory::IdKeyedMemories};
 
 use crate::{
     models::{
-        _entities::{devices, sites},
+        _entities::{
+            database_connections, deploy_applications, devices, monitors, probes, sites,
+            vpn_servers,
+        },
         system_backup_plan,
     },
     services::{
+        monitoring::managed::SYSTEM_HEALTH,
         shared::{
             crypto::{encryption_key, sha256_hex},
             errors::{AppError, AppResult},
@@ -255,10 +258,47 @@ async fn upload(
     at: DateTime<Utc>,
 ) -> AppResult<RunOutcome> {
     let explorer = destination.explorer()?;
+    // Instalação recém-refeita, com a chave de antes: as cópias que estão lá
+    // são as dela, e é por uma delas que o operador vai voltar. A de um sistema
+    // ainda vazio não as empurra para fora.
+    let retention = has_registrations(db).await?.then_some(retention);
     let entry = send(db, destination, explorer.as_ref(), app_version, at).await?;
     let pruned =
         confirm_and_prune(explorer.as_ref(), destination.row.id, &entry, retention).await?;
     Ok(RunOutcome { entry, pruned })
+}
+
+/// Há algo que o operador cadastrou, em qualquer área? O que a central cria
+/// sozinha no boot não conta: o dispositivo do sistema e a saúde dele, o agente
+/// local e o da VPN. (Um peer de VPN sempre tem um dispositivo.)
+async fn has_registrations(db: &DatabaseConnection) -> AppResult<bool> {
+    let own_device = devices::Entity::find().filter(devices::Column::SystemKey.is_null());
+    let own_monitor = monitors::Entity::find().filter(monitors::Column::Type.ne(SYSTEM_HEALTH));
+    Ok(any(db, sites::Entity::find()).await?
+        || any(db, own_device).await?
+        || any(db, own_monitor).await?
+        || any(db, vpn_servers::Entity::find()).await?
+        || any(db, database_connections::Entity::find()).await?
+        || any(db, deploy_applications::Entity::find()).await?
+        || probes::Entity::find()
+            .all(db)
+            .await?
+            .iter()
+            .any(is_registered_by_operator))
+}
+
+async fn any<E: EntityTrait>(db: &DatabaseConnection, query: Select<E>) -> AppResult<bool> {
+    Ok(query.one(db).await?.is_some())
+}
+
+/// O agente local e o da VPN (`role: vpn`) nascem com a instalação.
+fn is_registered_by_operator(probe: &probes::Model) -> bool {
+    let role = probe
+        .configuration
+        .as_ref()
+        .and_then(|value| value.get("role"))
+        .and_then(serde_json::Value::as_str);
+    !identity::is_local(probe) && role != Some("vpn")
 }
 
 /// Guarda a configuração de agora no destino, antes de uma restauração a
@@ -275,12 +315,7 @@ pub async fn safety_copy(
     destination: &Destination,
     app_version: String,
 ) -> AppResult<Option<String>> {
-    let registered = sites::Entity::find().count(db).await?
-        + devices::Entity::find()
-            .filter(devices::Column::SystemKey.is_null())
-            .count(db)
-            .await?;
-    if registered == 0 {
+    if !has_registrations(db).await? {
         return Ok(None);
     }
     let explorer = destination.explorer()?;
@@ -326,18 +361,20 @@ async fn send(
     })
 }
 
-/// Confere no destino a cópia que acabou de subir e só então apaga as antigas.
+/// Confere no destino a cópia que acabou de subir e só então apaga as antigas
+/// (nenhuma, sem `retention`).
 ///
 /// # Errors
 ///
 /// A cópia chegou com outro tamanho: um envio cortado que o destino aceitou.
-/// As antigas ficam — a boa mais recente pode ser uma delas. Não conseguir
-/// listar ou apagar não falha o backup: a cópia nova está lá.
+/// As antigas ficam — a boa mais recente pode ser uma delas — e a cortada sai:
+/// na lista ela pareceria restaurável, e contaria na retenção no lugar de uma
+/// boa. Não conseguir listar ou apagar não falha o backup: a cópia nova está lá.
 async fn confirm_and_prune(
     explorer: &dyn StorageExplorer,
     destination_id: i64,
     sent: &BackupEntry,
-    retention: i32,
+    retention: Option<i32>,
 ) -> AppResult<usize> {
     let entries = match list_with(explorer).await {
         Ok(entries) => entries,
@@ -360,13 +397,19 @@ async fn confirm_and_prune(
     };
     if let (Some(stored), Some(expected)) = (stored.size, sent.size) {
         if stored != expected {
+            if let Err(error) = explorer.delete_object(&sent.key, false).await {
+                tracing::warn!(key = %sent.key, %error, "cópia incompleta ficou no destino");
+            }
             return Err(AppError::business_rule(format!(
                 "A cópia chegou incompleta ao destino ({stored} de {expected} bytes). As cópias \
                  anteriores foram mantidas."
             )));
         }
     }
-    Ok(prune(explorer, &entries, retention, &sent.name).await)
+    match retention {
+        Some(retention) => Ok(prune(explorer, &entries, retention, &sent.name).await),
+        None => Ok(0),
+    }
 }
 
 /// As cópias guardadas no destino, da mais recente para a mais antiga.
@@ -656,6 +699,33 @@ mod tests {
         assert!(Path::new(dir.path()).exists());
     }
 
+    #[test]
+    fn so_o_agente_que_o_operador_cadastrou_conta() {
+        let agora: sea_orm::prelude::DateTimeWithTimeZone = Utc::now().into();
+        let agente = |configuration| probes::Model {
+            id: 1,
+            site_id: None,
+            name: "filial".into(),
+            token_hash: String::new(),
+            status: "online".into(),
+            version: None,
+            last_seen_at: None,
+            registered_at: None,
+            revoked_at: None,
+            configuration,
+            created_at: agora,
+            updated_at: agora,
+            device_id: None,
+            refused_protocol: None,
+            refused_at: None,
+        };
+        let com = |json| is_registered_by_operator(&agente(Some(json)));
+        assert!(com(serde_json::json!({ "role": "agent" })));
+        assert!(is_registered_by_operator(&agente(None)));
+        assert!(!com(serde_json::json!({ "role": "agent", "local": true })));
+        assert!(!com(serde_json::json!({ "role": "vpn" })));
+    }
+
     fn copia(stamp: &str, tag: Option<&str>) -> BackupEntry {
         let name = match tag {
             Some(tag) => format!("{FILE_PREFIX}{stamp}-{tag}{FILE_SUFFIX}"),
@@ -737,21 +807,28 @@ mod tests {
             last_modified: None,
             same_installation: Some(true),
         };
-        let erro = confirm_and_prune(&explorer, 1, &sent, 1).await.unwrap_err();
+        let erro = confirm_and_prune(&explorer, 1, &sent, Some(1))
+            .await
+            .unwrap_err();
         assert!(erro.to_string().contains("incompleta"), "{erro}");
-        assert!(dir
-            .path()
-            .join(BACKUP_DIR)
-            .join("netmonitor-backup-20260101-000000.json")
-            .exists());
+        let pasta = dir.path().join(BACKUP_DIR);
+        let anterior = pasta.join("netmonitor-backup-20260101-000000.json");
+        assert!(anterior.exists());
+        assert!(!pasta.join(&nova).exists(), "a cortada não fica na lista");
 
-        // Com o tamanho certo, a retenção segue.
+        // Com o tamanho certo, a retenção segue — menos num sistema vazio.
+        tokio::fs::write(pasta.join(&nova), b"{}").await.unwrap();
         let inteira = BackupEntry {
             size: Some(2),
             ..sent
         };
+        let vazio = confirm_and_prune(&explorer, 1, &inteira, None).await;
+        assert_eq!(vazio.unwrap(), 0);
+        assert!(anterior.exists());
         assert_eq!(
-            confirm_and_prune(&explorer, 1, &inteira, 1).await.unwrap(),
+            confirm_and_prune(&explorer, 1, &inteira, Some(1))
+                .await
+                .unwrap(),
             1
         );
     }

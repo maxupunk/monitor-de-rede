@@ -170,6 +170,8 @@ pub struct Prepared {
     credentials: runtime::Credentials,
     extras: Extras,
     cancel: CancellationToken,
+    /// Desiste só da espera pela vez no equipamento.
+    queue_cancel: CancellationToken,
     /// Quem pediu a execução e quer as amostras de andamento (além do SSE).
     progress: Option<UnboundedSender<ProgressSample>>,
 }
@@ -194,6 +196,14 @@ impl Prepared {
     pub fn cancelled_by(mut self, parent: &CancellationToken) -> Self {
         self.cancel = parent.child_token();
         lock_cancellations().insert(self.run.id, self.cancel.clone());
+        self
+    }
+
+    /// Cancelar `token` antes de a execução começar no equipamento a cancela;
+    /// depois, não a interrompe mais.
+    #[must_use]
+    pub fn leaving_queue_by(mut self, token: CancellationToken) -> Self {
+        self.queue_cancel = token;
         self
     }
 }
@@ -332,13 +342,19 @@ fn device_turn(device_id: i64) -> DeviceTurn {
 
 /// Espera a vez de alterar o equipamento: duas alterações juntas misturariam
 /// os comandos (o `uci commit` de uma gravaria a metade da outra). Leitura não
-/// espera. `Err` quando a execução é cancelada na fila.
+/// espera. `Err` quando a execução é cancelada na fila — por `cancel`, dela
+/// mesma, ou por `queue_cancel`, que só vale até aqui.
 async fn wait_turn(
     device_id: i64,
     effect: Effect,
     cancel: &CancellationToken,
+    queue_cancel: &CancellationToken,
     observer: &Observer,
 ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
+    if queue_cancel.is_cancelled() {
+        cancel.cancel();
+        return Err(runtime::CANCELLED.into());
+    }
     if effect != Effect::Write {
         return Ok(None);
     }
@@ -358,8 +374,13 @@ async fn wait_turn(
         at: chrono::Utc::now().to_rfc3339(),
     });
     tokio::select! {
-        guard = turn.lock_owned() => Ok(Some(guard)),
+        biased;
         () = cancel.cancelled() => Err(runtime::CANCELLED.into()),
+        () = queue_cancel.cancelled() => {
+            cancel.cancel();
+            Err(runtime::CANCELLED.into())
+        }
+        guard = turn.lock_owned() => Ok(Some(guard)),
     }
 }
 
@@ -519,6 +540,7 @@ pub async fn prepare(ctx: &AppContext, spec: RunSpec) -> AppResult<Prepared> {
         credentials: resolved.credentials,
         extras,
         cancel,
+        queue_cancel: CancellationToken::new(),
         progress: None,
     })
 }
@@ -791,8 +813,15 @@ pub async fn run(ctx: &AppContext, prepared: Prepared) -> AppResult<plugin_runs:
     } else {
         let action = action_of(&prepared.package, &prepared.spec.action)?.clone();
         let device_id = prepared.spec.device.id;
-        let outcome = match wait_turn(device_id, action.effect, &prepared.cancel, &observer.0).await
-        {
+        let turn = wait_turn(
+            device_id,
+            action.effect,
+            &prepared.cancel,
+            &prepared.queue_cancel,
+            &observer.0,
+        )
+        .await;
+        let outcome = match turn {
             Ok(_turn) => {
                 runtime::execute(
                     &prepared.package.script,
@@ -953,6 +982,7 @@ async fn validate_suite(
             prepared.spec.device.id,
             action.effect,
             &prepared.cancel,
+            &prepared.queue_cancel,
             &observer.0,
         )
         .await;
@@ -1189,7 +1219,9 @@ pub async fn run_ad_hoc(ctx: &AppContext, spec: AdHocSpec) -> AppResult<plugin_r
         progress: None,
         limits: Limits::default(),
     };
-    let outcome = match wait_turn(spec.device.id, effect, &cancel, &observer).await {
+    let queue_cancel = CancellationToken::new();
+    let turn = wait_turn(spec.device.id, effect, &cancel, &queue_cancel, &observer).await;
+    let outcome = match turn {
         Ok(_turn) => {
             runtime::execute(AD_HOC_SCRIPT, "access", spec.request.params(), context).await
         }
@@ -1401,6 +1433,31 @@ mod tests {
             origin: "central".into(),
             at: String::new(),
         }
+    }
+
+    /// O teste de enlace não interrompe o `serve` no meio, mas quem cancela o
+    /// teste não pode ficar preso à alteração de outro no equipamento.
+    #[tokio::test]
+    async fn cancelar_na_fila_vale_mesmo_para_quem_nao_para_no_meio() {
+        const DEVICE: i64 = -77;
+        let observer: Observer = Arc::new(|_| {});
+        let (run, queue) = (CancellationToken::new(), CancellationToken::new());
+        let busy = wait_turn(DEVICE, Effect::Write, &run, &queue, &observer)
+            .await
+            .unwrap();
+        let waiting = wait_turn(DEVICE, Effect::Write, &run, &queue, &observer);
+        let give_up = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            queue.cancel();
+        };
+        let (turn, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(waiting, give_up)
+        })
+        .await
+        .expect("não espera a outra alteração terminar");
+        assert!(turn.is_err());
+        assert!(run.is_cancelled(), "a linha sai como cancelada");
+        drop(busy);
     }
 
     #[test]

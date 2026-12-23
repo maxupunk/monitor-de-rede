@@ -247,6 +247,28 @@ class _ComposeDraft {
   bool protected = false;
 }
 
+/// O nome da operação para quem acompanha: a central manda o tipo cru
+/// (`update`) e, na atualização de um container, o id completo dele.
+String dockerOperationTitle(
+  DockerOperationState operation,
+  List<DockerContainerSummary> containers,
+) {
+  final label = switch (operation.kind) {
+    'update' => 'Atualizar imagem',
+    'pull' => 'Baixar imagem',
+    'compose' => 'Projeto',
+    _ => operation.kind,
+  };
+  final target = operation.target;
+  final container = containers.where((c) => c.id == target).firstOrNull;
+  final name = container != null
+      ? containerDisplayName(container)
+      : RegExp(r'^[0-9a-f]{64}$').hasMatch(target)
+      ? shortDockerId(target)
+      : target;
+  return name.isEmpty ? label : '$label · $name';
+}
+
 enum DockerContainerActionKey { start, stop, restart, update, remove }
 
 @immutable

@@ -31,7 +31,7 @@ Ao receber 4426, o agente (`agent_runtime::update`):
 3. baixa o binário pela mesma `/api/agents/download/{arch}` da instalação para `<AGENT_STATE_DIR>/update/`, confere tamanho e SHA-256 e só então grava ao lado a versão de protocolo dele;
 4. sai do laço (o outbox chega ao disco) e se **reexecuta** com o binário novo (`execve`, mesmo PID).
 
-Na partida, o binário instalado executa o preparado **só se ele for mais novo**; se o instalado já o alcançou (reinstalação, imagem nova do container), o preparado é apagado. `NETMONITOR_AGENT_STAGED` impede o laço de reexecução. Falha no download espera 15 minutos antes de tentar de novo — a recusa se repete a cada reconexão e o binário tem dezenas de MB.
+Na partida, o binário instalado executa o preparado **só se ele for mais novo**; se o instalado já o alcançou (reinstalação, imagem nova do container), o preparado é apagado. `NETMONITOR_AGENT_STAGED` impede o laço de reexecução, e o preparado que não fica de pé em 5 partidas é descartado e não volta sozinho. Falha no download espera 15 minutos antes de tentar de novo — a recusa se repete a cada reconexão e o binário tem dezenas de MB.
 
 `AGENT_AUTO_UPDATE=false` desliga a autoatualização (o aviso na tela continua).
 

@@ -7,13 +7,15 @@
 //! ([`risk`]), o gráfico que a ferramenta devolve ([`chart`]), a fonte do
 //! `grep` ([`grep::GrepSource`]) e a seção do estado da plataforma
 //! ([`platform::PlatformSection`]). [`lookup`] e [`series`] são as utilidades
-//! que toda ferramenta usa para achar dispositivo e resumir série; a
-//! documentação que a IA consulta fica em [`knowledge`].
+//! que toda ferramenta usa para achar dispositivo e resumir série;
+//! [`external_text`] tira credencial e marcador de papel do texto que vem de
+//! fora; a documentação que a IA consulta fica em [`knowledge`].
 
 pub mod access;
 pub mod args;
 pub mod automation;
 pub mod chart;
+pub mod external_text;
 pub mod function;
 pub mod grep;
 pub mod knowledge;

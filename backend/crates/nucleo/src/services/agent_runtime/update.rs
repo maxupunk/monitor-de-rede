@@ -19,6 +19,11 @@
 //! trocar a imagem por uma mais nova o descarta. Nada disso exige root: o
 //! binário fica no diretório de estado do agente e roda com o mesmo
 //! sandbox da unit (ou do container). `AGENT_AUTO_UPDATE=false` desliga.
+//!
+//! Um preparado que não fica de pé não prende o host: depois de
+//! [`MAX_STAGED_STARTS`] partidas sem chegar a [`confirm_staged`], ele é
+//! descartado, o instalado assume e aquele mesmo binário não é mais baixado
+//! sozinho — só outra versão ou o pedido do operador.
 
 use std::{
     cmp::Ordering,
@@ -45,6 +50,12 @@ const UPDATE_DIR: &str = "update";
 const BINARY_NAME: &str = "netmonitor-agent";
 const PROTOCOL_FILE: &str = "protocol";
 const REQUESTED_BUILD_FILE: &str = "requested_build";
+/// Partidas do preparado que ainda não se confirmaram.
+const STARTS_FILE: &str = "starts";
+/// SHA-256 do último preparado descartado por não ficar de pé.
+const REJECTED_FILE: &str = "update-rejected";
+/// Partidas seguidas sem confirmação que descartam o preparado.
+pub const MAX_STAGED_STARTS: u32 = 5;
 /// O download pode levar minutos por uma VPN lenta; o resto é rápido.
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -129,7 +140,8 @@ pub const fn should_run_staged(staged: Option<u16>, own: u16, already_staged: bo
 
 /// Versão completa da decisão de partida (ADR 031 + ADR 033): além de protocolo
 /// mais novo, aceita staged de mesmo protocolo vindo de pedido explícito com
-/// build diferente do instalado.
+/// build diferente do instalado — menos quando o instalado já é de release mais
+/// nova (reinstalação, imagem nova do container): o agente nunca se rebaixa.
 #[must_use]
 pub fn should_run_staged_with_build(
     staged_protocol: Option<u16>,
@@ -146,7 +158,9 @@ pub fn should_run_staged_with_build(
         Some(protocol) if protocol == own_protocol => staged_requested_build
             .map(str::trim)
             .filter(|build| !build.is_empty())
-            .is_some_and(|build| build != own_build),
+            .is_some_and(|build| {
+                build != own_build && compare_release(build, own_build) != Some(Ordering::Less)
+            }),
         _ => false,
     }
 }
@@ -198,7 +212,21 @@ pub fn exec_staged_if_newer(state_dir: &Path) {
         &own_build,
         already,
     ) {
-        let error = exec(&dir.join(BINARY_NAME));
+        let binary = dir.join(BINARY_NAME);
+        let starts = staged_starts(&dir);
+        if starts >= MAX_STAGED_STARTS {
+            tracing::error!(
+                partidas = starts,
+                "o agente atualizado não ficou de pé neste host; descartado, seguindo com o instalado"
+            );
+            if let Ok(sha256) = sha256_file(&binary) {
+                let _ = std::fs::write(state_dir.join(REJECTED_FILE), sha256);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let _ = std::fs::write(dir.join(STARTS_FILE), (starts + 1).to_string());
+        let error = exec(&binary);
         tracing::error!(%error, "não foi possível executar o agente atualizado; seguindo com o instalado");
         return;
     }
@@ -206,6 +234,24 @@ pub fn exec_staged_if_newer(state_dir: &Path) {
         // Instalado igual ou mais novo que o preparado: o preparado sobrou.
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+fn staged_starts(dir: &Path) -> u32 {
+    std::fs::read_to_string(dir.join(STARTS_FILE))
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// O processo está de pé há tempo suficiente: as partidas do preparado voltam
+/// a zero. Sem preparado, não faz nada.
+pub fn confirm_staged(state_dir: &Path) {
+    let _ = std::fs::remove_file(update_dir(state_dir).join(STARTS_FILE));
+}
+
+fn is_rejected(state_dir: &Path, binary: &AgentBinary) -> bool {
+    std::fs::read_to_string(state_dir.join(REJECTED_FILE))
+        .is_ok_and(|sha256| sha256.trim().eq_ignore_ascii_case(&binary.sha256))
 }
 
 #[cfg(unix)]
@@ -278,6 +324,13 @@ pub async fn prepare(config: &AgentConfig) -> Result<Prepared, String> {
             ))
         }
     };
+    if is_rejected(&config.state_dir, binary) {
+        return Ok(Prepared::Skipped(
+            "o binário que a central publica já foi executado aqui e não ficou de pé: veja os \
+             erros anteriores deste log e reinstale o agente, ou publique outra versão"
+                .into(),
+        ));
+    }
     let dir = update_dir(&config.state_dir);
     download(&http, config, binary, &dir).await?;
     tokio::fs::write(dir.join(PROTOCOL_FILE), release.protocol.to_string())
@@ -370,6 +423,9 @@ pub async fn prepare_requested(config: &AgentConfig) -> Result<Prepared, String>
 }
 
 /// Baixa para `.part`, confere tamanho e SHA-256 e só então põe no lugar.
+///
+/// Uma falha (disco cheio, download cortado) não deixa o pedaço baixado
+/// ocupando o disco do host nem invalida o preparado que já estava em uso.
 async fn download(
     http: &reqwest::Client,
     config: &AgentConfig,
@@ -379,10 +435,34 @@ async fn download(
     tokio::fs::create_dir_all(dir)
         .await
         .map_err(|error| format!("não foi possível criar {}: {error}", dir.display()))?;
-    // Um preparado antigo não pode valer enquanto o novo é baixado.
-    let _ = tokio::fs::remove_file(dir.join(PROTOCOL_FILE)).await;
-    let _ = tokio::fs::remove_file(dir.join(REQUESTED_BUILD_FILE)).await;
     let partial = dir.join(format!("{BINARY_NAME}.part"));
+    if let Err(problem) = fetch(http, config, binary, &partial).await {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(problem);
+    }
+    // As marcas do anterior não podem valer para o binário novo.
+    for marker in [PROTOCOL_FILE, REQUESTED_BUILD_FILE, STARTS_FILE] {
+        let _ = tokio::fs::remove_file(dir.join(marker)).await;
+    }
+    let _ = tokio::fs::remove_file(config.state_dir.join(REJECTED_FILE)).await;
+    tokio::fs::rename(&partial, dir.join(BINARY_NAME))
+        .await
+        .map_err(|error| format!("não foi possível pôr o agente novo no lugar: {error}"))
+}
+
+/// O download em si, conferido.
+async fn fetch(
+    http: &reqwest::Client,
+    config: &AgentConfig,
+    binary: &AgentBinary,
+    partial: &Path,
+) -> Result<(), String> {
+    let disk = |error: std::io::Error| {
+        format!(
+            "não foi possível gravar {} (há espaço no disco?): {error}",
+            partial.display()
+        )
+    };
     let mut response = http
         .get(format!(
             "{}/api/agents/download/{}",
@@ -392,9 +472,7 @@ async fn download(
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|error| format!("download do agente falhou: {error}"))?;
-    let mut file = tokio::fs::File::create(&partial)
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut file = tokio::fs::File::create(partial).await.map_err(disk)?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     while let Some(chunk) = response
@@ -404,25 +482,15 @@ async fn download(
     {
         total = total.saturating_add(chunk.len() as u64);
         if total > binary.size {
-            let _ = tokio::fs::remove_file(&partial).await;
             return Err("o binário baixado é maior que o anunciado".into());
         }
         hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|error| error.to_string())?;
+        file.write_all(&chunk).await.map_err(disk)?;
     }
-    file.flush().await.map_err(|error| error.to_string())?;
+    file.flush().await.map_err(disk)?;
     drop(file);
-    let digest = hex::encode(hasher.finalize());
-    if let Err(problem) = verify(total, &digest, binary) {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(problem);
-    }
-    make_executable(&partial)?;
-    tokio::fs::rename(&partial, dir.join(BINARY_NAME))
-        .await
-        .map_err(|error| error.to_string())
+    verify(total, &hex::encode(hasher.finalize()), binary)?;
+    make_executable(partial)
 }
 
 /// Confere o que chegou contra o que a central anunciou.
@@ -522,21 +590,20 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    #[tokio::test]
-    async fn baixa_confere_e_prepara_o_binario_da_central() {
+    /// Central de mentira: anuncia `announced` e entrega `served`.
+    async fn central(announced: &[u8], served: &[u8], state_dir: &Path) -> AgentConfig {
         use axum::{routing::get, Json, Router};
 
-        let payload = b"agente-novo".to_vec();
         let described = AgentRelease {
             protocol: PROTOCOL_VERSION + 1,
             build: Some("v1.0.17 (a1b2c3d)".into()),
             binaries: vec![AgentBinary {
                 arch: std::env::consts::ARCH.into(),
-                sha256: hex::encode(Sha256::digest(&payload)),
-                size: payload.len() as u64,
+                sha256: hex::encode(Sha256::digest(announced)),
+                size: announced.len() as u64,
             }],
         };
-        let body = payload.clone();
+        let body = served.to_vec();
         let app = Router::new()
             .route(
                 "/api/agents/release",
@@ -560,17 +627,84 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let state = tempfile::tempdir().expect("tmp");
-        let config = AgentConfig {
+        AgentConfig {
             server_url: format!("http://{addr}"),
             enroll_code: None,
             token: None,
             token_file: None,
-            state_dir: state.path().to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
             policy: crate::services::agents::policy::Policy::parse("read").expect("policy"),
             outbox_max: 10,
             database_targets: Vec::new(),
-        };
+        }
+    }
+
+    fn stage(state_dir: &Path, protocol: u16, binary: &[u8]) -> PathBuf {
+        let dir = update_dir(state_dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join(BINARY_NAME), binary).expect("binário");
+        std::fs::write(dir.join(PROTOCOL_FILE), protocol.to_string()).expect("protocolo");
+        dir
+    }
+
+    #[tokio::test]
+    async fn download_adulterado_nao_deixa_sobra_nem_invalida_o_preparado_em_uso() {
+        let state = tempfile::tempdir().expect("tmp");
+        let dir = stage(state.path(), PROTOCOL_VERSION, b"em-uso");
+        std::fs::write(dir.join(REQUESTED_BUILD_FILE), "v1.0.16").expect("marca");
+        // Mesmo tamanho, outro conteúdo: só o hash pega.
+        let config = central(b"agente-novo", b"agente-RUIM", state.path()).await;
+        let error = prepare(&config).await.expect_err("hash diferente");
+        assert!(error.contains("SHA-256"), "{error}");
+        assert!(!dir.join(format!("{BINARY_NAME}.part")).exists());
+        assert_eq!(
+            std::fs::read(dir.join(BINARY_NAME)).expect("bin"),
+            b"em-uso"
+        );
+        assert_eq!(staged_protocol(&dir), Some(PROTOCOL_VERSION));
+        assert_eq!(staged_requested_build(&dir).as_deref(), Some("v1.0.16"));
+    }
+
+    #[tokio::test]
+    async fn preparado_que_nao_fica_de_pe_e_descartado_e_nao_volta_sozinho() {
+        let state = tempfile::tempdir().expect("tmp");
+        let dir = stage(state.path(), PROTOCOL_VERSION + 1, b"quebrado");
+        // `exec` falha (não é um executável): cada chamada é uma partida.
+        for _ in 0..MAX_STAGED_STARTS {
+            exec_staged_if_newer(state.path());
+            assert!(dir.exists());
+        }
+        exec_staged_if_newer(state.path());
+        assert!(!dir.exists(), "depois do teto o instalado assume");
+
+        let config = central(b"quebrado", b"quebrado", state.path()).await;
+        assert!(matches!(
+            prepare(&config).await.expect("decisão"),
+            Prepared::Skipped(why) if why.contains("não ficou de pé")
+        ));
+        let outra = central(b"corrigido", b"corrigido", state.path()).await;
+        assert!(matches!(
+            prepare(&outra).await.expect("outra versão"),
+            Prepared::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn partida_confirmada_zera_a_contagem() {
+        let state = tempfile::tempdir().expect("tmp");
+        let dir = stage(state.path(), PROTOCOL_VERSION + 1, b"x");
+        exec_staged_if_newer(state.path());
+        assert_eq!(staged_starts(&dir), 1);
+        confirm_staged(state.path());
+        assert_eq!(staged_starts(&dir), 0);
+        assert!(dir.join(BINARY_NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn baixa_confere_e_prepara_o_binario_da_central() {
+        let payload = b"agente-novo".to_vec();
+        let state = tempfile::tempdir().expect("tmp");
+        let config = central(&payload, &payload, state.path()).await;
         let prepared = tokio::time::timeout(std::time::Duration::from_secs(5), prepare(&config))
             .await
             .expect("tempo")
@@ -654,6 +788,15 @@ mod tests {
             Some("v1.0.17 (a1b2c3d)"),
             12,
             "v1.0.17 (a1b2c3d)",
+            false,
+        ));
+        // Instalado mais novo que o preparado (imagem nova, mesmo volume) ->
+        // nunca rebaixa.
+        assert!(!should_run_staged_with_build(
+            Some(12),
+            Some("v1.0.17 (a1b2c3d)"),
+            12,
+            "v1.0.18 (fffffff)",
             false,
         ));
         // Sem marcador de pedido explícito -> só protocolo estritamente maior.

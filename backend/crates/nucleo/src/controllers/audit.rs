@@ -31,6 +31,8 @@ struct AuditLogQuery {
     action: Option<String>,
     from: Option<DateTime<Utc>>,
     to: Option<DateTime<Utc>>,
+    /// Texto na descrição, no recurso, no IP ou no e-mail de quem fez.
+    q: Option<String>,
 }
 
 async fn index(
@@ -52,7 +54,7 @@ async fn index(
         action: query.action,
         from: query.from,
         to: query.to,
-        search: None,
+        search: query.q.map(|text| text.trim().to_owned()),
     };
 
     let page = AuditService::new(&ctx.db)

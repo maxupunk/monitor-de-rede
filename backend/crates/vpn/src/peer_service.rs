@@ -87,6 +87,8 @@ pub struct PeerListItem {
     pub peer: vpn_peers::Model,
     pub device: Option<devices::Model>,
     pub hints: PeerHints,
+    /// O IP do cadastro não serve para o túnel ([`ip_allocator::is_misplaced`]).
+    pub address_misplaced: bool,
 }
 
 /// Carrega peer + servidor + rede + dispositivo de uma vez.
@@ -249,6 +251,15 @@ pub async fn list_with_sync(db: &DatabaseConnection, sync: bool) -> AppResult<Ve
         .filter_map(|monitor| monitor.device_id.map(|id| (id, monitor)))
         .collect();
 
+    // Sem a rede não há faixa a conferir, e a lista precisa abrir mesmo assim.
+    let cidr = match server_service::find(db).await? {
+        Some(server) => server_service::network_of(db, &server)
+            .await
+            .ok()
+            .map(|network| network.cidr),
+        None => None,
+    };
+
     // Uma leitura só da topologia para a lista inteira.
     let probe_external = super::probe_is_external();
     Ok(peers
@@ -257,10 +268,17 @@ pub async fn list_with_sync(db: &DatabaseConnection, sync: bool) -> AppResult<Ve
             let device = devices_by_id.remove(&peer.device_id);
             let monitor = ping_monitors.get(&peer.device_id);
             let hints = compute_peer_hints(&peer, monitor, probe_external);
+            let address_misplaced = cidr.as_deref().is_some_and(|cidr| {
+                let ip = device
+                    .as_ref()
+                    .and_then(|device| device.ip_address.as_deref());
+                ip_allocator::is_misplaced(cidr, ip)
+            });
             PeerListItem {
                 peer,
                 device,
                 hints,
+                address_misplaced,
             }
         })
         .collect())
@@ -466,7 +484,7 @@ pub async fn create_with_device(
         }
     };
 
-    server_service::apply_configuration(db, &server, &network).await?;
+    server_service::apply_configuration(db, server.id).await?;
 
     client_key_store().put(secret_key(peer.id), key_pair.private_key.clone());
     let bundle = load_peer(db, peer.id).await?;
@@ -555,7 +573,7 @@ pub async fn rename_with_previous(
     txn.commit().await?;
 
     // O `wg0.conf` traz o nome como comentário de cada peer.
-    server_service::apply_configuration(db, &bundle.server, &bundle.network).await?;
+    server_service::apply_configuration(db, bundle.server.id).await?;
 
     Ok(RenamedPeer {
         previous,
@@ -607,12 +625,18 @@ pub async fn rotate_keys_with_previous(
         let mut active: vpn_peers::ActiveModel = bundle.peer.clone().into();
         active.public_key = Set(key_pair.public_key.clone());
         active.set_preshared_key(Some(&generate_preshared_key()))?;
+        // A telemetria era da chave anterior: mantida, o túnel que acabou de
+        // cair seguiria "conectado" por minutos e depois alertaria uma queda.
+        active.last_handshake_at = Set(None);
+        active.last_seen_at = Set(None);
+        active.bytes_rx = Set(0);
+        active.bytes_tx = Set(0);
         let peer = active.update(&txn).await?;
         txn.commit().await?;
         peer
     };
 
-    server_service::apply_configuration(db, &bundle.server, &bundle.network).await?;
+    server_service::apply_configuration(db, bundle.server.id).await?;
 
     client_key_store().put(secret_key(peer.id), key_pair.private_key.clone());
     let bundle = load_peer(db, peer.id).await?;
@@ -745,6 +769,19 @@ pub async fn firewall_hints(
     ))
 }
 
+/// O dispositivo de um peer.
+///
+/// # Errors
+///
+/// `NotFound` para um peer que não existe, ou erro do banco.
+pub async fn device_id_of(db: &DatabaseConnection, peer_id: i64) -> AppResult<i64> {
+    vpn_peers::Entity::find_by_id(peer_id)
+        .one(db)
+        .await?
+        .map(|peer| peer.device_id)
+        .ok_or_else(|| AppError::not_found("Peer da VPN não encontrado"))
+}
+
 /// Revoga o peer, remove o dispositivo (liberando o IP) e reescreve o
 /// `wg0.conf`. Devolve o peer revogado para auditoria.
 ///
@@ -764,7 +801,7 @@ pub async fn revoke(db: &DatabaseConnection, peer_id: i64) -> AppResult<vpn_peer
     vpn_peers::Entity::delete_by_id(peer_id).exec(db).await?;
 
     client_key_store().consume(&secret_key(peer_id));
-    server_service::apply_configuration(db, &bundle.server, &bundle.network).await?;
+    server_service::apply_configuration(db, bundle.server.id).await?;
     Ok(bundle.peer)
 }
 

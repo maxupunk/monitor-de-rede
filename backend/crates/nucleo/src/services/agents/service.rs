@@ -42,6 +42,7 @@ use netmonitor_core::{
         registration::{self, validate_name},
         HostKey, PROBE_DELETED_EVENT,
     },
+    build::compare_release,
     vpn_probe::vpn_probe_name,
 };
 
@@ -130,8 +131,19 @@ pub fn install_commands(server_url: &str, code: &str, policy: &InstallPolicy) ->
     } else {
         format!(" AGENT_DATABASE_TARGETS={targets}")
     };
-    let common = format!(
-        "docker run -d --name netmonitor-agent --restart unless-stopped \\\n  \
+    let image = agent_image();
+    // Reinstalação: baixa antes, senão o Docker reaproveitaria a `:latest`
+    // antiga do host. O agente em uso só sai com a imagem nova já no servidor:
+    // um download que falha não pode deixá-lo sem agente. Imagem sem registry
+    // só existe no host — confere-se que ela está lá.
+    let ready = if image.contains('/') {
+        format!("docker pull {image}")
+    } else {
+        format!("docker image inspect {image} >/dev/null")
+    };
+    let docker = format!(
+        "{ready} && {{ docker rm -f netmonitor-agent 2>/dev/null; \\\n\
+         docker run -d --name netmonitor-agent --restart unless-stopped \\\n  \
          --network host --pid host \\\n  \
          -v /var/run/docker.sock:/var/run/docker.sock \\\n  \
          -v /proc:/host/proc:ro -v /:/host:ro \\\n  \
@@ -140,15 +152,28 @@ pub fn install_commands(server_url: &str, code: &str, policy: &InstallPolicy) ->
          -e AGENT_SERVER_URL={server_url} \\\n  \
          -e AGENT_ENROLL_CODE={code} \\\n  \
          -e AGENT_ALLOW={allow} \\\n  \
-         {docker_targets}"
+         {docker_targets}{image}; }}"
     );
-    let docker = format!("{common}{image}", image = agent_image());
     let systemd = format!(
         "curl -fsSL {server_url}/api/agents/install.sh | \\\n  \
          sudo AGENT_SERVER_URL={server_url} AGENT_ENROLL_CODE={code} \\\n  \
          AGENT_ALLOW={allow}{systemd_targets} sh"
     );
     (docker, systemd)
+}
+
+/// A central tem uma versão diferente para oferecer a este agente? Uma central
+/// mais antiga não conta: o agente nunca se rebaixa, e o botão só falharia.
+#[must_use]
+pub fn is_outdated(agent_version: Option<&str>, central_version: &str) -> bool {
+    agent_version != Some(central_version) && !is_newer_than(agent_version, central_version)
+}
+
+/// O agente já roda uma versão mais nova que a desta central?
+#[must_use]
+pub fn is_newer_than(agent_version: Option<&str>, central_version: &str) -> bool {
+    agent_version.and_then(|version| compare_release(version, central_version))
+        == Some(std::cmp::Ordering::Greater)
 }
 
 /// Monta a view a partir do probe, do dispositivo vinculado e da conexão.
@@ -160,7 +185,7 @@ pub fn to_view(
 ) -> AgentView {
     let host = identity::host_info(probe);
     let central_version = netmonitor_core::build::app_version();
-    let update_available = connected && probe.version.as_deref() != Some(central_version.as_str());
+    let update_available = connected && is_outdated(probe.version.as_deref(), &central_version);
     AgentView {
         id: probe.id,
         name: probe.name.clone(),
@@ -461,32 +486,70 @@ impl<'a> AgentService<'a> {
         Ok(probe)
     }
 
-    /// Registra a conexão: `online`, versão e o que o `Hello` anunciou.
+    /// A credencial que autenticou `probe` ainda vale: o agente não foi
+    /// revogado, removido nem reinstalado (token trocado) desde então.
     ///
     /// # Errors
     ///
     /// Propaga erro do banco.
+    pub async fn credential_holds(&self, probe: &probes::Model) -> AppResult<bool> {
+        Ok(probes::Entity::find_by_id(probe.id)
+            .filter(probes::Column::Status.ne(probes::STATUS_REVOKED))
+            .filter(probes::Column::TokenHash.eq(probe.token_hash.clone()))
+            .one(self.db)
+            .await?
+            .is_some())
+    }
+
+    /// Registra a conexão: `online`, versão e o que o `Hello` anunciou.
+    ///
+    /// Entre a autenticação e o `Hello` passam segundos: o cadastro é relido e
+    /// a gravação só vale com a mesma credencial. Sem isso, um agente revogado
+    /// nesse meio voltaria a `online` — e o token dele, a valer.
+    ///
+    /// # Errors
+    ///
+    /// `unauthorized` quando a credencial deixou de valer; erro do banco.
     pub async fn mark_connected(
         &self,
         probe: probes::Model,
         hello: &Hello,
     ) -> AppResult<probes::Model> {
-        let mut configuration = probe.configuration.clone().unwrap_or_else(|| json!({}));
+        let token_hash = probe.token_hash;
+        let current = self.find(probe.id).await?;
+        let mut configuration = current.configuration.unwrap_or_else(|| json!({}));
         configuration["role"] = Value::String(ROLE_AGENT.into());
         configuration["host"] = serde_json::to_value(host_info(hello))
             .map_err(|error| AppError::Internal(anyhow::Error::new(error)))?;
-        let mut active: probes::ActiveModel = probe.into();
-        active.status = Set(STATUS_ONLINE.into());
-        active.last_seen_at = Set(Some(Utc::now().into()));
-        active.version = Set(Some(hello.agent_version.clone()));
-        active.configuration = Set(Some(configuration));
-        active.refused_protocol = Set(None);
-        active.refused_at = Set(None);
-        Ok(active.update(self.db).await?)
+        let now = Utc::now();
+        let updated = probes::Entity::update_many()
+            .set(probes::ActiveModel {
+                status: Set(STATUS_ONLINE.into()),
+                last_seen_at: Set(Some(now.into())),
+                version: Set(Some(hello.agent_version.clone())),
+                configuration: Set(Some(configuration)),
+                refused_protocol: Set(None),
+                refused_at: Set(None),
+                updated_at: Set(now.into()),
+                ..Default::default()
+            })
+            .filter(probes::Column::Id.eq(probe.id))
+            .filter(probes::Column::Status.ne(probes::STATUS_REVOKED))
+            .filter(probes::Column::TokenHash.eq(token_hash))
+            .exec(self.db)
+            .await?;
+        if updated.rows_affected == 0 {
+            return Err(AppError::unauthorized(
+                "O acesso deste agente foi revogado ou trocado durante a conexão",
+            ));
+        }
+        self.find(probe.id).await
     }
 
     /// Registra que a central recusou o agente por falar outro protocolo
-    /// (ADR 031): a tela mostra "desatualizado" em vez de só "offline".
+    /// (ADR 031): a tela mostra "desatualizado" em vez de só "offline". O
+    /// `online` que sobrou da central anterior à atualização também sai: ela
+    /// foi trocada, e este agente está fora.
     ///
     /// # Errors
     ///
@@ -506,7 +569,12 @@ impl<'a> AgentService<'a> {
                 probes::Column::RefusedAt,
                 sea_orm::sea_query::Expr::value(chrono::DateTime::<chrono::FixedOffset>::from(now)),
             )
+            .col_expr(
+                probes::Column::Status,
+                sea_orm::sea_query::Expr::value(STATUS_OFFLINE),
+            )
             .filter(probes::Column::Id.eq(probe_id))
+            .filter(probes::Column::Status.ne(probes::STATUS_REVOKED))
             .exec(self.db)
             .await?;
         Ok(())
@@ -545,19 +613,24 @@ impl<'a> AgentService<'a> {
         Ok(())
     }
 
+    /// Marca `offline`, menos quem foi revogado: a condição vai no `UPDATE`
+    /// para a queda da conexão não desfazer uma revogação simultânea.
+    ///
     /// # Errors
     ///
     /// Propaga erro do banco.
     pub async fn mark_disconnected(&self, probe_id: i64) -> AppResult<Option<probes::Model>> {
-        let Some(probe) = probes::Entity::find_by_id(probe_id).one(self.db).await? else {
-            return Ok(None);
-        };
-        if probe.status == probes::STATUS_REVOKED {
-            return Ok(Some(probe));
-        }
-        let mut active: probes::ActiveModel = probe.into();
-        active.status = Set(STATUS_OFFLINE.into());
-        Ok(Some(active.update(self.db).await?))
+        probes::Entity::update_many()
+            .set(probes::ActiveModel {
+                status: Set(STATUS_OFFLINE.into()),
+                updated_at: Set(Utc::now().into()),
+                ..Default::default()
+            })
+            .filter(probes::Column::Id.eq(probe_id))
+            .filter(probes::Column::Status.ne(probes::STATUS_REVOKED))
+            .exec(self.db)
+            .await?;
+        Ok(probes::Entity::find_by_id(probe_id).one(self.db).await?)
     }
 
     /// Revoga: nenhum token deste agente autentica mais e a fila é limpa.
@@ -582,14 +655,24 @@ impl<'a> AgentService<'a> {
         Ok(saved)
     }
 
+    /// O agente, se ele existe e pode ser removido por aqui.
+    ///
+    /// # Errors
+    ///
+    /// Agente inexistente, agente local ou erro do banco.
+    pub async fn ensure_removable(&self, id: i64) -> AppResult<probes::Model> {
+        let probe = self.find(id).await?;
+        local::ensure_managed_by_user(&probe, "removido")?;
+        Ok(probe)
+    }
+
     /// Remove o agente, seus monitores e o histórico de métricas do host.
     ///
     /// # Errors
     ///
     /// Agente inexistente ou erro do banco.
     pub async fn delete(&self, id: i64) -> AppResult<probes::Model> {
-        let probe = self.find(id).await?;
-        local::ensure_managed_by_user(&probe, "removido")?;
+        let probe = self.ensure_removable(id).await?;
         // Remove o probe (em transação própria) antes de descartar o histórico,
         // para uma falha na exclusão nunca apagar a telemetria prematuramente.
         ResourceCleanupService::delete_probe(self.db, probe.id).await?;
@@ -635,7 +718,7 @@ pub async fn publish_status(ctx: &AppContext, probe: &probes::Model) {
     payload["refusal"] = serde_json::to_value(refusal_of(probe)).unwrap_or(Value::Null);
     let central_version = netmonitor_core::build::app_version();
     let online = probe.status == crate::services::probes::liveness::STATUS_ONLINE;
-    let update_available = online && probe.version.as_deref() != Some(central_version.as_str());
+    let update_available = online && is_outdated(probe.version.as_deref(), &central_version);
     payload["centralVersion"] = Value::String(central_version);
     payload["updateAvailable"] = Value::Bool(update_available);
     if let Ok(bus) = EventBus::from_context(ctx) {
@@ -679,6 +762,19 @@ mod tests {
     }
 
     #[test]
+    fn central_mais_antiga_nao_oferece_atualizacao() {
+        let central = "v1.0.17 (a1b2c3d)";
+        assert!(is_outdated(Some("v1.0.16 (0000000)"), central));
+        assert!(
+            is_outdated(Some("v1.0.17 (0000000)"), central),
+            "outro build"
+        );
+        assert!(is_outdated(None, central));
+        assert!(!is_outdated(Some(central), central));
+        assert!(!is_outdated(Some("v1.0.18 (1111111)"), central));
+    }
+
+    #[test]
     #[serial_test::serial]
     fn comandos_de_instalacao() {
         std::env::remove_var("AGENT_IMAGE");
@@ -700,13 +796,41 @@ mod tests {
             &InstallPolicy::suggested(),
         );
         std::env::remove_var("AGENT_IMAGE");
-        assert!(docker.ends_with("registry.exemplo/netmonitor-agent:1.0"));
+        assert!(docker.ends_with(" registry.exemplo/netmonitor-agent:1.0; }"));
+        std::env::set_var("AGENT_IMAGE", "netmonitor-agent:dev");
+        let (so_no_host, _) = install_commands(
+            "http://10.8.0.1:3333",
+            "nma_abc",
+            &InstallPolicy::suggested(),
+        );
+        std::env::remove_var("AGENT_IMAGE");
+        assert!(!so_no_host.contains("docker pull"), "{so_no_host}");
+        assert!(
+            so_no_host.starts_with("docker image inspect netmonitor-agent:dev >/dev/null && { "),
+            "{so_no_host}"
+        );
         let (padrao, _) = install_commands(
             "http://10.8.0.1:3333",
             "nma_abc",
             &InstallPolicy::suggested(),
         );
-        assert!(padrao.ends_with(DEFAULT_AGENT_IMAGE));
+        assert!(padrao.ends_with(&format!(" {DEFAULT_AGENT_IMAGE}; }}")));
+    }
+
+    /// O agente em uso só é removido depois de a imagem nova estar no host.
+    #[test]
+    #[serial_test::serial]
+    fn download_que_falha_nao_remove_o_agente_em_uso() {
+        std::env::remove_var("AGENT_IMAGE");
+        let (docker, _) = install_commands(
+            "http://10.8.0.1:3333",
+            "nma_abc",
+            &InstallPolicy::suggested(),
+        );
+        let (download, rest) = docker.split_once(" && { ").expect("condição");
+        assert_eq!(download, format!("docker pull {DEFAULT_AGENT_IMAGE}"));
+        assert!(rest.starts_with("docker rm -f netmonitor-agent"), "{rest}");
+        assert!(!docker.contains("--pull"), "{docker}");
     }
 
     #[test]
@@ -719,6 +843,6 @@ mod tests {
             &InstallPolicy::suggested(),
         );
         std::env::remove_var("AGENT_IMAGE");
-        assert!(docker.ends_with(DEFAULT_AGENT_IMAGE));
+        assert!(docker.ends_with(&format!(" {DEFAULT_AGENT_IMAGE}; }}")));
     }
 }

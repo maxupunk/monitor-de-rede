@@ -56,6 +56,7 @@ use super::{
     MAX_SCHEDULE_DAYS, SCHEDULE_TOLERANCE_MINUTES,
 };
 use crate::{
+    backoff::{retry, PERSISTENT},
     deploys::console::{human_bytes, Console},
     docker::{
         compose::PROJECT_LABEL,
@@ -65,6 +66,7 @@ use crate::{
         DockerError,
     },
     heartbeat::Heartbeat,
+    image_updates::{runs as image_runs, RunStatus},
     views::docker_transfers::{DockerTransferPlanView, DockerTransferView},
 };
 
@@ -174,6 +176,30 @@ fn default_project(kind: TransferKind, source_ref: &str) -> String {
     }
 }
 
+/// Um container da origem no meio de uma atualização de imagem está sendo
+/// trocado por outro: o que se copiasse agora não seria o que fica.
+async fn updating_check(
+    ctx: &AppContext,
+    source: HostKey,
+    spec: &TransferSpec,
+) -> AppResult<Option<plan::PlanCheck>> {
+    let updating: Vec<String> = image_runs::active_for_probes(&ctx.db, &[source.probe_id()])
+        .await?
+        .into_iter()
+        .filter(|run| run.status == RunStatus::Running.as_str())
+        .map(|run| run.container_name)
+        .filter(|name| spec.containers.iter().any(|c| c.name == *name))
+        .collect();
+    Ok((!updating.is_empty()).then(|| plan::PlanCheck {
+        level: plan::CheckLevel::Blocker,
+        title: "A origem está recebendo uma imagem nova".into(),
+        detail: Some(format!(
+            "{}: espere a atualização terminar e confira de novo.",
+            updating.join(", ")
+        )),
+    }))
+}
+
 /// Confere a migração pedida e propõe o compose e o `.env` do destino.
 ///
 /// # Errors
@@ -274,6 +300,7 @@ pub async fn plan(ctx: &AppContext, request: &PlanRequest) -> AppResult<Planned>
             });
         }
     }
+    checks.extend(updating_check(ctx, request.source_host, &synthesized.spec).await?);
     plan::order(&mut checks);
     Ok(Planned {
         view: DockerTransferPlanView {
@@ -291,6 +318,10 @@ pub async fn plan(ctx: &AppContext, request: &PlanRequest) -> AppResult<Planned>
         source_host_key: source_host.key,
     })
 }
+
+/// Só uma migração é registrada de cada vez neste processo.
+static REGISTERING: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// Confere de novo, registra e começa a migração em segundo plano.
 ///
@@ -329,6 +360,9 @@ pub async fn start(
         )));
     }
     let target_key = request.target_host.to_string();
+    // Dois pedidos iguais ao mesmo tempo: o segundo precisa ver o registro do
+    // primeiro.
+    let _registering = REGISTERING.lock().await;
     if let Some(active) = repository::active_conflict(
         &ctx.db,
         None,
@@ -433,6 +467,11 @@ async fn ready_to_begin(
 /// registro.
 async fn begin_scheduled(ctx: &AppContext, transfer: &docker_transfers::Model) {
     let id = transfer.id;
+    // A vez é pega antes de mudar o estado: um "Cancelar" no meio da
+    // conferência deixaria a migração em andamento sem ninguém a executando.
+    let Ok(turn) = Turn::acquire(id) else {
+        return;
+    };
     match ready_to_begin(ctx, transfer).await {
         Ok(planned) => {
             let started = repository::transition(
@@ -459,7 +498,7 @@ async fn begin_scheduled(ctx: &AppContext, transfer: &docker_transfers::Model) {
             }
             events::publish(ctx, id).await;
             let task_ctx = ctx.clone();
-            tokio::spawn(async move { run(task_ctx, id).await });
+            tokio::spawn(async move { run_in_turn(task_ctx, id, turn).await });
         }
         Err(reason) => {
             let deadline = transfer.scheduled_for.map(|at| {
@@ -591,9 +630,12 @@ struct Progress {
 
 /// Executa a migração registrada. Nunca falha: o erro vai ao registro.
 pub async fn run(ctx: AppContext, id: i64) {
-    let Ok(_turn) = Turn::acquire(id) else {
-        return;
-    };
+    if let Ok(turn) = Turn::acquire(id) {
+        run_in_turn(ctx, id, turn).await;
+    }
+}
+
+async fn run_in_turn(ctx: AppContext, id: i64, _turn: Turn) {
     let transfer = match repository::find(&ctx.db, id).await {
         Ok(transfer) => transfer,
         Err(error) => {
@@ -613,15 +655,19 @@ pub async fn run(ctx: AppContext, id: i64) {
                 .line("✔ Destino no ar. Confira e decida o que fazer com a origem.")
                 .await;
             console.flush().await;
-            if let Ok(true) = repository::transition(
-                &ctx.db,
-                id,
-                &[TransferStatus::Running],
-                TransferStatus::AwaitingDecision,
-                Change::default(),
-            )
-            .await
-            {
+            // Sem este registro, a recuperação desfaria um destino que já
+            // recebe dados.
+            let recorded = retry("gravar o destino no ar", id, PERSISTENT, || {
+                repository::transition(
+                    &ctx.db,
+                    id,
+                    &[TransferStatus::Running],
+                    TransferStatus::AwaitingDecision,
+                    Change::default(),
+                )
+            })
+            .await;
+            if let Ok(true) = recorded {
                 events::publish(&ctx, id).await;
                 if let Ok(updated) = repository::find(&ctx.db, id).await {
                     events::notify(&ctx, events::Moment::TargetUp, &updated).await;
@@ -958,7 +1004,13 @@ async fn execute(
     for volume in &mut spec.volumes {
         volume.copied = Some(declared.contains(&volume.key));
     }
-    repository::save_plan(&ctx.db, transfer.id, &spec, &compose).await?;
+    retry(
+        "gravar o plano da migração",
+        transfer.id,
+        PERSISTENT,
+        || repository::save_plan(&ctx.db, transfer.id, &spec, &compose),
+    )
+    .await?;
 
     console.stage(TransferStage::StartTarget).await;
     progress.target_started = true;
@@ -1557,11 +1609,25 @@ async fn apply(
     };
     match result {
         Ok(to) => {
-            console.line("✔ Feito").await;
-            console.flush().await;
-            if let Err(error) = repository::transition(&ctx.db, id, from, to, change(to)).await {
-                tracing::warn!(id, %error, "a decisão da migração foi feita e não gravada");
+            let recorded = retry("gravar a decisão da migração", id, PERSISTENT, || {
+                repository::transition(&ctx.db, id, from, to, change(to))
+            })
+            .await;
+            match recorded {
+                Ok(true) => console.line("✔ Feito").await,
+                Ok(false) => {
+                    console
+                        .line("✖ A migração mudou de estado antes: nada foi gravado")
+                        .await;
+                }
+                Err(error) => {
+                    tracing::warn!(id, %error, "a decisão da migração foi feita e não gravada");
+                    console
+                        .line(format!("✖ Feito, mas não gravado ({error}): repita a ação"))
+                        .await;
+                }
             }
+            console.flush().await;
         }
         Err(error) => {
             console.line(format!("✖ {error}")).await;
@@ -1607,8 +1673,26 @@ async fn perform(
                     .await;
             }
             refuse_unstoppable(&state)?;
-            stop_source(&source, &state, console).await?;
-            Ok(TransferStatus::SourceRetired)
+            let Err(error) = stop_source(&source, &state, console).await else {
+                return Ok(TransferStatus::SourceRetired);
+            };
+            // No Clonar a origem ainda atendia: metade dela parada, sem
+            // reiniciar sozinha, não pode ser o saldo de uma falha.
+            if mode == TransferMode::Clone {
+                console.line("Devolvendo a origem ao que era…").await;
+                let returned = async {
+                    let state = survey(&source, &spec).await?;
+                    restore_source(&source, &state, console).await
+                }
+                .await;
+                if let Err(pending) = returned {
+                    return Err(AppError::service_unavailable(format!(
+                        "{error}. {pending}: confira a origem em {}",
+                        transfer.source_host_name
+                    )));
+                }
+            }
+            Err(error)
         }
         Decision::KeepBoth => {
             if mode == TransferMode::Move {
@@ -1631,6 +1715,40 @@ async fn perform(
             remove_target_containers(&target, &transfer.target_project, console).await?;
             let volumes = remove_target_volumes(&target, transfer.id, &volumes, console).await;
             restore_source(&source, &state, console).await?;
+            match followers::point_back(&ctx.db, transfer).await {
+                Ok(followers::PointedBack { back, left }) => {
+                    if !back.is_empty() {
+                        console
+                            .line(format!(
+                                "De volta à origem: {} monitor(es), {} alvo(s) de deploy",
+                                back.monitors.len(),
+                                back.deploy_targets.len()
+                            ))
+                            .await;
+                    }
+                    for target in left {
+                        console
+                            .line(format!(
+                                "⚠ O alvo de deploy {} ({}) segue apontando para {} em {}, que \
+                                 saiu do ar: o próximo deploy o recria. Mude-o ou remova-o em \
+                                 Deploys",
+                                target.application,
+                                target.name,
+                                transfer.target_project,
+                                transfer.target_host_name
+                            ))
+                            .await;
+                    }
+                }
+                Err(error) => {
+                    console
+                        .line(format!(
+                            "✖ Os monitores e o deploy não voltaram à origem ({error}): aponte-os \
+                             à mão"
+                        ))
+                        .await;
+                }
+            }
             if let Err(error) = volumes {
                 // A origem está no ar: não pode continuar como "guardada", de
                 // onde ela seria removida de vez.

@@ -18,13 +18,14 @@ use super::{
     args::ToolArgs,
     automation::AiAutomationMode,
     chart::AiChart,
+    external_text,
     function::{AiTool, AiToolFunction},
     risk::{AiToolRisk, Approval, RiskAssessment},
 };
 use crate::{
     areas::{Area, AreaSet},
     audit::AuditActor,
-    roles::AreaAccess,
+    roles::{AreaAccess, Role},
     shared::errors::{AppError, AppResult},
 };
 
@@ -371,12 +372,13 @@ impl ToolPolicy {
     }
 
     /// A mesma política restrita ao que o usuário da sessão pode (ADR 019):
-    /// só as áreas que ele enxerga, e ações só onde ele pode mudar algo.
+    /// só as áreas que ele enxerga, e ações só onde ele pode mudar algo. Mexer
+    /// em container é do administrador, como em `/api/docker`.
     #[must_use]
     pub fn with_access(self, access: &AreaAccess) -> Self {
         let mut policy = self.with_areas(self.areas.intersect(access.visible()));
         policy.writable = policy.writable.intersect(access.writable());
-        if !policy.writable.contains(Area::Servers) {
+        if access.role_in(Area::Servers) != Some(Role::Admin) {
             policy.container_actions = AiAutomationMode::Off;
         }
         policy
@@ -629,6 +631,13 @@ pub trait AiToolHandler: Send + Sync {
         McpExposure::ByKind
     }
 
+    /// Devolve texto escrito fora do NetMonitor — log, console, resposta de
+    /// equipamento? A saída passa por [`external_text::clean_value`] antes de
+    /// chegar ao modelo ([`run_handler`]).
+    fn external_text(&self) -> bool {
+        false
+    }
+
     /// Só o administrador pode rodar (e, por isso, agendar).
     fn admin_only(&self) -> bool {
         self.kind() == ToolKind::ContainerAction
@@ -645,6 +654,40 @@ pub trait AiToolHandler: Send + Sync {
             },
         }
     }
+}
+
+/// Executa a ferramenta e limpa o texto externo da saída
+/// ([`AiToolHandler::external_text`]). É por aqui que o chat, as rotinas, as
+/// tarefas agendadas e o servidor MCP executam: nenhum deles vê a saída crua.
+///
+/// # Errors
+///
+/// Argumento inválido ou falha da execução.
+pub async fn run_handler(
+    handler: &dyn AiToolHandler,
+    ctx: &AppContext,
+    args: &ToolArgs,
+) -> AppResult<ToolOutput> {
+    let mut output = handler.execute(ctx, args).await?;
+    if handler.external_text() {
+        output.data = external_text::clean_value(output.data);
+    }
+    Ok(output)
+}
+
+/// Leva `work` até o fim mesmo que quem espera desista. Uma requisição HTTP é
+/// largada quando a tela fecha ou o agente externo desconecta; a ação que já
+/// começou (e a auditoria dela) não pode parar no meio.
+///
+/// # Errors
+///
+/// `Internal` quando a execução entrou em pânico.
+pub async fn run_to_completion<T: Send + 'static>(
+    work: impl std::future::Future<Output = AppResult<T>> + Send + 'static,
+) -> AppResult<T> {
+    tokio::spawn(work)
+        .await
+        .map_err(|error| AppError::Internal(anyhow::Error::new(error)))?
 }
 
 /// Os nomes das ferramentas de uma área — para as consequências de desligá-la
@@ -812,7 +855,7 @@ impl UnattendedTools {
         name: &str,
         args: &ToolArgs,
     ) -> AppResult<ToolOutput> {
-        self.handler(name)?.execute(ctx, args).await
+        run_handler(self.handler(name)?, ctx, args).await
     }
 }
 
@@ -928,6 +971,12 @@ impl ToolRegistry {
         self.handler(name).ok().map(|handler| handler.group())
     }
 
+    /// A sessão enxerga os dados desta área?
+    #[must_use]
+    pub const fn admits_area(&self, area: Area) -> bool {
+        self.policy.areas.contains(area)
+    }
+
     /// O tipo da ferramenta, se ela está no registro.
     #[must_use]
     pub fn kind_of(&self, name: &str) -> Option<ToolKind> {
@@ -953,7 +1002,7 @@ impl ToolRegistry {
                 "A ferramenta {name} não pode ser liberada automaticamente"
             )));
         }
-        handler.execute(ctx, &arguments).await
+        run_handler(handler, ctx, &arguments).await
     }
 
     /// O alvo de rede da chamada, se a ferramenta tem um.
@@ -1009,7 +1058,7 @@ impl ToolRegistry {
         clearance: Clearance,
         args: ToolArgs,
     ) -> AppResult<ToolOutput> {
-        self.handler(clearance.tool)?.execute(ctx, &args).await
+        run_handler(self.handler(clearance.tool)?, ctx, &args).await
     }
 
     /// Texto mostrado ao usuário no pedido de confirmação.
@@ -1107,7 +1156,7 @@ impl ToolRegistry {
                 "A ferramenta {name} não precisa de confirmação"
             )));
         }
-        handler.execute(ctx, &arguments).await
+        run_handler(handler, ctx, &arguments).await
     }
 }
 
@@ -1133,11 +1182,35 @@ pub async fn audit(ctx: &AppContext, args: &ToolArgs, entry: crate::audit::Audit
 }
 
 #[cfg(test)]
+mod completion_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn quem_desiste_de_esperar_nao_corta_a_acao_no_meio() {
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let action = run_to_completion(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = done.send(());
+            Ok(())
+        });
+        // A tela fecha antes de a ação terminar.
+        assert!(tokio::time::timeout(Duration::from_millis(5), action)
+            .await
+            .is_err());
+        assert!(tokio::time::timeout(Duration::from_secs(5), finished)
+            .await
+            .expect("a ação termina")
+            .is_ok());
+    }
+}
+
+#[cfg(test)]
 mod access_tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::roles::Role;
 
     #[test]
     fn leitor_na_area_ve_as_consultas_dela_mas_nao_as_acoes() {
@@ -1158,5 +1231,22 @@ mod access_tests {
             "sem acesso à VPN"
         );
         assert_eq!(politica.container_actions, AiAutomationMode::Off);
+    }
+
+    #[test]
+    fn so_o_administrador_mexe_em_container_pelo_chat() {
+        let politica = ToolPolicy::unattended();
+        let operador = AreaAccess::new(
+            Role::Operator,
+            BTreeMap::from([(Area::Servers, Role::Operator)]),
+        );
+        let restrita = politica.with_access(&operador);
+        assert!(restrita.admits(ToolKind::Action, Area::Servers));
+        assert!(!restrita.allows(ToolKind::ContainerAction));
+
+        let admin = AreaAccess::new(Role::Admin, BTreeMap::new());
+        assert!(politica
+            .with_access(&admin)
+            .allows(ToolKind::ContainerAction));
     }
 }

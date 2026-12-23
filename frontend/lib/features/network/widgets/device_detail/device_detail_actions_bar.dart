@@ -15,6 +15,7 @@ class DeviceDetailActionsBar extends StatelessWidget {
     super.key,
     required this.device,
     required this.canWrite,
+    required this.canWriteNetwork,
     required this.networkEnabled,
     required this.pollingSnmp,
     required this.isCompact,
@@ -31,6 +32,9 @@ class DeviceDetailActionsBar extends StatelessWidget {
 
   final DeviceModel device;
   final bool canWrite;
+
+  /// SNMP e varredura de portas são da área Rede, com papel próprio.
+  final bool canWriteNetwork;
   final bool networkEnabled;
   final bool pollingSnmp;
   final bool isCompact;
@@ -56,7 +60,7 @@ class DeviceDetailActionsBar extends StatelessWidget {
           group: _DeviceActionGroup.diagnostic,
           onPressed: onQuickPing,
         ),
-      if (device.hasIp)
+      if (canWrite && device.hasIp)
         ActionBarItem(
           id: 'traceroute',
           label: 'Traceroute',
@@ -65,15 +69,16 @@ class DeviceDetailActionsBar extends StatelessWidget {
           group: _DeviceActionGroup.diagnostic,
           onPressed: onTraceroute,
         ),
-      ActionBarItem(
-        id: 'playbook',
-        label: 'Playbook',
-        tooltip: 'Executar playbook guiado de diagnóstico',
-        icon: Icons.playlist_play,
-        group: _DeviceActionGroup.diagnostic,
-        onPressed: onPlaybook,
-      ),
-      if (device.hasIp)
+      if (canWrite)
+        ActionBarItem(
+          id: 'playbook',
+          label: 'Playbook',
+          tooltip: 'Executar playbook guiado de diagnóstico',
+          icon: Icons.playlist_play,
+          group: _DeviceActionGroup.diagnostic,
+          onPressed: onPlaybook,
+        ),
+      if (canWriteNetwork && device.hasIp)
         ActionBarItem(
           id: 'portscan',
           label: 'Port Scan',
@@ -91,7 +96,7 @@ class DeviceDetailActionsBar extends StatelessWidget {
           group: _DeviceActionGroup.diagnostic,
           onPressed: onLinkTest,
         ),
-      if (canWrite && device.snmpEnabled) ...<ActionBarItem>[
+      if (canWriteNetwork && device.snmpEnabled) ...<ActionBarItem>[
         ActionBarItem(
           id: 'snmp_poll',
           label: 'Poll SNMP',

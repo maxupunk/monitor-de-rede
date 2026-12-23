@@ -154,8 +154,13 @@ const Map<String, AlertFieldInfo> alertFields = <String, AlertFieldInfo>{
   'imageVulnHigh': AlertFieldInfo('Vulnerabilidades altas da imagem'),
 };
 
-/// Campos que só existem no ciclo da mudança: exigir duração impede o disparo.
-bool isTransitionField(String field) => field.endsWith('Transition');
+/// Campos que a central vê uma vez só, na hora da mudança
+/// (`alerts/fields.rs::observed_once`): não há segunda leitura para confirmar
+/// uma duração.
+bool isTransitionField(String field) =>
+    field.endsWith('Transition') ||
+    field.startsWith('vpn') ||
+    field == 'interfaceSpeedDropPercent';
 
 const Map<String, String> alertOperators = <String, String>{
   'eq': 'igual a',

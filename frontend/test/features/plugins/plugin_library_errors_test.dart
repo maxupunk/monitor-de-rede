@@ -144,6 +144,38 @@ void main() {
     expect(sent.tests['functional'], hasLength(1));
   });
 
+  testWidgets('fechar o editor com código digitado pergunta antes', (
+    tester,
+  ) async {
+    await _open(tester);
+    await tester.tap(find.text('Novo plugin'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, '{"slug": "novo"}');
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Salvar e testar'), findsOneWidget);
+    await tester.tap(find.text('Fechar'));
+    await tester.pumpAndSettle();
+    expect(find.text('Descartar as alterações?'), findsOneWidget);
+    await tester.tap(find.text('Continuar editando'));
+    await tester.pumpAndSettle();
+    expect(find.text('Salvar e testar'), findsOneWidget);
+    await tester.tap(find.text('Fechar'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Descartar'));
+    await tester.pumpAndSettle();
+    expect(find.text('Salvar e testar'), findsNothing);
+  });
+
+  testWidgets('sem mudança, o editor fecha direto', (tester) async {
+    await _open(tester);
+    await tester.tap(find.text('Novo plugin'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Fechar'));
+    await tester.pumpAndSettle();
+    expect(find.text('Salvar e testar'), findsNothing);
+  });
+
   testWidgets('testes que falharam não fazem o plugin novo ser criado duas '
       'vezes', (tester) async {
     final fake = await _open(tester);

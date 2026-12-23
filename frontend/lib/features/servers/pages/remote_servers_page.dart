@@ -5,6 +5,7 @@ import 'package:netmonitor_app/areas/area_contribution.dart';
 import 'package:netmonitor_app/areas/composition_registries.dart';
 import 'package:netmonitor_app/core/areas/areas_provider.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/agent_models.dart';
@@ -26,6 +27,7 @@ class RemoteServersPage extends ConsumerStatefulWidget {
 class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
   final TextEditingController _searchController = TextEditingController();
   String _search = '';
+  VoidCallback? _unsub;
 
   @override
   void initState() {
@@ -33,10 +35,23 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
     Future<void>.microtask(
       () => ref.read(agentsProvider.notifier).fetchAgents(),
     );
+    _unsub = ref.read(sseServiceProvider.notifier).onEvent(
+      <String>['stream:connected', 'stream:resync', 'probe:deleted'],
+      (_, event) {
+        if (!mounted) return;
+        final notifier = ref.read(agentsProvider.notifier);
+        if (event.type == 'probe:deleted') {
+          notifier.fetchAgents();
+        } else {
+          notifier.resyncAfterReconnect();
+        }
+      },
+    );
   }
 
   @override
   void dispose() {
+    _unsub?.call();
     _searchController.dispose();
     super.dispose();
   }
@@ -132,8 +147,10 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
       context: context,
       title: 'Revogar acesso de ${agent.name}?',
       message:
-          'O token atual do agente será invalidado imediatamente. '
-          'Você poderá gerar um novo código de instalação depois.',
+          'O token do agente deixa de valer agora e a conexão cai. '
+          'Não há como desfazer: para reconectar este servidor, será preciso '
+          'cadastrá-lo de novo. Só para reinstalar o agente, use '
+          '"Código de instalação".',
       confirmLabel: 'Revogar acesso',
       tone: SemanticTone.warning,
     );
@@ -151,8 +168,10 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
       context: context,
       title: 'Remover ${agent.name}?',
       message:
-          'Esta ação remove o cadastro do agente, seus monitores vinculados e o histórico '
-          'de métricas do host. Os containers no servidor continuam rodando.',
+          'Apaga o cadastro, os monitores que medem por este servidor (com o histórico deles), '
+          'as métricas do host e os runners configurados nele. Bancos que passam pela '
+          'ponte dele voltam a ser acessados direto pela central, e os ambientes de deploy ficam sem '
+          'servidor. O que está rodando no servidor não para.',
       confirmLabel: 'Remover servidor',
       tone: SemanticTone.error,
     );
@@ -256,7 +275,7 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
         .where((a) => a.status == 'pending')
         .length;
     final outdatedCount = agentsState.agents
-        .where((a) => a.updateAvailable)
+        .where((a) => a.connected && a.updateAvailable)
         .length;
     final updateBatch = agentsState.updateBatch;
     final batchRunning = updateBatch?.running ?? false;
@@ -594,6 +613,7 @@ class _EditRemoteServerFormState extends ConsumerState<_EditRemoteServerForm> {
   late final TextEditingController _nameController;
   late bool _enforceTunnelIp;
   bool _submitting = false;
+  String? _error;
 
   @override
   void initState() {
@@ -610,20 +630,36 @@ class _EditRemoteServerFormState extends ConsumerState<_EditRemoteServerForm> {
 
   Future<void> _save() async {
     if (_submitting) return;
-    setState(() => _submitting = true);
+    final name = _nameController.text.trim();
+    if (name.isEmpty) {
+      setState(() => _error = 'Informe o nome do servidor.');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
     final ok = await ref
         .read(agentsProvider.notifier)
         .updateAgent(
           widget.agent.id,
           AgentUpdateInput(
-            name: _nameController.text.trim(),
+            name: name,
             deviceId: widget.agent.deviceId,
             enforceTunnelIp: _enforceTunnelIp,
           ),
         );
     if (!mounted) return;
-    setState(() => _submitting = false);
-    Navigator.of(context).pop(ok);
+    if (ok) {
+      Navigator.of(context).pop(true);
+      return;
+    }
+    setState(() {
+      _submitting = false;
+      _error =
+          ref.read(agentsProvider).error ??
+          'Não foi possível salvar o servidor.';
+    });
   }
 
   @override
@@ -647,6 +683,10 @@ class _EditRemoteServerFormState extends ConsumerState<_EditRemoteServerForm> {
             ),
             onChanged: (v) => setState(() => _enforceTunnelIp = v),
           ),
+        ],
+        if (_error case final error?) ...<Widget>[
+          const SizedBox(height: 12),
+          NestedPanel(tone: SemanticTone.error, child: Text(error)),
         ],
         const SizedBox(height: 16),
         Align(
@@ -825,7 +865,8 @@ class _AgentCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final statusVisual = agentStatusVisual(agent);
     final isInBatchProgress = batchItem != null && batchItem!.isActive;
-    final showUpdateAvailable = agent.updateAvailable && !isInBatchProgress;
+    final showUpdateAvailable =
+        agent.connected && agent.updateAvailable && !isInBatchProgress;
     final batchVisual = batchItem != null
         ? agentUpdateItemStatusVisual(batchItem!.status)
         : null;
@@ -990,6 +1031,13 @@ class _AgentCard extends StatelessWidget {
             ),
             const SizedBox(height: 10),
           ],
+          if (agentOfflineMessage(agent) case final offlineMessage?) ...[
+            NestedPanel(
+              tone: SemanticTone.warning,
+              child: Text(offlineMessage),
+            ),
+            const SizedBox(height: 10),
+          ],
           if (agent.local ||
               pendingImageUpdates > 0 ||
               showUpdateAvailable ||
@@ -1093,13 +1141,24 @@ class _AgentCard extends StatelessWidget {
               runSpacing: 6,
               children: agent.host.policy
                   .map(
-                    (perm) => SemanticChip(
-                      label: permissionMeta(perm).label,
-                      tone: permissionTone(perm),
-                      compact: true,
+                    (perm) => Tooltip(
+                      message: '$perm: ${permissionMeta(perm).description}',
+                      triggerMode: TooltipTriggerMode.tap,
+                      child: SemanticChip(
+                        label: permissionMeta(perm).label,
+                        tone: permissionTone(perm),
+                        compact: true,
+                      ),
                     ),
                   )
                   .toList(growable: false),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              agent.local
+                  ? 'Quem decide é o servidor: mude LOCAL_AGENT_ALLOW no .env da central e recrie o container do agente.'
+                  : 'Quem decide é o servidor: para mudar, gere um código de instalação, escolha as permissões e rode o comando lá.',
+              style: context.textTheme.bodySmall,
             ),
           ],
         ],

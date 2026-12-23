@@ -135,9 +135,10 @@ confundido com arquivo — e é por isso que a identificação do serviço saiu 
   `NETMONITOR_VERSION`; ver [instalação com Docker](instalacao_docker.md)). A
   aplicação e o agente local do Docker; sem o serviço `netmonitor-agent`, um
   container só. Compilar do código é o override `docker-compose.build.yml`.
-- **Central com probes remotos** — a mesma imagem em outro site, com
-  `backend-cli task probe_run` e `PROBE_SERVER_URL` apontando para o
-  servidor. O probe fala por HTTP autenticado; **nunca** acessa o banco.
+- **Central com agentes remotos** — o `netmonitor-agent` em outro site (ADR
+  011), cadastrado em Servidores remotos: só disca para a central e **nunca**
+  acessa o banco dela. O `task probe_run` da imagem da central serve ao arranjo
+  `VPN_PROBE_EXTERNAL`: o `backend-cli` pede banco e `JWT_SECRET` ao subir.
 - **Central com túnel** — os equipamentos remotos chegam pela `wg0` do próprio
   container e são medidos direto.
 - **Instalação grande** — `DATABASE_URL` (e `SYSLOG_DB_URL`) para um Postgres externo e, se o ciclo
@@ -673,8 +674,11 @@ um `broadcast` em memória; o que atravessa para os outros processos da central
 
 ## 11. Segurança
 
-- Autenticação JWT; `JWT_SECRET` **precisa ser base64 válido** (HS512). Um valor
-  que não seja base64 faz todo login responder 401.
+- O JWT leva uma marca da senha: trocar a senha, desativar ou excluir o usuário
+  encerra as sessões dele, com o SSE aberto incluído. O `?token=` dos streams
+  passa para o cabeçalho antes do log de requisições (`shared::stream_token`).
+- Autenticação JWT; `JWT_SECRET` **precisa ser base64 válido** (HS512). Com um
+  valor fora do base64 o servidor não sobe e diz como gerar outro.
 - Tokens de probe guardados como `sha256`, revogáveis.
 - Credenciais e chaves privadas cifradas em repouso com `ENCRYPTION_KEY`. Sem
   ela em produção o serviço **não sobe** — é intencional.

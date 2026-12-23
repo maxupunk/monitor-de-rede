@@ -17,6 +17,7 @@ use crate::snmp::{
         LldpNeighbor, SnmpCpuInfo, SnmpInterface, SnmpMemoryInfo, SnmpSystemInfo,
     },
     interface_monitoring,
+    profiles::NO_READING,
 };
 use crate::topology;
 use agent_protocol::monitoring::{CheckMetric, CheckResult, MonitorStatus};
@@ -491,12 +492,27 @@ const CADEIA: &[Extrator] = &[
 ];
 
 /// O índice foi herdado por outra porta? MAC ou tipo conhecidos dos dois lados
-/// e diferentes negam o casamento que só o número sugere.
+/// e diferentes negam o casamento que só o número sugere. O tipo só compara com
+/// o que outra coleta gravou (o número): a porta criada à mão no mapa traz o
+/// nome (`ethernetCsmacd`) e é justamente pelo índice que ela é encontrada.
 fn portas_diferentes(row: &device_interfaces::Model, source: &SnmpInterface) -> bool {
     let mac = sinal_mac(row.mac_address.as_deref()).zip(sinal_mac(source.mac_address.as_deref()));
-    let kind = sinal(row.r#type.as_deref()).zip(source.if_type.map(|kind| kind.to_string()));
+    let kind = row
+        .r#type
+        .as_deref()
+        .and_then(|kind| kind.trim().parse::<u64>().ok())
+        .zip(source.if_type);
     mac.is_some_and(|(before, now)| before != now)
         || kind.is_some_and(|(before, now)| before != now)
+}
+
+/// A porta que não casou com nenhuma da varredura saiu mesmo? Na dúvida — o
+/// nome ainda aparece, ou o índice é de uma porta que pode ser ela — não.
+fn saiu_do_equipamento(row: &device_interfaces::Model, varredura: &[SnmpInterface]) -> bool {
+    !varredura.iter().any(|source| {
+        source.if_name.eq_ignore_ascii_case(&row.name)
+            || (row.snmp_index == Some(source.if_index) && !portas_diferentes(row, source))
+    })
 }
 
 /// Índice `valor → chave` contendo só os valores que aparecem uma única vez.
@@ -996,7 +1012,13 @@ fn resolve_monitor_if_index(monitor: &monitors::Model, poll: &SnmpPollResult) ->
 
     // O nome não está mais no equipamento e o índice hoje é de outra porta:
     // medi-la diria que está tudo no ar enquanto a monitorada sumiu.
-    let named = configured_name.is_some_and(|name| !name.trim().is_empty());
+    // O nome do monitor não serve de prova: "Interface WAN" é rótulo de quem o
+    // criou só com o índice.
+    let named = monitor.interface_id.is_some()
+        || config
+            .get("ifName")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| !name.trim().is_empty());
     configured_index.filter(|index| {
         !named
             || !poll
@@ -1113,6 +1135,24 @@ fn monitor_result_from_poll(
                             "dataType": sensor.data_type,
                             "reading": sensor.formatted_value,
                             "states": sensor.states,
+                            "icon": sensor.icon,
+                            "color": sensor.color,
+                        }),
+                    ),
+                    // Leitura em texto ("OK") é resposta, só não vira série —
+                    // como no monitor de sensor avulso.
+                    None if sensor.formatted_value != NO_READING => (
+                        MonitorStatus::Up,
+                        format!(
+                            "Sensor {} coletado: {}",
+                            sensor.name, sensor.formatted_value
+                        ),
+                        serde_json::json!({
+                            "sensorKey": sensor.key,
+                            "name": sensor.name,
+                            "unit": sensor.unit,
+                            "dataType": sensor.data_type,
+                            "reading": sensor.formatted_value,
                             "icon": sensor.icon,
                             "color": sensor.color,
                         }),
@@ -1334,14 +1374,6 @@ pub async fn apply_monitors(
     .update(&ctx.db)
     .await?;
 
-    let discovered_indexes: std::collections::HashSet<i32> =
-        scan.interfaces.iter().map(|i| i.if_index).collect();
-    let discovered_names: std::collections::HashSet<String> = scan
-        .interfaces
-        .iter()
-        .map(|i| i.if_name.to_lowercase())
-        .collect();
-
     let mut conhecidas = InterfaceMatcher::resolve(db_interfaces.clone(), &scan.interfaces);
     let matched_ids = conhecidas.matched_ids();
 
@@ -1351,12 +1383,9 @@ pub async fn apply_monitors(
     // deixava o equipamento pela metade: interface apagada, monitor de pé.
     let removal = begin_write(&ctx.db).await?;
     for db_iface in db_interfaces {
-        let Some(snmp_idx) = db_iface.snmp_index else {
-            continue;
-        };
-        if matched_ids.contains(&db_iface.id)
-            || discovered_indexes.contains(&snmp_idx)
-            || discovered_names.contains(&db_iface.name.to_lowercase())
+        if db_iface.snmp_index.is_none()
+            || matched_ids.contains(&db_iface.id)
+            || !saiu_do_equipamento(&db_iface, &scan.interfaces)
         {
             continue;
         }
@@ -1537,7 +1566,7 @@ pub async fn apply_monitors(
                         "color": sensor.color.clone(),
                         "states": sensor.states.clone(),
                     }),
-                    up: sensor.value.is_some(),
+                    up: sensor.formatted_value != NO_READING,
                     interval_seconds: device.snmp_poll_interval_seconds,
                 },
             )
@@ -2835,6 +2864,35 @@ mod tests {
         assert_eq!(casa(vec![linha], vec![nova]), vec![None]);
     }
 
+    /// O índice da porta removida é hoje de outra: ela saiu, e a configuração
+    /// aplicada precisa levar embora a linha e o monitor dela.
+    #[test]
+    fn porta_removida_sai_mesmo_com_o_indice_reaproveitado() {
+        let mut linha = linha_de_teste(1, Some(5), "pppoe-wan");
+        linha.r#type = Some("23".into());
+        let mut nova = interface_de_teste(5, "vlan10");
+        nova.if_type = Some(135);
+        assert!(saiu_do_equipamento(&linha, &[nova.clone()]));
+        // Sem prova de que é outra porta, fica.
+        nova.if_type = Some(23);
+        assert!(!saiu_do_equipamento(&linha, &[nova]));
+        assert!(!saiu_do_equipamento(
+            &linha,
+            &[interface_de_teste(9, "PPPoE-WAN")]
+        ));
+    }
+
+    /// Switch desenhado à mão no mapa ("Porta 1", tipo por extenso) que passa a
+    /// ser lido por SNMP: a porta é a mesma, e o enlace ligado a ela também.
+    #[test]
+    fn porta_criada_a_mao_no_mapa_e_reencontrada_pelo_indice() {
+        let mut linha = linha_de_teste(1, Some(1), "Porta 1");
+        linha.r#type = Some("ethernetCsmacd".into());
+        let mut lida = interface_de_teste(1, "GigabitEthernet0/1");
+        lida.if_type = Some(6);
+        assert_eq!(casa(vec![linha], vec![lida]), vec![Some(1)]);
+    }
+
     fn monitor_de_teste(configuration: serde_json::Value) -> monitors::Model {
         monitors::Model {
             id: 19,
@@ -2882,6 +2940,49 @@ mod tests {
         });
         let result = monitor_result_from_poll(&monitor, &poll, Utc::now(), Utc::now());
         assert_eq!(result.status, MonitorStatus::Down);
+    }
+
+    /// "Interface WAN" é o rótulo de quem criou o monitor informando só o
+    /// índice: não é nome de porta para negar a leitura.
+    #[test]
+    fn rotulo_do_monitor_nao_nega_o_indice_informado() {
+        let mut monitor = monitor_de_teste(serde_json::json!({
+            "ifIndex": 3, "metric": "interface_status"
+        }));
+        monitor.name = "Interface WAN".into();
+        let poll = poll_de_teste(SnmpScanResult {
+            snmp_responded: true,
+            interfaces: vec![interface_de_teste(3, "ether3")],
+            ..Default::default()
+        });
+        let result = monitor_result_from_poll(&monitor, &poll, Utc::now(), Utc::now());
+        assert_eq!(result.status, MonitorStatus::Up);
+    }
+
+    /// Sensor que responde em texto ("OK") está no ar, como no monitor avulso.
+    #[test]
+    fn sensor_em_texto_nao_e_queda() {
+        let leitura = |texto: &str| {
+            let sensor = serde_json::from_value(serde_json::json!({
+                "key": "fonte", "label": "Fonte", "name": "Fonte", "oid": "1.3.6.1.4.1.9999.1.0",
+                "unit": "", "scale": 1.0, "category": "power", "rawValue": null,
+                "value": null, "formattedValue": texto, "isMonitored": false
+            }))
+            .expect("sensor");
+            let monitor =
+                monitor_de_teste(serde_json::json!({ "metric": "sensor", "sensorKey": "fonte" }));
+            let poll = poll_de_teste(SnmpScanResult {
+                snmp_responded: true,
+                sensors: vec![sensor],
+                ..Default::default()
+            });
+            monitor_result_from_poll(&monitor, &poll, Utc::now(), Utc::now())
+        };
+        let ok = leitura("OK");
+        assert_eq!(ok.status, MonitorStatus::Up);
+        assert_eq!(ok.data["reading"], "OK");
+        assert!(ok.metrics.is_empty(), "texto não vira série");
+        assert_eq!(leitura(NO_READING).status, MonitorStatus::Down);
     }
 
     /// A leitura das interfaces falhou: não se sabe se a porta caiu.

@@ -9,9 +9,11 @@ import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/network/sse_client.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
+import 'package:netmonitor_app/features/core/providers/backup_provider.dart';
 import 'package:netmonitor_app/features/servers/models/database_models.dart';
 import 'package:netmonitor_app/features/servers/models/storage_models.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_restore_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/databases_backup_tab.dart';
 import 'package:netmonitor_app/features/servers/widgets/storages_backup_tab.dart';
@@ -223,6 +225,30 @@ void main() {
             ),
           );
       expect(container.read(databasesProvider).jobFor('backup', 1), isNull);
+    });
+
+    test('reconectar relê conexões e destinos já abertos', () async {
+      final api = _FakeApi(<String, _Reply>{
+        'GET /databases': (_) => <Object>[_conn()],
+        'GET /storages': (_) => const <Object>[],
+      });
+      final container = _container(api);
+      await container.read(databasesProvider.notifier).fetchConnections();
+      await container.read(storagesProvider.notifier).fetchStorages();
+      for (final type in <String>['stream:connected', 'stream:resync']) {
+        container
+            .read(sseServiceProvider.notifier)
+            .dispatchForTest(
+              SseEvent(
+                type: type,
+                data: const <String, dynamic>{},
+                timestamp: '2026-12-01T10:05:00Z',
+              ),
+            );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(api.count('GET /databases'), 3);
+      expect(api.count('GET /storages'), 3);
     });
 
     test('só a última leitura das conexões vale', () async {
@@ -452,6 +478,7 @@ void main() {
       WidgetTester tester,
       _FakeApi api, {
       int sourceConnectionId = 1,
+      String sourceDatabaseName = 'erp',
     }) async {
       final container = _container(api);
       await _pump(
@@ -462,7 +489,7 @@ void main() {
             onPressed: () => showDatabaseRestoreDialog(
               context,
               backupId: 8,
-              sourceDatabaseName: 'erp',
+              sourceDatabaseName: sourceDatabaseName,
               sourceConnectionId: sourceConnectionId,
               sourceEngine: 'postgres',
             ),
@@ -514,6 +541,23 @@ void main() {
       expect(find.textContaining('Comece com uma letra'), findsOneWidget);
       expect(_enabled(tester, 'Restaurar agora'), isFalse);
     });
+
+    testWidgets(
+      'o banco que sumiu volta com o nome que o servidor já aceitou',
+      (tester) async {
+        final api = _FakeApi(<String, _Reply>{
+          'GET /databases': (_) => <Object>[_conn()],
+        });
+        await open(tester, api, sourceDatabaseName: 'erp.2026');
+        final name = find.byType(TextField).last;
+        await tester.enterText(name, 'outro.2026');
+        await tester.pump();
+        expect(_enabled(tester, 'Restaurar agora'), isFalse);
+        await tester.enterText(name, 'erp.2026');
+        await tester.pump();
+        expect(_enabled(tester, 'Restaurar agora'), isTrue);
+      },
+    );
 
     testWidgets('falha explica o próximo passo e deixa tentar de novo', (
       tester,
@@ -621,6 +665,19 @@ void main() {
           );
       await tester.pumpAndSettle();
       expect(api.count('GET /databases/1/backups'), 2);
+      // A restauração no MySQL guarda uma cópia do conteúdo de antes.
+      container
+          .read(databasesProvider.notifier)
+          .applyJob(
+            _job(
+              id: 'r1',
+              kind: 'restore',
+              status: 'success',
+              finishedAt: '2026-12-01T10:10:00Z',
+            ),
+          );
+      await tester.pumpAndSettle();
+      expect(api.count('GET /databases/1/backups'), 3);
     });
   });
 
@@ -799,6 +856,42 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('fora do ar'), findsOneWidget);
       expect(find.text('Nenhum destino configurado'), findsNothing);
+    });
+
+    testWidgets('o card diz que o backup do NetMonitor usa o destino', (
+      tester,
+    ) async {
+      final api = _FakeApi(<String, _Reply>{
+        'GET /storages': (_) => <Object>[
+          <String, dynamic>{
+            'id': 4,
+            'name': 'Cofre',
+            'provider': 'local',
+            'target': '/data/storage',
+          },
+        ],
+        'GET /backup/system': (_) => <String, dynamic>{
+          'storageDestinationId': 4,
+          'storageDestinationName': 'Cofre',
+          'backupEnabled': true,
+          'backupIntervalHours': 24,
+          'backupRetention': 14,
+        },
+      });
+      final container = _container(api);
+      // Sem `await`: aqui o relógio só anda com o `pump`.
+      unawaited(container.read(backupProvider.notifier).fetchPlan());
+      await _pump(tester, container, const StoragesBackupTab(), scroll: false);
+      await tester.pumpAndSettle();
+      expect(find.text('Em uso'), findsOneWidget);
+      expect(find.text('NetMonitor'), findsOneWidget);
+      await _tapText(tester, 'Excluir');
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('usa este destino e também para'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('excluir recusado diz o motivo', (tester) async {

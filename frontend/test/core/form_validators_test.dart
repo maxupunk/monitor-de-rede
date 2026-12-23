@@ -27,4 +27,13 @@ void main() {
       expect(capped('4096m'), isNull);
     });
   });
+
+  test('e-mail de domínio sem ponto vale, como na API', () {
+    final email = FormValidators.email();
+    expect(email('admin@localhost'), isNull);
+    expect(email('ana@empresa.com.br'), isNull);
+    expect(email('ana'), isNotNull);
+    expect(email('ana@'), isNotNull);
+    expect(email('ana maria@x'), isNotNull);
+  });
 }

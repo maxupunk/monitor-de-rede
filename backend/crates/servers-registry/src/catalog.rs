@@ -85,7 +85,26 @@ pub async fn ensure_repository<C: ConnectionTrait>(
         .ok_or_else(|| AppError::not_found("Repositório não encontrado"))
 }
 
-/// Registra o blob (se novo) e o vincula ao repositório.
+/// Trava o repositório até o fim da transação. Quem grava ou apaga manifests e
+/// tags passa por aqui: sem isso, no PostgreSQL, a coleta apagaria a camada que
+/// um envio confirmado no meio dela acabou de citar.
+///
+/// # Errors
+///
+/// `NotFound`; erro do banco.
+pub async fn lock_repository<C: ConnectionTrait>(
+    db: &C,
+    id: i64,
+) -> AppResult<registry_repositories::Model> {
+    registry_repositories::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(db)
+        .await?
+        .ok_or_else(|| AppError::not_found("Repositório não encontrado"))
+}
+
+/// Registra o blob (se novo) e o vincula ao repositório. Vincular de novo
+/// renova a carência da coleta: o manifest que o cita ainda está a caminho.
 ///
 /// # Errors
 ///
@@ -121,7 +140,7 @@ pub async fn link_blob<C: ConnectionTrait>(
             registry_repository_blobs::Column::RepositoryId,
             registry_repository_blobs::Column::Digest,
         ])
-        .do_nothing()
+        .update_column(registry_repository_blobs::Column::CreatedAt)
         .to_owned(),
     )
     .exec_without_returning(db)

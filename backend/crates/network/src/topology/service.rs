@@ -310,10 +310,20 @@ async fn interfaces_by_ids<C: ConnectionTrait>(
     Ok(rows)
 }
 
+/// Até quando a taxa de um equipamento vale para o mapa: o prazo comum, ou duas
+/// coletas de quem é lido mais devagar — senão ele passaria a maior parte do
+/// tempo sem tráfego no mapa.
+fn traffic_max_age(poll_interval_seconds: Option<i32>) -> chrono::Duration {
+    let two_polls = chrono::Duration::seconds(2 * i64::from(poll_interval_seconds.unwrap_or(0)));
+    HEALTH_MAX_AGE.max(two_polls)
+}
+
 /// Última taxa de entrada/saída de cada interface citada pelos enlaces.
+/// `poll_intervals` é o intervalo de coleta de cada dispositivo.
 async fn latest_traffic(
     db: &sea_orm::DatabaseConnection,
     interface_ids: &BTreeSet<i64>,
+    poll_intervals: &BTreeMap<i64, i32>,
     now: DateTime<Utc>,
 ) -> AppResult<BTreeMap<i64, (Option<f64>, Option<f64>)>> {
     let mut latest: BTreeMap<i64, (Option<f64>, Option<f64>)> = BTreeMap::new();
@@ -330,7 +340,8 @@ async fn latest_traffic(
     .await?;
     for m in recent_metrics {
         // Taxa de um equipamento que parou de responder não é a de agora.
-        if now.signed_duration_since(m.recorded_at.with_timezone(&Utc)) > HEALTH_MAX_AGE {
+        let max_age = traffic_max_age(poll_intervals.get(&m.device_id).copied());
+        if now.signed_duration_since(m.recorded_at.with_timezone(&Utc)) > max_age {
             continue;
         }
         if let Some(iface_id) = m.interface_id {
@@ -417,7 +428,11 @@ pub async fn get_topology(
         .flatten()
         .collect();
     let interfaces = interfaces_by_ids(db, &interface_ids).await?;
-    let traffic = latest_traffic(db, &interface_ids, Utc::now()).await?;
+    let poll_intervals = devices
+        .iter()
+        .map(|device| (device.id, device.snmp_poll_interval_seconds))
+        .collect();
+    let traffic = latest_traffic(db, &interface_ids, &poll_intervals, Utc::now()).await?;
     let health = device_health(db, &ids).await?;
     let site_names: BTreeMap<i64, String> = sites::Entity::find()
         .all(db)

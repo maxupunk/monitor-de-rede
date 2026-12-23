@@ -39,6 +39,7 @@ use crate::{
             plan::{self, PLAN_ID},
             restore as file_restore, schedule, service,
         },
+        events::EventBus,
         shared::{
             errors::{AppError, AppResult},
             run_guard::RunGuard,
@@ -217,6 +218,22 @@ fn drop_agent_sessions(ctx: &AppContext) {
     }
 }
 
+/// Põe as telas abertas em dia depois de uma restauração, com ou sem sucesso.
+///
+/// O plano aparece "em andamento" para quem o leu no meio dela, e nada mais o
+/// corrigiria. Com sucesso, os ids podem ser de outros registros: uma lista
+/// velha apagaria o errado. `stream:resync` é o aviso de "leia de novo o que
+/// está na tela".
+async fn refresh_screens(ctx: &AppContext, restored: bool) {
+    plan::publish_updated(ctx).await;
+    if !restored {
+        return;
+    }
+    if let Ok(bus) = EventBus::from_context(ctx) {
+        bus.publish_ephemeral("stream:resync", serde_json::json!({ "restored": true }));
+    }
+}
+
 /// Lê o arquivo e diz o que ele contém, sem escrever nada.
 async fn preview(body: Body) -> AppResult<Response> {
     let preview = file_restore::inspect(body_reader(body)).await?;
@@ -243,7 +260,9 @@ async fn restore(
         session.as_deref(),
         safety_destination(&ctx).await.as_ref(),
     )
-    .await?;
+    .await;
+    refresh_screens(&ctx, restored.is_ok()).await;
+    let restored = restored?;
     drop_agent_sessions(&ctx);
     let what = match restored.scope {
         BackupScope::Config => "Configuração do NetMonitor restaurada a partir de um arquivo enviado",
@@ -382,7 +401,9 @@ async fn restore_copy(
         &destination,
         &input.key,
     )
-    .await?;
+    .await;
+    refresh_screens(&ctx, counts.is_ok()).await;
+    let counts = counts?;
     drop_agent_sessions(&ctx);
     audit::record(
         &ctx.db,

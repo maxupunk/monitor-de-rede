@@ -95,16 +95,16 @@ class AuditFilters {
     this.userId,
     this.resourceType,
     this.action,
-    this.from,
-    this.to,
+    this.periodDays,
     this.search = '',
   });
 
   final int? userId;
   final String? resourceType;
   final String? action;
-  final String? from;
-  final String? to;
+
+  /// Janela em dias até agora; `null` mostra tudo.
+  final int? periodDays;
   final String search;
 
   AuditFilters copyWith({
@@ -114,18 +114,15 @@ class AuditFilters {
     bool clearResource = false,
     String? action,
     bool clearAction = false,
-    String? from,
-    bool clearFrom = false,
-    String? to,
-    bool clearTo = false,
+    int? periodDays,
+    bool clearPeriod = false,
     String? search,
   }) {
     return AuditFilters(
       userId: clearUser ? null : (userId ?? this.userId),
       resourceType: clearResource ? null : (resourceType ?? this.resourceType),
       action: clearAction ? null : (action ?? this.action),
-      from: clearFrom ? null : (from ?? this.from),
-      to: clearTo ? null : (to ?? this.to),
+      periodDays: clearPeriod ? null : (periodDays ?? this.periodDays),
       search: search ?? this.search,
     );
   }
@@ -156,12 +153,29 @@ const List<(String, String)> kAuditResourceOptions = <(String, String)>[
   ('storage', 'Armazenamento'),
   ('database_connection', 'Conexão de banco'),
   ('docker_container', 'Container Docker'),
+  ('docker_volume', 'Volume Docker'),
+  ('docker_network', 'Rede Docker'),
+  ('docker_image', 'Imagem Docker'),
+  ('docker_transfer', 'Migração entre servidores'),
   ('plugin', 'Plugin de dispositivo'),
   ('deploy', 'Deploy contínuo'),
   ('registry', 'Registry de imagens'),
   ('topology_link', 'Enlace de topologia'),
-  ('agent', 'Servidor remoto'),
+  ('dns_server', 'Servidor DNS'),
+  ('link_test', 'Teste de enlace'),
+  ('link_test_schedule', 'Agendamento de teste de enlace'),
+  ('mcp_token', 'Token do MCP'),
+  ('mcp_tool', 'Ferramenta do MCP'),
+  ('system_setting', 'Configuração do sistema'),
   ('backup', 'Backup do sistema'),
+];
+
+/// Janelas da trilha, em dias.
+const List<(int, String)> kAuditPeriodOptions = <(int, String)>[
+  (1, 'Últimas 24 horas'),
+  (7, 'Últimos 7 dias'),
+  (30, 'Últimos 30 dias'),
+  (90, 'Últimos 90 dias'),
 ];
 
 String auditActionLabel(String? action) {

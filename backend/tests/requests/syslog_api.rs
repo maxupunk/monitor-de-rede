@@ -853,9 +853,9 @@ async fn export_de_logs_respeita_filtros_e_retorna_anexo_formatado() {
         let content_type_csv = headers_csv.get("content-type").unwrap().to_str().unwrap();
         assert!(content_type_csv.contains("text/csv"));
         let corpo_csv = resposta_csv.text();
-        assert!(
-            corpo_csv.starts_with("timestamp,severity,source_ip,hostname,app_or_topics,message")
-        );
+        assert!(corpo_csv
+            .trim_start_matches('\u{feff}')
+            .starts_with("timestamp,severity,source_ip,hostname,app_or_topics,message"));
         assert!(corpo_csv.contains("falha de autenticacao"));
         assert!(corpo_csv.contains("aviso de temperatura"));
     })
@@ -980,6 +980,134 @@ async fn a_senha_digitada_so_e_salva_se_a_ativacao_entrar() {
             .await;
         let lista: serde_json::Value = serde_json::from_str(&lista.text()).unwrap();
         assert_eq!(lista, serde_json::json!([]));
+    })
+    .await;
+}
+
+/// As descrições da trilha de auditoria, da mais recente para a mais antiga.
+async fn auditoria(ctx: &AppContext) -> Vec<(String, Option<i64>, String)> {
+    use netmonitor_core::models::audit_logs;
+    use sea_orm::QueryOrder;
+    audit_logs::Entity::find()
+        .order_by_desc(netmonitor_core::models::_entities::audit_logs::Column::Id)
+        .all(&ctx.db)
+        .await
+        .expect("auditoria")
+        .into_iter()
+        .map(|row| {
+            (
+                row.action,
+                row.resource_id,
+                row.description.unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[serial]
+async fn o_vinculo_e_a_ativacao_ficam_na_auditoria_sem_a_senha() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let (header, value) = prepare_data::auth_header(&session.token);
+        request.add_header(header, value);
+        let device_id = dispositivo_local(&request).await;
+
+        for corpo in [
+            serde_json::json!({ "deviceId": device_id }),
+            serde_json::json!({ "deviceId": null }),
+        ] {
+            let resposta = request
+                .post("/api/logs/sources/203.0.113.7/bind")
+                .json(&corpo)
+                .await;
+            assert_eq!(resposta.status_code(), 200, "{}", resposta.text());
+        }
+        // Corpo ilegível não pode valer como "desfaça o vínculo".
+        let ilegivel = request
+            .post("/api/logs/sources/203.0.113.7/bind")
+            .text("{\"deviceId\":")
+            .await;
+        assert!(
+            ilegivel.status_code().as_u16() >= 400,
+            "{}",
+            ilegivel.text()
+        );
+
+        let ativacao = request
+            .post(&format!("/api/logs/devices/{device_id}/provision"))
+            .json(&serde_json::json!({
+                "protocol": "telnet", "port": 9, "username": "admin",
+                "password": "segredo-do-roteador", "operatingSystem": "linux",
+                "serverAddress": "192.168.1.10"
+            }))
+            .await;
+        assert!(ativacao.status_code().as_u16() >= 400);
+
+        let trilha = auditoria(&ctx).await;
+        let do_dispositivo: Vec<&str> = trilha
+            .iter()
+            .filter(|(_, id, texto)| *id == Some(device_id) && texto.contains("syslog"))
+            .map(|(_, _, texto)| texto.as_str())
+            .collect();
+        assert_eq!(do_dispositivo.len(), 3, "{trilha:?}");
+        assert!(do_dispositivo[0].starts_with("Tentou ativar o envio de syslog por TELNET"));
+        assert!(do_dispositivo[1].starts_with("Desfez o vínculo"));
+        assert!(do_dispositivo[2].starts_with("Vinculou a origem"));
+        assert!(
+            !format!("{trilha:?}").contains("segredo-do-roteador"),
+            "a senha vazou na auditoria"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn o_snippet_descarta_a_porta_da_api_e_o_localhost() {
+    // A lista de endereços aceita `nome:porta`, e a porta é a da API: gravada
+    // no `remote=` do RouterOS, o comando seria recusado.
+    std::env::remove_var("FRONTEND_ORIGIN");
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let (header, value) = prepare_data::auth_header(&session.token);
+        request.add_header(header, value);
+
+        for (pedido, esperado) in [
+            ("monitor.exemplo.com%3A9000", "monitor.exemplo.com"),
+            ("localhost", "<IP-DO-SERVIDOR>"),
+        ] {
+            let resposta = request
+                .get(&format!("/api/logs/setup-snippet?address={pedido}"))
+                .await;
+            let corpo: serde_json::Value = serde_json::from_str(&resposta.text()).unwrap();
+            assert_eq!(corpo["serverAddress"], esperado, "{corpo}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn as_dicas_dizem_por_qual_acesso_guardado_da_para_entrar() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let (header, value) = prepare_data::auth_header(&session.token);
+        request.add_header(header, value);
+        let device_id = dispositivo_local(&request).await;
+        let rota = format!("/api/logs/devices/{device_id}/provision-hints");
+
+        let guardada = request
+            .put(&format!("/api/devices/{device_id}/credentials"))
+            .json(&serde_json::json!({
+                "kind": "telnet", "username": "admin", "secret": "x", "storage": "ask"
+            }))
+            .await;
+        assert_eq!(guardada.status_code(), 200, "{}", guardada.text());
+
+        let dicas: serde_json::Value =
+            serde_json::from_str(&request.get(&rota).await.text()).unwrap();
+        assert_eq!(dicas["savedCredentials"], serde_json::json!(["telnet"]));
     })
     .await;
 }

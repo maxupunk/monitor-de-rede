@@ -30,6 +30,31 @@ async fn contexto_de_tarefa() -> Result<loco_rs::app::AppContext> {
     create_context::<App>(&Environment::Test, config).await
 }
 
+/// Nada do que mora no `shared_store` segura o próprio contexto.
+///
+/// Uma memória que guarda um clone do `AppContext` fecha um ciclo: o pool do
+/// banco nunca é solto, e a suíte esgota as conexões do PostgreSQL. As tarefas
+/// de fundo podem segurá-lo, mas só enquanto o runtime delas existe — por isso
+/// a conferência vem depois que ele termina.
+#[test]
+#[serial]
+fn o_contexto_e_solto_quando_o_runtime_termina() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let store = runtime.block_on(async {
+        let ctx = contexto_de_tarefa()
+            .await
+            .expect("criar contexto de tarefa");
+        std::sync::Arc::downgrade(&ctx.shared_store)
+    });
+
+    drop(runtime);
+
+    assert!(
+        store.upgrade().is_none(),
+        "algo instalado no shared_store guarda o AppContext (use uma referência fraca)"
+    );
+}
+
 /// Um processo de tarefa precisa das dependências de processo.
 ///
 /// Enquanto elas viveram num `Initializer`, este contexto nascia vazio e o
@@ -82,10 +107,14 @@ async fn contexto_de_tarefa_tem_as_dependencias_de_processo() {
             "motor de alertas",
             "aprendizado de MAC",
             "cadência SNMP por dispositivo",
+            "origens e janelas de syslog",
             "coleta FDB",
             "deploys em execução",
             "telemetria dos túneis",
             "roaming Wi-Fi",
+            "senhas de sessão dos equipamentos",
+            "chaves de peers da VPN",
+            "códigos de instalação de agentes",
         ],
         "memória por id fora do registro: a restauração não a esqueceria"
     );

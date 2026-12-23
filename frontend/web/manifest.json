@@ -8,7 +8,7 @@
     "display": "standalone",
     "background_color": "#121212",
     "theme_color": "#121212",
-    "orientation": "portrait-primary",
+    "orientation": "any",
     "prefer_related_applications": false,
     "categories": [
         "utilities",

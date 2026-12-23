@@ -239,6 +239,10 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
     }
   }
 
+  /// Outro servidor (ou homologação) para uma aplicação já cadastrada.
+  Future<void> _addTarget(DeployApplicationView app) =>
+      showDeploySetupDialog(context, presetApplicationId: app.id);
+
   Future<void> _removeTarget(DeployTargetView target) async {
     final ok = await showConfirmActionDialog(
       context: context,
@@ -558,12 +562,17 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
           const SizedBox(height: 16),
 
           if (deploys.error != null) ...<Widget>[
-            NestedPanel(tone: SemanticTone.error, child: Text(deploys.error!)),
+            InlineErrorPanel(message: deploys.error!, onRetry: _refresh),
             const SizedBox(height: 12),
           ],
 
-          if (deploys.loading && overview == null)
-            const LoadingStateView(message: 'Carregando deploy contínuo...')
+          if (overview == null)
+            // Sem a visão geral não dá para dizer que não há aplicação.
+            deploys.error == null
+                ? const LoadingStateView(
+                    message: 'Carregando deploy contínuo...',
+                  )
+                : const SizedBox.shrink()
           else if (deploys.applications.isEmpty)
             EmptyStateView(
               title: 'Nenhuma aplicação automatizada',
@@ -811,6 +820,8 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
               switch (action) {
                 case 'edit':
                   showDeployApplicationEditDialog(context, application: app);
+                case 'target':
+                  _addTarget(app);
                 case 'build':
                   showDeployBuildStartDialog(context, application: app);
                 case 'secrets':
@@ -828,6 +839,14 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                   dense: true,
                   leading: Icon(Icons.edit_outlined),
                   title: Text('Editar aplicação'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'target',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.add_to_queue_outlined),
+                  title: Text('Adicionar alvo'),
                 ),
               ),
               if (isNetmonitorBuilder)
@@ -941,6 +960,30 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
             const SizedBox(height: 10),
           ],
 
+          if (app.targets.isEmpty)
+            NestedPanel(
+              tone: SemanticTone.warning,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  const Text(
+                    'Esta aplicação não tem alvo: nenhum servidor recebe os '
+                    'deploys dela.',
+                  ),
+                  if (canAdmin) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: FilledButton.tonalIcon(
+                        onPressed: () => _addTarget(app),
+                        icon: const Icon(Icons.add, size: 16),
+                        label: const Text('Adicionar alvo'),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ...app.targets.map(
             (target) => _buildTargetRow(app, target, canAdmin),
           ),

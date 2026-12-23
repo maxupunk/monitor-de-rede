@@ -265,8 +265,16 @@ impl Job {
         self.update(|state| state.databases_done += 1, true);
     }
 
+    /// Começa a contagem dos bancos. Uma nova passada (o contêiner foi
+    /// reencontrado) recomeça do zero, em vez de mostrar "2 de 1".
     pub fn total(&self, databases_total: u32) {
-        self.update(|state| state.databases_total = databases_total, true);
+        self.update(
+            |state| {
+                state.databases_done = 0;
+                state.databases_total = databases_total;
+            },
+            true,
+        );
     }
 
     /// Etapa de alto nível da execução ("Enviando ao armazenamento"): publica
@@ -330,6 +338,10 @@ mod tests {
         assert_eq!(snapshot.rows, 0);
         assert_eq!(snapshot.databases_done, 1);
         assert_eq!(snapshot.database.as_deref(), Some("estoque"));
+        // A segunda passada, depois de reencontrar o contêiner.
+        job.database_done();
+        job.total(2);
+        assert_eq!(job.snapshot().databases_done, 0);
     }
 
     /// Esvazia o receptor e devolve quantas publicações do job chegaram.

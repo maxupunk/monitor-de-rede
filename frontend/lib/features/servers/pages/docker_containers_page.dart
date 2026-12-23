@@ -10,6 +10,7 @@ import 'package:netmonitor_app/features/servers/utils/image_update_presentation.
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_container_detail_sheet.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_empty_list.dart';
 import 'package:netmonitor_app/features/servers/widgets/project_usage_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/resource_usage_bar.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -148,7 +149,8 @@ class _DockerContainersPageState extends ConsumerState<DockerContainersPage> {
         ),
         const SizedBox(height: 14),
         if (filtered.isEmpty)
-          EmptyStateView(
+          DockerEmptyList(
+            loaded: docker.current.status != null,
             title: allContainers.isEmpty
                 ? 'Nenhum container encontrado neste host'
                 : 'Nenhum container corresponde ao filtro',

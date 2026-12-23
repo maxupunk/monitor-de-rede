@@ -61,7 +61,14 @@ class _RunnerHostLimitsCardState extends ConsumerState<RunnerHostLimitsCard> {
       subtitle:
           'Define o teto de runners simultâneos e de recursos por runner em cada servidor.',
       icon: Icons.tune,
-      child: hosts.isEmpty
+      child: hosts.isEmpty && !runnersState.loaded
+          ? (runnersState.error != null
+                ? InlineErrorPanel(
+                    message: runnersState.error!,
+                    onRetry: ref.read(ciRunnersProvider.notifier).fetchPools,
+                  )
+                : const LoadingStateView(message: 'Carregando os limites...'))
+          : hosts.isEmpty
           ? const EmptyStateView(
               icon: Icons.tune,
               title: 'Nenhum servidor liberado para runners',

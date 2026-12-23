@@ -2,8 +2,9 @@
 //! inválido (e só falhar no primeiro deploy).
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set, TransactionSession, TransactionTrait,
+    sea_query::LockType, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionSession,
+    TransactionTrait,
 };
 use serde_json::json;
 
@@ -192,6 +193,21 @@ pub async fn list<C: ConnectionTrait>(db: &C) -> AppResult<Vec<deploy_applicatio
 /// `404`.
 pub async fn find<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<deploy_applications::Model> {
     deploy_applications::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| AppError::not_found("Aplicação não encontrada"))
+}
+
+/// Trava a aplicação até o fim da transação: quem confere e depois grava algo
+/// dela espera a vez. No PostgreSQL a transação sozinha não serializa; no
+/// SQLite o `begin_write` já basta e a trava é ignorada.
+///
+/// # Errors
+///
+/// `404`.
+pub async fn lock<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<deploy_applications::Model> {
+    deploy_applications::Entity::find_by_id(id)
+        .lock_exclusive()
         .one(db)
         .await?
         .ok_or_else(|| AppError::not_found("Aplicação não encontrada"))
@@ -401,6 +417,43 @@ pub async fn find_target<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<deplo
         .one(db)
         .await?
         .ok_or_else(|| AppError::not_found("Alvo de deploy não encontrado"))
+}
+
+/// Como [`lock`], para o alvo. A ordem é sempre aplicação, alvo e só então
+/// deploys e compilações: na inversa, o PostgreSQL derruba um dos dois por
+/// impasse. A aplicação é travada só contra a remoção (é o que inserir um
+/// deploy já faria), e os outros alvos dela seguem livres.
+///
+/// # Errors
+///
+/// `404`.
+pub async fn lock_target<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<deploy_targets::Model> {
+    let application_id = find_target(db, id).await?.application_id;
+    deploy_applications::Entity::find_by_id(application_id)
+        .lock(LockType::KeyShare)
+        .one(db)
+        .await?;
+    deploy_targets::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(db)
+        .await?
+        .ok_or_else(|| AppError::not_found("Alvo de deploy não encontrado"))
+}
+
+/// Trava a aplicação e todos os alvos dela, na ordem de [`lock_target`].
+///
+/// # Errors
+///
+/// `404`.
+pub async fn lock_with_targets<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<()> {
+    lock(db, id).await?;
+    deploy_targets::Entity::find()
+        .filter(deploy_targets::Column::ApplicationId.eq(id))
+        .order_by_asc(deploy_targets::Column::Id)
+        .lock_exclusive()
+        .all(db)
+        .await?;
+    Ok(())
 }
 
 /// O alvo normalizado e conferido contra o banco.

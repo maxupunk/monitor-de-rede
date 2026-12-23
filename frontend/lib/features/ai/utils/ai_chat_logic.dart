@@ -10,6 +10,12 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 const String interruptedToolReason =
     'Interrompido antes do resultado; a ação pode ter sido executada no servidor';
 
+/// Marca a resposta que o usuário mandou parar.
+const AiNotice stoppedAnswerNotice = AiNotice(
+  message: 'Resposta interrompida por você.',
+  key: 'answer-stopped',
+);
+
 /// Uso de janela a partir do qual o backend compacta automaticamente.
 const double autoCompactRatio = 0.8;
 
@@ -47,6 +53,18 @@ const Set<String> _passiveLookupTools = <String>{
   'list_interfaces',
   'get_dashboard_summary',
 };
+
+/// A ferramenta pediu confirmação ou agiu sozinha: repetir a pergunta do zero
+/// poderia agir duas vezes. Consulta não tem risco nem resumo.
+bool isToolWithEffect(AiToolCallState tool) =>
+    tool.summary != null || tool.risk != null || tool.autoApproved;
+
+/// Confirmada em outra tela: aqui só se sabe da decisão, não do resultado.
+bool isDecidedElsewhere(AiToolCallState tool) =>
+    tool.status == AiToolStatus.done &&
+    tool.summary != null &&
+    tool.result == null &&
+    tool.chart == null;
 
 bool isPassiveLookupTool(AiToolCallState tool) {
   if (tool.status != AiToolStatus.done) return false;
@@ -427,6 +445,9 @@ String? _decisionNote(AiToolCallState tool) {
   }
   if (tool.status == AiToolStatus.awaiting) {
     return '[Ação ainda aguardando confirmação: $label]';
+  }
+  if (isDecidedElsewhere(tool)) {
+    return '[Ação confirmada em outra tela; o resultado não chegou aqui: $label]';
   }
   if (tool.summary != null && tool.status == AiToolStatus.done) {
     return '[Ação confirmada e executada: $label.${_resultExcerpt(tool)}]';

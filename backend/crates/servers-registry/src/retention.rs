@@ -12,9 +12,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use loco_rs::app::AppContext;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 
 use netmonitor_core::{
     areas::{self, Area},
@@ -23,10 +23,14 @@ use netmonitor_core::{
         registry_tags, registry_uploads,
     },
     routines::{cadence::is_due, Cycle, Routine},
-    shared::{errors::AppResult, run_guard::RunGuard, transaction::begin_write},
+    shared::{
+        errors::{AppError, AppResult},
+        run_guard::RunGuard,
+        transaction::begin_write,
+    },
 };
 
-use netmonitor_servers::deploys::usage::images_in_use;
+use netmonitor_servers::deploys::usage::{images_in_use, ImagesInUse};
 
 use crate::{catalog, digest::Digest, events, manifest, scan, settings, storage};
 
@@ -47,6 +51,117 @@ fn referenced(content: &str) -> Vec<Digest> {
         .collect()
 }
 
+/// A retenção de um repositório. Lê, decide e apaga com ele travado: um envio
+/// confirmado no meio citaria uma camada que esta conta já deu por sem uso.
+async fn collect_repository(
+    db: &DatabaseConnection,
+    repository_id: i64,
+    keep_versions: usize,
+    usage: &ImagesInUse,
+    grace: DateTime<Utc>,
+) -> AppResult<()> {
+    let txn = begin_write(db).await?;
+    let repo = match catalog::lock_repository(&txn, repository_id).await {
+        Err(AppError::NotFound(_)) => return Ok(()),
+        locked => locked?,
+    };
+    let tags = registry_tags::Entity::find()
+        .filter(registry_tags::Column::RepositoryId.eq(repo.id))
+        .all(&txn)
+        .await?;
+    let manifests = registry_manifests::Entity::find()
+        .filter(registry_manifests::Column::RepositoryId.eq(repo.id))
+        .order_by_desc(registry_manifests::Column::CreatedAt)
+        .all(&txn)
+        .await?;
+    let tagged: BTreeMap<&str, Vec<&str>> = tags.iter().fold(BTreeMap::new(), |mut map, tag| {
+        map.entry(tag.manifest_digest.as_str())
+            .or_default()
+            .push(tag.name.as_str());
+        map
+    });
+    // As versões (manifests com tag), da mais nova para a mais velha, mais
+    // os recém-chegados sem tag ainda dentro da carência.
+    let mut kept: BTreeSet<String> = BTreeSet::new();
+    let mut versions = 0;
+    for row in &manifests {
+        let Some(row_tags) = tagged.get(row.digest.as_str()) else {
+            if row.created_at.with_timezone(&Utc) > grace {
+                kept.insert(row.digest.clone());
+            }
+            continue;
+        };
+        versions += 1;
+        let in_use = row_tags
+            .iter()
+            .any(|tag| usage.is_protected(&repo.name, tag));
+        if row.pinned || in_use || versions <= keep_versions {
+            kept.insert(row.digest.clone());
+        }
+    }
+    // O que as versões guardadas (ou em carência) citam continua: filhos,
+    // blobs e referrers (incluindo referrers em cadeia).
+    let mut alive: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = kept.iter().cloned().collect();
+    let by_digest: BTreeMap<&str, &registry_manifests::Model> = manifests
+        .iter()
+        .map(|row| (row.digest.as_str(), row))
+        .collect();
+    let mut by_subject: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for row in &manifests {
+        if let Some(subject) = row.subject_digest.as_deref() {
+            by_subject
+                .entry(subject)
+                .or_default()
+                .push(row.digest.as_str());
+        }
+    }
+    while let Some(digest) = queue.pop() {
+        if !alive.insert(digest.clone()) {
+            continue;
+        }
+        if let Some(row) = by_digest.get(digest.as_str()) {
+            for child in referenced(&row.content) {
+                queue.push(child.to_string());
+            }
+        }
+        if let Some(referrers) = by_subject.get(digest.as_str()) {
+            for referrer in referrers {
+                queue.push((*referrer).to_string());
+            }
+        }
+    }
+    let expired_manifests: Vec<&str> = manifests
+        .iter()
+        .filter(|row| !alive.contains(&row.digest))
+        .map(|row| row.digest.as_str())
+        .collect();
+    for digest in expired_manifests {
+        catalog::delete_manifest(&txn, repo.id, digest).await?;
+    }
+    // Vínculos de blob que nenhum manifest vivo cita. A carência é conferida
+    // de novo ao apagar: um envio pode ter acabado de renovar o vínculo.
+    let links = registry_repository_blobs::Entity::find()
+        .filter(registry_repository_blobs::Column::RepositoryId.eq(repo.id))
+        .filter(registry_repository_blobs::Column::CreatedAt.lte(grace))
+        .all(&txn)
+        .await?;
+    let unused: Vec<i64> = links
+        .iter()
+        .filter(|link| !alive.contains(&link.digest))
+        .map(|link| link.id)
+        .collect();
+    for chunk in unused.chunks(400) {
+        registry_repository_blobs::Entity::delete_many()
+            .filter(registry_repository_blobs::Column::Id.is_in(chunk.iter().copied()))
+            .filter(registry_repository_blobs::Column::CreatedAt.lte(grace))
+            .exec(&txn)
+            .await?;
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
 /// Uma passada de retenção e coleta. Devolve os bytes liberados.
 ///
 /// # Errors
@@ -64,98 +179,7 @@ pub async fn collect(ctx: &AppContext) -> AppResult<u64> {
     let grace = Utc::now() - Duration::hours(GRACE_HOURS);
 
     for repo in registry_repositories::Entity::find().all(db).await? {
-        let tags = registry_tags::Entity::find()
-            .filter(registry_tags::Column::RepositoryId.eq(repo.id))
-            .all(db)
-            .await?;
-        let manifests = registry_manifests::Entity::find()
-            .filter(registry_manifests::Column::RepositoryId.eq(repo.id))
-            .order_by_desc(registry_manifests::Column::CreatedAt)
-            .all(db)
-            .await?;
-        let tagged: BTreeMap<&str, Vec<&str>> =
-            tags.iter().fold(BTreeMap::new(), |mut map, tag| {
-                map.entry(tag.manifest_digest.as_str())
-                    .or_default()
-                    .push(tag.name.as_str());
-                map
-            });
-        // As versões (manifests com tag), da mais nova para a mais velha, mais
-        // os recém-chegados sem tag ainda dentro da carência.
-        let mut kept: BTreeSet<String> = BTreeSet::new();
-        let mut versions = 0;
-        for row in &manifests {
-            let Some(row_tags) = tagged.get(row.digest.as_str()) else {
-                if row.created_at.with_timezone(&Utc) > grace {
-                    kept.insert(row.digest.clone());
-                }
-                continue;
-            };
-            versions += 1;
-            let in_use = row_tags
-                .iter()
-                .any(|tag| usage.is_protected(&repo.name, tag));
-            if row.pinned || in_use || versions <= keep_versions {
-                kept.insert(row.digest.clone());
-            }
-        }
-        // O que as versões guardadas (ou em carência) citam continua: filhos,
-        // blobs e referrers (incluindo referrers em cadeia).
-        let mut alive: HashSet<String> = HashSet::new();
-        let mut queue: Vec<String> = kept.iter().cloned().collect();
-        let by_digest: BTreeMap<&str, &registry_manifests::Model> = manifests
-            .iter()
-            .map(|row| (row.digest.as_str(), row))
-            .collect();
-        let mut by_subject: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for row in &manifests {
-            if let Some(subject) = row.subject_digest.as_deref() {
-                by_subject
-                    .entry(subject)
-                    .or_default()
-                    .push(row.digest.as_str());
-            }
-        }
-        while let Some(digest) = queue.pop() {
-            if !alive.insert(digest.clone()) {
-                continue;
-            }
-            if let Some(row) = by_digest.get(digest.as_str()) {
-                for child in referenced(&row.content) {
-                    queue.push(child.to_string());
-                }
-            }
-            if let Some(referrers) = by_subject.get(digest.as_str()) {
-                for referrer in referrers {
-                    queue.push((*referrer).to_string());
-                }
-            }
-        }
-        let expired_manifests: Vec<&str> = manifests
-            .iter()
-            .filter(|row| !alive.contains(&row.digest))
-            .map(|row| row.digest.as_str())
-            .collect();
-        if !expired_manifests.is_empty() {
-            let txn = begin_write(db).await?;
-            for digest in expired_manifests {
-                catalog::delete_manifest(&txn, repo.id, digest).await?;
-            }
-            txn.commit().await?;
-        }
-        // Vínculos de blob que nenhum manifest vivo cita.
-        let links = registry_repository_blobs::Entity::find()
-            .filter(registry_repository_blobs::Column::RepositoryId.eq(repo.id))
-            .all(db)
-            .await?;
-        for link in links {
-            if alive.contains(&link.digest) || link.created_at.with_timezone(&Utc) > grace {
-                continue;
-            }
-            if let Ok(digest) = link.digest.parse::<Digest>() {
-                catalog::unlink_blob(db, repo.id, &digest).await?;
-            }
-        }
+        collect_repository(db, repo.id, keep_versions, &usage, grace).await?;
     }
 
     // Envios abandonados.

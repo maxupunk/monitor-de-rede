@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
+import 'package:netmonitor_app/features/core/models/alert_models.dart';
 import 'package:netmonitor_app/features/core/models/dashboard_models.dart';
 import 'package:netmonitor_app/features/core/presentation/dashboard/core_dashboard_widgets.dart';
 import 'package:netmonitor_app/features/core/presentation/dashboard/dashboard_page.dart';
@@ -190,6 +191,27 @@ void main() {
     expect(find.text('Tudo tranquilo'), findsNothing);
     expect(find.text('Operação estável'), findsNothing);
     expect(find.textContaining('Banco fora'), findsOneWidget);
+  });
+
+  test('o crítico pendente vem antes do que já foi assumido', () {
+    AlertEvent alert(int id, String severity, String status) =>
+        AlertEvent.fromJson(<String, dynamic>{
+          'id': id,
+          'severity': severity,
+          'status': status,
+        });
+    final now = DateTime(2026, 12);
+    final alerts = <AlertEvent>[
+      alert(1, 'critical', 'acknowledged'),
+      alert(2, 'info', 'active'),
+      alert(3, 'critical', 'active'),
+      alert(4, 'warning', 'recovering'),
+    ]..sort((a, b) => a.attentionRank(now).compareTo(b.attentionRank(now)));
+    expect(alerts.map((a) => a.id), <int>[3, 4, 2, 1]);
+    expect(
+      AlertsAttention.of(<AlertEvent>[alerts.first], now).headline,
+      '1 crítico',
+    );
   });
 
   testWidgets('saúde sem monitor ativo não é 100%', (tester) async {

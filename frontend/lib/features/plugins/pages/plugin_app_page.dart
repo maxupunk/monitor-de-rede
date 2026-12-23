@@ -85,11 +85,15 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
   }
 
   Future<void> _loadAbout() async {
+    final pluginId = widget.pluginId;
     try {
       final detail = await ref
           .read(pluginsProvider.notifier)
-          .fetchDetail(widget.pluginId);
-      if (mounted) setState(() => _detailForAbout = detail);
+          .fetchDetail(pluginId);
+      // Trocou de aplicativo enquanto carregava: o texto é do anterior.
+      if (mounted && widget.pluginId == pluginId) {
+        setState(() => _detailForAbout = detail);
+      }
     } catch (_) {}
   }
 

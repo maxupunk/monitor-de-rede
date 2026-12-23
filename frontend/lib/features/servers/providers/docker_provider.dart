@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -9,16 +10,37 @@ import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/models/project_prune_models.dart';
 import 'package:netmonitor_app/features/servers/utils/collection_helpers.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
+import 'package:netmonitor_app/core/realtime/stream_resync.dart';
 
 const int _historyLimit = 60;
 const int _operationLinesLimit = 50;
 const int _operationsKept = 20;
 const int _logLinesKept = 2000;
 
-/// Iniciar, parar, reiniciar e remover: o `stop` espera o tempo de parada do
+/// Iniciar, parar, reiniciar, remover e limpar: o `stop` espera o tempo de parada do
 /// container (10 s por padrão, mais se o compose pedir) e a volta pelo
 /// agente. Com os 15 s padrão, a ação acontecia e a tela dizia "falha".
 const Duration dockerLifecycleTimeout = Duration(minutes: 4);
+
+/// Consultas e ações curtas: a central espera o agente por até 25 s. Com os
+/// 15 s padrão, a tela desistia antes da resposta (ou do motivo da falha).
+const Duration dockerQueryTimeout = Duration(seconds: 30);
+
+/// Limpeza do resíduo (ADR 032): a prévia mede a pasta inteira no servidor
+/// (a central espera 12 min) e a remoção pode apagar milhares de arquivos (35
+/// min). A primeira ainda entrega a imagem auxiliar ao host.
+const Duration dockerPrunePlanTimeout = Duration(minutes: 15);
+const Duration dockerPruneTimeout = Duration(minutes: 40);
+
+/// O que a operação diz depois de uma queda do SSE: o fim dela pode ter
+/// passado nesse meio, e não é reenviado.
+const String dockerOperationLostMessage =
+    'A conexão com a central caiu no meio desta operação. Se ela ainda estiver '
+    'rodando, o andamento volta aqui; se não, confira o estado na tela.';
+
+/// O que o acompanhamento de log diz depois de uma queda do SSE.
+const String dockerLogStreamLostMessage =
+    'a conexão com a central caiu. Toque em "Ao vivo" para retomar';
 
 @immutable
 class DockerHostState {
@@ -28,6 +50,7 @@ class DockerHostState {
     this.volumes = const <DockerVolumeSummary>[],
     this.networks = const <DockerNetworkSummary>[],
     this.images = const <DockerImageSummary>[],
+    this.inventoryLoaded = false,
     this.metrics,
     this.aggregateHistory = const <DockerAggregateSample>[],
     this.lastUpdatedAt,
@@ -38,6 +61,10 @@ class DockerHostState {
   final List<DockerVolumeSummary> volumes;
   final List<DockerNetworkSummary> networks;
   final List<DockerImageSummary> images;
+
+  /// Volumes, redes e imagens já chegaram uma vez: vazio é vazio mesmo, e não
+  /// "ainda não veio".
+  final bool inventoryLoaded;
   final DockerMetricsResponse? metrics;
   final List<DockerAggregateSample> aggregateHistory;
   final String? lastUpdatedAt;
@@ -62,6 +89,7 @@ class DockerHostState {
     List<DockerVolumeSummary>? volumes,
     List<DockerNetworkSummary>? networks,
     List<DockerImageSummary>? images,
+    bool? inventoryLoaded,
     DockerMetricsResponse? metrics,
     bool clearMetrics = false,
     List<DockerAggregateSample>? aggregateHistory,
@@ -73,6 +101,7 @@ class DockerHostState {
       volumes: volumes ?? this.volumes,
       networks: networks ?? this.networks,
       images: images ?? this.images,
+      inventoryLoaded: inventoryLoaded ?? this.inventoryLoaded,
       metrics: clearMetrics ? null : (metrics ?? this.metrics),
       aggregateHistory: aggregateHistory ?? this.aggregateHistory,
       lastUpdatedAt: lastUpdatedAt ?? this.lastUpdatedAt,
@@ -201,27 +230,29 @@ class DockerHostApi {
 
   String get _base => '/docker/hosts/${Uri.encodeComponent(hostKey)}';
 
+  /// Consulta ao agente, com o prazo que a central dá a ele.
+  Future<Map<String, dynamic>> _get(String path) =>
+      _api.get<Map<String, dynamic>>(path, timeout: dockerQueryTimeout);
+
   Future<DockerStatusResponse> status() async {
-    final raw = await _api.get<Map<String, dynamic>>('$_base/status');
+    final raw = await _get('$_base/status');
     return DockerStatusResponse.fromJson(raw);
   }
 
   Future<DockerMetricsResponse> metrics() async {
-    final raw = await _api.get<Map<String, dynamic>>('$_base/metrics');
+    final raw = await _get('$_base/metrics');
     return DockerMetricsResponse.fromJson(raw);
   }
 
   Future<List<DockerContainerSummary>> containers() async {
-    final raw = await _api.get<Map<String, dynamic>>('$_base/containers');
+    final raw = await _get('$_base/containers');
     return List<DockerContainerSummary>.unmodifiable(
       asJsonList(raw['data'], DockerContainerSummary.fromJson),
     );
   }
 
   Future<DockerContainerDetail> containerDetail(String id) async {
-    final raw = await _api.get<Map<String, dynamic>>(
-      '$_base/containers/${Uri.encodeComponent(id)}',
-    );
+    final raw = await _get('$_base/containers/${Uri.encodeComponent(id)}');
     return DockerContainerDetail.fromJson(raw);
   }
 
@@ -236,6 +267,7 @@ class DockerHostApi {
         'tail': tail,
         'timestamps': timestamps,
       },
+      timeout: dockerQueryTimeout,
     );
     return List<DockerLogEntry>.unmodifiable(
       asJsonList(raw, DockerLogEntry.fromJson),
@@ -253,6 +285,7 @@ class DockerHostApi {
   Future<void> clearLogs(String id) async {
     await _api.delete<dynamic>(
       '$_base/containers/${Uri.encodeComponent(id)}/logs',
+      timeout: dockerLifecycleTimeout,
     );
   }
 
@@ -292,16 +325,14 @@ class DockerHostApi {
   }
 
   Future<List<DockerVolumeSummary>> volumes() async {
-    final raw = await _api.get<Map<String, dynamic>>('$_base/volumes');
+    final raw = await _get('$_base/volumes');
     return List<DockerVolumeSummary>.unmodifiable(
       asJsonList(raw['data'], DockerVolumeSummary.fromJson),
     );
   }
 
   Future<DockerVolumeDetail> volumeDetail(String name) async {
-    final raw = await _api.get<Map<String, dynamic>>(
-      '$_base/volumes/${Uri.encodeComponent(name)}',
-    );
+    final raw = await _get('$_base/volumes/${Uri.encodeComponent(name)}');
     return DockerVolumeDetail.fromJson(raw);
   }
 
@@ -309,6 +340,7 @@ class DockerHostApi {
     await _api.delete<dynamic>(
       '$_base/volumes/${Uri.encodeComponent(name)}',
       queryParameters: <String, dynamic>{'force': force},
+      timeout: dockerLifecycleTimeout,
     );
   }
 
@@ -319,16 +351,14 @@ class DockerHostApi {
   }
 
   Future<List<DockerNetworkSummary>> networks() async {
-    final raw = await _api.get<Map<String, dynamic>>('$_base/networks');
+    final raw = await _get('$_base/networks');
     return List<DockerNetworkSummary>.unmodifiable(
       asJsonList(raw['data'], DockerNetworkSummary.fromJson),
     );
   }
 
   Future<DockerNetworkDetail> networkDetail(String id) async {
-    final raw = await _api.get<Map<String, dynamic>>(
-      '$_base/networks/${Uri.encodeComponent(id)}',
-    );
+    final raw = await _get('$_base/networks/${Uri.encodeComponent(id)}');
     return DockerNetworkDetail.fromJson(raw);
   }
 
@@ -336,6 +366,7 @@ class DockerHostApi {
     await _api.post<dynamic>(
       '$_base/networks',
       data: <String, dynamic>{'name': name, 'driver': driver},
+      timeout: dockerQueryTimeout,
     );
   }
 
@@ -343,6 +374,7 @@ class DockerHostApi {
     await _api.post<dynamic>(
       '$_base/networks/${Uri.encodeComponent(networkId)}/connect',
       data: <String, dynamic>{'containerId': containerId},
+      timeout: dockerQueryTimeout,
     );
   }
 
@@ -354,24 +386,26 @@ class DockerHostApi {
     await _api.post<dynamic>(
       '$_base/networks/${Uri.encodeComponent(networkId)}/disconnect',
       data: <String, dynamic>{'containerId': containerId, 'force': force},
+      timeout: dockerQueryTimeout,
     );
   }
 
   Future<void> removeNetwork(String id) async {
-    await _api.delete<dynamic>('$_base/networks/${Uri.encodeComponent(id)}');
+    await _api.delete<dynamic>(
+      '$_base/networks/${Uri.encodeComponent(id)}',
+      timeout: dockerQueryTimeout,
+    );
   }
 
   Future<List<DockerImageSummary>> images() async {
-    final raw = await _api.get<Map<String, dynamic>>('$_base/images');
+    final raw = await _get('$_base/images');
     return List<DockerImageSummary>.unmodifiable(
       asJsonList(raw['data'], DockerImageSummary.fromJson),
     );
   }
 
   Future<DockerImageDetail> imageDetail(String id) async {
-    final raw = await _api.get<Map<String, dynamic>>(
-      '$_base/images/${Uri.encodeComponent(id)}',
-    );
+    final raw = await _get('$_base/images/${Uri.encodeComponent(id)}');
     return DockerImageDetail.fromJson(raw);
   }
 
@@ -379,11 +413,15 @@ class DockerHostApi {
     await _api.delete<dynamic>(
       '$_base/images/${Uri.encodeComponent(id)}',
       queryParameters: <String, dynamic>{'force': force},
+      timeout: dockerLifecycleTimeout,
     );
   }
 
   Future<DockerPruneResponse> pruneImages() async {
-    final raw = await _api.post<Map<String, dynamic>>('$_base/images/prune');
+    final raw = await _api.post<Map<String, dynamic>>(
+      '$_base/images/prune',
+      timeout: dockerLifecycleTimeout,
+    );
     return DockerPruneResponse.fromJson(raw);
   }
 
@@ -409,6 +447,7 @@ class DockerHostApi {
   Future<ProjectPrunePlan> projectPrunePlan(String project) async {
     final raw = await _api.post<Map<String, dynamic>>(
       '$_base/compose/${Uri.encodeComponent(project)}/prune/plan',
+      timeout: dockerPrunePlanTimeout,
     );
     return ProjectPrunePlan.fromJson(asJsonMap(raw));
   }
@@ -422,6 +461,7 @@ class DockerHostApi {
     final raw = await _api.post<Map<String, dynamic>>(
       '$_base/compose/${Uri.encodeComponent(project)}/prune',
       data: <String, dynamic>{'token': token, 'confirm': confirm},
+      timeout: dockerPruneTimeout,
     );
     return ProjectPruneOutcome.fromJson(asJsonMap(raw));
   }
@@ -449,7 +489,44 @@ class DockerHostApi {
 /// Estado global da área Docker — 100% dirigido por SSE (`docker:*` + `probe:status`), ZERO polling!
 class DockerNotifier extends Notifier<DockerState> {
   @override
-  DockerState build() => const DockerState();
+  DockerState build() {
+    _startingLogStreams = 0;
+    _earlyLogEvents.clear();
+    onSseReconnected(ref, _onSseReconnected);
+    return const DockerState();
+  }
+
+  /// O fim de uma operação ou de um acompanhamento de log e a troca de estado
+  /// de um agente não são reenviados: sem isto, ficariam "em andamento" para
+  /// sempre.
+  void _onSseReconnected() {
+    final following = state.logStreams.values
+        .where((stream) => stream.ended == null)
+        .toList(growable: false);
+    state = state.copyWith(
+      operations: List<DockerOperationState>.unmodifiable(
+        state.operations.map(
+          (op) => op.isRunning
+              ? op.copyWith(
+                  state: dockerOperationUnknown,
+                  message: dockerOperationLostMessage,
+                )
+              : op,
+        ),
+      ),
+      logStreams: Map<String, DockerLogStreamState>.unmodifiable(
+        <String, DockerLogStreamState>{
+          ...state.logStreams,
+          for (final stream in following)
+            stream.streamId: stream.copyWith(ended: dockerLogStreamLostMessage),
+        },
+      ),
+    );
+    for (final stream in following) {
+      unawaited(_releaseLogStream(stream.streamId));
+    }
+    if (state.hostsLoaded) unawaited(fetchHosts());
+  }
 
   ApiClient get _apiClient => ref.read(apiClientProvider);
 
@@ -603,6 +680,7 @@ class DockerNotifier extends Notifier<DockerState> {
           volumes: results[1] as List<DockerVolumeSummary>,
           networks: results[2] as List<DockerNetworkSummary>,
           images: results[3] as List<DockerImageSummary>,
+          inventoryLoaded: true,
         );
         return _appendAggregate(withLists, results[4] as DockerMetricsResponse);
       });
@@ -792,6 +870,7 @@ class DockerNotifier extends Notifier<DockerState> {
         images: List<DockerImageSummary>.unmodifiable(
           asJsonList(data['images'], DockerImageSummary.fromJson),
         ),
+        inventoryLoaded: true,
       );
     });
     if (hostKey == state.selectedHostKey) {
@@ -824,7 +903,9 @@ class DockerNotifier extends Notifier<DockerState> {
         target: prev.target,
         state: (data['state'] as String?) ?? prev.state,
         lines: lines,
-        message: msg ?? prev.message,
+        // O aviso da queda sai assim que ela dá notícia.
+        message:
+            msg ?? (prev.state == dockerOperationUnknown ? null : prev.message),
         updatedAt: now,
       );
     } else {
@@ -864,7 +945,13 @@ class DockerNotifier extends Notifier<DockerState> {
     final streamId = data['streamId'] as String?;
     if (streamId == null) return;
     final current = state.logStreams[streamId];
-    if (current == null) return;
+    if (current == null) {
+      if (_startingLogStreams > 0) {
+        (_earlyLogEvents[streamId] ??= <Map<String, dynamic>>[]).add(data);
+      }
+      return;
+    }
+    if (current.ended != null) return;
 
     final rawEntries = data['entries'];
     final entries = (rawEntries is List && rawEntries.isNotEmpty)
@@ -886,25 +973,43 @@ class DockerNotifier extends Notifier<DockerState> {
     );
   }
 
+  /// Acompanhamentos pedidos e ainda sem o id, e as linhas que o SSE entregou
+  /// antes da resposta: são as primeiras do log.
+  int _startingLogStreams = 0;
+  final Map<String, List<Map<String, dynamic>>> _earlyLogEvents =
+      <String, List<Map<String, dynamic>>>{};
+
   Future<String> startLogStream(
     String containerId, {
     String tail = '100',
   }) async {
-    final streamId = await apiFor().followLogs(containerId, tail: tail);
+    final hostKey = state.selectedHostKey;
+    _startingLogStreams++;
+    try {
+      final streamId = await apiFor().followLogs(containerId, tail: tail);
+      _registerLogStream(streamId, hostKey, containerId);
+      _earlyLogEvents.remove(streamId)?.forEach(applyLogStreamEvent);
+      return streamId;
+    } finally {
+      _startingLogStreams--;
+      if (_startingLogStreams == 0) _earlyLogEvents.clear();
+    }
+  }
+
+  void _registerLogStream(String streamId, String hostKey, String containerId) {
     state = state.copyWith(
       logStreams: Map<String, DockerLogStreamState>.unmodifiable(
         <String, DockerLogStreamState>{
           ...state.logStreams,
           streamId: DockerLogStreamState(
             streamId: streamId,
-            hostKey: state.selectedHostKey,
+            hostKey: hostKey,
             containerId: containerId,
             entries: const <DockerLogEntry>[],
           ),
         },
       ),
     );
-    return streamId;
   }
 
   Future<void> stopLogStream(String streamId) async {
@@ -915,6 +1020,11 @@ class DockerNotifier extends Notifier<DockerState> {
     state = state.copyWith(
       logStreams: Map<String, DockerLogStreamState>.unmodifiable(next),
     );
+    await _releaseLogStream(streamId);
+  }
+
+  /// Diz à central que ninguém mais acompanha este log.
+  Future<void> _releaseLogStream(String streamId) async {
     try {
       await _apiClient.delete<dynamic>(
         '/docker/log-streams/${Uri.encodeComponent(streamId)}',

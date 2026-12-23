@@ -4,7 +4,9 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/areas/area_contribution.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/ai/data/ai_repository.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_conversations_provider.dart';
@@ -65,8 +67,20 @@ class AiChatState {
 
   int? get deviceContextId => context.deviceId;
 
-  bool hasTool(String callId) {
-    return messages.any((m) => m.toolCalls.any((t) => t.id == callId));
+  /// A mensagem com o cartão [callId] ainda em aberto (esperando a decisão ou
+  /// executando). A mais recente vence: há provedor que repete o id entre
+  /// respostas (`call_0`).
+  String? openToolMessageId(String callId) {
+    for (final message in messages.reversed) {
+      for (final tool in message.toolCalls) {
+        if (tool.id != callId) continue;
+        if (tool.status == AiToolStatus.awaiting ||
+            tool.status == AiToolStatus.running) {
+          return message.id;
+        }
+      }
+    }
+    return null;
   }
 
   AiChatState copyWith({
@@ -98,15 +112,77 @@ class AiChatState {
   }
 }
 
+/// O que está escrito e ainda não foi enviado. Fica fora do estado: fechar o
+/// painel não perde o texto, e digitar não redesenha a conversa.
+class AiComposerDraft {
+  String text = '';
+  List<AiMention> mentions = const <AiMention>[];
+
+  void clear() {
+    text = '';
+    mentions = const <AiMention>[];
+  }
+}
+
+final aiComposerDraftProvider = Provider<AiComposerDraft>(
+  (ref) => AiComposerDraft(),
+);
+
 class AiChatNotifier extends Notifier<AiChatState> {
   VoidCallback? _cancelStream;
+  // sessão: só cresce.
   int _idSeq = 0;
+
+  /// A última abertura de conversa pedida: a resposta de uma anterior, que
+  /// chegue depois, é ignorada.
+  int _openRequest = 0;
+
+  /// A resposta atual ainda não foi gravada.
+  bool _turnUnsaved = false;
+
+  /// Ações confirmadas aqui e ainda sem resultado (`mensagem:chamada`).
+  final Set<String> _confirming = <String>{};
 
   @override
   AiChatState build() {
-    ref.onDispose(() => _cancelStream?.call());
+    _turnUnsaved = false;
+    _confirming.clear();
+    _openRequest++;
+    ref.onDispose(_abortStream);
+    // Sair ou trocar de usuário na mesma aba: a conversa é de quem saiu.
+    ref.listen(authProvider.select((auth) => auth.user?.id), (previous, next) {
+      if (previous == null || previous == next) return;
+      _abortStream();
+      _openRequest++;
+      _turnUnsaved = false;
+      ref.read(aiComposerDraftProvider).clear();
+      state = AiChatState(conversationKey: _randomConversationKey());
+    });
     return AiChatState(conversationKey: _randomConversationKey());
   }
+
+  AiConversationsNotifier get _conversations =>
+      ref.read(aiConversationsProvider.notifier);
+
+  void _abortStream() {
+    _cancelledGeneration = _streamGeneration;
+    _cancelStream?.call();
+    _cancelStream = null;
+  }
+
+  Future<void> _persist() {
+    final key = state.conversationKey;
+    _turnUnsaved = false;
+    return _conversations.persistCurrent(
+      state.messages,
+      targetId: ref.read(aiConversationsProvider).activeId,
+      conversationKey: key,
+      isOpen: () => ref.mounted && state.conversationKey == key,
+    );
+  }
+
+  /// Tenta gravar de novo a conversa que a central recusou.
+  Future<void> retrySave() => _persist();
 
   AiRepository get _repo => ref.read(aiRepositoryProvider);
 
@@ -120,34 +196,37 @@ class AiChatNotifier extends Notifier<AiChatState> {
     state = state.copyWith(compactNext: !state.compactNext);
   }
 
+  // sessão: só cresce.
   int _streamGeneration = 0;
   int _cancelledGeneration = 0;
 
-  void stopStreaming({bool switchingConversation = false}) {
-    _cancelledGeneration = _streamGeneration;
-    _cancelStream?.call();
-    _cancelStream = null;
-    if (!state.isStreaming) return;
-    final updated = state.messages
-        .map((m) {
-          if (!m.isStreaming) return m;
-          return interruptRunningTools(m);
-        })
-        .toList(growable: false);
-    final capturedId = ref.read(aiConversationsProvider).activeId;
-    state = state.copyWith(messages: updated, isStreaming: false);
-    ref
-        .read(aiConversationsProvider.notifier)
-        .persistCurrent(
-          updated,
-          targetId: capturedId,
-          updateActiveOnCreate: !switchingConversation,
-        );
+  void stopStreaming() {
+    _abortStream();
+    if (state.isStreaming) {
+      state = state.copyWith(
+        messages: state.messages
+            .map((m) {
+              if (!m.isStreaming) return m;
+              final stopped = interruptRunningTools(m);
+              return stopped.copyWith(
+                notices: <AiNotice>[...stopped.notices, stoppedAnswerNotice],
+              );
+            })
+            .toList(growable: false),
+        isStreaming: false,
+      );
+      _persist();
+    } else if (_turnUnsaved) {
+      // Já terminou, mas a conexão ainda não fechou: quem gravaria foi
+      // cancelado acima.
+      _persist();
+    }
   }
 
   void newConversation({AiChatContext context = const AiChatContext()}) {
-    stopStreaming(switchingConversation: true);
-    ref.read(aiConversationsProvider.notifier).startNew();
+    stopStreaming();
+    _openRequest++;
+    _conversations.startNew();
     state = AiChatState(
       conversationKey: _randomConversationKey(),
       context: context,
@@ -157,14 +236,51 @@ class AiChatNotifier extends Notifier<AiChatState> {
     }
   }
 
-  Future<void> openConversation(String id) async {
-    stopStreaming(switchingConversation: true);
-    final detail = await ref.read(aiConversationsProvider.notifier).open(id);
-    if (detail == null) return;
+  /// Abre uma conversa gravada. A atual só sai da tela quando a outra chega.
+  /// Devolve a mensagem de erro, ou nulo se deu certo.
+  Future<String?> openConversation(String id) async {
+    if (state.isStreaming && ref.read(aiConversationsProvider).activeId == id) {
+      return null;
+    }
+    final request = ++_openRequest;
+    final (:detail, :error) = await _conversations.read(id);
+    if (!ref.mounted || request != _openRequest) return null;
+    if (detail == null) return error;
+    stopStreaming();
+    final key = _randomConversationKey();
+    _conversations.markOpen(detail.id, key);
     state = AiChatState(
-      conversationKey: _randomConversationKey(),
-      messages: detail.messages,
+      conversationKey: key,
+      messages: detail.messages.map(_closeOrphanTools).toList(growable: false),
     );
+    return null;
+  }
+
+  /// Uma ação gravada como "executando" que ninguém nesta aba espera (a página
+  /// foi recarregada no meio) ficaria girando para sempre.
+  AiDisplayMessage _closeOrphanTools(AiDisplayMessage message) {
+    final orphan = message.toolCalls.any(
+      (tool) =>
+          tool.status == AiToolStatus.running &&
+          !_confirming.contains('${message.id}:${tool.id}'),
+    );
+    return orphan ? interruptRunningTools(message) : message;
+  }
+
+  /// Exclui uma conversa. A aberta dá lugar a uma nova só se a central
+  /// confirmar. Devolve a mensagem de erro, ou nulo se deu certo.
+  Future<String?> deleteConversation(String id) async {
+    final active = ref.read(aiConversationsProvider).activeId == id;
+    final key = state.conversationKey;
+    if (active) stopStreaming();
+    final error = await _conversations.remove(id);
+    if (error == null &&
+        active &&
+        ref.mounted &&
+        state.conversationKey == key) {
+      newConversation();
+    }
+    return error;
   }
 
   /// Abre o drawer da IA com uma pergunta pronta sobre um recurso (`AiAskButton`).
@@ -178,42 +294,61 @@ class AiChatNotifier extends Notifier<AiChatState> {
   }
 
   Future<void> refreshAutoAccept(int deviceId) async {
+    final key = state.conversationKey;
     try {
       final res = await _repo.fetchAutoAccept(
-        conversationKey: state.conversationKey,
+        conversationKey: key,
         deviceId: deviceId,
       );
-      state = state.copyWith(autoAccept: res);
+      _applyAutoAccept(key, res);
     } catch (_) {
       // Sem permissão ou recurso indisponível.
     }
   }
 
-  Future<bool> enableAutoAccept(int deviceId) async {
+  /// O aceite vale para uma conversa: a resposta que chega depois da troca não
+  /// pode aparecer na outra.
+  void _applyAutoAccept(String key, AutoAcceptState next) {
+    if (!ref.mounted || state.conversationKey != key) return;
+    state = state.copyWith(autoAccept: next);
+  }
+
+  /// Liga o modo automático. Devolve a mensagem de erro, ou nulo se ligou.
+  Future<String?> enableAutoAccept(int deviceId) async {
+    final key = state.conversationKey;
+    const refused = 'A central não ativou o modo automático.';
     try {
       final res = await _repo.enableAutoAccept(
-        conversationKey: state.conversationKey,
+        conversationKey: key,
         deviceId: deviceId,
       );
-      state = state.copyWith(autoAccept: res);
-      return res.active;
-    } catch (_) {
-      return false;
+      _applyAutoAccept(key, res);
+      return res.active ? null : refused;
+    } catch (err) {
+      return describeError(err, fallback: refused);
     }
   }
 
-  Future<void> disableAutoAccept(int deviceId) async {
+  /// Desliga o modo automático e para o que está rodando no equipamento. Se a
+  /// central não confirmar, a tela continua dizendo que está ativo.
+  Future<String?> disableAutoAccept(int deviceId) async {
+    final key = state.conversationKey;
     stopStreaming();
+    String? error;
     try {
       final res = await _repo.disableAutoAccept(
-        conversationKey: state.conversationKey,
+        conversationKey: key,
         deviceId: deviceId,
       );
-      state = state.copyWith(autoAccept: res);
-    } catch (_) {
-      state = state.copyWith(clearAutoAccept: true);
+      _applyAutoAccept(key, res);
+    } catch (err) {
+      error = describeError(
+        err,
+        fallback: 'Não foi possível desligar o modo automático.',
+      );
     }
     await _repo.cancelRunningDeviceRuns(deviceId);
+    return error;
   }
 
   /// Após cadastrar credencial faltante a partir de um cartão de ferramenta.
@@ -281,8 +416,22 @@ class AiChatNotifier extends Notifier<AiChatState> {
       clearStreamError: true,
     );
 
-    final effectiveDeviceId = overrideDeviceId ?? state.context.deviceId;
-    final effectiveMonitorId = overrideMonitorId ?? state.context.monitorId;
+    _turnUnsaved = true;
+
+    // O filtro e o recurso da tela só valem para a tela aberta: ao responder
+    // "é sobre a tela anterior", eles são de outro assunto.
+    final onCurrentScreen =
+        effectiveScreen != null &&
+        effectiveScreen.id == screenState.activeScreen?.id;
+    final screenEntity = onCurrentScreen ? screenState.entityId : null;
+    final effectiveDeviceId =
+        overrideDeviceId ??
+        state.context.deviceId ??
+        (effectiveScreen?.id == 'device-detail' ? screenEntity : null);
+    final effectiveMonitorId =
+        overrideMonitorId ??
+        state.context.monitorId ??
+        (effectiveScreen?.id == 'monitor-detail' ? screenEntity : null);
 
     final payload = <String, dynamic>{
       'messages': history.messages,
@@ -294,7 +443,9 @@ class AiChatNotifier extends Notifier<AiChatState> {
       if (effectiveScreen != null)
         'screen': <String, dynamic>{
           'id': effectiveScreen.id,
-          'detail': (screenDetail ?? screenState.detail)?.trim(),
+          'detail':
+              (screenDetail ?? (onCurrentScreen ? screenState.detail : null))
+                  ?.trim(),
           'previous': ?previousScreenId,
         },
       'summary': history.summary,
@@ -305,7 +456,6 @@ class AiChatNotifier extends Notifier<AiChatState> {
 
     final myGen = ++_streamGeneration;
     final myConversationKey = state.conversationKey;
-    final capturedConvId = ref.read(aiConversationsProvider).activeId;
     bool isStaleOrCancelled() =>
         _cancelledGeneration == myGen ||
         _streamGeneration != myGen ||
@@ -398,106 +548,145 @@ class AiChatNotifier extends Notifier<AiChatState> {
         if (state.isStreaming) {
           state = state.copyWith(isStreaming: false);
         }
-        await ref
-            .read(aiConversationsProvider.notifier)
-            .persistCurrent(state.messages, targetId: capturedConvId);
+        await _persist();
+        final deviceId = ref.mounted ? state.context.deviceId : null;
+        // O aceite pode ter vencido durante a resposta.
+        if (deviceId != null && state.autoAccept?.active == true) {
+          await refreshAutoAccept(deviceId);
+        }
       }
     }
   }
 
-  /// Confirma ou cancela uma ferramenta em estado `awaiting`.
+  /// Repete a pergunta cuja resposta [assistantId] falhou ou foi interrompida.
+  /// Se alguma ação já tinha sido pedida ou executada nela, a resposta fica no
+  /// histórico e a IA continua dali, para não repetir a ação.
+  Future<void> retryAnswer(String assistantId) async {
+    if (state.isStreaming) return;
+    final index = state.messages.indexWhere((m) => m.id == assistantId);
+    if (index < 1 || index != state.messages.length - 1) return;
+    final question = state.messages[index - 1];
+    if (question.role != 'user') return;
+    if (state.messages[index].toolCalls.any(isToolWithEffect)) {
+      return sendMessage('Continue de onde parou.');
+    }
+    state = state.copyWith(messages: state.messages.sublist(0, index - 1));
+    await sendMessage(
+      question.content,
+      mentions: question.mentions,
+      chosenScreen: question.screen,
+    );
+  }
+
+  /// Confirma uma ferramenta em estado `awaiting`.
   Future<void> confirmTool(String messageId, String callId) async {
     AiToolCallState? target;
     for (final msg in state.messages) {
-      if (msg.id == messageId) {
-        for (final tool in msg.toolCalls) {
-          if (tool.id == callId) target = tool;
-        }
+      if (msg.id != messageId) continue;
+      for (final tool in msg.toolCalls) {
+        if (tool.id == callId) target = tool;
       }
     }
-    if (target == null) return;
+    if (target == null || target.status != AiToolStatus.awaiting) return;
 
+    final key = state.conversationKey;
+    final confirming = '$messageId:$callId';
+    _confirming.add(confirming);
     _patchTool(
       messageId,
       callId,
       (t) => t.copyWith(status: AiToolStatus.running),
     );
+    AiToolCallState Function(AiToolCallState) settle;
     try {
       final outcome = await _repo.executeTool(
         name: target.name,
         arguments: target.arguments,
-        conversationKey: state.conversationKey,
+        conversationKey: key,
         callId: callId,
       );
-      _patchTool(
-        messageId,
-        callId,
-        (t) => t.copyWith(
-          result: outcome.result,
-          chart: outcome.chart,
-          status: outcome.result['error'] != null
-              ? AiToolStatus.error
-              : AiToolStatus.done,
-        ),
+      settle = (t) => t.copyWith(
+        result: outcome.result,
+        chart: outcome.chart,
+        status: outcome.result['error'] != null
+            ? AiToolStatus.error
+            : AiToolStatus.done,
       );
     } catch (err) {
-      _patchTool(
-        messageId,
-        callId,
-        (t) => t.copyWith(
-          result: <String, dynamic>{
-            'error': describeError(
-              err,
-              fallback: 'Falha ao executar ferramenta.',
-            ),
-          },
-          status: AiToolStatus.error,
-        ),
+      final message = describeError(
+        err,
+        fallback: 'Falha ao executar ferramenta.',
       );
+      settle = (t) => t.copyWith(
+        result: <String, dynamic>{'error': message},
+        status: AiToolStatus.error,
+      );
+    } finally {
+      _confirming.remove(confirming);
     }
-    await ref
-        .read(aiConversationsProvider.notifier)
-        .persistCurrent(state.messages);
+    if (!ref.mounted) return;
+    if (state.messages.any((m) => m.id == messageId)) {
+      _patchTool(messageId, callId, settle);
+      await _persist();
+      return;
+    }
+    // A conversa saiu da tela enquanto a ação rodava: o resultado vai para a
+    // gravada, senão o cartão dela continuaria pedindo confirmação.
+    await _conversations.updateStored(
+      key,
+      (messages) => _withTool(messages, messageId, callId, settle),
+    );
   }
 
-  Future<void> cancelTool(String messageId, String callId) async {
+  /// Cancela o pedido. Devolve a mensagem de erro, ou nulo se deu certo: sem a
+  /// central, ele continua valendo e o cartão volta a esperar.
+  Future<String?> cancelTool(String messageId, String callId) async {
     _patchTool(
       messageId,
       callId,
       (t) => t.copyWith(status: AiToolStatus.cancelled),
     );
+    String? error;
     try {
       await _repo.dismissApproval(callId);
-    } catch (_) {}
-    await ref
-        .read(aiConversationsProvider.notifier)
-        .persistCurrent(state.messages);
+    } catch (err) {
+      error = describeError(err, fallback: 'Falha ao cancelar o pedido.');
+      if (!ref.mounted) return error;
+      _patchTool(
+        messageId,
+        callId,
+        (t) => t.copyWith(status: AiToolStatus.awaiting),
+      );
+    }
+    if (ref.mounted && state.messages.any((m) => m.id == messageId)) {
+      await _persist();
+    }
+    return error;
   }
 
   /// Sincroniza decisões de aprovação vindas do SSE (`ai:approval_resolved`).
+  /// O evento chega a todos os usuários; vencida (`expired`), a proposta ainda
+  /// pode ser confirmada pelo cartão.
   void applyApprovalDecision(Map<String, dynamic> data) {
     final callId = data['callId']?.toString();
     final decision = data['decision']?.toString();
-    if (callId == null || decision == null) return;
-    if (decision == 'expired') return;
-    final nextStatus = decision == 'confirmed'
-        ? AiToolStatus.done
-        : AiToolStatus.cancelled;
-    final updated = state.messages
-        .map((m) {
-          if (!m.toolCalls.any((t) => t.id == callId)) return m;
-          return m.copyWith(
-            toolCalls: m.toolCalls
-                .map(
-                  (t) => t.id == callId && t.status == AiToolStatus.awaiting
-                      ? t.copyWith(status: nextStatus)
-                      : t,
-                )
-                .toList(growable: false),
-          );
-        })
-        .toList(growable: false);
-    state = state.copyWith(messages: updated);
+    if (callId == null || decision == null || decision == 'expired') return;
+    final owner = parseIntOrNull(data['userId']);
+    final me = ref.read(authProvider).user?.id;
+    if (owner != null && me != null && owner != me) return;
+    final messageId = state.openToolMessageId(callId);
+    if (messageId == null) return;
+    _patchTool(
+      messageId,
+      callId,
+      (t) => t.status == AiToolStatus.awaiting
+          ? t.copyWith(
+              status: decision == 'confirmed'
+                  ? AiToolStatus.done
+                  : AiToolStatus.cancelled,
+            )
+          : t,
+    );
   }
 
   void rateMessage(String messageId, String value, [String? reason]) {
@@ -509,7 +698,7 @@ class AiChatNotifier extends Notifier<AiChatState> {
         })
         .toList(growable: false);
     state = state.copyWith(messages: updated);
-    ref.read(aiConversationsProvider.notifier).persistCurrent(updated);
+    _persist();
   }
 
   void rewind(String userMessageId) {
@@ -522,25 +711,33 @@ class AiChatNotifier extends Notifier<AiChatState> {
       draftMentions: rewound.mentions,
       draftRevision: state.draftRevision + 1,
     );
-    ref.read(aiConversationsProvider.notifier).persistCurrent(rewound.kept);
+    _persist();
   }
+
+  static List<AiDisplayMessage> _withTool(
+    List<AiDisplayMessage> messages,
+    String messageId,
+    String callId,
+    AiToolCallState Function(AiToolCallState) transform,
+  ) => messages
+      .map((m) {
+        if (m.id != messageId) return m;
+        return m.copyWith(
+          toolCalls: m.toolCalls
+              .map((t) => t.id == callId ? transform(t) : t)
+              .toList(growable: false),
+        );
+      })
+      .toList(growable: false);
 
   void _patchTool(
     String messageId,
     String callId,
     AiToolCallState Function(AiToolCallState) transform,
   ) {
-    final updated = state.messages
-        .map((m) {
-          if (m.id != messageId) return m;
-          return m.copyWith(
-            toolCalls: m.toolCalls
-                .map((t) => t.id == callId ? transform(t) : t)
-                .toList(growable: false),
-          );
-        })
-        .toList(growable: false);
-    state = state.copyWith(messages: updated);
+    state = state.copyWith(
+      messages: _withTool(state.messages, messageId, callId, transform),
+    );
   }
 }
 

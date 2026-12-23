@@ -8,7 +8,7 @@ use loco_rs::prelude::AppContext;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
 use serde_json::{json, Value};
 
-use super::{evaluator::Operator, fields::ALERT_FIELDS};
+use super::{actions, evaluator::Operator, fields::ALERT_FIELDS};
 use crate::{
     dtos::resources::AlertRuleInput,
     models::_entities::{alert_events, alert_rules},
@@ -174,6 +174,14 @@ pub async fn find(ctx: &AppContext, id: i64) -> AppResult<alert_rules::Model> {
         .one(&ctx.db)
         .await?
         .ok_or_else(|| AppError::not_found("Regra de alerta não encontrada"))
+}
+
+/// Encerra os alertas que a regra deixou de vigiar. Best-effort: a gravação da
+/// regra já concluiu.
+async fn close_uncovered(ctx: &AppContext, rule: &alert_rules::Model, reason: &str) {
+    if let Err(error) = actions::close_uncovered(ctx, rule, reason).await {
+        tracing::warn!(%error, rule_id = rule.id, "falha ao encerrar os alertas da regra");
+    }
 }
 
 /// Quantos alertas a regra já registrou — somem junto com ela
@@ -345,6 +353,12 @@ pub async fn update(
     .update(&ctx.db)
     .await?;
 
+    let reason = if rule.enabled {
+        "A regra deixou de valer para este alvo"
+    } else {
+        "Regra desativada"
+    };
+    close_uncovered(ctx, &rule, reason).await;
     publish(ctx, "alert_rule:updated", rule_event_payload(&rule)).await;
     audit(
         ctx,
@@ -376,6 +390,13 @@ pub async fn delete(ctx: &AppContext, id: i64, actor: AuditActor) -> AppResult<a
     // O payload é montado antes do DELETE: depois dele a linha não existe mais.
     let payload = rule_event_payload(&rule);
     let old_response = AlertRuleResponse::from(rule.clone());
+    // A cascata apaga os alertas sem avisar ninguém: fechá-los antes é o que
+    // tira os abertos das outras telas.
+    let retired = alert_rules::Model {
+        enabled: false,
+        ..rule.clone()
+    };
+    close_uncovered(ctx, &retired, "Regra excluída").await;
     alert_rules::Entity::delete_by_id(id).exec(&ctx.db).await?;
     publish(ctx, "alert_rule:deleted", payload).await;
     audit(

@@ -11,7 +11,8 @@
 //! Substituir um banco no PostgreSQL é uma transação: ou entra tudo, ou nada
 //! muda. No MySQL/MariaDB o `DROP DATABASE` não volta atrás, então o conteúdo
 //! atual é copiado antes ([`Trigger::PreRestore`]) e devolvido se a
-//! restauração falhar no meio.
+//! restauração falhar no meio. Se for a central que cai, a marca de
+//! [`super::safety`] diz ao operador onde está o conteúdo de antes.
 //!
 //! As duas operações rodam em segundo plano: a rota devolve o andamento inicial
 //! e o resto chega pelo SSE ([`super::jobs`]). A trava ([`RunGuard`]) é pega
@@ -40,6 +41,7 @@ use super::{
     notify::{self, FailureKind},
     reach::{reach, Reached},
     restore::{LineReader, RestoreStats},
+    safety,
     service::{self, Connection},
     sql::{validate_database_name, validate_existing_name},
     DatabaseError, DatabaseTarget, EngineFamily, RestoreMode,
@@ -137,11 +139,17 @@ const TEMP_PREFIXES: [&str; 3] = [
     "netmonitor-import-",
 ];
 
-const HISTORY_LIMIT: u64 = 500;
+/// Teto de proteção, folgado de propósito: a retenção é por banco, e uma cópia
+/// guardada que não aparece no histórico não tem como ser restaurada.
+const HISTORY_LIMIT: u64 = 5_000;
 
 pub const STATUS_RUNNING: &str = "running";
 pub const STATUS_SUCCESS: &str = "success";
 pub const STATUS_FAILED: &str = "failed";
+
+/// Começo da falha de envio ao armazenamento. É o que a separa, no resumo da
+/// conexão, da falha de alcançar o banco ([`follow::is_unreachable_message`]).
+pub const STORAGE_FAILURE: &str = "a cópia não chegou ao destino";
 
 /// Pasta dos dumps dentro do armazenamento.
 pub const BACKUP_DIR: &str = "database-backups";
@@ -575,7 +583,14 @@ async fn backup_one(run: &Run<'_>, database: &str) -> AppResult<Copied> {
         }
         job.milestone("Enviando ao armazenamento");
         let key = object_key_with(&connection.row, database, started, &history.id.to_string());
-        storage::service::put_and_remember(db, destination, explorer, &key, &file.path).await?;
+        storage::service::put_and_remember(db, destination, explorer, &key, &file.path)
+            .await
+            .map_err(|error| {
+                AppError::business_rule(format!(
+                    "{STORAGE_FAILURE} \"{}\": {error}",
+                    destination.row.name
+                ))
+            })?;
         Ok::<_, AppError>((stats, file, key))
     }
     .await;
@@ -606,7 +621,7 @@ async fn backup_one(run: &Run<'_>, database: &str) -> AppResult<Copied> {
                     return Err(error.into());
                 }
             };
-            // A cópia de segurança não empurra outra para fora: pode ser
+            // A cópia de segurança não apaga nada: a mais antiga pode ser
             // justamente a que o operador está restaurando.
             if trigger != Trigger::PreRestore {
                 if let Err(error) = prune(db, connection, database).await {
@@ -619,6 +634,11 @@ async fn backup_one(run: &Run<'_>, database: &str) -> AppResult<Copied> {
             row.status = Set(STATUS_FAILED.to_string());
             row.error = Set(Some(error.to_string()));
             row.update(db).await?;
+            // Aqui também, e não só no sucesso: um servidor fora do ar falha a
+            // cada hora, e o histórico viraria uma lista de falhas.
+            if let Err(error) = prune_failures(db, connection.row.id, database).await {
+                tracing::warn!(%error, database, "falhas antigas do histórico não removidas");
+            }
             Err(error)
         }
     }
@@ -686,22 +706,31 @@ pub fn sweep_temp_files(dir: &Path, now: SystemTime) -> usize {
 /// O arquivo é apagado do armazenamento **em que foi gravado**, que pode não
 /// ser o atual da conexão: trocar de destino não pode deixar órfãs as cópias
 /// antigas.
+///
+/// As cópias com tabelas e as vazias são contadas à parte. Juntas, um banco que
+/// perdeu as tabelas (ou o usuário do backup, o acesso a elas) trocaria em
+/// poucos dias as cópias que servem por cópias de nada. As vazias também têm
+/// teto: o banco `postgres` de todo servidor é vazio e entra em cada ciclo.
 async fn prune(db: &DatabaseConnection, connection: &Connection, database: &str) -> AppResult<()> {
     let keep = usize::try_from(connection.row.backup_retention.max(1)).unwrap_or(1);
-    let history = database_backups::Entity::find()
+    let successes = database_backups::Entity::find()
         .filter(database_backups::Column::ConnectionId.eq(connection.row.id))
         .filter(database_backups::Column::DatabaseName.eq(database))
+        .filter(database_backups::Column::Status.eq(STATUS_SUCCESS))
         .order_by_desc(database_backups::Column::StartedAt)
         .all(db)
         .await?;
-    let (successes, failures): (Vec<_>, Vec<_>) = history
-        .into_iter()
-        .filter(|row| row.status != STATUS_RUNNING)
-        .partition(|row| row.status == STATUS_SUCCESS);
 
     let mut explorers: HashMap<i64, OldStorage> = HashMap::new();
     let mut delete_ids: Vec<i64> = Vec::new();
-    for old in successes.into_iter().skip(keep) {
+    let (with_tables, empty): (Vec<_>, Vec<_>) =
+        successes.into_iter().partition(|row| row.tables > 0);
+    let expired = with_tables
+        .into_iter()
+        .skip(keep)
+        .chain(empty.into_iter().skip(keep))
+        .filter(|old| !safety::awaits_restore(old));
+    for old in expired {
         let mut can_delete_row = true;
         if let (Some(destination_id), Some(key)) = (old.storage_destination_id, &old.object_key) {
             if let std::collections::hash_map::Entry::Vacant(slot) = explorers.entry(destination_id)
@@ -729,10 +758,33 @@ async fn prune(db: &DatabaseConnection, connection: &Connection, database: &str)
             delete_ids.push(old.id);
         }
     }
-    delete_ids.extend(failures.into_iter().skip(KEEP_FAILED).map(|old| old.id));
-    if !delete_ids.is_empty() {
+    delete_rows(db, delete_ids).await?;
+    prune_failures(db, connection.row.id, database).await
+}
+
+/// Esquece as falhas deste banco além das [`KEEP_FAILED`] mais recentes.
+async fn prune_failures(
+    db: &DatabaseConnection,
+    connection_id: i64,
+    database: &str,
+) -> AppResult<()> {
+    let failures: Vec<i64> = database_backups::Entity::find()
+        .select_only()
+        .column(database_backups::Column::Id)
+        .filter(database_backups::Column::ConnectionId.eq(connection_id))
+        .filter(database_backups::Column::DatabaseName.eq(database))
+        .filter(database_backups::Column::Status.eq(STATUS_FAILED))
+        .order_by_desc(database_backups::Column::StartedAt)
+        .into_tuple()
+        .all(db)
+        .await?;
+    delete_rows(db, failures.into_iter().skip(KEEP_FAILED).collect()).await
+}
+
+async fn delete_rows(db: &DatabaseConnection, ids: Vec<i64>) -> AppResult<()> {
+    for chunk in ids.chunks(500) {
         database_backups::Entity::delete_many()
-            .filter(database_backups::Column::Id.is_in(delete_ids))
+            .filter(database_backups::Column::Id.is_in(chunk.iter().copied()))
             .exec(db)
             .await?;
     }
@@ -903,11 +955,12 @@ pub async fn start_restore(
         )));
     }
     let database = request.database.trim();
-    let database = match request.mode {
-        RestoreMode::NewDatabase => validate_database_name(database),
-        // Existe: o servidor já aceitou o nome, e o driver confere que está lá.
-        RestoreMode::Replace => validate_existing_name(target.engine.family(), database),
-    }
+    let database = restore_name(
+        request.mode,
+        target.engine.family(),
+        database,
+        &backup.database_name,
+    )
     .map_err(AppError::from)?
     .to_string();
     let destination_id = backup
@@ -976,6 +1029,24 @@ pub async fn start_restore(
     Ok(snapshot)
 }
 
+/// O nome do banco que vai receber a cópia, conferido.
+///
+/// O que o operador inventa segue a regra estrita. O de um banco que existe, e
+/// o de onde a cópia saiu, o servidor já aceitou — e é com este que se recria o
+/// banco que uma substituição interrompida deixou apagado.
+fn restore_name<'a>(
+    mode: RestoreMode,
+    family: EngineFamily,
+    database: &'a str,
+    source: &str,
+) -> Result<&'a str, DatabaseError> {
+    if mode == RestoreMode::Replace || database == source {
+        validate_existing_name(family, database)
+    } else {
+        validate_database_name(database)
+    }
+}
+
 /// Uma restauração já validada e com a vez garantida.
 struct RestorePlan {
     key: String,
@@ -986,17 +1057,33 @@ struct RestorePlan {
     mode: RestoreMode,
 }
 
+/// A cópia conferida e o caminho até o servidor, prontos para restaurar.
+struct ReadyRestore {
+    explorer: Box<dyn storage::StorageExplorer>,
+    local: TempFile,
+    reached: Reached,
+}
+
+/// O motivo, para quem lê saber que o banco continua como estava.
+fn nothing_changed(reason: impl std::fmt::Display) -> AppError {
+    AppError::business_rule(format!("Nada foi alterado: {reason}"))
+}
+
 /// Nada toca no banco antes de a cópia estar inteira aqui e conferida: gzip,
 /// soma e SGBD. Ler do temporário também evita que o armazenamento feche a
 /// leitura enquanto o servidor passa minutos num comando.
-async fn run_restore(ctx: &AppContext, plan: &RestorePlan, job: &Job) -> AppResult<RestoreStats> {
+async fn prepare_restore(
+    ctx: &AppContext,
+    plan: &RestorePlan,
+    job: &Job,
+) -> AppResult<ReadyRestore> {
     let RestorePlan {
         key,
         checksum,
         destination,
         target,
-        database,
         mode,
+        ..
     } = plan;
     let explorer = destination.explorer()?;
     let local = download_private(explorer.as_ref(), key, target.row.id, job).await?;
@@ -1014,30 +1101,60 @@ async fn run_restore(ctx: &AppContext, plan: &RestorePlan, job: &Job) -> AppResu
     if let (RestoreMode::Replace, Followed::Unavailable(reason)) = (mode, &followed) {
         // O endereço salvo pode já ser de outro contêiner.
         return Err(AppError::business_rule(format!(
-            "Nada foi alterado: não foi possível conferir se o endereço salvo ainda é do \
-             contêiner desta conexão ({reason}). Reencontre o endereço ou desvincule o \
-             contêiner antes de substituir o banco"
+            "não foi possível conferir se o endereço salvo ainda é do contêiner desta \
+             conexão ({reason}). Reencontre o endereço ou desvincule o contêiner antes de \
+             substituir o banco"
         )));
     }
     if target.row.via_probe_id.is_some() {
         job.milestone("Abrindo a ponte pelo agente");
     }
     let reached = reach(ctx, address, target.row.via_probe_id).await?;
+    Ok(ReadyRestore {
+        explorer,
+        local,
+        reached,
+    })
+}
+
+async fn run_restore(ctx: &AppContext, plan: &RestorePlan, job: &Job) -> AppResult<RestoreStats> {
+    let RestorePlan {
+        checksum,
+        destination,
+        target,
+        database,
+        mode,
+        ..
+    } = plan;
+    let ReadyRestore {
+        explorer,
+        local,
+        reached,
+    } = prepare_restore(ctx, plan, job)
+        .await
+        .map_err(nothing_changed)?;
     let driver = target.engine.driver();
     if *mode == RestoreMode::NewDatabase || target.engine.family() == EngineFamily::Postgres {
         let mut lines = LineReader::gzip(open_local(&local.0).await?, checksum.clone());
-        return Ok(driver
+        let stats = driver
             .restore(&reached.target, database, *mode, &mut lines, job)
-            .await?);
+            .await?;
+        // Pode ser o banco que uma substituição interrompida tinha apagado.
+        safety::settle(&ctx.db, target.row.id, database).await;
+        return Ok(stats);
     }
 
-    let existing = driver.probe(&reached.target).await?.databases;
+    let existing = driver
+        .probe(&reached.target)
+        .await
+        .map_err(nothing_changed)?
+        .databases;
     if !existing
         .iter()
         .any(|name| name.eq_ignore_ascii_case(database))
     {
-        return Err(AppError::conflict(format!(
-            "O banco \"{database}\" não existe para ser substituído"
+        return Err(nothing_changed(format!(
+            "o banco \"{database}\" não existe para ser substituído"
         )));
     }
     let run = Run {
@@ -1049,46 +1166,67 @@ async fn run_restore(ctx: &AppContext, plan: &RestorePlan, job: &Job) -> AppResu
         job,
         trigger: Trigger::PreRestore,
     };
-    let safety = backup_one(&run, database).await.map_err(|error| {
-        AppError::business_rule(format!(
-            "Nada foi alterado: não foi possível guardar o conteúdo atual antes de substituir \
-             ({error}). Para restaurar sem mexer nele, use um banco novo"
+    let copied = backup_one(&run, database).await.map_err(|error| {
+        nothing_changed(format!(
+            "não foi possível guardar o conteúdo atual antes de substituir ({error}). Para \
+             restaurar sem mexer nele, use um banco novo"
         ))
     })?;
     job.reset_database_progress();
-    let mut lines = LineReader::gzip(open_local(&local.0).await?, checksum.clone());
+    let reader = open_local(&local.0).await.map_err(nothing_changed)?;
+    let mut lines = LineReader::gzip(reader, checksum.clone());
+    safety::begin(&ctx.db, copied.row.id)
+        .await
+        .map_err(nothing_changed)?;
     match driver
         .restore(&reached.target, database, *mode, &mut lines, job)
         .await
     {
-        Ok(stats) => Ok(stats),
-        Err(error) if error.before_changes() => Err(error.into()),
-        Err(error) => Err(put_back(&reached, target, database, &safety, error, job).await),
+        Ok(stats) => {
+            safety::settle(&ctx.db, target.row.id, database).await;
+            Ok(stats)
+        }
+        Err(error) if error.before_changes() => {
+            safety::release(&ctx.db, copied.row.id).await;
+            Err(nothing_changed(error))
+        }
+        Err(cause) => {
+            let outcome = put_back(&reached, target, database, &copied, job).await;
+            if outcome.is_ok() {
+                safety::release(&ctx.db, copied.row.id).await;
+            } else {
+                safety::unfinished(&ctx.db, copied.row.id).await;
+            }
+            Err(explain_put_back(
+                &cause,
+                outcome.err(),
+                database,
+                copied.row.id,
+            ))
+        }
     }
 }
 
-/// Devolve ao banco o que ele tinha antes da restauração que falhou, e diz no
-/// erro como ficou.
+/// Devolve ao banco o que ele tinha antes da restauração que falhou.
 async fn put_back(
     reached: &Reached,
     target: &Connection,
     database: &str,
-    safety: &Copied,
-    cause: DatabaseError,
+    copied: &Copied,
     job: &Job,
-) -> AppError {
+) -> Result<(), DatabaseError> {
     job.milestone("A restauração falhou — devolvendo o conteúdo anterior");
     let driver = target.engine.driver();
     let attempt = |mode: RestoreMode| async move {
-        let reader = tokio::fs::File::open(&safety.local.0)
+        let reader = tokio::fs::File::open(&copied.local.0)
             .await
             .map_err(DatabaseError::io)?;
-        let mut lines = LineReader::gzip(Box::pin(reader), safety.row.checksum.clone());
+        let mut lines = LineReader::gzip(Box::pin(reader), copied.row.checksum.clone());
         driver
             .restore(&reached.target, database, mode, &mut lines, job)
             .await
     };
-    let outcome = reached
+    reached
         .retrying(job, || async {
             match attempt(RestoreMode::Replace).await {
                 // A falha foi entre apagar e recriar: o banco nem existe.
@@ -1096,14 +1234,23 @@ async fn put_back(
                 other => other,
             }
         })
-        .await;
-    AppError::business_rule(match outcome {
-        Ok(_) => format!("{cause} — o banco \"{database}\" foi devolvido ao conteúdo anterior"),
-        Err(error) => format!(
+        .await
+        .map(|_| ())
+}
+
+/// A falha da restauração e como o banco ficou depois dela.
+fn explain_put_back(
+    cause: &DatabaseError,
+    failed: Option<DatabaseError>,
+    database: &str,
+    backup_id: i64,
+) -> AppError {
+    AppError::business_rule(match failed {
+        None => format!("{cause} — o banco \"{database}\" foi devolvido ao conteúdo anterior"),
+        Some(error) => format!(
             "{cause} — e não foi possível devolver o conteúdo anterior ({error}). Ele está \
-             guardado no histórico desta conexão, na cópia #{}: restaure-a assim que o servidor \
-             responder",
-            safety.row.id
+             guardado no histórico desta conexão, na cópia #{backup_id}: restaure-a assim que o \
+             servidor responder"
         ),
     })
 }
@@ -1195,6 +1342,166 @@ mod tests {
         assert!(matches!(gone, OldStorage::Gone));
         let broken = OldStorage::classify(1, Err(AppError::validation("config inválida")));
         assert!(matches!(broken, OldStorage::Unavailable));
+    }
+
+    async fn database() -> (DatabaseConnection, Connection) {
+        use crate::migrations::{MigratorTrait, TestMigrator};
+        let mut options = sea_orm::ConnectOptions::new("sqlite::memory:".to_owned());
+        options.max_connections(1);
+        let db = sea_orm::Database::connect(options).await.unwrap();
+        TestMigrator::up(&db, None).await.unwrap();
+        let row = database_connections::ActiveModel {
+            name: Set("Loja".into()),
+            engine: Set("mysql".into()),
+            host: Set("db".into()),
+            port: Set(3306),
+            username: Set("u".into()),
+            password_encrypted: Set(netmonitor_core::shared::crypto::encrypt("x").unwrap()),
+            ssl_mode: Set("prefer".into()),
+            databases: Set(serde_json::json!([])),
+            backup_enabled: Set(false),
+            backup_interval_hours: Set(24),
+            backup_retention: Set(2),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        (db, service::open(row).unwrap())
+    }
+
+    /// A linha `n`, uma hora depois da anterior; sem armazenamento, a retenção
+    /// só tem a linha a apagar.
+    async fn copy(
+        db: &DatabaseConnection,
+        connection: &Connection,
+        n: i64,
+        status: &str,
+        trigger: Trigger,
+    ) -> i64 {
+        let base = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        database_backups::ActiveModel {
+            connection_id: Set(connection.row.id),
+            database_name: Set("loja".into()),
+            status: Set(status.into()),
+            warnings: Set(serde_json::json!([])),
+            trigger: Set(trigger.as_str().into()),
+            started_at: Set((base + chrono::Duration::hours(n)).into()),
+            tables: Set(3),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn empty_copy(db: &DatabaseConnection, connection: &Connection, n: i64) -> i64 {
+        let id = copy(db, connection, n, STATUS_SUCCESS, Trigger::Scheduled).await;
+        database_backups::Entity::update_many()
+            .col_expr(
+                database_backups::Column::Tables,
+                sea_orm::sea_query::Expr::value(0),
+            )
+            .filter(database_backups::Column::Id.eq(id))
+            .exec(db)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn left(db: &DatabaseConnection) -> Vec<i64> {
+        database_backups::Entity::find()
+            .order_by_asc(database_backups::Column::Id)
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect()
+    }
+
+    /// A central caiu entre apagar o banco e devolvê-lo: a cópia de segurança
+    /// é a única com o conteúdo de antes, e a retenção não pode levá-la.
+    #[tokio::test]
+    async fn a_copia_de_uma_substituicao_pela_metade_nao_sai_pela_retencao() {
+        let (db, connection) = database().await;
+        let old = copy(&db, &connection, 1, STATUS_SUCCESS, Trigger::Manual).await;
+        let guard = copy(&db, &connection, 2, STATUS_SUCCESS, Trigger::PreRestore).await;
+        safety::begin(&db, guard).await.unwrap();
+        let third = copy(&db, &connection, 3, STATUS_SUCCESS, Trigger::Scheduled).await;
+        let fourth = copy(&db, &connection, 4, STATUS_SUCCESS, Trigger::Scheduled).await;
+        prune(&db, &connection, "loja").await.unwrap();
+        assert_eq!(left(&db).await, vec![guard, third, fourth], "{old} saiu");
+
+        // O banco voltou inteiro: a cópia passa a valer como as outras.
+        safety::settle(&db, connection.row.id, "loja").await;
+        prune(&db, &connection, "loja").await.unwrap();
+        assert_eq!(left(&db).await, vec![third, fourth]);
+    }
+
+    /// O banco perdeu as tabelas por mais ciclos que a retenção e depois ganhou
+    /// uma: nem as vazias nem a nova levam as cópias de antes, e as vazias não
+    /// se acumulam.
+    #[tokio::test]
+    async fn copias_vazias_tem_teto_proprio_e_nao_empurram_as_boas() {
+        let (db, connection) = database().await;
+        let mut good = Vec::new();
+        for n in 0..2 {
+            good.push(copy(&db, &connection, n, STATUS_SUCCESS, Trigger::Scheduled).await);
+        }
+        let mut empty = Vec::new();
+        for n in 2..7 {
+            empty.push(empty_copy(&db, &connection, n).await);
+            prune(&db, &connection, "loja").await.unwrap();
+        }
+        assert_eq!(left(&db).await, vec![good[0], good[1], empty[3], empty[4]]);
+
+        let back = copy(&db, &connection, 7, STATUS_SUCCESS, Trigger::Scheduled).await;
+        prune(&db, &connection, "loja").await.unwrap();
+        assert_eq!(left(&db).await, vec![good[1], empty[3], empty[4], back]);
+    }
+
+    #[tokio::test]
+    async fn as_falhas_repetidas_nao_escondem_as_copias_do_historico() {
+        let (db, connection) = database().await;
+        let good = copy(&db, &connection, 0, STATUS_SUCCESS, Trigger::Scheduled).await;
+        let mut failures = Vec::new();
+        for n in 1..=15 {
+            failures.push(copy(&db, &connection, n, STATUS_FAILED, Trigger::Scheduled).await);
+        }
+        prune_failures(&db, connection.row.id, "loja")
+            .await
+            .unwrap();
+        let mut expected = vec![good];
+        expected.extend(&failures[5..]);
+        assert_eq!(left(&db).await, expected);
+    }
+
+    #[test]
+    fn o_banco_de_origem_pode_ser_recriado_com_o_nome_que_tinha() {
+        let name = |mode, database| {
+            restore_name(mode, EngineFamily::Mysql, database, "erp.2026 ação").is_ok()
+        };
+        assert!(name(RestoreMode::NewDatabase, "erp.2026 ação"));
+        assert!(name(RestoreMode::NewDatabase, "erp_novo"));
+        assert!(!name(RestoreMode::NewDatabase, "outro.nome"));
+        assert!(name(RestoreMode::Replace, "outro.nome"));
+    }
+
+    #[test]
+    fn a_falha_da_restauracao_diz_como_o_banco_ficou() {
+        let cause = DatabaseError::Query("comando 7 falhou".into());
+        let back = explain_put_back(&cause, None, "loja", 9).to_string();
+        assert!(back.contains("devolvido ao conteúdo anterior"), "{back}");
+        let lost = explain_put_back(
+            &cause,
+            Some(DatabaseError::Dropped("reset".into())),
+            "loja",
+            9,
+        )
+        .to_string();
+        assert!(lost.contains("cópia #9"), "{lost}");
     }
 
     #[test]

@@ -187,3 +187,61 @@ async fn pacote_separa_falhas_e_leva_so_as_execucoes_da_ia() {
     })
     .await;
 }
+
+/// O pacote sai da central para treino: sem as credenciais que uma pergunta
+/// ou a saída de um comando tenham trazido.
+#[tokio::test]
+#[serial]
+async fn pacote_sai_sem_credenciais() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let admin = session_with_role(&mut request, &ctx, Role::Admin).await;
+        conversa(
+            &ctx,
+            admin.id,
+            json!([
+                { "role": "user", "content": "entre no AP com senha=Segredo123" },
+                { "role": "assistant", "content": "ok", "toolCalls": [{
+                    "id": "c1", "name": "device_ssh_exec", "status": "done",
+                    "arguments": { "command": "uci show wireless" },
+                    "result": { "output": "wireless.default_radio0.key='Segredo123'" }
+                }]},
+            ]),
+            1,
+        )
+        .await;
+        let device = devices::ActiveModel {
+            name: Set("ap-sala".into()),
+            r#type: Set("router".into()),
+            is_monitored: Set(true),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        plugin_runs::ActiveModel {
+            device_id: Set(device.id),
+            action: Set("ssh".into()),
+            origin: Set("ai".into()),
+            status: Set("success".into()),
+            transcript: Set(json!([{ "output": "\toption key 'Segredo123'" }])),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("execução");
+
+        let pacote = request.get("/api/ai/data-export").await;
+        assert_eq!(pacote.status_code(), 200);
+        let mut zip = zip::ZipArchive::new(Cursor::new(pacote.as_bytes().to_vec())).unwrap();
+        for nome in [
+            "conversas.jsonl",
+            "treino/sem-falhas.jsonl",
+            "execucoes-em-equipamentos.jsonl",
+        ] {
+            let texto = arquivo(&mut zip, nome);
+            assert!(!texto.contains("Segredo123"), "{nome}: {texto}");
+            assert!(texto.contains("[credencial omitida]"), "{nome}: {texto}");
+        }
+    })
+    .await;
+}

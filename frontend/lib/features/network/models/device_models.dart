@@ -67,6 +67,8 @@ class DeviceModel {
     this.operatingSystemSource,
     this.systemKey,
     this.isSystem = false,
+    this.hasVpnPeer = false,
+    this.vpnNetworkCidr,
     this.site,
     this.parent,
     this.network,
@@ -105,6 +107,12 @@ class DeviceModel {
   final String? operatingSystemSource;
   final String? systemKey;
   final bool isSystem;
+
+  /// Tem um peer da VPN: o IP é o do túnel.
+  final bool hasVpnPeer;
+
+  /// A faixa da rede VPN do peer; nula quando a central não a informa.
+  final String? vpnNetworkCidr;
   final DeviceRef? site;
   final DeviceRef? parent;
   final DeviceRef? network;
@@ -144,6 +152,8 @@ class DeviceModel {
       operatingSystemSource: json['operatingSystemSource'] as String?,
       systemKey: json['systemKey'] as String?,
       isSystem: json['isSystem'] == true,
+      hasVpnPeer: json['vpnPeer'] is Map,
+      vpnNetworkCidr: _textOrNull(asJsonMap(json['vpnPeer'])['networkCidr']),
       site: DeviceRef.tryFromJson(json['site']),
       parent: DeviceRef.tryFromJson(json['parent']),
       network: DeviceRef.tryFromJson(json['network']),
@@ -189,6 +199,8 @@ class DeviceModel {
       operatingSystemSource: operatingSystemSource,
       systemKey: systemKey,
       isSystem: isSystem,
+      hasVpnPeer: hasVpnPeer,
+      vpnNetworkCidr: vpnNetworkCidr,
       site: site,
       parent: parent,
       network: network,

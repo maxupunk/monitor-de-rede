@@ -36,7 +36,7 @@ async fn main() {
     // daqui, antes de qualquer conexão.
     update::exec_staged_if_newer(&config.state_dir);
     tracing::info!(
-        versao = env!("CARGO_PKG_VERSION"),
+        versao = %netmonitor_core::build::app_version(),
         central = %config.server_url,
         politica = ?config.policy.permissions(),
         "iniciando o agente NetMonitor"

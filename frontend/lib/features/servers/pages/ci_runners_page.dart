@@ -119,6 +119,9 @@ class _CiRunnersPageState extends ConsumerState<CiRunnersPage> {
       (c) => c.canManageRunners,
     );
 
+    final loadError =
+        runnersState.error ?? (deploys.overview == null ? deploys.error : null);
+
     final isInitialLoading =
         (runnersState.loading && !runnersState.loaded) ||
         (deploys.loading && deploys.overview == null);
@@ -134,28 +137,22 @@ class _CiRunnersPageState extends ConsumerState<CiRunnersPage> {
           onNewPool: () => showRunnerPoolWizardDialog(context),
         ),
         const SizedBox(height: 16),
-        if (runnersState.error != null) ...<Widget>[
-          NestedPanel(
-            tone: SemanticTone.error,
-            child: Row(
-              children: <Widget>[
-                Expanded(child: Text(runnersState.error!)),
-                const SizedBox(width: 8),
-                TextButton(
-                  onPressed: _bootstrap,
-                  child: const Text('Tentar novamente'),
-                ),
-              ],
-            ),
-          ),
+        if (loadError != null) ...<Widget>[
+          InlineErrorPanel(message: loadError, onRetry: _bootstrap),
           const SizedBox(height: 12),
         ],
         if (isInitialLoading)
           const LoadingStateView(message: 'Carregando runners do GitHub...')
         else ...<Widget>[
-          const RunnerHostLimitsCard(),
-          const SizedBox(height: 16),
-          if (runnersState.pools.isEmpty)
+          if (runnersState.loaded) ...<Widget>[
+            const RunnerHostLimitsCard(),
+            const SizedBox(height: 16),
+          ],
+          if (runnersState.pools.isEmpty &&
+              (!runnersState.loaded || deploys.overview == null))
+            // Sem as duas respostas não dá para dizer o que falta fazer.
+            const SizedBox.shrink()
+          else if (runnersState.pools.isEmpty)
             _buildEmptyState(
               context,
               canAdmin: canAdmin,

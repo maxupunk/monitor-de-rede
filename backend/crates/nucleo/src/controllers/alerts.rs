@@ -32,6 +32,7 @@ use crate::{
         audit::{self, AuditAction, AuditActor, ResourceType},
         devices::capabilities,
         monitoring::{
+            contracts::MonitorStatus,
             result_processor::process_result,
             runner::{run_monitor, RunOptions},
             scheduler::measure_on_probe,
@@ -295,32 +296,63 @@ async fn instability_index(
     Ok(format::json(ranking)?)
 }
 
+/// O que a verificação de um alerta conseguiu fazer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// Mediu agora, com este resultado.
+    Measured(MonitorStatus),
+    /// Quem mede é um agente remoto e a resposta dele ainda vem.
+    Pending,
+    /// Nada foi medido, por este motivo.
+    NotRun(&'static str),
+}
+
+/// A frase de "verificar" para o alerta que continua aberto.
+fn describe_check(id: i64, status: &str, check: Check) -> String {
+    match check {
+        Check::Pending => format!("Verificação do alerta #{id} enviada ao agente; se o alvo voltou, ele fecha quando a resposta chegar."),
+        Check::NotRun(reason) => format!("O alerta #{id} não foi verificado: {reason}"),
+        Check::Measured(MonitorStatus::Unknown | MonitorStatus::Disabled) => {
+            format!("A checagem de agora não teve resposta conclusiva; o alerta #{id} segue aberto.")
+        }
+        Check::Measured(_) if status == AlertStatus::Recovering.as_str() => {
+            format!("O alvo do alerta #{id} voltou ao normal. O alerta fecha sozinho se ele continuar estável.")
+        }
+        Check::Measured(MonitorStatus::Up) if status == AlertStatus::Flapping.as_str() => {
+            format!("O alvo do alerta #{id} respondeu, mas vem oscilando. O alerta fecha quando ele ficar estável.")
+        }
+        Check::Measured(_) => {
+            format!("Alerta #{id} continua ativo: a checagem de agora ainda vê o problema.")
+        }
+    }
+}
+
 /// Executa a checagem em tempo real do alvo do alerta (se for um monitor) e,
 /// se ele recuperou, o motor move o alerta na máquina de estados — resolvendo
 /// ou mandando para observação de estabilidade, conforme a janela da regra.
 ///
 /// Devolve o evento recarregado do banco: o `process_result` pode tê-lo
 /// resolvido por dentro, e responder com a cópia antiga mostraria ao operador
-/// um alerta ativo que já não existe. O booleano diz que quem mede é um agente
-/// remoto e a resposta dele ainda vem: nada foi conferido agora.
+/// um alerta ativo que já não existe. O [`Check`] diz se algo foi conferido
+/// agora.
 async fn check_and_resolve(
     ctx: &AppContext,
     event: alert_events::Model,
-) -> AppResult<(alert_events::Model, bool)> {
+) -> AppResult<(alert_events::Model, Check)> {
     if event.status == AlertStatus::Resolved.as_str() {
-        return Ok((event, false));
+        return Ok((event, Check::NotRun("ele já estava resolvido.")));
     }
     let Some(monitor_id) = event.monitor_id else {
-        return Ok((event, false));
+        return Ok((event, Check::NotRun(EVENT_ALERT_NOT_CHECKABLE)));
     };
     let Some(monitor) = monitors::Entity::find_by_id(monitor_id)
         .one(&ctx.db)
         .await?
     else {
-        return Ok((event, false));
+        return Ok((event, Check::NotRun("o monitor dele não existe mais.")));
     };
     if !monitor.enabled {
-        return Ok((event, false));
+        return Ok((event, Check::NotRun("o monitor dele está pausado.")));
     }
 
     let Some(_guard) =
@@ -330,7 +362,10 @@ async fn check_and_resolve(
             monitor_id,
             "verificação do alerta ignorada: monitor já em execução"
         );
-        return Ok((event, false));
+        return Ok((
+            event,
+            Check::NotRun("uma checagem deste monitor já está em andamento, e o resultado dela atualiza o alerta."),
+        ));
     };
 
     // Falha de execução não invalida o alerta: mantém-se a avaliação pelo
@@ -360,22 +395,28 @@ async fn check_and_resolve(
             .await
             .map(Some)
     };
-    match measured {
+    let measured = match measured {
         Ok(Some(result)) => {
             process_result(ctx, monitor.id, &result, monitor.probe_id).await?;
+            result.status
         }
-        Ok(None) => return Ok((event, true)),
+        Ok(None) => return Ok((event, Check::Pending)),
         Err(error) => {
             tracing::warn!(%error, monitor_id, "verificação do alerta não pôde ser executada");
-            return Ok((event, false));
+            return Ok((
+                event,
+                Check::NotRun(
+                    "a checagem não pôde ser executada. Confira a configuração do monitor.",
+                ),
+            ));
         }
-    }
+    };
 
     let event = alert_events::Entity::find_by_id(event.id)
         .one(&ctx.db)
         .await?
         .unwrap_or(event);
-    Ok((event, false))
+    Ok((event, Check::Measured(measured)))
 }
 
 async fn load_event(ctx: &AppContext, id: i64) -> AppResult<alert_events::Model> {
@@ -427,7 +468,7 @@ async fn acknowledge(
 }
 
 async fn verify(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
-    let (event, pending) = check_and_resolve(&ctx, load_event(&ctx, id).await?).await?;
+    let (event, check) = check_and_resolve(&ctx, load_event(&ctx, id).await?).await?;
     let resolved = event.status == AlertStatus::Resolved.as_str();
     // Sem monitor não há o que checar de novo: dizer "continua ativo" seria
     // afirmar algo que ninguém observou.
@@ -437,15 +478,13 @@ async fn verify(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult
             format!("Alerta #{id} resolvido com sucesso!")
         } else if !checkable {
             EVENT_ALERT_NOT_CHECKABLE.to_string()
-        } else if pending {
-            format!("Verificação do alerta #{id} enviada ao agente; se o alvo voltou, ele fecha quando a resposta chegar.")
         } else {
-            format!("Alerta #{id} continua ativo: a checagem de agora ainda vê o problema.")
+            describe_check(id, &event.status, check)
         },
         "event": serialize_one(&ctx, &event).await?,
         "resolved": resolved,
         "checkable": checkable,
-        "pending": pending,
+        "pending": check == Check::Pending,
     }))?)
 }
 
@@ -520,18 +559,19 @@ async fn verify_all(State(ctx): State<AppContext>) -> AppResult<Response> {
         .cloned()
         .collect();
 
-    let outcomes: Vec<AppResult<(alert_events::Model, bool)>> = stream::iter(representative_events)
-        .map(|event| {
-            let ctx = ctx.clone();
-            async move { check_and_resolve(&ctx, event).await }
-        })
-        .buffer_unordered(8)
-        .collect()
-        .await;
+    let outcomes: Vec<AppResult<(alert_events::Model, Check)>> =
+        stream::iter(representative_events)
+            .map(|event| {
+                let ctx = ctx.clone();
+                async move { check_and_resolve(&ctx, event).await }
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
     let mut pending_count = 0;
     for outcome in outcomes {
-        let (_, pending) = outcome?;
-        pending_count += usize::from(pending);
+        let (_, check) = outcome?;
+        pending_count += usize::from(check == Check::Pending);
     }
 
     let checkable_ids: Vec<i64> = checkable.iter().map(|event| event.id).collect();

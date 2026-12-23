@@ -27,6 +27,7 @@ use crate::{
     },
     services::{
         audit::{self, AuditAction, ResourceType},
+        auth::session,
         devices::{access, systems},
         events::EventBus,
         network_tools::mactelnet,
@@ -35,7 +36,9 @@ use crate::{
         syslog::{
             destination, hints, login, provision,
             repository::{self, Cursor, LogFilters, LogQuery, MAX_EXPORT_LIMIT},
-            resolver, snippets, templates, LogsDb, SyslogService,
+            resolver, snippets,
+            tail::TailFilter,
+            templates, LogsDb, SyslogConfig, SyslogService,
         },
     },
     views::logs::{
@@ -154,24 +157,58 @@ fn instante(valor: Option<&str>, campo: &str) -> AppResult<Option<DateTime<Utc>>
         })
 }
 
+/// Um quadro do live tail.
+enum TailFrame {
+    /// O primeiro de cada conexão (leva o `retry`). A tela busca por ele o que
+    /// chegou enquanto não estava ouvindo.
+    Connected,
+    Entry(Box<LogEntry>),
+    /// A conexão não acompanhou a rajada e perdeu linhas: elas estão na
+    /// paginação, e a tela as busca lá.
+    Resync,
+}
+
+impl TailFrame {
+    fn into_event(self) -> Event {
+        match self {
+            Self::Connected => Event::default()
+                .data(r#"{"type":"stream:connected"}"#)
+                // O `EventSource` do navegador tem backoff próprio, e sem esta
+                // linha uma queda de rede deixaria o tail mudo por muito mais
+                // do que os 3 s combinados.
+                .retry(std::time::Duration::from_millis(3_000)),
+            Self::Entry(entry) => {
+                Event::default().data(serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into()))
+            }
+            Self::Resync => Event::default().data(r#"{"type":"stream:resync"}"#),
+        }
+    }
+}
+
 /// `GET /api/logs/stream` — live tail filtrado, por SSE.
 ///
 /// Barramento **próprio**, nunca o `EventBus` de domínio: a 12 msg/s o log
 /// rolaria o anel de 1024 do dashboard em ~85 s e faria o painel inteiro
-/// ressincronizar sem parar (ver `services::syslog::bus`).
+/// ressincronizar sem parar (ver `services::syslog::bus`). Do barramento de
+/// domínio só se escuta o fim da sessão, que fecha este stream também.
 async fn stream(
     State(ctx): State<AppContext>,
+    auth: auth::JWT,
     Query(query): Query<LogStreamQuery>,
 ) -> AppResult<Response> {
     let servico = service(&ctx)?;
+    let logs = LogsDb::from_context(&ctx)?;
+    let mut filtro = TailFilter::new(query);
     let mut updates = servico.bus.subscribe();
-    let (sender, receiver) = mpsc::channel::<Option<LogEntry>>(64);
+    let (sender, receiver) = mpsc::channel::<TailFrame>(64);
+    // Assina antes de conferir a sessão: o fim dela entre os dois se perderia.
+    let events = EventBus::from_context(&ctx)?.subscribe_encoded();
+    let claims = auth.claims;
+    let user_id = session::user_of(&ctx.db, &claims).await?.id;
+    let db = ctx.db.clone();
 
-    tokio::spawn(async move {
-        // Primeiro quadro com o `retry`: o `EventSource` do navegador tem
-        // backoff próprio, e sem esta linha uma queda de rede deixaria o tail
-        // mudo por muito mais do que os 3 s combinados.
-        if sender.send(None).await.is_err() {
+    let tail = async move {
+        if sender.send(TailFrame::Connected).await.is_err() {
             return;
         }
         loop {
@@ -179,36 +216,36 @@ async fn stream(
                 () = sender.closed() => return,
                 received = updates.recv() => match received {
                     Ok(entry) => {
-                        if !passa_no_filtro(&entry, &query) {
+                        if !filtro.admits(logs.connection(), &entry).await {
                             continue;
                         }
-                        if sender.send(Some(entry)).await.is_err() {
+                        if sender.send(TailFrame::Entry(Box::new(entry))).await.is_err() {
                             return;
                         }
                     }
-                    // Atraso do assinante é normal aqui: o tail mostra o que está
-                    // chegando, e o que passou está na paginação. Segue lendo em
-                    // vez de derrubar a conexão.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    // Atraso do assinante é normal numa rajada. Segue lendo em
+                    // vez de derrubar a conexão, mas avisa: um buraco calado na
+                    // lista leria como "não aconteceu nada".
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if sender.send(TailFrame::Resync).await.is_err() {
+                            return;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
         }
+    };
+    // Largar o `tail` solta o `sender`, e o stream termina.
+    tokio::spawn(async move {
+        tokio::select! {
+            () = tail => {}
+            () = session::until_end(&db, &claims, user_id, events) => {}
+        }
     });
 
-    let stream = ReceiverStream::new(receiver).map(|entry| {
-        let primeiro = entry.is_none();
-        let corpo = entry.map_or_else(
-            || r#"{"type":"stream:connected"}"#.to_owned(),
-            |entry| serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into()),
-        );
-        let frame = Event::default().data(corpo);
-        Ok::<Event, Infallible>(if primeiro {
-            frame.retry(std::time::Duration::from_millis(3_000))
-        } else {
-            frame
-        })
-    });
+    let stream =
+        ReceiverStream::new(receiver).map(|frame| Ok::<Event, Infallible>(frame.into_event()));
 
     let mut response = Sse::new(stream)
         .keep_alive(
@@ -225,25 +262,6 @@ async fn stream(
     headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
     Ok(response)
-}
-
-/// O filtro do tail espelha o da consulta: mesma semântica de severidade
-/// (número menor é mais grave), para o tempo real não mostrar o que a tabela
-/// filtrada esconderia.
-fn passa_no_filtro(entry: &LogEntry, query: &LogStreamQuery) -> bool {
-    if let Some(device_id) = query.device_id {
-        if entry.device_id != Some(device_id) {
-            return false;
-        }
-    }
-    if let Some(severity) = query.severity {
-        // Linha sem severidade não é escondida por um filtro de severidade:
-        // ela sumiria da tela sem o operador entender por quê.
-        if entry.severity.is_some_and(|atual| atual > severity) {
-            return false;
-        }
-    }
-    true
 }
 
 /// `GET /api/logs/sources` — o que está chegando, resolvido ou não.
@@ -266,10 +284,10 @@ async fn sources(State(ctx): State<AppContext>) -> AppResult<Response> {
 /// a tela devolve quando a origem chega mascarada por NAT.
 async fn bind_source(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Path(chave): Path<String>,
-    body: String,
+    Json(entrada): Json<BindSourceInput>,
 ) -> AppResult<Response> {
-    let entrada: BindSourceInput = crate::dtos::optional_body(&body);
     let por_hostname = chave.starts_with(resolver::HOSTNAME_BIND_PREFIX);
     let chave = if por_hostname {
         resolver::hostname_bind_key(
@@ -303,24 +321,47 @@ async fn bind_source(
         }
     }
 
-    if let Some(device_id) = entrada.device_id {
-        if crate::models::devices::Entity::find_by_id(device_id)
-            .one(&ctx.db)
-            .await?
-            .is_none()
-        {
-            return Err(AppError::NotFound("Dispositivo não encontrado.".into()));
+    // O dispositivo que a mudança afeta: o novo dono da origem ou, no
+    // desvínculo, o que deixa de recebê-la.
+    let anterior = resolver::bindings(&ctx.db)
+        .await?
+        .get(&resolver::normalize_bind_key(&chave))
+        .copied();
+    let afetado = match entrada.device_id.or(anterior) {
+        Some(device_id) => {
+            crate::models::devices::Entity::find_by_id(device_id)
+                .one(&ctx.db)
+                .await?
         }
+        None => None,
+    };
+    if entrada.device_id.is_some() && afetado.is_none() {
+        return Err(AppError::NotFound("Dispositivo não encontrado.".into()));
     }
 
     resolver::bind(&ctx.db, &chave, entrada.device_id).await?;
+    if let Some(dispositivo) = &afetado {
+        audit::record(
+            &ctx.db,
+            &headers,
+            AuditAction::Update,
+            ResourceType::Device,
+            (dispositivo.id, &dispositivo.name),
+            if entrada.device_id.is_some() {
+                format!("Vinculou a origem de syslog {chave} a este dispositivo")
+            } else {
+                format!("Desfez o vínculo da origem de syslog {chave}")
+            },
+        )
+        .await;
+    }
 
     let mut resolvido = None;
     if let Ok(servico) = service(&ctx) {
         // O resolvedor guarda a decisão por 30 s; sem invalidar, o operador
         // vincularia o IP e continuaria vendo "fonte desconhecida" por meio
         // minuto.
-        servico.ingestor.resolver().invalidate().await;
+        servico.ingestor.resolver().invalidate();
 
         // E o registro de origens guarda o que valia **quando a última linha
         // chegou** — ele só aprende com mensagem nova. Num roteador que fala de
@@ -499,10 +540,35 @@ async fn provision_device(
     let resultado = provision::run(
         &pedido,
         device_access.as_deref(),
-        servico.as_ref().map(|s| &s.sources),
+        // Com a escuta desligada nada chegaria: `None` diz "não deu para
+        // confirmar", e não "o caminho está bloqueado".
+        servico
+            .as_ref()
+            .filter(|_| SyslogConfig::from_env().enabled)
+            .map(|s| &s.sources),
         id,
     )
-    .await?;
+    .await;
+    // Entrar no equipamento com senha de administrador e mudar a configuração
+    // dele fica na trilha, também quando falha: a sessão pode ter parado no
+    // meio dos comandos.
+    let destino = format!("{server_address}:{server_port}");
+    let meio = entrada.protocol.trim().to_uppercase();
+    audit::record(
+        &ctx.db,
+        &headers,
+        AuditAction::Execute,
+        ResourceType::Device,
+        (id, &dispositivo.name),
+        match &resultado {
+            Ok(_) => format!("Ativou o envio de syslog por {meio} para {destino}"),
+            Err(error) => {
+                format!("Tentou ativar o envio de syslog por {meio} para {destino}: {error}")
+            }
+        },
+    )
+    .await;
+    let resultado = resultado?;
 
     let mut persistence_warnings = Vec::new();
     // A sessão entrou no equipamento: só agora a senha digitada merece ser
@@ -733,6 +799,7 @@ async fn provision_hints(
         telnet_open: dicas.telnet_open,
         mac_address: dicas.mac_address,
         layer2_reachable: dicas.layer2_reachable,
+        saved_credentials: dicas.saved_credentials,
     })?)
 }
 
@@ -787,12 +854,13 @@ fn authority_host(raw: &str) -> Option<String> {
 
 /// `GET /api/logs/setup-snippet` — comandos prontos por fabricante.
 async fn setup_snippet(Query(query): Query<SetupQuery>) -> AppResult<Response> {
+    // A lista de endereços aceita `nome:porta` (a porta é a da API) e a tela
+    // pode estar aberta em `localhost`: nenhum dos dois serve ao roteador.
     let endereco = query
         .address
         .as_deref()
-        .map(str::trim)
-        .filter(|valor| !valor.is_empty())
-        .map_or_else(endereco_do_servidor, str::to_owned);
+        .and_then(destination::normalize)
+        .unwrap_or_else(endereco_do_servidor);
     Ok(format::json(snippets::build(&endereco))?)
 }
 
@@ -877,26 +945,6 @@ mod tests {
     use super::*;
     use serial_test::serial;
 
-    fn entrada(device_id: Option<i64>, severity: Option<i16>) -> LogEntry {
-        LogEntry {
-            id: 1,
-            device_id,
-            device_name: None,
-            source_ip: "10.0.0.1".into(),
-            received_at: "2026-08-15T12:00:00Z".into(),
-            device_time: None,
-            facility: None,
-            severity,
-            severity_label: None,
-            hostname: None,
-            app_name: None,
-            pid: None,
-            topics: Vec::new(),
-            message: "linha".into(),
-            template_hash: None,
-        }
-    }
-
     #[test]
     fn data_ausente_ou_em_branco_nao_e_erro() {
         assert!(instante(None, "from").expect("ausente").is_none());
@@ -919,37 +967,6 @@ mod tests {
             .expect("válida")
             .expect("presente");
         assert_eq!(instante.to_rfc3339(), "2026-08-15T12:00:00+00:00");
-    }
-
-    #[test]
-    fn sem_filtro_tudo_passa_no_tail() {
-        let query = LogStreamQuery::default();
-        assert!(passa_no_filtro(&entrada(None, None), &query));
-        assert!(passa_no_filtro(&entrada(Some(7), Some(6)), &query));
-    }
-
-    #[test]
-    fn o_tail_respeita_o_dispositivo() {
-        let query = LogStreamQuery {
-            device_id: Some(7),
-            severity: None,
-        };
-        assert!(passa_no_filtro(&entrada(Some(7), None), &query));
-        assert!(!passa_no_filtro(&entrada(Some(8), None), &query));
-        assert!(!passa_no_filtro(&entrada(None, None), &query));
-    }
-
-    #[test]
-    fn o_tail_filtra_severidade_do_nivel_para_baixo() {
-        let query = LogStreamQuery {
-            device_id: None,
-            severity: Some(3),
-        };
-        assert!(passa_no_filtro(&entrada(None, Some(2)), &query), "crítico");
-        assert!(passa_no_filtro(&entrada(None, Some(3)), &query), "erro");
-        assert!(!passa_no_filtro(&entrada(None, Some(6)), &query), "info");
-        // Sem severidade não é escondido: sumiria sem explicação.
-        assert!(passa_no_filtro(&entrada(None, None), &query));
     }
 
     #[test]

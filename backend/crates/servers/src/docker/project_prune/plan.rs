@@ -442,6 +442,8 @@ pub struct ProjectFacts {
     /// conhecem depois de lê-lo.
     pub keep: BTreeMap<String, KeepReason>,
     pub blockers: Vec<String>,
+    /// O que o operador precisa conferir na lista antes de confirmar.
+    pub warnings: Vec<String>,
 }
 
 /// Reúne os fatos dos containers do projeto. `Err` quando não há pasta
@@ -508,7 +510,9 @@ pub fn project_facts(
             }
         }
         for file in split_list(container.labels.get(ENV_FILE_LABEL)) {
-            if let Some(relative) = relative_to(&working_dir, &file) {
+            // O Compose antigo grava o `--env-file` como foi digitado.
+            let relative = relative_to(&working_dir, &file).or_else(|| resolve_within("", &file));
+            if let Some(relative) = relative {
                 facts.keep.insert(relative, KeepReason::EnvFile);
             }
         }
@@ -561,35 +565,85 @@ fn split_list(raw: Option<&String>) -> Vec<String> {
 pub struct ComposeFacts {
     pub building: BTreeSet<String>,
     pub references: BTreeSet<String>,
+    /// Outros arquivos compose que estes puxam (`include:`, `extends:`), na
+    /// pasta do projeto: o que eles citam também é do projeto.
+    pub nested: BTreeSet<String>,
+    /// Caminhos com variável, que só o Compose saberia resolver.
+    pub unresolved: BTreeSet<String>,
     pub errors: Vec<String>,
 }
 
 /// Lê os arquivos compose na ordem do Compose (o de depois sobrepõe o de
-/// antes). `files` é `(caminho relativo, conteúdo)`.
+/// antes). `files` é `(caminho relativo, conteúdo)`; `nested`, os que eles
+/// puxam.
 #[must_use]
-pub fn compose_facts(files: &[(String, String)]) -> ComposeFacts {
+pub fn compose_facts(
+    working_dir: &str,
+    nested: &[(String, String)],
+    files: &[(String, String)],
+) -> ComposeFacts {
     let mut facts = ComposeFacts::default();
     let mut build: BTreeMap<String, bool> = BTreeMap::new();
-    for (path, content) in files {
-        let mut document = match serde_yaml_ng::from_str::<Yaml>(content) {
-            Ok(document) => document,
-            Err(error) => {
-                facts.errors.push(format!(
-                    "O arquivo compose {path} não pôde ser lido: {error}"
-                ));
-                continue;
-            }
-        };
-        if let Err(error) = document.apply_merge() {
-            facts.errors.push(format!(
+    let sources = nested
+        .iter()
+        .map(|file| (true, file))
+        .chain(files.iter().map(|file| (false, file)));
+    let mut documents = Vec::new();
+    for (is_nested, (path, content)) in sources {
+        let parsed = serde_yaml_ng::from_str::<Yaml>(content).and_then(|mut document| {
+            document.apply_merge()?;
+            Ok(document)
+        });
+        match parsed {
+            Ok(document) => documents.push((is_nested, parent_of(path), document)),
+            Err(error) => facts.errors.push(format!(
                 "O arquivo compose {path} não pôde ser lido: {error}"
-            ));
-            continue;
+            )),
         }
-        let base = path
-            .rsplit_once('/')
-            .map(|(dir, _)| dir)
-            .unwrap_or_default();
+    }
+    // O `project_directory` de um `include:` muda de onde o arquivo incluído
+    // parte: vale para todos eles, porque guardar a mais não apaga nada.
+    let mut project_dirs = BTreeSet::new();
+    for (_, own_dir, document) in &documents {
+        for raw in project_directories(document) {
+            if raw.contains('$') {
+                facts.unresolved.insert(raw.to_string());
+            }
+            for base in ["", *own_dir] {
+                project_dirs.extend(locate(working_dir, base, raw));
+            }
+        }
+    }
+    for (is_nested, own_dir, document) in &documents {
+        let (is_nested, own_dir) = (*is_nested, *own_dir);
+        // O Compose lê os caminhos a partir da pasta do projeto, mesmo num
+        // `-f docker/prod.yml`; o arquivo incluído, a partir da dele ou do
+        // `project_directory` — com o `.env` que estiver lá.
+        let mut starts = BTreeSet::new();
+        if is_nested {
+            starts.insert(own_dir);
+            starts.extend(project_dirs.iter().map(String::as_str));
+            for dir in &starts {
+                facts.references.extend(resolve_within(dir, ".env"));
+            }
+        } else {
+            starts.insert("");
+        }
+        for raw in nested_files(document) {
+            for base in &starts {
+                facts
+                    .nested
+                    .extend(locate(working_dir, base, &raw).filter(|path| !path.is_empty()));
+            }
+        }
+        let mut bases = starts;
+        bases.extend(["", own_dir]);
+        let mut scan = ReferenceScan {
+            working_dir,
+            bases,
+            facts: &mut facts,
+        };
+        scan.collect(document);
         if let Some(services) = document.get("services").and_then(Yaml::as_mapping) {
             for (name, service) in services {
                 let (Some(name), Some(service)) = (name.as_str(), service.as_mapping()) else {
@@ -600,7 +654,6 @@ pub fn compose_facts(files: &[(String, String)]) -> ComposeFacts {
                 }
             }
         }
-        collect_references(&document, base, &mut facts.references);
     }
     facts.building = build
         .into_iter()
@@ -618,49 +671,123 @@ fn builds(value: &Yaml) -> bool {
     }
 }
 
-fn add_reference(base: &str, raw: &str, out: &mut BTreeSet<String>) {
-    let joined = if base.is_empty() {
-        raw.to_string()
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// `raw` a partir de `base`, dentro da pasta do projeto: desfaz os `..`. `""` é
+/// a própria pasta; `None`, o que sai dela, é absoluto ou depende de variável.
+fn fold_within(base: &str, raw: &str) -> Option<String> {
+    if raw.starts_with(['/', '~']) || raw.contains(['$', '\0']) || raw.contains("://") {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(raw.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// [`fold_within`] para o que não pode ser a pasta inteira.
+fn resolve_within(base: &str, raw: &str) -> Option<String> {
+    normalize_relative(&fold_within(base, raw)?)
+}
+
+/// [`fold_within`] que aceita também o absoluto dentro da pasta do projeto.
+fn locate(working_dir: &str, base: &str, raw: &str) -> Option<String> {
+    if raw.starts_with('/') {
+        relative_to(working_dir, raw)
     } else {
-        format!("{base}/{raw}")
-    };
-    if let Some(path) = normalize_relative(&joined) {
-        out.insert(path);
+        fold_within(base, raw)
     }
 }
 
-fn collect_references(value: &Yaml, base: &str, out: &mut BTreeSet<String>) {
-    match value {
-        Yaml::Mapping(mapping) => {
-            for (key, child) in mapping {
-                let key = key.as_str().unwrap_or_default();
-                // O contexto de build é justamente o código; quem ainda
-                // compila já impede a limpeza.
-                if key == "build" {
-                    continue;
-                }
-                if matches!(key, "env_file" | "file" | "path" | "include") {
-                    for raw in plain_paths(child) {
-                        add_reference(base, &raw, out);
+/// O `project_directory:` de cada `include:`.
+fn project_directories(document: &Yaml) -> Vec<&str> {
+    document
+        .get("include")
+        .and_then(Yaml::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("project_directory")?.as_str())
+        .collect()
+}
+
+/// Os arquivos de `include:` e de `extends: { file: ... }`.
+fn nested_files(document: &Yaml) -> Vec<String> {
+    let extended = document
+        .get("services")
+        .and_then(Yaml::as_mapping)
+        .into_iter()
+        .flat_map(|services| services.values())
+        .filter_map(|service| service.get("extends")?.get("file"));
+    document
+        .get("include")
+        .into_iter()
+        .chain(extended)
+        .flat_map(plain_paths)
+        .collect()
+}
+
+/// Recolhe os caminhos que um arquivo compose cita.
+struct ReferenceScan<'a> {
+    working_dir: &'a str,
+    /// As pastas (relativas) de onde os caminhos podem partir.
+    bases: BTreeSet<&'a str>,
+    facts: &'a mut ComposeFacts,
+}
+
+impl ReferenceScan<'_> {
+    fn add(&mut self, raw: &str) {
+        if raw.contains('$') {
+            self.facts.unresolved.insert(raw.to_string());
+        } else if raw.starts_with('/') {
+            self.facts
+                .references
+                .extend(relative_to(self.working_dir, raw));
+        } else {
+            for base in &self.bases {
+                self.facts.references.extend(resolve_within(base, raw));
+            }
+        }
+    }
+
+    fn collect(&mut self, value: &Yaml) {
+        match value {
+            Yaml::Mapping(mapping) => {
+                for (key, child) in mapping {
+                    let key = key.as_str().unwrap_or_default();
+                    // O contexto de build é justamente o código; quem ainda
+                    // compila já impede a limpeza.
+                    if key == "build" {
+                        continue;
                     }
+                    if matches!(key, "env_file" | "file" | "path" | "include") {
+                        for raw in plain_paths(child) {
+                            self.add(&raw);
+                        }
+                    }
+                    self.collect(child);
                 }
-                collect_references(child, base, out);
             }
-        }
-        Yaml::Sequence(items) => {
-            for item in items {
-                collect_references(item, base, out);
+            Yaml::Sequence(items) => {
+                for item in items {
+                    self.collect(item);
+                }
             }
-        }
-        Yaml::Tagged(tagged) => collect_references(&tagged.value, base, out),
-        Yaml::String(text) => {
-            if let Some(rest) = text.strip_prefix("./") {
-                // Sintaxe curta de volume: `./origem:/destino:ro`.
-                let source = rest.split(':').next().unwrap_or_default();
-                add_reference(base, source, out);
+            Yaml::Tagged(tagged) => self.collect(&tagged.value),
+            // Sintaxe curta de volume: `./origem:/destino:ro`.
+            Yaml::String(text) if text.starts_with("./") || text.starts_with("../") => {
+                self.add(text.split(':').next().unwrap_or_default());
             }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -778,7 +905,7 @@ pub fn assemble(
             "A pasta tem mais de {MAX_REMOVED} itens a remover: limpe pelo servidor"
         ));
     }
-    let mut warnings = Vec::new();
+    let mut warnings = facts.warnings.clone();
     if removed.iter().any(|entry| entry.path == ".git") {
         warnings.push(
             "O .git sai junto: o histórico local some (o código continua no repositório \
@@ -833,6 +960,20 @@ pub fn keep_set(facts: &ProjectFacts, compose: &ComposeFacts) -> BTreeMap<String
             .or_insert(KeepReason::ComposeReference);
     }
     outermost(keep)
+}
+
+/// O que o compose deixa em dúvida, para o operador conferir na prévia.
+#[must_use]
+pub fn compose_warnings(compose: &ComposeFacts) -> Vec<String> {
+    if compose.unresolved.is_empty() {
+        return Vec::new();
+    }
+    let paths: Vec<&str> = compose.unresolved.iter().map(String::as_str).collect();
+    vec![format!(
+        "O compose usa variável nestes caminhos: {}. A limpeza não sabe para onde eles apontam: \
+         confira se não estão na lista do que sai",
+        paths.join(", ")
+    )]
 }
 
 /// Os motivos de impedimento que vêm do compose.
@@ -904,10 +1045,14 @@ services:
 
     #[test]
     fn compose_de_producao_anula_o_build_e_revela_os_caminhos() {
-        let facts = compose_facts(&[
-            ("docker-compose.yml".into(), BASE.into()),
-            ("docker-compose.prod.yml".into(), PROD.into()),
-        ]);
+        let facts = compose_facts(
+            "/root/sgcv4",
+            &[],
+            &[
+                ("docker-compose.yml".into(), BASE.into()),
+                ("docker-compose.prod.yml".into(), PROD.into()),
+            ],
+        );
         assert!(facts.building.is_empty(), "{facts:?}");
         assert!(facts.errors.is_empty());
         let refs: Vec<&str> = facts.references.iter().map(String::as_str).collect();
@@ -922,7 +1067,11 @@ services:
             "o contexto do build não entra"
         );
 
-        let base_only = compose_facts(&[("docker-compose.yml".into(), BASE.into())]);
+        let base_only = compose_facts(
+            "/root/sgcv4",
+            &[],
+            &[("docker-compose.yml".into(), BASE.into())],
+        );
         assert_eq!(
             base_only.building.iter().collect::<Vec<_>>(),
             vec!["sgc-api"]
@@ -932,8 +1081,88 @@ services:
 
     #[test]
     fn compose_ilegivel_vira_impedimento() {
-        let facts = compose_facts(&[("docker-compose.yml".into(), "services: [".into())]);
+        let facts = compose_facts(
+            "/root/sgcv4",
+            &[],
+            &[("docker-compose.yml".into(), "services: [".into())],
+        );
         assert_eq!(compose_blockers(&facts).len(), 1);
+    }
+
+    #[test]
+    fn o_que_o_arquivo_incluido_usa_tambem_fica() {
+        let main = (
+            "docker-compose.yml".to_string(),
+            "include:\n  - infra/compose.yml\n  - path: [mais/a.yml]\n\
+             services:\n  api:\n    extends:\n      file: comum/base.yml\n      service: base\n"
+                .to_string(),
+        );
+        let facts = compose_facts("/root/sgcv4", &[], std::slice::from_ref(&main));
+        assert_eq!(
+            facts.nested.iter().collect::<Vec<_>>(),
+            ["comum/base.yml", "infra/compose.yml", "mais/a.yml"]
+        );
+        let nested = (
+            "infra/compose.yml".to_string(),
+            "services:\n  db:\n    env_file: [db.env, ../config/geral.env]\n".to_string(),
+        );
+        let facts = compose_facts("/root/sgcv4", &[nested], &[main]);
+        for path in [
+            "infra/compose.yml",
+            "infra/.env",
+            "infra/db.env",
+            "config/geral.env",
+        ] {
+            assert!(facts.references.contains(path), "{path}: {facts:?}");
+        }
+    }
+
+    #[test]
+    fn project_directory_do_include_e_base_dos_caminhos() {
+        for (directory, kept) in [(".", "conf/app.env"), ("./base", "base/conf/app.env")] {
+            let main = (
+                "docker-compose.yml".to_string(),
+                format!("include:\n  - path: ops/app.yml\n    project_directory: {directory}\n"),
+            );
+            let nested = (
+                "ops/app.yml".to_string(),
+                "services:\n  app:\n    env_file: conf/app.env\n".to_string(),
+            );
+            let facts = compose_facts("/root/sgcv4", &[nested], &[main]);
+            assert!(facts.references.contains(kept), "{directory}: {facts:?}");
+            assert!(facts.references.contains("ops/conf/app.env"), "{facts:?}");
+            assert_eq!(facts.nested.iter().collect::<Vec<_>>(), ["ops/app.yml"]);
+        }
+    }
+
+    #[test]
+    fn arquivo_em_subpasta_le_os_caminhos_da_pasta_do_projeto() {
+        let facts = compose_facts(
+            "/root/sgcv4",
+            &[],
+            &[(
+                "docker/prod.yml".into(),
+                "services:\n  api:\n    env_file:\n      - config/api.env\n      \
+                 - /root/sgcv4/segredos/x.env\n      - ${PASTA}/y.env\n"
+                    .into(),
+            )],
+        );
+        assert!(facts.references.contains("config/api.env"), "{facts:?}");
+        assert!(facts.references.contains("segredos/x.env"), "{facts:?}");
+        let warnings = compose_warnings(&facts);
+        assert!(warnings[0].contains("${PASTA}/y.env"), "{warnings:?}");
+    }
+
+    #[test]
+    fn env_file_gravado_sem_caminho_absoluto_fica() {
+        let mut web = container("web", "nginx", &[]);
+        web.labels
+            .insert(ENV_FILE_LABEL.into(), "./config/prod.env".into());
+        let facts = project_facts("sgcv4", &[web], None).unwrap();
+        assert_eq!(
+            facts.keep.get("config/prod.env"),
+            Some(&KeepReason::EnvFile)
+        );
     }
 
     #[test]

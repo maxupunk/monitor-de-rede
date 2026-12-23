@@ -725,6 +725,7 @@ async fn reconcile_pool(
         .collect();
 
     let mut failed_now = false;
+    let mut github_failed = false;
     for action in actions {
         match action {
             Action::MarkLost { runner_id } => {
@@ -734,11 +735,15 @@ async fn reconcile_pool(
                 changed = true;
             }
             Action::Deregister { github_runner_id } => {
-                if release_from_github(ctx, &pool, github_runner_id)
-                    .await
-                    .is_done()
-                {
-                    changed = true;
+                // Um pedido que falhou basta por ciclo: insistir com os outros
+                // seguraria os demais pools e gastaria o limite da API.
+                if github_failed {
+                    continue;
+                }
+                match release_from_github(ctx, &pool, github_runner_id).await {
+                    Release::Done => changed = true,
+                    Release::Busy => {}
+                    Release::Failed(_) => github_failed = true,
                 }
             }
             Action::Adopt { name } => {

@@ -24,7 +24,7 @@ use crate::{
             datasets::monitor_result,
             episode,
             evaluator::{self, AlertRuleCondition},
-            feed,
+            feed, fields,
             hysteresis::ToleranceTracker,
             memory::AlertMemory,
             problem_kind, recovery, repository, silence,
@@ -198,6 +198,9 @@ async fn has_sustained_condition(
     condition: &AlertRuleCondition,
     context: &AlertEvaluationContext,
 ) -> AppResult<bool> {
+    if fields::observed_once(&condition.field) {
+        return Ok(true);
+    }
     // A guarda adaptativa já reconstrói de forma persistente as X leituras
     // consecutivas. Aplicar também `duration_seconds` aqui criaria uma segunda
     // espera, fazendo "3 leituras" significar 3 leituras + 5 minutos.
@@ -240,6 +243,16 @@ async fn trigger_alert(
     let txn = begin_write(&ctx.db).await?;
     if let Some(open) = find_open_event(&txn, rule.id, &context.scope_key).await? {
         return continue_open_event(ctx, txn, &open, rule, condition, context).await;
+    }
+    // A regra pode ter sido desligada ou excluída depois de o ciclo a ler: o
+    // alerta que abrisse agora ninguém mais fecharia.
+    let still_enabled = alert_rules::Entity::find_by_id(rule.id)
+        .one(&txn)
+        .await?
+        .is_some_and(|current| current.enabled);
+    if !still_enabled {
+        txn.commit().await?;
+        return Ok(());
     }
 
     let message = context

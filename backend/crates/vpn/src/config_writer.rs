@@ -10,11 +10,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use chrono::{DateTime, Utc};
 use tokio::io::AsyncWriteExt;
 
 use netmonitor_core::shared::errors::{AppError, AppResult};
-
-use crate::config_builder::{self, PeerEntryInput, ServerInterfaceInput};
 
 /// Diretório do volume `wg-config`; em Windows cai para uma pasta local.
 #[must_use]
@@ -91,6 +90,22 @@ impl FileConfigSink {
 
     fn resolve(&self, file_name: &str) -> PathBuf {
         self.base_dir.join(file_name)
+    }
+
+    /// O volume compartilhado existe neste processo?
+    pub async fn is_mounted(&self) -> bool {
+        tokio::fs::metadata(&self.base_dir)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+    }
+
+    /// Quando o arquivo foi gravado pela última vez; `None` se não existe.
+    pub async fn modified_at(&self, file_name: &str) -> Option<DateTime<Utc>> {
+        tokio::fs::metadata(self.resolve(file_name))
+            .await
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .map(DateTime::from)
     }
 
     /// Apaga os temporários órfãos de `file_name`: eles carregam a chave
@@ -180,26 +195,29 @@ async fn write_temp_file(path: &Path, contents: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Escreve `<interface>.conf` e devolve o conteúdo aplicado.
-///
-/// # Errors
-///
-/// Falha quando o CIDR é inválido ou o volume não é gravável.
-pub async fn write_server_config(
-    sink: &dyn VpnConfigSink,
-    server: &ServerInterfaceInput,
-    peers: &[PeerEntryInput],
-) -> AppResult<String> {
-    let contents = config_builder::build(server, peers)?;
-    sink.write(&format!("{}.conf", server.interface_name), &contents)
-        .await?;
-    Ok(contents)
+/// O arquivo de configuração de uma interface no volume compartilhado.
+#[must_use]
+pub fn config_file_name(interface_name: &str) -> String {
+    format!("{interface_name}.conf")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_builder::{self, PeerEntryInput, ServerInterfaceInput};
     use serial_test::serial;
+
+    /// Monta e grava, como o `server_service` faz com o que vem do banco.
+    async fn write_server_config(
+        sink: &dyn VpnConfigSink,
+        server: &ServerInterfaceInput,
+        peers: &[PeerEntryInput],
+    ) -> AppResult<String> {
+        let contents = config_builder::build(server, peers)?;
+        sink.write(&config_file_name(&server.interface_name), &contents)
+            .await?;
+        Ok(contents)
+    }
 
     fn servidor() -> ServerInterfaceInput {
         ServerInterfaceInput {

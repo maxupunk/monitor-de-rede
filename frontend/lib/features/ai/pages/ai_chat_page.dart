@@ -7,6 +7,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_chat_thread.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_conversation_actions.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -44,24 +45,10 @@ class _AiChatPageState extends ConsumerState<AiChatPage> {
       builder: (_) => _RenameConversationDialog(initialTitle: conv.title),
     );
     if (!mounted || next == null || next.isEmpty || next == conv.title) return;
-    await ref.read(aiConversationsProvider.notifier).rename(conv.id, next);
-  }
-
-  Future<void> _deleteConversation(AiConversationSummary conv) async {
-    final ok = await showConfirmActionDialog(
-      context: context,
-      title: 'Excluir conversa?',
-      message: 'A conversa "${conv.title}" será removida permanentemente.',
-      confirmLabel: 'Excluir',
-      tone: SemanticTone.error,
-    );
-    if (!mounted || !ok) return;
-    final active = ref.read(aiConversationsProvider).activeId == conv.id;
-    await ref.read(aiConversationsProvider.notifier).remove(conv.id);
-    if (!mounted) return;
-    if (active) {
-      ref.read(aiChatProvider.notifier).newConversation();
-    }
+    final error = await ref
+        .read(aiConversationsProvider.notifier)
+        .rename(conv.id, next);
+    if (mounted) showAiActionError(context, error);
   }
 
   void _showCapabilitiesSheet(AiSettings? settings) {
@@ -189,10 +176,23 @@ class _AiChatPageState extends ConsumerState<AiChatPage> {
         Expanded(
           child: convs.loading && convs.summaries.isEmpty
               ? const LoadingStateView(message: 'Carregando conversas...')
+              : convs.loadError != null && convs.summaries.isEmpty
+              ? SingleChildScrollView(
+                  child: ErrorStateView(
+                    message: convs.loadError!,
+                    onRetry: ref
+                        .read(aiConversationsProvider.notifier)
+                        .fetchAll,
+                  ),
+                )
               : filtered.isEmpty
-              ? const EmptyStateView(
-                  title: 'Nenhuma conversa',
-                  icon: Icons.chat_bubble_outline,
+              ? SingleChildScrollView(
+                  child: EmptyStateView(
+                    title: _search.isEmpty
+                        ? 'Nenhuma conversa'
+                        : 'Nenhuma conversa com "$_search"',
+                    icon: Icons.chat_bubble_outline,
+                  ),
                 )
               : ListView.separated(
                   padding: const EdgeInsets.all(8),
@@ -227,18 +227,21 @@ class _AiChatPageState extends ConsumerState<AiChatPage> {
                         ),
                       ),
                       onTap: () async {
-                        await ref
-                            .read(aiChatProvider.notifier)
-                            .openConversation(item.id);
-                        onSelect?.call();
+                        final opened = await openAiConversation(
+                          context,
+                          ref,
+                          item.id,
+                        );
+                        if (opened) onSelect?.call();
                       },
                       trailing: PopupMenuButton<String>(
+                        tooltip: 'Opções da conversa',
                         iconSize: 18,
                         onSelected: (action) {
                           if (action == 'rename') {
                             _renameConversation(item);
                           } else if (action == 'delete') {
-                            _deleteConversation(item);
+                            confirmDeleteAiConversation(context, ref, item);
                           }
                         },
                         itemBuilder: (_) => const <PopupMenuEntry<String>>[
@@ -434,28 +437,6 @@ class _AiChatPageState extends ConsumerState<AiChatPage> {
                   ],
                 ),
               ),
-              if (settings != null && !settings.enabled)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-                  child: NestedPanel(
-                    tone: SemanticTone.warning,
-                    child: Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      alignment: WrapAlignment.spaceBetween,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: <Widget>[
-                        const Text(
-                          'O Assistente IA está desativado. Ative-o nas configurações para conversar.',
-                        ),
-                        TextButton(
-                          onPressed: () => context.go('/settings?tab=ia'),
-                          child: const Text('Configurar'),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
               const Expanded(child: AiChatThread()),
             ],
           ),
@@ -497,6 +478,9 @@ class _RenameConversationDialogState extends State<_RenameConversationDialog> {
       content: TextField(
         controller: _ctrl,
         autofocus: true,
+        maxLength: 120,
+        textInputAction: TextInputAction.done,
+        onSubmitted: (value) => Navigator.of(context).pop(value.trim()),
         decoration: const InputDecoration(labelText: 'Título'),
       ),
       actions: <Widget>[

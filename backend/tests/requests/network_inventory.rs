@@ -117,6 +117,74 @@ async fn editar_o_dispositivo_nao_desfaz_o_que_foi_escolhido_no_ping() {
     .await;
 }
 
+/// O ping excluído não volta, e o de um dispositivo sem IP (alvo digitado pelo
+/// operador) não para, por salvar uma descrição.
+#[tokio::test]
+#[serial]
+async fn salvar_a_descricao_nao_recria_nem_desliga_o_ping() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        autenticado(&mut request, &ctx).await;
+        let servidor = &request;
+        let editar = |id: i64, corpo: Value| async move {
+            let resposta = servidor
+                .put(&format!("/api/devices/{id}"))
+                .json(&corpo)
+                .await;
+            assert_eq!(resposta.status_code(), 200, "{}", resposta.text());
+        };
+        let id = cria_dispositivo(
+            &request,
+            json!({"name":"Borda","type":"router","ipAddress":"192.0.2.1","isMonitored":true}),
+        )
+        .await;
+        let ping = monitores(&ctx, id).await.remove(0);
+        monitors::Entity::delete_by_id(ping.id)
+            .exec(&ctx.db)
+            .await
+            .unwrap();
+        editar(id, json!({"description":"rack 2","isMonitored":true})).await;
+        assert!(
+            monitores(&ctx, id).await.is_empty(),
+            "o ping excluído voltou"
+        );
+        for ligado in [false, true] {
+            editar(id, json!({"isMonitored": ligado})).await;
+        }
+        assert_eq!(monitores(&ctx, id).await.len(), 1, "religar cria o ping");
+
+        let site = cria_dispositivo(
+            &request,
+            json!({"name":"Site","type":"server","isMonitored":true}),
+        )
+        .await;
+        monitors::ActiveModel {
+            device_id: Set(Some(site)),
+            r#type: Set("ping".into()),
+            name: Set("Ping do site".into()),
+            configuration: Set(json!({"host": "exemplo.test"})),
+            interval_seconds: Set(60),
+            timeout_seconds: Set(10),
+            retry_count: Set(3),
+            enabled: Set(true),
+            status: Set("up".into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        editar(site, json!({"description":"hospedado fora"})).await;
+        assert!(monitores(&ctx, site).await[0].enabled);
+        editar(site, json!({"ipAddress":"192.0.2.50"})).await;
+        let ping = monitores(&ctx, site).await.remove(0);
+        assert_eq!(ping.configuration["host"], "exemplo.test");
+        editar(site, json!({"ipAddress":""})).await;
+        assert!(monitores(&ctx, site).await[0].enabled);
+        editar(site, json!({"isMonitored": false})).await;
+        assert!(!monitores(&ctx, site).await[0].enabled);
+    })
+    .await;
+}
+
 /// O IP novo vale para todo monitor que apontava para o antigo — e só ele.
 #[tokio::test]
 #[serial]
@@ -145,12 +213,34 @@ async fn trocar_o_ip_leva_os_monitores_junto() {
             .await
             .unwrap();
         }
+        monitors::ActiveModel {
+            device_id: Set(Some(id)),
+            r#type: Set("http".into()),
+            name: Set("Painel".into()),
+            configuration: Set(json!({"url": "http://192.0.2.10:8080/status?ip=192.0.2.10"})),
+            interval_seconds: Set(60),
+            timeout_seconds: Set(10),
+            retry_count: Set(3),
+            enabled: Set(true),
+            status: Set("up".into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
         let resposta = request
             .put(&format!("/api/devices/{id}"))
             .json(&json!({"ipAddress":"192.0.2.20"}))
             .await;
         assert_eq!(resposta.status_code(), 200, "{}", resposta.text());
         for monitor in monitores(&ctx, id).await {
+            if monitor.r#type == "http" {
+                assert_eq!(
+                    monitor.configuration["url"],
+                    "http://192.0.2.20:8080/status?ip=192.0.2.10"
+                );
+                continue;
+            }
             let esperado = if monitor.name == "Outro alvo" {
                 "192.0.2.99"
             } else {
@@ -613,10 +703,21 @@ async fn trafego_antigo_nao_aparece_no_enlace() {
         .insert(&ctx.db)
         .await
         .unwrap();
-        for (idade, esperado) in [
-            (Duration::days(2), Value::Null),
-            (Duration::minutes(1), json!(500.0)),
+        // Quem é lido a cada 30 min não some do mapa entre uma coleta e outra.
+        for (idade, intervalo, esperado) in [
+            (Duration::days(2), 1_800, Value::Null),
+            (Duration::minutes(20), 60, Value::Null),
+            (Duration::minutes(20), 1_800, json!(500.0)),
+            (Duration::minutes(1), 60, json!(500.0)),
         ] {
+            devices::ActiveModel {
+                id: Set(a),
+                snmp_poll_interval_seconds: Set(intervalo),
+                ..Default::default()
+            }
+            .update(&ctx.db)
+            .await
+            .unwrap();
             metrics::ActiveModel {
                 device_id: Set(a),
                 interface_id: Set(Some(porta)),

@@ -107,4 +107,35 @@ void main() {
       },
     );
   });
+
+  group('itens que exigem escrita', () {
+    Set<NavAction> diagnostics(Set<ProductArea>? writable) =>
+        buildNavSections(
+              NavContext(isAdmin: false, writableAreas: writable),
+              allNavEntries,
+            )
+            .expand((s) => s.items)
+            .expand((i) => i.children ?? const <NavLeaf>[])
+            .map((leaf) => leaf.action)
+            .nonNulls
+            .toSet();
+
+    test('o diagnóstico some de quem não altera no Núcleo', () {
+      // Escrever só em Rede, dona do menu, não basta: a API é do Núcleo.
+      expect(diagnostics(const <ProductArea>{ProductArea.network}), isEmpty);
+      final titles = buildNavSections(
+        const NavContext(isAdmin: false, writableAreas: <ProductArea>{}),
+        allNavEntries,
+      ).expand((s) => s.items).map((i) => i.title);
+      expect(titles, isNot(contains('Diagnóstico')));
+      expect(titles, contains('Topologia'));
+    });
+
+    test('quem altera no Núcleo continua com ele', () {
+      expect(
+        diagnostics(const <ProductArea>{ProductArea.core}),
+        containsAll(<NavAction>[NavAction.playbook, NavAction.traceroute]),
+      );
+    });
+  });
 }

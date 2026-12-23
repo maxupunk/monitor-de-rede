@@ -154,6 +154,9 @@ pub(super) async fn put(
         ),
     };
     let txn = begin_write(&ctx.db).await.map_err(OciError::internal)?;
+    catalog::lock_repository(&txn, repo.id)
+        .await
+        .map_err(OciError::from_app)?;
     let stored = catalog::put_manifest(&txn, repo.id, &content, &parsed, &push)
         .await
         .map_err(OciError::from_app)?;

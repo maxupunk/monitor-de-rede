@@ -29,6 +29,7 @@ Future<void> showMenuCustomizeSheet(
           apps: ref.read(pluginAppsNavProvider),
           canInstallPwa: ref.read(pwaInstallProvider).showInstallAction,
           enabledAreas: ref.read(visibleAreasProvider),
+          writableAreas: ref.read(writableAreasProvider),
         ),
         allNavEntries,
       );
@@ -66,6 +67,7 @@ class _MenuCustomizeSheetBodyState
   late final List<String> _pinned;
   late final Set<String> _hidden;
   bool _saving = false;
+  String? _error;
 
   @override
   void initState() {
@@ -75,7 +77,10 @@ class _MenuCustomizeSheetBodyState
   }
 
   Future<void> _save() async {
-    setState(() => _saving = true);
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
     try {
       await ref
           .read(authProvider.notifier)
@@ -92,9 +97,8 @@ class _MenuCustomizeSheetBodyState
       );
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(describeError(err))));
+      // Um aviso no rodapé ficaria escondido atrás desta folha.
+      setState(() => _error = describeError(err));
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -257,6 +261,10 @@ class _MenuCustomizeSheetBodyState
           ],
         ],
         const SizedBox(height: 16),
+        if (_error != null) ...<Widget>[
+          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+          const SizedBox(height: 12),
+        ],
         SymmetricalActionBar(
           children: <Widget>[
             OutlinedButton(

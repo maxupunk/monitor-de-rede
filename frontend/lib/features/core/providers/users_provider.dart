@@ -37,7 +37,15 @@ class UsersState {
 
 class UsersNotifier extends Notifier<UsersState> {
   @override
-  UsersState build() => const UsersState();
+  UsersState build() {
+    // Quem entrar em seguida nesta aba não herda a lista de quem saiu.
+    ref.listen<String?>(sessionTokenProvider, (prev, next) {
+      if (prev != null && (next == null || next.isEmpty)) {
+        state = const UsersState();
+      }
+    });
+    return const UsersState();
+  }
 
   List<ManagedUser> _sorted(List<ManagedUser> list) {
     final copy = List<ManagedUser>.from(list)

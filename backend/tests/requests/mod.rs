@@ -78,6 +78,7 @@ mod reach_monitors;
 mod registry;
 mod registry_vulnerability_alerts;
 mod root;
+mod route_access;
 mod saas_monitoring;
 mod scheduled_tasks;
 mod scheduler_probes_lifecycle;

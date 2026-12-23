@@ -16,7 +16,6 @@ Future<void> showLogSetupGuideSheet(
   int? defaultDeviceId,
 }) async {
   await ref.read(coreSettingsProvider.notifier).fetchServerAddresses();
-  await ref.read(logsProvider.notifier).fetchSetupGuide();
   if (!context.mounted) return;
 
   await showAdaptiveFormSheet<void>(
@@ -49,43 +48,75 @@ class _LogSetupGuideSheetBody extends ConsumerStatefulWidget {
 class _LogSetupGuideSheetBodyState
     extends ConsumerState<_LogSetupGuideSheetBody> {
   String? _selectedAddress;
+  SetupGuide? _guide;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final settings = ref.read(coreSettingsProvider);
+    final usable = settings.usableAddresses;
+    _selectedAddress =
+        (usable.where((a) => a.id == settings.preferredAddressId).firstOrNull ??
+                usable.firstOrNull)
+            ?.value;
+    _loadGuide();
+  }
+
+  Future<void> _loadGuide() async {
+    final address = _selectedAddress;
+    // Comandos com o endereço anterior não ficam na tela enquanto os novos
+    // carregam: seriam colados no equipamento.
+    setState(() {
+      _guide = null;
+      _failed = false;
+    });
+    final guide = await ref
+        .read(logsProvider.notifier)
+        .fetchSetupGuide(address: address);
+    if (!mounted || address != _selectedAddress) return;
+    setState(() {
+      _guide = guide;
+      _failed = guide == null;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
-    final logs = ref.watch(logsProvider);
     final settings = ref.watch(coreSettingsProvider);
     final auth = ref.watch(authProvider);
-    final guide = logs.setupGuide;
+    final guide = _guide;
+    // O mesmo endereço pode estar em duas entradas da lista.
+    final addresses = <String, String>{};
+    for (final a in settings.usableAddresses) {
+      addresses.putIfAbsent(a.value!, () => a.label);
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        if (settings.usableAddresses.isNotEmpty) ...<Widget>[
-          AppDropdownFormField<String?>(
-            initialValue: _selectedAddress,
+        if (addresses.isNotEmpty) ...<Widget>[
+          AppDropdownFormField<String>(
+            initialValue: addresses.containsKey(_selectedAddress)
+                ? _selectedAddress
+                : null,
             decoration: const InputDecoration(
               labelText: 'Endereço deste servidor nos comandos',
             ),
-            items: <DropdownMenuItem<String?>>[
-              const DropdownMenuItem<String?>(
-                value: null,
-                child: Text(
-                  'Padrão do servidor',
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              for (final addr in settings.usableAddresses)
-                DropdownMenuItem<String?>(
-                  value: addr.value,
+            items: <DropdownMenuItem<String>>[
+              for (final MapEntry(key: value, value: label)
+                  in addresses.entries)
+                DropdownMenuItem<String>(
+                  value: value,
                   child: Text(
-                    '${addr.label} (${addr.value})',
+                    '$label ($value)',
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
             ],
-            onChanged: (v) async {
-              setState(() => _selectedAddress = v);
-              await ref.read(logsProvider.notifier).fetchSetupGuide(address: v);
+            onChanged: (v) {
+              _selectedAddress = v;
+              _loadGuide();
             },
           ),
           const SizedBox(height: 12),
@@ -107,7 +138,14 @@ class _LogSetupGuideSheetBodyState
           ),
           const SizedBox(height: 14),
         ],
-        if (guide == null)
+        if (_failed)
+          ErrorStateView(
+            title: 'Não foi possível montar os comandos',
+            message:
+                'A central não respondeu. Confira a conexão e tente de novo.',
+            onRetry: _loadGuide,
+          )
+        else if (guide == null)
           const LoadingStateView(message: 'Carregando guia de configuração...')
         else ...<Widget>[
           KeyValueRow(
@@ -154,8 +192,7 @@ Future<void> showLogAutoProvisionSheet(
   await showAdaptiveFormSheet<void>(
     context: context,
     title: 'Ativação automática de Syslog',
-    subtitle:
-        'A senha nunca é gravada nem exibida na transcrição (exceto se salvar credencial).',
+    subtitle: 'A senha digitada nunca vai ao banco nem aparece na transcrição.',
     maxWidth: 640,
     builder: (_) => _LogAutoProvisionSheetBody(
       initialDeviceId: defaultDeviceId ?? devices.first.id,
@@ -181,6 +218,8 @@ class _LogAutoProvisionSheetBodyState
   bool _useSaved = false;
   bool _saveCred = false;
   bool _running = false;
+  bool _loadingHints = false;
+  bool _hintsFailed = false;
   ProvisionHintsResponse? _hints;
   ProvisionLoggingResponse? _result;
   String? _error;
@@ -210,11 +249,34 @@ class _LogAutoProvisionSheetBodyState
     super.dispose();
   }
 
+  /// O meio cujo login guardado serve ao protocolo escolhido. O MAC-Telnet
+  /// entra com o usuário do Telnet.
+  String? get _savedKind {
+    final kind = _protocol == 'mactelnet' ? 'telnet' : _protocol;
+    return _hints?.savedCredentials.contains(kind) == true ? kind : null;
+  }
+
   Future<void> _loadHints(int devId) async {
+    // Nada do equipamento anterior fica no formulário: o MAC ou o login dele
+    // levaria a ativação ao equipamento errado.
+    setState(() {
+      _hints = null;
+      _loadingHints = true;
+      _hintsFailed = false;
+      _result = null;
+      _error = null;
+      _osId = null;
+      _useSaved = false;
+      _macCtrl.clear();
+      _userCtrl.clear();
+      _passCtrl.clear();
+    });
     final h = await ref.read(logsProvider.notifier).fetchProvisionHints(devId);
-    if (!mounted) return;
+    if (!mounted || devId != _selectedDeviceId) return;
     setState(() {
       _hints = h;
+      _loadingHints = false;
+      _hintsFailed = h == null;
       if (h != null) {
         if (h.serverAddress != null) _addrCtrl.text = h.serverAddress!;
         if (h.macAddress != null) _macCtrl.text = h.macAddress!;
@@ -229,15 +291,17 @@ class _LogAutoProvisionSheetBodyState
           _protocol = 'ssh';
           _portCtrl.text = '22';
         }
-        _useSaved = h.savedCredentials.contains(_protocol);
+        _useSaved = _savedKind != null;
       }
     });
   }
 
   Future<void> _applyProvision() async {
+    final savedKind = _useSaved ? _savedKind : null;
     setState(() {
       _running = true;
       _error = null;
+      _result = null;
     });
     try {
       final res = await ref
@@ -247,8 +311,8 @@ class _LogAutoProvisionSheetBodyState
             'port': parseIntOrNull(_portCtrl.text),
             'username': _userCtrl.text.trim(),
             'password': _passCtrl.text,
-            'savedCredential': _useSaved ? _protocol : null,
-            'saveCredential': !_useSaved && _saveCred,
+            'savedCredential': savedKind,
+            'saveCredential': savedKind == null && _saveCred,
             'operatingSystem': _osId,
             'serverAddress': _addrCtrl.text.trim().isEmpty
                 ? null
@@ -280,6 +344,13 @@ class _LogAutoProvisionSheetBodyState
     final safeProtocol = (!allowMacTelnet && _protocol == 'mactelnet')
         ? 'ssh'
         : _protocol;
+    final savedKind = _savedKind;
+    final usingSaved = _useSaved && savedKind != null;
+    final canApply =
+        !_running &&
+        !_loadingHints &&
+        (usingSaved ||
+            (_userCtrl.text.trim().isNotEmpty && _passCtrl.text.isNotEmpty));
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -297,18 +368,38 @@ class _LogAutoProvisionSheetBodyState
                   child: Text(d.name, overflow: TextOverflow.ellipsis),
                 ),
             ],
-            onChanged: (v) {
-              if (v != null) {
-                setState(() => _selectedDeviceId = v);
-                _loadHints(v);
-              }
-            },
+            onChanged: _running
+                ? null
+                : (v) {
+                    if (v != null) {
+                      _selectedDeviceId = v;
+                      _loadHints(v);
+                    }
+                  },
           ),
+        if (_loadingHints) ...<Widget>[
+          const SizedBox(height: 8),
+          const LinearProgressIndicator(minHeight: 2),
+          const SizedBox(height: 4),
+          Text(
+            'Sondando o equipamento para preencher os campos...',
+            style: context.textTheme.bodySmall,
+          ),
+        ],
+        if (_hintsFailed) ...<Widget>[
+          const SizedBox(height: 8),
+          InlineErrorPanel(
+            message:
+                'Não foi possível sondar o equipamento. Preencha os campos à mão ou tente de novo.',
+            onRetry: () => _loadHints(_selectedDeviceId),
+          ),
+        ],
         const SizedBox(height: 12),
         ResponsiveFieldRow(
           breakpoint: 480,
           children: <Widget>[
             AppDropdownFormField<String>(
+              key: ValueKey<String>('protocol-$safeProtocol-$allowMacTelnet'),
               initialValue: safeProtocol,
               decoration: const InputDecoration(labelText: 'Protocolo'),
               items: <DropdownMenuItem<String>>[
@@ -335,6 +426,7 @@ class _LogAutoProvisionSheetBodyState
                       'mactelnet' => '20561',
                       _ => '22',
                     };
+                    _useSaved = _savedKind != null;
                   });
                 }
               },
@@ -359,6 +451,7 @@ class _LogAutoProvisionSheetBodyState
         const SizedBox(height: 12),
         if (syslogSystems.isNotEmpty) ...<Widget>[
           AppDropdownFormField<String?>(
+            key: ValueKey<String>('os-$_osId'),
             initialValue: syslogSystems.any((s) => s.id == _osId)
                 ? _osId
                 : null,
@@ -388,21 +481,23 @@ class _LogAutoProvisionSheetBodyState
           ),
         ),
         const SizedBox(height: 12),
-        if (_hints?.savedCredentials.isNotEmpty == true)
+        if (savedKind != null)
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             value: _useSaved,
             onChanged: (v) => setState(() => _useSaved = v),
             title: const Text('Usar credencial salva do equipamento'),
           ),
-        if (!_useSaved) ...<Widget>[
+        if (!usingSaved) ...<Widget>[
           TextField(
             controller: _userCtrl,
+            onChanged: (_) => setState(() {}),
             decoration: const InputDecoration(labelText: 'Usuário'),
           ),
           const SizedBox(height: 10),
           TextField(
             controller: _passCtrl,
+            onChanged: (_) => setState(() {}),
             obscureText: true,
             decoration: const InputDecoration(labelText: 'Senha'),
           ),
@@ -411,7 +506,10 @@ class _LogAutoProvisionSheetBodyState
             controlAffinity: ListTileControlAffinity.leading,
             value: _saveCred,
             onChanged: (v) => setState(() => _saveCred = v ?? false),
-            title: const Text('Salvar credencial no cofre do equipamento'),
+            title: const Text('Lembrar este acesso se a ativação funcionar'),
+            subtitle: const Text(
+              'O usuário fica no cadastro; a senha, só 30 minutos em memória.',
+            ),
           ),
         ],
         if (_error != null) ...<Widget>[
@@ -421,18 +519,32 @@ class _LogAutoProvisionSheetBodyState
         if (_result != null) ...<Widget>[
           const SizedBox(height: 12),
           NestedPanel(
-            tone: _result!.confirmed == true
-                ? SemanticTone.success
-                : SemanticTone.info,
+            tone: switch (_result!.confirmed) {
+              true => SemanticTone.success,
+              false => SemanticTone.warning,
+              null => SemanticTone.info,
+            },
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text(
-                  _result!.confirmed == true
-                      ? 'Syslog configurado e confirmado!'
-                      : 'Comandos aplicados com sucesso.',
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
+                Text(switch (_result!.confirmed) {
+                  true => 'Syslog configurado e confirmado!',
+                  false =>
+                    'Os comandos rodaram, mas nenhum log chegou até aqui.',
+                  null => 'Comandos aplicados no equipamento.',
+                }, style: const TextStyle(fontWeight: FontWeight.w700)),
+                if (_result!.confirmed == false) ...<Widget>[
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Confira se o equipamento alcança o endereço deste servidor e se um firewall no caminho bloqueia a porta UDP do syslog. A transcrição abaixo mostra se algum comando foi recusado.',
+                  ),
+                ],
+                if (_result!.confirmed == null) ...<Widget>[
+                  const SizedBox(height: 4),
+                  const Text(
+                    'O recebimento de syslog está desligado nesta central, então não deu para confirmar a chegada.',
+                  ),
+                ],
                 if (_result!.persistenceWarning != null) ...<Widget>[
                   const SizedBox(height: 4),
                   Text(_result!.persistenceWarning!),
@@ -451,7 +563,7 @@ class _LogAutoProvisionSheetBodyState
         ],
         const SizedBox(height: 16),
         FilledButton.icon(
-          onPressed: _running ? null : _applyProvision,
+          onPressed: canApply ? _applyProvision : null,
           icon: _running
               ? const SizedBox(
                   width: 18,
@@ -459,7 +571,9 @@ class _LogAutoProvisionSheetBodyState
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : const Icon(Icons.play_arrow),
-          label: const Text('Aplicar configuração'),
+          label: Text(
+            _running ? 'Configurando o equipamento...' : 'Aplicar configuração',
+          ),
         ),
       ],
     );

@@ -13,19 +13,15 @@ use regex::Regex;
 use reqwest::Url;
 use serde::Serialize;
 
-use netmonitor_core::shared::text::{collapse_whitespace, html_to_text, truncate_chars};
+use netmonitor_core::{
+    ai::external_text::ROLE_MARKER,
+    shared::text::{collapse_whitespace, html_to_text, truncate_chars},
+};
 
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_SNIPPET_CHARS: usize = 350;
 const MAX_URL_CHARS: usize = 300;
 
-/// Marcadores de papel e de ferramenta dos formatos de chat mais comuns.
-static ROLE_MARKER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)<\|[^|]{0,40}\|>|\[/?(?:INST|SYS|TOOL_CALLS|TOOL_RESULTS|AVAILABLE_TOOLS)\]|<</?SYS>>|</?(?:s|system|assistant|user|tool_call|tool_response)>",
-    )
-    .expect("regex de marcador de papel")
-});
 /// A ordem clássica de injeção, em inglês e em português.
 static OVERRIDE_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(

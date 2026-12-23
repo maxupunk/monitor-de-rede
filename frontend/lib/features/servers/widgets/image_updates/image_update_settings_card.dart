@@ -30,6 +30,7 @@ class _ImageUpdateSettingsCardState
   bool _notifyChannels = true;
   bool _notifyAutoSuccess = false;
   bool _hydrated = false;
+  String? _loadError;
   bool _saving = false;
   String? _feedback;
   SemanticTone _feedbackTone = SemanticTone.success;
@@ -44,19 +45,28 @@ class _ImageUpdateSettingsCardState
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  /// Sem o que está gravado o formulário não abre: salvar gravaria o padrão
+  /// por cima.
+  Future<void> _load() async {
+    if (!mounted) return;
+    setState(() => _loadError = null);
+    try {
+      final settings = await ref
+          .read(imageUpdatesProvider.notifier)
+          .fetchSettings();
+      if (mounted) _applyToControllers(settings);
+    } catch (err) {
       if (!mounted) return;
-      try {
-        final settings = await ref
-            .read(imageUpdatesProvider.notifier)
-            .fetchSettings();
-        if (mounted) _applyToControllers(settings);
-      } catch (_) {
-        if (mounted && !_hydrated) {
-          _applyToControllers(ref.read(imageUpdatesProvider).settings);
-        }
-      }
-    });
+      setState(
+        () => _loadError = describeError(
+          err,
+          fallback: 'Não foi possível carregar as configurações.',
+        ),
+      );
+    }
   }
 
   void _applyToControllers(ImageUpdateSettings s) {
@@ -160,135 +170,148 @@ class _ImageUpdateSettingsCardState
       subtitle:
           'Consulta periódica de digests (HEAD) na central com cache e orçamento por registry.',
       icon: Icons.system_update_alt,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            value: _enabled,
-            title: const Text('Ativar verificação periódica'),
-            subtitle: const Text(
-              'Confere novas versões das imagens em execução nos agentes conectados.',
-            ),
-            onChanged: canAdmin ? (v) => setState(() => _enabled = v) : null,
-          ),
-          const SizedBox(height: 8),
-          ResponsiveFieldRow(
-            breakpoint: 480,
-            spacing: 10,
-            runSpacing: 10,
-            children: <Widget>[
-              TextField(
-                controller: _intervalCtrl,
-                enabled: canAdmin,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Intervalo (horas, 1–168)',
+      child: !_hydrated
+          ? (_loadError != null
+                ? InlineErrorPanel(message: _loadError!, onRetry: _load)
+                : const LoadingStateView(
+                    message: 'Carregando as configurações...',
+                  ))
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _enabled,
+                  title: const Text('Ativar verificação periódica'),
+                  subtitle: const Text(
+                    'Confere novas versões das imagens em execução nos agentes conectados.',
+                  ),
+                  onChanged: canAdmin
+                      ? (v) => setState(() => _enabled = v)
+                      : null,
                 ),
-              ),
-              AppDropdownFormField<String>(
-                key: ValueKey<String>(safeMode),
-                initialValue: safeMode,
-                decoration: const InputDecoration(labelText: 'Modo padrão'),
-                items: const <DropdownMenuItem<String>>[
-                  DropdownMenuItem<String>(
-                    value: 'notify',
-                    child: Text('Notificar'),
+                const SizedBox(height: 8),
+                ResponsiveFieldRow(
+                  breakpoint: 480,
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: <Widget>[
+                    TextField(
+                      controller: _intervalCtrl,
+                      enabled: canAdmin,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Intervalo (horas, 1–168)',
+                      ),
+                    ),
+                    AppDropdownFormField<String>(
+                      key: ValueKey<String>(safeMode),
+                      initialValue: safeMode,
+                      decoration: const InputDecoration(
+                        labelText: 'Modo padrão',
+                      ),
+                      items: const <DropdownMenuItem<String>>[
+                        DropdownMenuItem<String>(
+                          value: 'notify',
+                          child: Text('Notificar'),
+                        ),
+                        DropdownMenuItem<String>(
+                          value: 'off',
+                          child: Text('Desativado'),
+                        ),
+                        DropdownMenuItem<String>(
+                          value: 'auto_ci',
+                          child: Text('Automático (CI)'),
+                        ),
+                        DropdownMenuItem<String>(
+                          value: 'auto',
+                          child: Text('Automático agendado'),
+                        ),
+                      ],
+                      onChanged: canAdmin
+                          ? (v) {
+                              if (v != null) setState(() => _defaultMode = v);
+                            }
+                          : null,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _notifyChannels,
+                  title: const Text('Notificar quando houver atualizações'),
+                  subtitle: const Text(
+                    'Envia um resumo por servidor a cada digest novo encontrado.',
                   ),
-                  DropdownMenuItem<String>(
-                    value: 'off',
-                    child: Text('Desativado'),
+                  onChanged: canAdmin
+                      ? (v) => setState(() => _notifyChannels = v)
+                      : null,
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: _notifyAutoSuccess,
+                  title: const Text(
+                    'Notificar sucesso de atualizações automáticas',
                   ),
-                  DropdownMenuItem<String>(
-                    value: 'auto_ci',
-                    child: Text('Automático (CI)'),
+                  subtitle: const Text(
+                    'Falhas, rollbacks e aprovações pendentes são sempre notificados.',
                   ),
-                  DropdownMenuItem<String>(
-                    value: 'auto',
-                    child: Text('Automático agendado'),
+                  onChanged: canAdmin
+                      ? (v) => setState(() => _notifyAutoSuccess = v)
+                      : null,
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _internalHostsCtrl,
+                  enabled: canAdmin,
+                  decoration: const InputDecoration(
+                    labelText:
+                        'Hosts do registry interno (separados por vírgula)',
+                    hintText: 'monitor.exemplo.com, 10.8.0.1:8080',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                ResponsiveFieldRow(
+                  breakpoint: 480,
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: <Widget>[
+                    TextField(
+                      controller: _insecureCtrl,
+                      enabled: canAdmin,
+                      decoration: const InputDecoration(
+                        labelText: 'Registries HTTP (inseguros)',
+                        hintText: '192.168.10.5:5000',
+                      ),
+                    ),
+                    TextField(
+                      controller: _budgetCtrl,
+                      enabled: canAdmin,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Orçamento Docker Hub / ciclo',
+                      ),
+                    ),
+                  ],
+                ),
+                if (_feedback != null) ...<Widget>[
+                  const SizedBox(height: 10),
+                  NestedPanel(tone: _feedbackTone, child: Text(_feedback!)),
+                ],
+                if (canAdmin) ...<Widget>[
+                  const SizedBox(height: 14),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: FilledButton.icon(
+                      onPressed: _saving ? null : _save,
+                      icon: const Icon(Icons.save_outlined, size: 18),
+                      label: Text(_saving ? 'Salvando…' : 'Salvar'),
+                    ),
                   ),
                 ],
-                onChanged: canAdmin
-                    ? (v) {
-                        if (v != null) setState(() => _defaultMode = v);
-                      }
-                    : null,
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            value: _notifyChannels,
-            title: const Text('Notificar quando houver atualizações'),
-            subtitle: const Text(
-              'Envia um resumo por servidor a cada digest novo encontrado.',
+              ],
             ),
-            onChanged: canAdmin
-                ? (v) => setState(() => _notifyChannels = v)
-                : null,
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            value: _notifyAutoSuccess,
-            title: const Text('Notificar sucesso de atualizações automáticas'),
-            subtitle: const Text(
-              'Falhas, rollbacks e aprovações pendentes são sempre notificados.',
-            ),
-            onChanged: canAdmin
-                ? (v) => setState(() => _notifyAutoSuccess = v)
-                : null,
-          ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _internalHostsCtrl,
-            enabled: canAdmin,
-            decoration: const InputDecoration(
-              labelText: 'Hosts do registry interno (separados por vírgula)',
-              hintText: 'monitor.exemplo.com, 10.8.0.1:8080',
-            ),
-          ),
-          const SizedBox(height: 10),
-          ResponsiveFieldRow(
-            breakpoint: 480,
-            spacing: 10,
-            runSpacing: 10,
-            children: <Widget>[
-              TextField(
-                controller: _insecureCtrl,
-                enabled: canAdmin,
-                decoration: const InputDecoration(
-                  labelText: 'Registries HTTP (inseguros)',
-                  hintText: '192.168.10.5:5000',
-                ),
-              ),
-              TextField(
-                controller: _budgetCtrl,
-                enabled: canAdmin,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Orçamento Docker Hub / ciclo',
-                ),
-              ),
-            ],
-          ),
-          if (_feedback != null) ...<Widget>[
-            const SizedBox(height: 10),
-            NestedPanel(tone: _feedbackTone, child: Text(_feedback!)),
-          ],
-          if (canAdmin) ...<Widget>[
-            const SizedBox(height: 14),
-            Align(
-              alignment: Alignment.centerRight,
-              child: FilledButton.icon(
-                onPressed: _saving ? null : _save,
-                icon: const Icon(Icons.save_outlined, size: 18),
-                label: Text(_saving ? 'Salvando…' : 'Salvar'),
-              ),
-            ),
-          ],
-        ],
-      ),
     );
   }
 }

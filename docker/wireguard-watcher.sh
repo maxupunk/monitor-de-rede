@@ -114,6 +114,19 @@ bring_up_interface() {
   return 1
 }
 
+# Publica o `wg show dump` sem as chaves: a primeira linha traz a chave privada
+# do servidor e as demais a pré-compartilhada de cada peer, e este arquivo
+# precisa ser legível pela API, que não é root.
+publish_status() {
+  local dump
+  dump="$(wg show "${IFACE}" dump 2>/dev/null)" || return 0
+  if printf '%s\n' "${dump}" \
+    | awk -F'\t' -v OFS='\t' 'NR == 1 { $1 = "(hidden)" } NR > 1 { $2 = "(none)" } { print }' \
+      >"${STATUS}.tmp"; then
+    mv "${STATUS}.tmp" "${STATUS}"
+  fi
+}
+
 cleanup() {
   # Ignora sinais repetidos durante o encerramento (ex.: SIGTERM simultâneo do
   # tini -g e do supervisor) para concluir a remoção da interface.
@@ -153,9 +166,7 @@ while true; do
   fi
 
   if wg show "${IFACE}" >/dev/null 2>&1; then
-    if wg show "${IFACE}" dump >"${STATUS}.tmp" 2>/dev/null; then
-      mv "${STATUS}.tmp" "${STATUS}"
-    fi
+    publish_status
   fi
 
   touch "${HEARTBEAT}" 2>/dev/null || true

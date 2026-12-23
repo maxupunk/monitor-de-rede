@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/areas/area_models.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/latest_request.dart';
@@ -338,7 +340,10 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
   int? _openDeviceId;
 
   @override
-  DeviceDetailState build() => const DeviceDetailState();
+  DeviceDetailState build() {
+    _openDeviceId = null;
+    return const DeviceDetailState();
+  }
 
   /// A página ainda é a deste dispositivo? O operador pode ter aberto outro
   /// enquanto uma ação demorada rodava.
@@ -353,6 +358,11 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
         : state.copyWith(loading: true, clearError: true);
     final api = ref.read(apiClientProvider);
 
+    // As portas são da área Rede: sem acesso a ela, pedir só daria recusa.
+    final readsNetwork = ref.read(authProvider).canRead(ProductArea.network);
+    final wanted = DeviceDetailSection.values.where(
+      (s) => s != DeviceDetailSection.interfaces || readsNetwork,
+    );
     final failed = <DeviceDetailSection>{};
     final sections = <DeviceDetailSection, Object?>{};
     Object? deviceRaw;
@@ -364,7 +374,7 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
             (raw) => deviceRaw = raw,
             onError: (Object err) => deviceError = err,
           ),
-      for (final section in DeviceDetailSection.values)
+      for (final section in wanted)
         api
             .get<dynamic>('/devices/$deviceId/${section.path}')
             .then<void>(
@@ -737,7 +747,10 @@ class OperatingSystemsNotifier extends Notifier<List<OperatingSystemOption>> {
   bool _loaded = false;
 
   @override
-  List<OperatingSystemOption> build() => const <OperatingSystemOption>[];
+  List<OperatingSystemOption> build() {
+    _loaded = false;
+    return const <OperatingSystemOption>[];
+  }
 
   Future<void> fetchAll({bool force = false}) async {
     if (_loaded && !force) return;
@@ -896,7 +909,10 @@ class VendorsNotifier extends Notifier<VendorsState> {
   final Map<String, MacVendorLookup> _cache = <String, MacVendorLookup>{};
 
   @override
-  VendorsState build() => const VendorsState();
+  VendorsState build() {
+    _cache.clear();
+    return const VendorsState();
+  }
 
   Future<void> fetchStatus() async {
     state = state.copyWith(loading: true, clearError: true);

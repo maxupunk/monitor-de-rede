@@ -185,6 +185,7 @@ Outras variáveis úteis da central: `RETENTION_MONITOR_RESULTS_DAYS` (14),
 `RETENTION_METRICS_DAYS` (30), `RETENTION_DISCOVERY_DAYS` (7),
 `RETENTION_ALERT_EVENTS_DAYS` (90), `RETENTION_NOTIFICATIONS_DAYS` (30),
 `RETENTION_AUDIT_DAYS` (365), `RETENTION_PLUGIN_RUNS_DAYS` (90),
+`TRUSTED_PROXIES` (ver [Atrás de um proxy reverso](#atrás-de-um-proxy-reverso-ou-túnel)),
 `WG_ENABLED`, `AGENT_SERVER_URL` (endereço que os agentes remotos usam para
 chegar à central), `AGENT_IMAGE`, `TELEMETRY_ENABLED`, `OUI_AUTO_UPDATE`,
 `OUI_SOURCES`, `PORT_SCAN_MAX_CONCURRENCY` e `SNMP_DISCOVERY_TIMEOUT_MS`.
@@ -259,6 +260,43 @@ tela; isso depende de cada aparelho mandar um nome distinto (RouterOS precisa de
 `SYSLOG_NAT_GATEWAYS` só precisa ser preenchida com uma sub-rede fora do pool
 padrão do Docker ou um relay de Syslog na frente.
 
+## Atrás de um proxy reverso ou túnel
+
+Para publicar a interface com HTTPS (Nginx, Caddy, Traefik, `cloudflared`), o
+proxy precisa repassar três coisas:
+
+- **`X-Forwarded-For`**, com o IP de quem conectou: dele saem o limite de
+  tentativas de login, a auditoria e a regra do registry de só aceitar token
+  pessoal vindo da rede interna;
+- **conexões longas**: o tempo real (`/api/events/stream`) fica aberto o tempo
+  todo, com um sinal de vida a cada 25 s — o tempo limite de leitura do proxy
+  precisa ser maior que isso;
+- **WebSocket** e corpo sem limite de tamanho, para os agentes remotos, o
+  registry e a restauração de backup.
+
+No Nginx (o `map` vai no bloco `http`):
+
+```nginx
+map $http_upgrade $connection_upgrade { default upgrade; '' ''; }
+
+location / {
+    proxy_pass http://IP-DO-SERVIDOR:3333;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_read_timeout 1h;
+    client_max_body_size 0;
+}
+```
+
+A central só acredita no `X-Forwarded-For` entregue por um proxy confiável — por
+padrão, qualquer endereço de rede privada. Restrinja ao seu com
+`TRUSTED_PROXIES` no override (`TRUSTED_PROXIES: "192.168.0.10"`; aceita uma
+lista de IPs e faixas), ou use `none` se não há proxy na frente: vale então só o
+endereço da conexão.
+
 ## Os serviços
 
 | Serviço | Papel |
@@ -306,7 +344,13 @@ banco ou NAS que roda nesta máquina, cadastre-o como `host.docker.internal`.
 
 Para gravar backups num disco externo, monte-o dentro da raiz dos
 armazenamentos locais pelo override (`- /mnt/nas:/data/storage/nas` no serviço
-`netmonitor`) e cadastre a subpasta `nas`.
+`netmonitor`) e cadastre a subpasta `nas`. A central acerta o dono só da pasta
+de montagem: numa subpasta que já exista no disco, libere a escrita para o
+usuário dela (`chown -R 1000:1000 /mnt/nas/backups`).
+
+O backup de um banco é montado por inteiro em `/data`, o volume
+`netmonitor-data`, antes de ir ao destino: reserve ali espaço para a maior cópia
+compactada. O arquivo temporário é apagado ao fim.
 
 ### Segredos
 
@@ -316,9 +360,29 @@ sorteado. A central os lê por arquivo, então nada sensível fica no ambiente n
 no `docker inspect`. Mude depois do primeiro boot só sabendo o efeito: a
 `ENCRYPTION_KEY` nova não lê o que a antiga cifrou, e a `POSTGRES_PASSWORD` nova
 não troca a do banco — mude as duas (`ALTER USER netmonitor PASSWORD '...'`).
+
+Trocou por engano? O valor substituído fica no volume e aparece no `show` como
+`<nome>.anterior-<data>`: ponha-o de volta no `.env` e rode
+`docker compose up -d`. A central confere a chave a cada boot e, se ela não abre
+os segredos já gravados, diz quais no log (`docker compose logs netmonitor`).
+
 Formato: `POSTGRES_PASSWORD` só letras e números (`openssl rand -hex 24`);
 `JWT_SECRET` em base64 (`openssl rand -base64 64 | tr -d '\n'`);
 `ENCRYPTION_KEY` com 32+ bytes (`openssl rand -base64 32`).
+
+### A central reinicia com `password authentication failed`
+
+A senha do volume `netmonitor-secrets` não é a do banco: o volume foi recriado ou
+o `POSTGRES_PASSWORD` mudou. Ponha no banco a senha que o `show` mostra em
+`postgres_password`:
+
+```bash
+docker compose exec postgres psql -U netmonitor -c "ALTER USER netmonitor PASSWORD 'a-senha-do-show'"
+docker compose restart netmonitor
+```
+
+Se o volume foi recriado, a `encryption_key` também é outra: devolva a que você
+guardou antes de cadastrar qualquer credencial.
 
 ### Diagnóstico do Docker deste host
 

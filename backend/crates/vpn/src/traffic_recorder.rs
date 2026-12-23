@@ -93,8 +93,9 @@ impl TrafficMemory {
         true
     }
 
-    fn forget_frame(&self, vpn_server_id: i64) {
-        lock(&self.published).remove(&vpn_server_id);
+    /// Esquece o quadro do servidor e devolve se havia um publicado.
+    fn forget_frame(&self, vpn_server_id: i64) -> bool {
+        lock(&self.published).remove(&vpn_server_id).is_some()
     }
 
     /// Esquece todos os quadros e devolve de quais servidores eram.
@@ -244,7 +245,11 @@ async fn publish_snapshot(
 ) -> AppResult<usize> {
     let memory = TrafficMemory::from_context(ctx);
     if peers.is_empty() {
-        memory.forget_frame(vpn_server_id);
+        // O último peer saiu por fora da VPN (dispositivo excluído): um quadro
+        // vazio não existe, então a tela aberta é avisada para reler a lista.
+        if memory.forget_frame(vpn_server_id) {
+            notify_peers_changed(ctx);
+        }
         if let Ok(bus) = EventBus::from_context(ctx) {
             bus.forget_snapshots(&snapshot_key(vpn_server_id));
         }

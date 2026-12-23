@@ -30,6 +30,7 @@ use crate::{
         events::{interest, Interests},
         monitoring::contracts::CheckResult,
         probes::{
+            agent::failed_result,
             dispatcher::{self, ProbeTask},
             receiver::{self, ProbeResultPayload},
         },
@@ -192,8 +193,8 @@ async fn pump_loop(ctx: AppContext) {
         let monitor_ids: Vec<i64> = sessions
             .iter()
             .filter(|session| {
-                session.allows(Permission::Monitor)
-                    && monitor_limiter(session.probe_id).available_permits() > 0
+                !session.allows(Permission::Monitor)
+                    || monitor_limiter(session.probe_id).available_permits() > 0
             })
             .map(|session| session.probe_id)
             .collect();
@@ -233,9 +234,7 @@ pub async fn pump_session(
     ctx: &AppContext,
     session: &Arc<AgentSession>,
 ) -> crate::services::shared::errors::AppResult<()> {
-    if session.allows(Permission::Monitor) {
-        pump_monitors(ctx, session).await?;
-    }
+    pump_monitors(ctx, session).await?;
     // O trabalho das áreas (a varredura, da Rede): ADR 017,
     // `AgentCommandDispatcher`.
     let dispatchers = ctx
@@ -256,10 +255,36 @@ async fn pump_monitors(
     if tasks.is_empty() {
         return Ok(());
     }
+    if !session.allows(Permission::Monitor) {
+        return refuse_monitors(ctx, session, tasks).await;
+    }
     let ctx = ctx.clone();
     let session = session.clone();
     let limiter = monitor_limiter(session.probe_id);
     tokio::spawn(run_monitor_batch(ctx, session, limiter, tasks));
+    Ok(())
+}
+
+/// O host não libera monitores: cada um vira `unknown` com o motivo. Deixar a
+/// tarefa na fila congelaria o monitor no último estado, sem explicação.
+async fn refuse_monitors(
+    ctx: &AppContext,
+    session: &AgentSession,
+    tasks: Vec<ProbeTask>,
+) -> crate::services::shared::errors::AppResult<()> {
+    let result = failed_result(&format!(
+        "o agente em {} não libera monitores — acrescente 'monitor' ao AGENT_ALLOW do servidor",
+        session.name
+    ));
+    let payloads: Vec<ProbeResultPayload> = tasks
+        .into_iter()
+        .map(|task| ProbeResultPayload {
+            monitor_id: task.monitor_id,
+            task_id: Some(task.id),
+            result: result.clone(),
+        })
+        .collect();
+    receiver::receive_batch_results(ctx, session.probe_id, &payloads).await?;
     Ok(())
 }
 

@@ -67,11 +67,18 @@ else
   install -d -m 0750 /srv/netmonitor/stacks
 fi
 umask 077
+# O que o operador pôs à mão no agent.env (AGENT_DEVICE_CIDRS,
+# AGENT_RUNNER_IMAGES...) é política deste host: reinstalar não a apaga.
+KEEP=""
+if [ -f /etc/netmonitor-agent/agent.env ]; then
+  KEEP="$(grep -vE '^(AGENT_SERVER_URL|AGENT_ALLOW|AGENT_ENROLL_CODE|AGENT_DATABASE_TARGETS|AGENT_TOKEN)=' /etc/netmonitor-agent/agent.env || true)"
+fi
 {{
   echo "AGENT_SERVER_URL=$AGENT_SERVER_URL"
   echo "AGENT_ALLOW=$AGENT_ALLOW"
   if [ -n "${{AGENT_ENROLL_CODE:-}}" ]; then echo "AGENT_ENROLL_CODE=$AGENT_ENROLL_CODE"; fi
   if [ -n "${{AGENT_DATABASE_TARGETS:-}}" ]; then echo "AGENT_DATABASE_TARGETS=$AGENT_DATABASE_TARGETS"; fi
+  if [ -n "$KEEP" ]; then printf '%s\n' "$KEEP"; fi
 }} > /etc/netmonitor-agent/agent.env
 # Reinstalação com código novo: descarta credencial antiga (inclusive no
 # StateDirectory de DynamicUser) para forçar o enrollment novo em vez de 401.
@@ -79,8 +86,17 @@ if [ -n "${{AGENT_ENROLL_CODE:-}}" ]; then
   rm -f /var/lib/netmonitor-agent/token /var/lib/private/netmonitor-agent/token
 fi
 
+# O binário recém-instalado vale: um preparado antes pela autoatualização
+# (ADR 031) não pode tomar o lugar dele.
+rm -rf /var/lib/netmonitor-agent/update /var/lib/private/netmonitor-agent/update
+rm -f /var/lib/netmonitor-agent/update-rejected /var/lib/private/netmonitor-agent/update-rejected
+
 cat > /etc/systemd/system/netmonitor-agent.service <<'UNIT'
 {unit}UNIT
+# Host sem Docker: o systemd não sobe um serviço com grupo inexistente.
+if ! getent group docker >/dev/null 2>&1; then
+  sed -i '/^SupplementaryGroups=docker$/d' /etc/systemd/system/netmonitor-agent.service
+fi
 
 # ICMP sem privilégio (ADR 003) para os monitores de ping deste site.
 if [ -w /proc/sys/net/ipv4/ping_group_range ]; then
@@ -112,6 +128,25 @@ mod tests {
         assert!(binary_path("aarch64").is_some());
         assert!(binary_path("../etc/passwd").is_none());
         assert!(binary_path("mips").is_none());
+    }
+
+    #[test]
+    fn reinstalar_preserva_a_politica_local_do_host() {
+        let generated = script();
+        let keep = generated.find("KEEP=\"$(grep").expect("lê o agent.env");
+        let write = generated
+            .find("} > /etc/netmonitor-agent/agent.env")
+            .expect("grava o agent.env");
+        assert!(keep < write, "lido antes de sobrescrever");
+        assert!(generated[keep..write].contains("printf '%s\\n' \"$KEEP\""));
+    }
+
+    #[test]
+    fn host_sem_docker_nao_pede_o_grupo_docker() {
+        let generated = script();
+        let unit = generated.find("\nUNIT\n").expect("unit gravada");
+        assert!(generated[unit..].contains("sed -i '/^SupplementaryGroups=docker$/d'"));
+        assert!(SYSTEMD_UNIT.contains("\nSupplementaryGroups=docker\n"));
     }
 
     #[test]

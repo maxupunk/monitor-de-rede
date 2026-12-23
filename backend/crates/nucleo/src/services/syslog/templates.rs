@@ -179,6 +179,6 @@ mod tests {
         assert!(info.confirmed);
         assert_eq!(info.confidence, None);
         assert_eq!(info.alert_template.as_deref(), Some("log_pppoe_flapping"));
-        assert_eq!(info.alert_regex, r"ether\S* link down");
+        assert_eq!(info.alert_regex, r"ether\S*\s+link\s+down");
     }
 }

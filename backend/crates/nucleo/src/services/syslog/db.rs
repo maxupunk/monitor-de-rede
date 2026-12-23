@@ -36,9 +36,10 @@ impl LogsDb {
     /// mensagem chega ao controller em vez de virar `unwrap` no caminho quente.
     pub fn from_context(ctx: &AppContext) -> AppResult<Self> {
         ctx.shared_store.get::<Self>().ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!(
-                "Banco de logs não inicializado (SYSLOG_ENABLED=false?)"
-            ))
+            AppError::service_unavailable(
+                "O banco de logs não abriu quando o NetMonitor iniciou. Confira o banco \
+                 `netmonitor_logs` (SYSLOG_DB_URL) e reinicie o serviço.",
+            )
         })
     }
 

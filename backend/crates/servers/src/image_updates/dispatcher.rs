@@ -30,10 +30,11 @@ use netmonitor_core::{
     audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
     events::{DomainEvent, EventBus},
     models::image_update_runs,
-    shared::errors::{AppError, AppResult},
+    shared::errors::AppResult,
 };
 
 use crate::{
+    backoff::{retry, PERSISTENT},
     deploys::access,
     docker::{
         hosts::{self, DockerHost},
@@ -69,15 +70,6 @@ const PROBE_STATUS_EVENT: &str = "probe:status";
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 /// Sem sinal de vida por este tempo, a execução é dada como interrompida.
 const STALE_AFTER: chrono::Duration = chrono::Duration::minutes(3);
-/// Esperas entre as tentativas de gravar o resultado: o container já mudou, e
-/// uma falha passageira do banco não pode virar "a atualização falhou".
-const FINISH_RETRY_WAITS: [Duration; 5] = [
-    Duration::from_secs(1),
-    Duration::from_secs(3),
-    Duration::from_secs(10),
-    Duration::from_secs(30),
-    Duration::from_secs(60),
-];
 
 #[derive(Default)]
 struct Inner {
@@ -212,52 +204,90 @@ pub async fn run(ctx: AppContext) {
         if let Err(error) = dispatch_once(&ctx, Utc::now()).await {
             tracing::warn!(%error, "ciclo do despachante de imagens falhou");
         }
-        wait_for_trigger(&dispatcher, &mut bus_rx).await;
+        if let Some(change) = wait_for_trigger(&dispatcher, &mut bus_rx).await {
+            refresh_hosts(&ctx, change).await;
+        }
+    }
+}
+
+/// Um agente conectou ou caiu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostChange {
+    One(i64),
+    /// Eventos perdidos: qualquer um pode ter mudado.
+    Unknown,
+}
+
+/// Publica de novo o estado dos servidores: "online" e a permissão vão no
+/// snapshot, e um velho deixaria a tela com "Servidor offline" e o botão
+/// travado depois de o agente voltar.
+async fn refresh_hosts(ctx: &AppContext, change: HostChange) {
+    let hosts = match hosts::list(ctx).await {
+        Ok(hosts) => hosts,
+        Err(error) => {
+            tracing::warn!(%error, "estado dos servidores não foi republicado");
+            return;
+        }
+    };
+    for host in hosts {
+        if matches!(change, HostChange::One(id) if id != host.agent_id) {
+            continue;
+        }
+        events::publish_host(ctx, &HostKey::agent(host.agent_id)).await;
     }
 }
 
 async fn wait_for_trigger(
     dispatcher: &ImageUpdateDispatcher,
     bus_rx: &mut Option<broadcast::Receiver<DomainEvent>>,
-) {
+) -> Option<HostChange> {
     let sleep = tokio::time::sleep(CONTROL_TICK);
     tokio::pin!(sleep);
     loop {
         tokio::select! {
-            () = dispatcher.inner.wake.notified() => return,
-            () = &mut sleep => return,
-            wake = wait_probe_status(bus_rx) => {
-                if wake {
-                    return;
+            () = dispatcher.inner.wake.notified() => return None,
+            () = &mut sleep => return None,
+            change = wait_probe_status(bus_rx) => {
+                if change.is_some() {
+                    return change;
                 }
             }
         }
     }
 }
 
-async fn wait_probe_status(bus_rx: &mut Option<broadcast::Receiver<DomainEvent>>) -> bool {
+async fn wait_probe_status(
+    bus_rx: &mut Option<broadcast::Receiver<DomainEvent>>,
+) -> Option<HostChange> {
     let Some(rx) = bus_rx.as_mut() else {
-        std::future::pending::<()>().await;
-        return false;
+        return std::future::pending().await;
     };
     match rx.recv().await {
-        Ok(event) => event.event_type == PROBE_STATUS_EVENT,
-        Err(broadcast::error::RecvError::Lagged(_)) => true,
+        Ok(event) if event.event_type == PROBE_STATUS_EVENT => Some(
+            event
+                .payload
+                .get("probeId")
+                .and_then(Value::as_i64)
+                .map_or(HostChange::Unknown, HostChange::One),
+        ),
+        Ok(_) => None,
+        Err(broadcast::error::RecvError::Lagged(_)) => Some(HostChange::Unknown),
         Err(broadcast::error::RecvError::Closed) => {
             *bus_rx = None;
-            false
+            None
         }
     }
 }
 
 /// Encerra as execuções cujo processo caiu. A que outro processo ainda
-/// executa grava o sinal de vida e fica.
+/// executa grava o sinal de vida e fica. Falha de execução automática é
+/// avisada também aqui (ADR 030 §6): ninguém estava olhando para ela.
 ///
 /// # Errors
 ///
 /// Banco.
 pub async fn recover_interrupted(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<()> {
-    let touched = runs::fail_stale(
+    let ended = runs::fail_stale(
         &ctx.db,
         now - STALE_AFTER,
         "A central parou de acompanhar a atualização (reiniciou ou o processo caiu): confira o \
@@ -265,6 +295,15 @@ pub async fn recover_interrupted(ctx: &AppContext, now: DateTime<Utc>) -> AppRes
         now,
     )
     .await?;
+    if ended.is_empty() {
+        return Ok(());
+    }
+    let cfg = settings::load(&ctx.db).await.unwrap_or_default();
+    for run in &ended {
+        let name = host_label(ctx, run.probe_id).await;
+        notify::run_event(ctx, &name, RunMoment::Failed, run, &cfg).await;
+    }
+    let touched: HashSet<i64> = ended.iter().map(|run| run.probe_id).collect();
     for probe_id in touched {
         events::publish_host(ctx, &HostKey::agent(probe_id)).await;
     }
@@ -431,18 +470,23 @@ async fn conclude(
     run_id: i64,
     outcome: &RunOutcome,
 ) -> Option<image_update_runs::Model> {
-    let mut waits = FINISH_RETRY_WAITS.into_iter();
-    loop {
-        match runs::finish(&ctx.db, run_id, outcome).await {
-            Ok(finished) => return Some(finished),
-            // O servidor foi removido no meio: não há mais onde gravar.
-            Err(AppError::NotFound(_)) => return None,
-            Err(error) => {
-                tracing::warn!(run_id, %error, "o resultado da atualização não foi gravado");
-                tokio::time::sleep(waits.next()?).await;
-            }
-        }
-    }
+    retry(
+        "gravar o resultado da atualização",
+        run_id,
+        PERSISTENT,
+        || runs::finish(&ctx.db, run_id, outcome),
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(run_id, %error, "o resultado da atualização não foi gravado");
+    })
+    .ok()
+}
+
+async fn host_label(ctx: &AppContext, probe_id: i64) -> String {
+    checker::host_name(ctx, probe_id)
+        .await
+        .unwrap_or_else(|| HostKey::agent(probe_id).to_string())
 }
 
 /// Encerra sem ter mexido no container.
@@ -464,9 +508,7 @@ async fn conclude_untouched(
     };
     let finished = conclude(ctx, run.id, &outcome).await;
     if let (Some(finished), RunStatus::Failed) = (finished, status) {
-        let name = checker::host_name(ctx, run.probe_id)
-            .await
-            .unwrap_or_else(|| host_key.to_string());
+        let name = host_label(ctx, run.probe_id).await;
         notify::run_event(ctx, &name, RunMoment::Failed, &finished, cfg).await;
     }
     events::publish_host(ctx, &host_key).await;
@@ -667,9 +709,7 @@ async fn execute_claimed(ctx: &AppContext, run: image_update_runs::Model) {
     let lines = collector.await.unwrap_or_default();
     let log_text = (!lines.is_empty()).then(|| runs::tail_log(&lines.join("\n")));
 
-    let host_label = checker::host_name(ctx, run.probe_id)
-        .await
-        .unwrap_or_else(|| host_key.to_string());
+    let host_label = host_label(ctx, run.probe_id).await;
 
     match update_result {
         Ok(outcome_resp) => {
@@ -784,6 +824,7 @@ async fn verify_ci_digest(
     let gov = RegistryGovernor::from_context(ctx);
     let ttl = governor::cache_ttl(cfg.interval_hours);
     let insecure = cfg.is_insecure_registry(&image.registry);
+    let mut reason = String::new();
 
     for attempt in 0..CI_DIGEST_ATTEMPTS {
         let now = Utc::now();
@@ -794,16 +835,18 @@ async fn verify_ci_digest(
             gov.invalidate(image);
             gov.query(image, auth, insecure, true, ttl, true, now).await
         };
-        if let Ok(found) = remote {
-            if found.digest == expected_digest {
-                return Ok(());
+        reason = match remote {
+            Ok(found) if found.digest == expected_digest => return Ok(()),
+            Ok(_) => "O registry ainda não publica o digest informado pelo CI".to_string(),
+            Err(error) => {
+                format!("Não deu para conferir no registry o digest informado pelo CI: {error}")
             }
-        }
+        };
         if attempt + 1 < CI_DIGEST_ATTEMPTS {
             tokio::time::sleep(CI_DIGEST_RETRY_WAIT).await;
         }
     }
-    Err("O registry ainda não publica o digest informado pelo CI".to_string())
+    Err(reason)
 }
 
 #[allow(clippy::too_many_arguments)]

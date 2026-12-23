@@ -7,7 +7,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 const String _tokenKey = 'netmonitor_auth_token';
 const String _userKey = 'netmonitor_auth_user';
-const String _rememberKey = 'netmonitor_auth_remember';
 
 /// Persistência segura de sessão:
 /// - "Permanecer logado" marcado: Android usa `FlutterSecureStorage` para o
@@ -25,19 +24,21 @@ class AuthStorage {
   load() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final remember = prefs.getBool(_rememberKey) ?? true;
-
-      final String? token;
-      final String? rawUser;
-      if (remember) {
-        token = await _readPersistentToken(prefs);
-        rawUser = prefs.getString(_userKey);
-      } else {
-        token = SessionScopedStore.read(_tokenKey);
-        rawUser = SessionScopedStore.read(_userKey);
+      // A sessão só desta aba vem antes da gravada, que pode ser de outra aba:
+      // as duas convivem no mesmo navegador.
+      final own = SessionScopedStore.read(_tokenKey);
+      if (own != null && own.isNotEmpty) {
+        return (
+          token: own,
+          user: _decodeUser(SessionScopedStore.read(_userKey)),
+          rememberMe: false,
+        );
       }
-
-      return (token: token, user: _decodeUser(rawUser), rememberMe: remember);
+      return (
+        token: await _readPersistentToken(prefs),
+        user: _decodeUser(prefs.getString(_userKey)),
+        rememberMe: true,
+      );
     } catch (_) {
       return (token: null, user: null, rememberMe: true);
     }
@@ -49,15 +50,13 @@ class AuthStorage {
     required bool rememberMe,
   }) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_rememberKey, rememberMe);
       final encodedUser = jsonEncode(user);
       if (!rememberMe) {
         SessionScopedStore.write(_tokenKey, token);
         SessionScopedStore.write(_userKey, encodedUser);
-        await _clearPersistent(prefs);
         return;
       }
+      final prefs = await SharedPreferences.getInstance();
       SessionScopedStore.remove(_tokenKey);
       SessionScopedStore.remove(_userKey);
       await prefs.setString(_userKey, encodedUser);
@@ -73,13 +72,15 @@ class AuthStorage {
     } catch (_) {}
   }
 
-  Future<void> clear() async {
+  /// Apaga a sessão desta aba e, com [persistent], a gravada ("Permanecer
+  /// logado"). Quem saiu de uma sessão só da aba não derruba a lembrada, que é
+  /// de outra aba.
+  Future<void> clear({required bool persistent}) async {
     SessionScopedStore.remove(_tokenKey);
     SessionScopedStore.remove(_userKey);
+    if (!persistent) return;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await _clearPersistent(prefs);
-      await prefs.remove(_rememberKey);
+      await _clearPersistent(await SharedPreferences.getInstance());
     } catch (_) {}
   }
 

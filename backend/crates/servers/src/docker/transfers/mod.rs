@@ -422,6 +422,10 @@ pub struct TransferSpec {
     pub volumes: Vec<VolumeCopy>,
     pub images: Vec<ImageCopy>,
     pub networks: Vec<NetworkNeed>,
+    /// Monitores e alvos de deploy que esta migração levou para o destino, como
+    /// eram na origem: só eles voltam ao desfazer.
+    #[serde(default)]
+    pub moved: followers::Followers,
 }
 
 /// O nome do arquivo compose gravado na stack do destino.

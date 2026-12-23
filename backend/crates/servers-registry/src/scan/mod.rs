@@ -363,7 +363,9 @@ async fn run_inner(
     active.scanned_at = Set(Some(Utc::now().into()));
 
     // Apagar achados, gravar os novos e atualizar o resumo do manifest juntos.
+    // O manifest primeiro, na mesma ordem da coleta que o apaga em cascata.
     let txn = begin_write(db).await?;
+    active.update(&txn).await?;
     registry_findings::Entity::delete_many()
         .filter(registry_findings::Column::ManifestId.eq(top.id))
         .exec(&txn)
@@ -373,7 +375,6 @@ async fn run_inner(
             .exec(&txn)
             .await?;
     }
-    active.update(&txn).await?;
     txn.commit().await?;
     if publish_event {
         events::publish_changed(ctx);

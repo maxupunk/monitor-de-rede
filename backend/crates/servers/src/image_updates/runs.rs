@@ -1,7 +1,7 @@
 //! Persistência, reivindicação atômica e histórico de `image_update_runs` e
 //! leitura de `image_update_checks` (ADR 030).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
@@ -151,14 +151,9 @@ pub async fn create_automatic<C: ConnectionTrait + TransactionTrait>(
 ) -> AppResult<AutomaticRuns> {
     let mut out = AutomaticRuns::default();
     let txn = begin_write(db).await?;
+    let probe_ids: Vec<i64> = items.iter().map(|item| item.probe_id).collect();
+    lock_checks(&txn, &probe_ids).await?;
     for item in items {
-        // Dois avisos ao mesmo tempo para o mesmo container entram em fila.
-        image_update_checks::Entity::find()
-            .filter(image_update_checks::Column::ProbeId.eq(item.probe_id))
-            .filter(image_update_checks::Column::ContainerName.eq(&item.container_name))
-            .lock_exclusive()
-            .one(&txn)
-            .await?;
         let recent = image_update_runs::Entity::find()
             .filter(image_update_runs::Column::ProbeId.eq(item.probe_id))
             .filter(image_update_runs::Column::ContainerName.eq(&item.container_name))
@@ -191,9 +186,45 @@ pub async fn create_automatic<C: ConnectionTrait + TransactionTrait>(
     Ok(out)
 }
 
+/// Trava as verificações destes servidores até o fim da transação. Quem mexe em
+/// mais de uma linha de `image_update_checks` começa por aqui: a ordem única
+/// (por id) impede que duas transações esperem uma pela outra.
+///
+/// # Errors
+///
+/// Banco.
+pub(super) async fn lock_checks<C: ConnectionTrait>(
+    db: &C,
+    probe_ids: &[i64],
+) -> AppResult<Vec<image_update_checks::Model>> {
+    Ok(image_update_checks::Entity::find()
+        .filter(image_update_checks::Column::ProbeId.is_in(probe_ids.iter().copied()))
+        .order_by_asc(image_update_checks::Column::Id)
+        .lock_exclusive()
+        .all(db)
+        .await?)
+}
+
+/// Trava a verificação de um container até o fim da transação: dois pedidos ao
+/// mesmo tempo para ele entram em fila.
+async fn lock_container<C: ConnectionTrait>(
+    db: &C,
+    probe_id: i64,
+    container_name: &str,
+) -> AppResult<()> {
+    image_update_checks::Entity::find()
+        .filter(image_update_checks::Column::ProbeId.eq(probe_id))
+        .filter(image_update_checks::Column::ContainerName.eq(container_name))
+        .lock_exclusive()
+        .one(db)
+        .await?;
+    Ok(())
+}
+
 /// Reivindicação atômica: move `queued` → `running` e devolve o registro se
-/// este processo ganhou a corrida (`None` se outro processo já reivindicou ou
-/// o status mudou).
+/// este processo ganhou a corrida (`None` se outro processo já reivindicou, o
+/// status mudou ou outra execução ainda recria o mesmo container — ela fica na
+/// fila para o próximo ciclo).
 ///
 /// # Errors
 ///
@@ -204,6 +235,21 @@ pub async fn claim<C: ConnectionTrait + TransactionTrait>(
     now: DateTime<Utc>,
 ) -> AppResult<Option<image_update_runs::Model>> {
     let txn = begin_write(db).await?;
+    let Some(run) = image_update_runs::Entity::find_by_id(id).one(&txn).await? else {
+        txn.commit().await?;
+        return Ok(None);
+    };
+    lock_container(&txn, run.probe_id, &run.container_name).await?;
+    let recreating = image_update_runs::Entity::find()
+        .filter(image_update_runs::Column::ProbeId.eq(run.probe_id))
+        .filter(image_update_runs::Column::ContainerName.eq(&run.container_name))
+        .filter(image_update_runs::Column::Status.eq(RunStatus::Running.as_str()))
+        .count(&txn)
+        .await?;
+    if recreating > 0 {
+        txn.commit().await?;
+        return Ok(None);
+    }
     let res = image_update_runs::Entity::update_many()
         .col_expr(
             image_update_runs::Column::Status,
@@ -293,6 +339,8 @@ pub struct StatusChange {
     pub error: Option<String>,
     /// `None` mantém o fim gravado.
     pub finished_at: Option<DateTime<Utc>>,
+    /// `None` mantém quem aprovou.
+    pub approved_by: Option<String>,
 }
 
 /// Muda o estado se ele ainda é um de `from`. `false` quando outro caminho (o
@@ -329,6 +377,12 @@ pub async fn transition<C: ConnectionTrait>(
             Expr::value(Some(finished_at)),
         );
     }
+    if let Some(approved_by) = change.approved_by {
+        update = update.col_expr(
+            image_update_runs::Column::ApprovedBy,
+            Expr::value(Some(approved_by)),
+        );
+    }
     Ok(update.exec(db).await?.rows_affected == 1)
 }
 
@@ -351,8 +405,8 @@ pub async fn touch<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<()> {
     Ok(())
 }
 
-/// Encerra como falha as execuções sem sinal de vida desde `before` e devolve
-/// os servidores delas.
+/// Encerra como falha as execuções sem sinal de vida desde `before` e as
+/// devolve, já encerradas.
 ///
 /// # Errors
 ///
@@ -362,13 +416,13 @@ pub async fn fail_stale<C: ConnectionTrait>(
     before: DateTime<Utc>,
     reason: &str,
     now: DateTime<Utc>,
-) -> AppResult<Vec<i64>> {
+) -> AppResult<Vec<image_update_runs::Model>> {
     let stale = image_update_runs::Entity::find()
         .filter(image_update_runs::Column::Status.eq(RunStatus::Running.as_str()))
         .filter(image_update_runs::Column::UpdatedAt.lt(before))
         .all(db)
         .await?;
-    let mut probes = Vec::new();
+    let mut ended = Vec::new();
     for run in stale {
         // O sinal pode ter voltado entre a leitura e a escrita.
         let result = image_update_runs::Entity::update_many()
@@ -386,11 +440,11 @@ pub async fn fail_stale<C: ConnectionTrait>(
             .filter(image_update_runs::Column::UpdatedAt.lt(before))
             .exec(db)
             .await?;
-        if result.rows_affected == 1 && !probes.contains(&run.probe_id) {
-            probes.push(run.probe_id);
+        if result.rows_affected == 1 {
+            ended.push(find(db, run.id).await?);
         }
     }
-    Ok(probes)
+    Ok(ended)
 }
 
 /// Busca uma execução por id.
@@ -428,17 +482,38 @@ pub async fn approve<C: ConnectionTrait + TransactionTrait>(
     id: i64,
     approver: &str,
 ) -> AppResult<image_update_runs::Model> {
+    let change = StatusChange {
+        approved_by: Some(approver.to_string()),
+        ..StatusChange::default()
+    };
+    decide(
+        db,
+        (probe_id, id),
+        &[RunStatus::AwaitingApproval],
+        RunStatus::Queued,
+        change,
+        "Esta atualização não está aguardando aprovação",
+    )
+    .await
+}
+
+/// A decisão do operador sobre uma execução: só vale se o estado ainda é um de
+/// `from` na hora de gravar. Lida antes e gravada depois, ela atropelaria a
+/// execução que o despachante acabou de começar.
+async fn decide<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    (probe_id, id): (i64, i64),
+    from: &[RunStatus],
+    to: RunStatus,
+    change: StatusChange,
+    refusal: &str,
+) -> AppResult<image_update_runs::Model> {
     let txn = begin_write(db).await?;
-    let row = find_on_probe(&txn, probe_id, id).await?;
-    if row.status != RunStatus::AwaitingApproval.as_str() {
-        return Err(AppError::conflict(
-            "Esta atualização não está aguardando aprovação",
-        ));
+    find_on_probe(&txn, probe_id, id).await?;
+    if !transition(&txn, id, from, to, change).await? {
+        return Err(AppError::conflict(refusal));
     }
-    let mut active: image_update_runs::ActiveModel = row.into();
-    active.status = Set(RunStatus::Queued.as_str().to_string());
-    active.approved_by = Set(Some(approver.to_string()));
-    let updated = active.update(&txn).await?;
+    let updated = find(&txn, id).await?;
     txn.commit().await?;
     Ok(updated)
 }
@@ -455,20 +530,20 @@ pub async fn reject<C: ConnectionTrait + TransactionTrait>(
     actor: &str,
     now: DateTime<Utc>,
 ) -> AppResult<image_update_runs::Model> {
-    let txn = begin_write(db).await?;
-    let row = find_on_probe(&txn, probe_id, id).await?;
-    if row.status != RunStatus::AwaitingApproval.as_str() {
-        return Err(AppError::conflict(
-            "Esta atualização não está aguardando aprovação",
-        ));
-    }
-    let mut active: image_update_runs::ActiveModel = row.into();
-    active.status = Set(RunStatus::Cancelled.as_str().to_string());
-    active.error = Set(Some(format!("Rejeitada por {actor}")));
-    active.finished_at = Set(Some(now.into()));
-    let updated = active.update(&txn).await?;
-    txn.commit().await?;
-    Ok(updated)
+    let change = StatusChange {
+        error: Some(format!("Rejeitada por {actor}")),
+        finished_at: Some(now),
+        ..StatusChange::default()
+    };
+    decide(
+        db,
+        (probe_id, id),
+        &[RunStatus::AwaitingApproval],
+        RunStatus::Cancelled,
+        change,
+        "Esta atualização não está aguardando aprovação",
+    )
+    .await
 }
 
 /// Cancela um run ainda não iniciado (`queued`, `awaiting_approval` ou
@@ -484,26 +559,20 @@ pub async fn cancel<C: ConnectionTrait + TransactionTrait>(
     reason: Option<&str>,
     now: DateTime<Utc>,
 ) -> AppResult<image_update_runs::Model> {
-    let txn = begin_write(db).await?;
-    let row = find_on_probe(&txn, probe_id, id).await?;
-    let status = RunStatus::parse(&row.status)?;
-    if !matches!(
-        status,
-        RunStatus::Queued | RunStatus::AwaitingApproval | RunStatus::Scheduled
-    ) {
-        return Err(AppError::conflict(
-            "Só é possível cancelar atualizações que ainda não iniciaram",
-        ));
-    }
-    let mut active: image_update_runs::ActiveModel = row.into();
-    active.status = Set(RunStatus::Cancelled.as_str().to_string());
-    if let Some(reason) = reason {
-        active.error = Set(Some(reason.to_string()));
-    }
-    active.finished_at = Set(Some(now.into()));
-    let updated = active.update(&txn).await?;
-    txn.commit().await?;
-    Ok(updated)
+    let change = StatusChange {
+        error: reason.map(ToString::to_string),
+        finished_at: Some(now),
+        ..StatusChange::default()
+    };
+    decide(
+        db,
+        (probe_id, id),
+        &PENDING,
+        RunStatus::Cancelled,
+        change,
+        "Só é possível cancelar atualizações que ainda não iniciaram",
+    )
+    .await
 }
 
 /// Cria um run `revert` apontando para o `from_image_id` de um run bem-sucedido.
@@ -563,9 +632,9 @@ pub async fn create_revert<C: ConnectionTrait + TransactionTrait>(
 
 /// Monta e grava os runs manuais de `POST /api/docker/{host}/updates/apply`.
 ///
-/// Só entra container com versão nova ([`super::CheckStatus::is_actionable`])
-/// e fora de uma migração ativa: `Containers(names)` recusa os demais;
-/// `Project` e `All` os ignoram.
+/// Só entra container com versão nova ([`super::CheckStatus::is_actionable`]),
+/// fora de uma migração ativa e sem outra atualização na fila (dois cliques):
+/// `Containers(names)` recusa os demais; `Project` e `All` os ignoram.
 ///
 /// # Errors
 ///
@@ -576,10 +645,29 @@ pub async fn enqueue_manual<C: ConnectionTrait + TransactionTrait>(
     selection: &ApplySelection,
     actor: &str,
 ) -> AppResult<(Option<String>, Vec<image_update_runs::Model>)> {
-    let checks = checks_for_probe(db, probe_id).await?;
-    let held = HeldContainers::load(db).await?;
-    let held_by = |check: &image_update_checks::Model| {
-        held.transfer_of(probe_id, &check.container_name, check.project.as_deref())
+    let txn = begin_write(db).await?;
+    let checks = lock_checks(&txn, &[probe_id]).await?;
+    let held = HeldContainers::load(&txn).await?;
+    let started: HashSet<String> = active_for_probes(&txn, &[probe_id])
+        .await?
+        .into_iter()
+        .filter(|run| {
+            matches!(
+                RunStatus::parse(&run.status),
+                Ok(RunStatus::Queued | RunStatus::Running)
+            )
+        })
+        .map(|run| run.container_name)
+        .collect();
+    let refusal = |check: &image_update_checks::Model| {
+        if started.contains(&check.container_name) {
+            return Some(AppError::conflict(format!(
+                "O container '{}' já está sendo atualizado",
+                check.container_name
+            )));
+        }
+        held.refuse(probe_id, &check.container_name, check.project.as_deref())
+            .err()
     };
     let selected: Vec<image_update_checks::Model> = match selection {
         ApplySelection::Containers(names) => {
@@ -599,24 +687,36 @@ pub async fn enqueue_manual<C: ConnectionTrait + TransactionTrait>(
                         check.status
                     )));
                 }
-                if let Some(transfer) = held_by(check) {
-                    return Err(AppError::conflict(format!(
-                        "A migração #{transfer} usa o container '{name}': conclua-a antes de atualizar"
-                    )));
+                if let Some(refusal) = refusal(check) {
+                    return Err(refusal);
                 }
                 out.push(check.clone());
             }
             out
         }
-        ApplySelection::Project(project) => checks
-            .into_iter()
-            .filter(|c| c.project.as_deref() == Some(project.as_str()) && check_is_actionable(c))
-            .filter(|c| held_by(c).is_none())
-            .collect(),
-        ApplySelection::All => checks
-            .into_iter()
-            .filter(|c| check_is_actionable(c) && held_by(c).is_none())
-            .collect(),
+        ApplySelection::Project(_) | ApplySelection::All => {
+            let mut skipped = None;
+            let mut out = Vec::new();
+            for check in checks.into_iter().filter(|check| {
+                check_is_actionable(check)
+                    && match selection {
+                        ApplySelection::Project(project) => {
+                            check.project.as_deref() == Some(project.as_str())
+                        }
+                        _ => true,
+                    }
+            }) {
+                match refusal(&check) {
+                    Some(reason) => skipped = skipped.or(Some(reason)),
+                    None => out.push(check),
+                }
+            }
+            // Há versão nova, e o que impede tem nome.
+            if let (true, Some(reason)) = (out.is_empty(), skipped) {
+                return Err(reason);
+            }
+            out
+        }
     };
     if selected.is_empty() {
         return Err(AppError::validation(
@@ -648,7 +748,11 @@ pub async fn enqueue_manual<C: ConnectionTrait + TransactionTrait>(
             not_before: None,
         })
         .collect();
-    let created = create(db, &new_runs).await?;
+    let mut created = Vec::with_capacity(new_runs.len());
+    for item in &new_runs {
+        created.push(insert(&txn, item).await?);
+    }
+    txn.commit().await?;
     Ok((batch_id, created))
 }
 

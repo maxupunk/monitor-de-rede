@@ -53,6 +53,7 @@ flowchart TD
 2. **Escopo Flexível**: Uma regra pode valer para toda a infraestrutura (**global**), para um **site**, para um **dispositivo** específico ou para um único **monitor**.
 3. **Imutabilidade e Auditoria**: Toda criação, alteração ou exclusão de regra gera entrada na tabela de auditoria (`audit_logs`) e evento em tempo real via SSE.
 4. **Proteção de Histórico**: Ao excluir uma regra, os eventos vinculados a ela (`alert_events`) são removidos em cascata. Para apenas cessar notificações mantendo o histórico para relatórios e SLA, desativa-se a regra (`enabled: false`).
+5. **Regra que deixa de vigiar encerra os alertas dela**: ao desativar a regra, ou ao mudar o escopo para fora de um alvo, os alertas abertos que ela não vigia mais são encerrados na hora (`closedReason` em `data`), sem notificação — nenhuma leitura voltaria a decidir sobre eles. Ao excluir, eles fecham antes de sair, para as outras telas abertas ficarem sabendo. O aviso que ainda estava na fila é retirado (`withdrawn`).
 
 ---
 
@@ -65,7 +66,7 @@ flowchart TD
    - Se define `site_id`, aplica-se aos dispositivos daquele site.
    - Se todos os escopos forem nulos, a regra é **global**.
 3. **Avaliação da Condição**: A condição `{field, operator, value}` é comparada contra os fatos atuais.
-4. **Janela de Confirmação (`duration_seconds`)**: Para evitar alarmes provocados por picos isolados (jitter transitório, perda momentânea de pacote único), o alerta só transiciona para ativo se a condição se mantiver verdadeira de forma contínua durante `duration_seconds`.
+4. **Janela de Confirmação (`duration_seconds`)**: Para evitar alarmes provocados por picos isolados (jitter transitório, perda momentânea de pacote único), o alerta só transiciona para ativo se a condição se mantiver verdadeira de forma contínua durante `duration_seconds`. **Exceção:** o fato que a central vê uma vez só, na hora da mudança (as transições de interface e tudo do túnel VPN — `fields::observed_once`), dispara na hora: não há segunda leitura para confirmar o tempo.
 5. **Inibição por Dependência (`inhibit_when_parent_down`)**: Se o equipamento pai (uplink ou roteador gateway configurado na topologia) já estiver em estado crítico/down, os alertas secundários de dispositivos a jusante podem ser suprimidos para evitar tempestade de notificações.
 6. **Abertura do Alerta**: Cria-se um registro na tabela `alert_events` com status `active`, associado à regra (`alert_rule_id`) e à chave de escopo (`scope_key`, ex: `monitor:12`, `interface:34`, `vpn_peer:5`). Existe no máximo um alerta aberto por combinação de regra e alvo.
 
@@ -105,6 +106,12 @@ fecha o alerta, sem janela, porque não haverá segunda leitura para confirmar
 alerta de evento e diz isso; se a volta nunca chegou, o operador **encerra** o
 alerta (`POST /api/alerts/{id}/close`, auditado). Se a condição persistir, um
 alerta novo abre na próxima detecção.
+
+**Entrega dos avisos.** Cada aviso é uma linha em `notification_outbox`:
+
+- Se **nenhum** canal aceita, a mensagem inteira espera e é repetida por até 24 h, contadas de quando ela pôde sair (o fim da manutenção ou do silêncio, não a queda).
+- Se **algum** canal aceita, a mensagem está entregue, e cada canal que falhou ganha uma fila só dele (linhas `redelivery`): o que ele perdeu é repetido por até 24 h, na ordem, sem duplicar em quem já recebeu. A próxima mensagem acorda a fila; enquanto o canal continua fora, há uma tentativa por passagem. Quando ele volta, a fila sai aos poucos (até 10 mensagens ou 5 s por ciclo e por canal), para não atrasar as checagens, e o que passou das 24 h é descartado de uma vez.
+- Silenciar um alerta antes de o aviso sair segura o aviso. Se o problema continuar quando o silêncio acabar (ou for retirado), ele é enviado depois de uma nova leitura confirmar.
 
 ---
 
@@ -192,8 +199,8 @@ O motor estatístico calcula o comportamento normal histórico do alvo para a me
 ## 6. Gestão pela Interface Web (`/alerts`)
 
 Na rota `/alerts` da aplicação:
-- **Aba Pendentes**: Visualização dos incidentes em aberto com badges de severidade, status, tempo decorrido, diagnósticos e botão direto para consulta ao Assistente IA.
-  - **Verificar agora** repete a checagem do monitor (com progresso no botão); num alerta de evento, explica que não há checagem e oferece **Encerrar**.
+- **Aba Ativos**: Visualização dos incidentes em aberto com badges de severidade, status, tempo decorrido, diagnósticos e botão direto para consulta ao Assistente IA.
+  - **Verificar agora** repete a checagem do monitor (com progresso no botão) e diz o que aconteceu: o problema continua, o alvo voltou e está em observação, o monitor está pausado ou já em checagem, ou o pedido foi para o agente; num alerta de evento, explica que não há checagem e oferece **Encerrar**.
   - **Encerrar** fecha o alerta à mão, com confirmação.
   - **Resumo IA** abre uma folha que explica o que a IA consulta, mostra o progresso, o resumo gravado e o atalho **Continuar no chat**. A ação é declarada pela IA no `AlertActionRegistry` (ADR 017).
 - **Aba Regras**: Tabela com todas as regras cadastradas, indicando escopo, critério, severidade, switch de ativação rápida (`enabled`) e ações de edição/exclusão.
@@ -263,7 +270,7 @@ Quando um alerta dispara ou o operador solicita ajuda:
 
 ### Queda de Túnel WireGuard VPN
 - **Condição**: `vpnStatusTransition eq "connected_to_disconnected"`
-- **Duração**: 30 s | **Severidade**: `critical`
+- **Duração**: 0 s | **Severidade**: `critical`
 
 ### Falha em Serviço Web HTTP
 - **Condição**: `statusCode gte 500`

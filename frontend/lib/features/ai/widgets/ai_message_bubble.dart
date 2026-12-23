@@ -1,10 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/utils/clipboard_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
 import 'package:netmonitor_app/features/ai/utils/ai_chat_logic.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_conversation_actions.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_tool_card.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -37,13 +39,34 @@ class _AiMessageBubbleState extends ConsumerState<AiMessageBubble> {
     if (href == null || href.trim().isEmpty) return;
     final trimmed = href.trim();
     if (trimmed.startsWith('/')) {
-      if (mounted) context.go(trimmed);
+      if (mounted) goFromAiChat(context, trimmed);
       return;
     }
     final uri = Uri.tryParse(trimmed);
     if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
     }
+  }
+
+  /// Volta a pergunta para o campo e apaga o que veio depois. Pergunta antes
+  /// quando isso leva outras perguntas junto.
+  Future<void> _rewind(String messageId) async {
+    final messages = ref.read(aiChatProvider).messages;
+    final index = messages.indexWhere((m) => m.id == messageId);
+    final later = messages.skip(index + 1).where((m) => m.role == 'user');
+    if (later.isNotEmpty) {
+      final confirmed = await showConfirmActionDialog(
+        context: context,
+        title: 'Voltar até esta pergunta?',
+        message:
+            'Esta pergunta volta para o campo de texto, e ela e tudo o que veio depois saem da conversa. Ações já executadas não são desfeitas.',
+        confirmLabel: 'Voltar até aqui',
+        tone: SemanticTone.warning,
+        icon: Icons.undo,
+      );
+      if (!confirmed || !mounted) return;
+    }
+    ref.read(aiChatProvider.notifier).rewind(messageId);
   }
 
   Future<void> _openDownRatingSheet() async {
@@ -139,8 +162,7 @@ class _AiMessageBubbleState extends ConsumerState<AiMessageBubble> {
                   size: 16,
                   color: scheme.onPrimaryContainer,
                 ),
-                onPressed: () =>
-                    ref.read(aiChatProvider.notifier).rewind(msg.id),
+                onPressed: () => _rewind(msg.id),
               ),
             ],
           ),
@@ -148,6 +170,13 @@ class _AiMessageBubbleState extends ConsumerState<AiMessageBubble> {
       ),
     );
   }
+
+  /// Só a última resposta, e só se falhou ou foi interrompida.
+  bool _canRetry(AiDisplayMessage msg) =>
+      widget.isLatest &&
+      !widget.isStreaming &&
+      (msg.error != null ||
+          msg.notices.any((n) => n.key == stoppedAnswerNotice.key));
 
   Widget _buildAssistantBubble(BuildContext context, AiDisplayMessage msg) {
     final scheme = context.colorScheme;
@@ -189,10 +218,12 @@ class _AiMessageBubbleState extends ConsumerState<AiMessageBubble> {
               ),
               if (modelShort != null) ...<Widget>[
                 const SizedBox(width: 8),
-                SemanticChip(
-                  label: modelShort,
-                  tone: SemanticTone.ai,
-                  compact: true,
+                Flexible(
+                  child: SemanticChip(
+                    label: modelShort,
+                    tone: SemanticTone.ai,
+                    compact: true,
+                  ),
                 ),
               ],
               if (msg.isStreaming) ...<Widget>[
@@ -226,7 +257,8 @@ class _AiMessageBubbleState extends ConsumerState<AiMessageBubble> {
                     ),
                     if (notice.settings)
                       TextButton(
-                        onPressed: () => context.go('/settings?tab=ia'),
+                        onPressed: () =>
+                            goFromAiChat(context, '/settings?tab=ia'),
                         child: const Text('Configurar IA'),
                       ),
                   ],
@@ -285,6 +317,27 @@ class _AiMessageBubbleState extends ConsumerState<AiMessageBubble> {
               ),
             ),
           ],
+          if (_canRetry(msg)) ...<Widget>[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: <Widget>[
+                FilledButton.tonalIcon(
+                  onPressed: () =>
+                      ref.read(aiChatProvider.notifier).retryAnswer(msg.id),
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: const Text('Tentar de novo'),
+                ),
+                if (msg.error != null && ref.watch(authProvider).isAdmin)
+                  TextButton.icon(
+                    onPressed: () => goFromAiChat(context, '/settings?tab=ia'),
+                    icon: const Icon(Icons.settings_outlined, size: 18),
+                    label: const Text('Configurar IA'),
+                  ),
+              ],
+            ),
+          ],
           if (!msg.isStreaming &&
               (msg.content.isNotEmpty || msg.usage != null)) ...<Widget>[
             const SizedBox(height: 10),
@@ -329,12 +382,26 @@ class _AiMessageBubbleState extends ConsumerState<AiMessageBubble> {
                       ),
                       onPressed: _openDownRatingSheet,
                     ),
+                    if (msg.content.isNotEmpty)
+                      IconButton(
+                        tooltip: 'Copiar resposta',
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          Icons.copy_outlined,
+                          size: 16,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        onPressed: () =>
+                            copyToClipboardWithFeedback(context, msg.content),
+                      ),
                     if (msg.rating?.reason != null &&
                         msg.rating!.reason!.isNotEmpty)
-                      Text(
-                        msg.rating!.reason!,
-                        style: context.textTheme.labelSmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
+                      Flexible(
+                        child: Text(
+                          msg.rating!.reason!,
+                          style: context.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                   ],
@@ -495,8 +562,10 @@ class _DownRatingSheetState extends ConsumerState<_DownRatingSheet> {
           },
         ),
         const SizedBox(height: 12),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.end,
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 8,
+          runSpacing: 8,
           children: <Widget>[
             if (msg.rating?.value == 'down')
               TextButton(
@@ -508,20 +577,23 @@ class _DownRatingSheetState extends ConsumerState<_DownRatingSheet> {
                 },
                 child: const Text('Desfazer'),
               ),
-            const Spacer(),
             TextButton(
               onPressed: () => Navigator.of(context).pop(),
               child: const Text('Cancelar'),
             ),
-            const SizedBox(width: 8),
             FilledButton(
               onPressed: () {
                 final reason = _customCtrl.text.trim().isNotEmpty
                     ? _customCtrl.text.trim()
                     : _selectedReason;
-                ref
-                    .read(aiChatProvider.notifier)
-                    .rateMessage(msg.id, 'down', reason);
+                // Reenviar a mesma avaliação a desfaria (é um liga/desliga).
+                final unchanged =
+                    msg.rating?.value == 'down' && msg.rating?.reason == reason;
+                if (!unchanged) {
+                  ref
+                      .read(aiChatProvider.notifier)
+                      .rateMessage(msg.id, 'down', reason);
+                }
                 Navigator.of(context).pop();
               },
               child: const Text('Enviar avaliação'),

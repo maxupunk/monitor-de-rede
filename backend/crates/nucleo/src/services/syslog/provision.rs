@@ -332,7 +332,7 @@ pub async fn associate_identified_hostname(
     );
     resolver::bind_exclusive(db, &bind_key, device_id, &conflict).await?;
     if let Some((resolver, sources)) = runtime {
-        resolver.invalidate().await;
+        resolver.invalidate();
         sources.reclassify(&bind_key, &Resolution::Device(device_id));
     }
     Ok(())
@@ -426,7 +426,7 @@ pub async fn associate_confirmed_source(
     }
 
     resolver::bind(db, &source.bind_key, Some(device_id)).await?;
-    resolver.invalidate().await;
+    resolver.invalidate();
     sources.reclassify(&source.bind_key, &Resolution::Device(device_id));
     Ok(())
 }

@@ -5,14 +5,19 @@ import 'package:flutter_localizations/flutter_localizations.dart'
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/app/router.dart';
+import 'package:netmonitor_app/app/session_scoped_providers.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/config/server_config.dart';
+import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/theme_preference.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// Aplicação raiz NetMonitor (Material Design 3, pt-BR primário + en fallback).
 class NetMonitorApp extends ConsumerStatefulWidget {
-  const NetMonitorApp({super.key});
+  const NetMonitorApp({super.key, this.sessionProviders});
+
+  /// Esvazia o estado das telas quando outra sessão começa.
+  final SessionScopedProviders? sessionProviders;
 
   @override
   ConsumerState<NetMonitorApp> createState() => _NetMonitorAppState();
@@ -20,6 +25,7 @@ class NetMonitorApp extends ConsumerStatefulWidget {
 
 class _NetMonitorAppState extends ConsumerState<NetMonitorApp> {
   bool _bootstrapped = false;
+  bool _hadSession = false;
 
   @override
   void initState() {
@@ -35,8 +41,25 @@ class _NetMonitorAppState extends ConsumerState<NetMonitorApp> {
     }
   }
 
+  /// No começo da sessão nova, e não no fim da anterior: aí nenhuma tela está
+  /// montada para ver o estado sumir debaixo dela.
+  void _onSessionChanged(String? previous, String? next) {
+    final starting =
+        (previous == null || previous.isEmpty) &&
+        next != null &&
+        next.isNotEmpty;
+    if (!starting) return;
+    if (_hadSession) {
+      widget.sessionProviders?.reset(
+        ProviderScope.containerOf(context, listen: false),
+      );
+    }
+    _hadSession = true;
+  }
+
   @override
   Widget build(BuildContext context) {
+    ref.listen<String?>(sessionTokenProvider, _onSessionChanged);
     final themeMode = ref.watch(themePreferenceProvider);
 
     if (!_bootstrapped) {

@@ -10,6 +10,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 const String pwaNotificationsEnabledPrefKey = 'pwa_notifications_enabled';
 
+/// Para quem (usuário, chave da central e endpoint) a inscrição deste navegador
+/// foi registrada pela última vez.
+const String pushRegisteredForPrefKey = 'pwa_push_registered_for';
+
 /// Resultado do endpoint `POST /api/push/test`.
 @immutable
 class TestPushResult {
@@ -110,6 +114,7 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
   final List<VoidCallback> _sseUnsubscribers = <VoidCallback>[];
   bool _sseAttached = false;
   bool _disposed = false;
+  bool _registering = false;
 
   WebNotificationsBridge get _bridge =>
       ref.read(webNotificationsBridgeProvider);
@@ -132,7 +137,9 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
         Future<void>.microtask(refreshStatus);
       } else {
         _detachSseListeners();
+        _registering = false;
         state = state.copyWith(
+          isSubscribing: false,
           serverConfigured: false,
           subscriptionCount: 0,
           clearVapidPublicKey: true,
@@ -231,12 +238,90 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
     }
   }
 
+  String? _registrationMarker(String endpoint) {
+    final userId = ref.read(authProvider).user?.id;
+    final vapidKey = state.vapidPublicKey;
+    if (userId == null || vapidKey == null) return null;
+    return '$userId|$vapidKey|$endpoint';
+  }
+
+  /// Registra a inscrição na central e lembra para quem foi.
+  Future<void> _registerOnServer(BrowserPushSubscription subscription) async {
+    await ref
+        .read(apiClientProvider)
+        .post<dynamic>(
+          '/push/subscriptions',
+          data: subscription.toApiPayload(),
+        );
+    final marker = _registrationMarker(subscription.endpoint);
+    if (marker == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(pushRegisteredForPrefKey, marker);
+  }
+
+  /// O navegador estar inscrito não quer dizer que a central saiba disso.
+  ///
+  /// Uma central restaurada ou reinstalada perde as inscrições, e outra conta
+  /// no mesmo navegador herda a da anterior: nos dois casos a tela dizia
+  /// "ativado" e nenhum alerta chegava. Confere só quando há sinal de
+  /// divergência, para não regravar a cada abertura do app.
+  Future<void> _ensureRegisteredOnServer() async {
+    if (_disposed || _registering || state.isSubscribing) return;
+    if (!state.isSubscribed ||
+        state.permissionState != NotificationPermissionState.granted) {
+      return;
+    }
+    final vapidKey = state.vapidPublicKey;
+    if (vapidKey == null || vapidKey.isEmpty) return;
+
+    _registering = true;
+    try {
+      final current = await _bridge.getSubscription();
+      if (current == null) return;
+      final marker = _registrationMarker(current.endpoint);
+      if (marker == null) return;
+      final prefs = await SharedPreferences.getInstance();
+      if (state.subscriptionCount > 0 &&
+          prefs.getString(pushRegisteredForPrefKey) == marker) {
+        return;
+      }
+      if (_disposed || state.isSubscribing) return;
+      // Devolve a inscrição atual, ou a refaz se a chave da central mudou.
+      final subscription = await _bridge.subscribe(vapidKey);
+      if (_disposed) return;
+      if (subscription == null) {
+        state = state.copyWith(isSubscribed: false);
+        return;
+      }
+      await _registerOnServer(subscription);
+      if (_disposed) return;
+      if (state.subscriptionCount == 0) {
+        state = state.copyWith(subscriptionCount: 1);
+      }
+    } on ApiException catch (err) {
+      if (!err.isForbidden) return;
+      // É de outra conta que usou este navegador: os alertas dela não podem
+      // continuar chegando aqui. Quem entrou agora decide se quer os seus.
+      try {
+        await _bridge.unsubscribe();
+        if (!_disposed) state = state.copyWith(isSubscribed: false);
+      } catch (_) {
+        // O navegador recusou agora: a próxima abertura tenta de novo.
+      }
+    } catch (_) {
+      // Sem rede ou serviço de push fora: a próxima abertura confere de novo.
+    } finally {
+      _registering = false;
+    }
+  }
+
   /// Sincroniza status do servidor (`GET /push/status`, `GET /push/vapid-public-key`)
   /// e verifica a assinatura ativa no navegador.
   Future<void> refreshStatus() async {
     if (_disposed) return;
     _refreshSupportSnapshot();
 
+    var statusFetched = false;
     if (ref.read(authProvider).isAuthenticated) {
       final api = ref.read(apiClientProvider);
       try {
@@ -267,6 +352,7 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
             statusLoaded: true,
             clearError: true,
           );
+          statusFetched = true;
         }
       } catch (err) {
         if (!_disposed) {
@@ -276,6 +362,7 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
     }
 
     await _syncBrowserSubscription();
+    if (statusFetched) await _ensureRegisteredOnServer();
   }
 
   /// Solicita permissão de notificação ao navegador e inscreve Web Push se suportado.
@@ -365,12 +452,7 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
         );
       }
 
-      await ref
-          .read(apiClientProvider)
-          .post<dynamic>(
-            '/push/subscriptions',
-            data: subscription.toApiPayload(),
-          );
+      await _registerOnServer(subscription);
 
       if (_disposed) return false;
       state = state.copyWith(

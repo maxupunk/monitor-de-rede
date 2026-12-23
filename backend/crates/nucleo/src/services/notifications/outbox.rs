@@ -11,7 +11,8 @@
 //! segundos na entrega:
 //!
 //! - **Entrega ao menos uma vez**: a linha fica `pending` até os canais serem
-//!   chamados. Processo que morre no meio reenvia no ciclo seguinte.
+//!   chamados. Processo que morre no meio reenvia no ciclo seguinte. O canal
+//!   que falhou enquanto outro aceitou tem a fila dele ([`super::redelivery`]).
 //! - **Cooldown**: a última entrega de cada par (regra, alvo) está gravada.
 //! - **Agrupamento**: mensagens represadas do mesmo grupo saem consolidadas.
 //! - **Inibição**: a linha inibível espera a carência e é julgada na entrega,
@@ -35,12 +36,13 @@ use crate::{
         alerts::{catalog::templates, inhibition},
         maintenance_windows::is_under_maintenance,
         notifications::{
-            contracts::{NotificationMessage, Severity},
+            contracts::{ChannelOutcome, NotificationMessage, Severity},
             formatter,
             policy::{
                 self, Decision, DeliveryInput, DeliveryLog, DigestPolicy, NotificationKind,
                 NotificationPolicy, SuppressReason,
             },
+            redelivery,
             revival::{self, Standing},
             service::Delivery,
             NotificationService,
@@ -50,10 +52,10 @@ use crate::{
 };
 
 /// Valores de `notification_outbox.status`.
-const PENDING: &str = "pending";
-const PROCESSING: &str = "processing";
-const SENT: &str = "sent";
-const SUPPRESSED: &str = "suppressed";
+pub(super) const PENDING: &str = "pending";
+pub(super) const PROCESSING: &str = "processing";
+pub(super) const SENT: &str = "sent";
+pub(super) const SUPPRESSED: &str = "suppressed";
 
 /// Prazo após o qual uma linha presa em `processing` (crash no meio do envio)
 /// volta a ficar elegível para entrega. A passagem viva renova o carimbo
@@ -236,12 +238,27 @@ pub async fn enqueue(ctx: &AppContext, request: NotificationRequest) -> AppResul
 ///
 /// Chamado a cada ciclo do scheduler. Falha de canal **não** sobe (§8.9): se
 /// nenhum canal aceitou, a mensagem espera e tenta de novo
-/// ([`policy::retry_at`]) até o prazo; se algum aceitou, está entregue.
+/// ([`policy::retry_at`]) até o prazo; se algum aceitou, está entregue, e só os
+/// que falharam a recebem depois ([`redelivery`]).
 ///
 /// # Errors
 ///
 /// Propaga erro do banco.
 pub async fn dispatch_pending(ctx: &AppContext) -> AppResult<DispatchStats> {
+    // Uma instância só de canais por passagem: antes da Fase 4, cada alerta
+    // relia o ambiente para montar os quatro destinos do zero.
+    let channels = NotificationService::with_default_channels();
+    let expired = redelivery::expire(&ctx.db, Utc::now()).await?;
+    let mut stats = dispatch_messages(ctx, &channels).await?;
+    stats.suppressed += expired;
+    redelivery::dispatch(ctx, &channels, &mut stats).await?;
+    Ok(stats)
+}
+
+async fn dispatch_messages(
+    ctx: &AppContext,
+    channels: &NotificationService,
+) -> AppResult<DispatchStats> {
     let now = Utc::now();
     let revived = revival::revive(&ctx.db, now).await?;
     if revived > 0 {
@@ -297,15 +314,20 @@ pub async fn dispatch_pending(ctx: &AppContext) -> AppResult<DispatchStats> {
         )
         .await?;
     }
-    let deliverable = settle_revived(ctx, deliverable, &mut stats, now).await?;
+    let deliverable = settle_problems(ctx, deliverable, &mut stats, now).await?;
     let deliverable = settle_resolutions(ctx, deliverable, &mut stats, now).await?;
     if deliverable.is_empty() {
         return Ok(stats);
     }
 
-    // Uma instância só de canais por passagem: antes da Fase 4, cada alerta
-    // relia o ambiente para montar os quatro destinos do zero.
-    let channels = NotificationService::with_default_channels();
+    // Os canais com mensagem atrasada não são tentados aqui: a nova entra atrás
+    // das outras. O que falhar nesta passagem também não é tentado de novo nela
+    // — um canal fora custaria o tempo limite a cada grupo.
+    let mut behind: HashMap<String, bool> = redelivery::backlog(&ctx.db)
+        .await?
+        .into_iter()
+        .map(|channel| (channel, true))
+        .collect();
     let claimed_ids: Vec<i64> = deliverable.iter().map(|row| row.id).collect();
     let areas = areas_of_rules(&ctx.db, &deliverable).await?;
     let mut groups = by_group(deliverable, &areas).into_iter();
@@ -327,19 +349,39 @@ pub async fn dispatch_pending(ctx: &AppContext) -> AppResult<DispatchStats> {
         } else {
             message.metadata = serde_json::json!({ "area": area.id() });
         }
-        match channels.deliver(ctx, &message).await {
-            Delivery::Done => {
+        let outcomes = channels.attempt_all(ctx, &message, &behind).await;
+        let results: Vec<ChannelOutcome> = outcomes.iter().map(|(_, outcome)| *outcome).collect();
+        match Delivery::of(&results) {
+            Delivery::Rejected if behind.is_empty() => {
+                give_up(ctx, &ids, &mut stats, now).await?;
+            }
+            Delivery::Done | Delivery::Rejected => {
+                for (channel, outcome) in outcomes {
+                    if outcome == ChannelOutcome::Unreachable {
+                        behind.insert(channel, false);
+                    }
+                }
+                for (channel, wake) in &behind {
+                    redelivery::queue(&ctx.db, channel, &message, *wake, now).await?;
+                }
                 stats.delivered += 1;
                 if rows.len() > 1 {
                     stats.consolidated += rows.len() as u64;
                 }
                 mark(ctx, &ids, SENT, None, now).await?;
             }
-            Delivery::Rejected => {
-                give_up(ctx, &ids, &mut stats, now).await?;
-            }
             Delivery::Retry => {
                 retry_later(ctx, &rows, &mut stats, now).await?;
+                // Um canal com fila nem foi tentado, e pode ser justamente o
+                // que já voltou: a fila dele sai agora, para esta mensagem
+                // passar por ele na próxima tentativa.
+                for channel in behind
+                    .iter()
+                    .filter(|(_, wake)| **wake)
+                    .map(|(name, _)| name)
+                {
+                    redelivery::wake(&ctx.db, channel, now).await?;
+                }
                 // Com todos os canais fora, insistir grupo a grupo só seguraria
                 // o ciclo pelo tempo limite de cada um. Os demais voltam logo —
                 // e não atrás deste, que pode ser o único problema.
@@ -356,9 +398,11 @@ pub async fn dispatch_pending(ctx: &AppContext) -> AppResult<DispatchStats> {
     Ok(stats)
 }
 
-/// As linhas que voltaram para a fila ([`revival`]): sai a do problema visto de
-/// novo, espera a que ninguém conferiu, cala a do que acabou.
-async fn settle_revived(
+/// Os avisos de problema que ainda valem: sai de cena o do alerta silenciado,
+/// encerrado ou apagado enquanto a mensagem esperava. Dos que voltaram para a
+/// fila ([`revival`]), sai o do problema visto de novo, espera o que ninguém
+/// conferiu, cala o do que acabou.
+async fn settle_problems(
     ctx: &AppContext,
     rows: Vec<notification_outbox::Model>,
     stats: &mut DispatchStats,
@@ -368,7 +412,16 @@ async fn settle_revived(
     let mut deliverable = Vec::with_capacity(rows.len());
     let mut unknown = Vec::new();
     for row in rows {
+        if !announces_problem(&row) {
+            deliverable.push(row);
+            continue;
+        }
         let event = revival::event_id_of(&row).and_then(|id| events.get(&id));
+        if let Some(reason) = revival::withdrawal_of(&row, event, now) {
+            stats.suppressed += 1;
+            mark(ctx, &[row.id], SUPPRESSED, Some(reason), now).await?;
+            continue;
+        }
         match revival::standing_of(&row, event, now) {
             None | Some(Standing::Confirmed) => deliverable.push(row),
             Some(Standing::Unknown) => unknown.push(row.id),
@@ -467,7 +520,7 @@ async fn retry_later(
 ) -> AppResult<()> {
     let mut expired = Vec::new();
     for row in rows {
-        match policy::retry_at(row.created_at.with_timezone(&Utc), now) {
+        match policy::retry_at(revival::waiting_since(row), now) {
             Some(after) => postpone(ctx, &[row.id], after).await?,
             None => expired.push(row.id),
         }
@@ -480,7 +533,7 @@ async fn retry_later(
     give_up(ctx, &expired, stats, now).await
 }
 
-async fn give_up(
+pub(super) async fn give_up(
     ctx: &AppContext,
     ids: &[i64],
     stats: &mut DispatchStats,
@@ -491,7 +544,7 @@ async fn give_up(
 }
 
 /// Devolve à fila linhas que esta passagem reservou, para depois de `after`.
-async fn postpone(ctx: &AppContext, ids: &[i64], after: DateTime<Utc>) -> AppResult<()> {
+pub(super) async fn postpone(ctx: &AppContext, ids: &[i64], after: DateTime<Utc>) -> AppResult<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -528,6 +581,23 @@ async fn claim_pending_batch(
     db: &DatabaseConnection,
     now: DateTime<Utc>,
 ) -> AppResult<Vec<notification_outbox::Model>> {
+    claim_due(
+        db,
+        Condition::all().add(notification_outbox::Column::Kind.ne(redelivery::KIND)),
+        DISPATCH_BATCH,
+        now,
+    )
+    .await
+}
+
+/// O claim de [`claim_pending_batch`] para o recorte `only` do diário, até
+/// `limit` linhas.
+pub(super) async fn claim_due(
+    db: &DatabaseConnection,
+    only: Condition,
+    limit: u64,
+    now: DateTime<Utc>,
+) -> AppResult<Vec<notification_outbox::Model>> {
     let txn = begin_write(db).await?;
     let stale_before: sea_orm::prelude::DateTimeWithTimeZone =
         (now - Duration::minutes(STALE_CLAIM_MINUTES)).into();
@@ -549,8 +619,9 @@ async fn claim_pending_batch(
     let due = notification_outbox::Entity::find()
         .filter(notification_outbox::Column::Status.eq(PENDING))
         .filter(notification_outbox::Column::DeliverAfter.lte(now))
+        .filter(only)
         .order_by_asc(notification_outbox::Column::Id)
-        .limit(DISPATCH_BATCH)
+        .limit(limit)
         .lock_with_behavior(
             sea_orm::sea_query::LockType::Update,
             sea_orm::sea_query::LockBehavior::SkipLocked,
@@ -642,7 +713,7 @@ fn by_group(
         .collect()
 }
 
-fn single_message(row: &notification_outbox::Model) -> NotificationMessage {
+pub(super) fn single_message(row: &notification_outbox::Model) -> NotificationMessage {
     let mut metadata = row.metadata.clone();
     if let Some(metadata) = metadata.as_object_mut() {
         metadata.remove(revival::REVIVAL);
@@ -725,7 +796,7 @@ async fn group_label<C: ConnectionTrait>(db: &C, group: &str) -> AppResult<Strin
 /// Marca as linhas com o desfecho. `sent_at` é carimbado nos dois casos: o
 /// cooldown e o agrupamento medem do instante da **decisão**, e uma linha
 /// suprimida por inibição não deve reabrir a janela do grupo.
-async fn mark(
+pub(super) async fn mark(
     ctx: &AppContext,
     ids: &[i64],
     status: &str,

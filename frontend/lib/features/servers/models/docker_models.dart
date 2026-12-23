@@ -845,13 +845,31 @@ class DockerOperationState {
   final String hostKey;
   final String kind;
   final String target;
-  final String state; // 'running' | 'succeeded' | 'failed'
+
+  /// `running`, `succeeded` ou `failed`, como a central envia; ou
+  /// [dockerOperationUnknown], quando o SSE caiu no meio dela.
+  final String state;
   final List<String> lines;
   final String? message;
   final String updatedAt;
 
   bool get isRunning => state == 'running';
+
+  DockerOperationState copyWith({String? state, String? message}) =>
+      DockerOperationState(
+        operationId: operationId,
+        hostKey: hostKey,
+        kind: kind,
+        target: target,
+        state: state ?? this.state,
+        lines: lines,
+        message: message ?? this.message,
+        updatedAt: updatedAt,
+      );
 }
+
+/// Operação sem notícia desde uma queda do SSE.
+const String dockerOperationUnknown = 'unknown';
 
 @immutable
 class DockerLogStreamState {

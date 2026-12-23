@@ -66,14 +66,15 @@ impl ImageStore for Registry {
         let repo = catalog::repository(&ctx.db, repository)
             .await?
             .ok_or_else(missing)?;
-        let manifest = catalog::resolve(&ctx.db, repo.id, tag)
+        let txn = begin_write(&ctx.db).await?;
+        catalog::lock_repository(&txn, repo.id).await?;
+        let manifest = catalog::resolve(&txn, repo.id, tag)
             .await?
             .ok_or_else(missing)?;
         let digest: Digest = manifest
             .digest
             .parse()
             .map_err(|_| AppError::validation("Digest gravado inválido"))?;
-        let txn = begin_write(&ctx.db).await?;
         for alias in aliases {
             catalog::set_tag(&txn, repo.id, alias, &digest).await?;
         }

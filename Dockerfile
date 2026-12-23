@@ -261,12 +261,9 @@ ENV LOCO_ENV=production \
 EXPOSE 3333
 EXPOSE 51820/udp
 
-# `--production` é obrigatório aqui, não um detalhe de gosto: sem ele o `doctor`
-# roda `check_deps()`, que lê o `Cargo.lock` — e a imagem de runtime só recebe o
-# binário, o `config/` e a SPA. O check falha com
-# `VersionCheck(LockfileError(...))` e todo container nasce `unhealthy` mesmo
-# com a API respondendo. Com a flag, sobra o que interessa em produção: a
-# conexão com o banco.
+# A API respondendo e o watcher do WireGuard vivo (`docker/healthcheck.sh`). O
+# banco fica de fora: a queda dele é passageira e reiniciar a central não a
+# resolve.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["/usr/local/bin/healthcheck.sh"]
 

@@ -2,8 +2,11 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:netmonitor_app/features/core/models/log_models.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/widgets/device_form_sheet.dart';
+import 'package:netmonitor_app/shared/widgets/widgets.dart';
+import 'package:netmonitor_app/theme/app_theme.dart';
 
 import 'support/fake_api.dart';
 
@@ -213,5 +216,112 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(find.textContaining('OUI: Novo'), findsOneWidget);
+  });
+
+  group('dispositivo da VPN', () {
+    TextField ipField(WidgetTester tester) => tester.widget<TextField>(
+      find.descendant(
+        of: find.widgetWithText(TextFormField, 'Endereço IP'),
+        matching: find.byType(TextField),
+      ),
+    );
+
+    DeviceModel vpnDevice(String ip, {String? cidr = '127.8.0.0/24'}) =>
+        DeviceModel.fromJson(<String, dynamic>{
+          'id': 1,
+          'name': 'Filial',
+          'type': 'router',
+          'status': 'online',
+          'ipAddress': ip,
+          'vpnPeer': <String, dynamic>{'id': 4, 'networkCidr': ?cidr},
+        });
+
+    testWidgets('o IP do túnel não pode ser trocado', (tester) async {
+      // O estado ao vivo não pode soltar o campo.
+      final device = vpnDevice('127.8.0.5').copyWith(status: 'offline');
+      await _open(tester, _api(), existing: device);
+      expect(ipField(tester).readOnly, isTrue);
+      expect(find.text('IP fixo do túnel VPN'), findsOneWidget);
+    });
+
+    testWidgets('sem saber a faixa, o IP continua fixo', (tester) async {
+      await _open(tester, _api(), existing: vpnDevice('127.0.0.1', cidr: null));
+      expect(ipField(tester).readOnly, isTrue);
+      expect(find.textContaining('Fora da faixa'), findsNothing);
+    });
+
+    testWidgets('IP de fora da faixa pode ser consertado', (tester) async {
+      final api = _api();
+      await _open(tester, api, existing: vpnDevice('127.0.0.1'));
+      expect(ipField(tester).readOnly, isFalse);
+      expect(
+        find.textContaining('Fora da faixa da VPN: informe o IP do túnel'),
+        findsOneWidget,
+      );
+      await tester.enterText(_field('Endereço IP'), '127.8.0.5');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Fora da faixa'), findsNothing);
+      // Digitar o certo não trava o campo antes de salvar.
+      expect(ipField(tester).readOnly, isFalse);
+      await _save(tester);
+      expect(
+        api.callsTo('PUT /devices/1').single.json['ipAddress'],
+        '127.8.0.5',
+      );
+    });
+
+    testWidgets('a recusa do servidor aparece no formulário', (tester) async {
+      const reason = 'O IP precisa estar na faixa da VPN.';
+      await _open(
+        tester,
+        _api(<String, FakeHandler>{
+          'PUT /devices/1': (_) =>
+              const FakeFailure(422, <String, dynamic>{'message': reason}),
+        }),
+        existing: vpnDevice('127.0.0.1'),
+      );
+      await _save(tester);
+      expect(find.text(reason), findsOneWidget);
+      expect(find.text('Salvar alterações'), findsOneWidget);
+    });
+
+    testWidgets('sem túnel, o IP continua editável', (tester) async {
+      await _open(tester, _api());
+      expect(ipField(tester).readOnly, isFalse);
+      expect(find.text('IP fixo do túnel VPN'), findsNothing);
+    });
+  });
+
+  group('resultado do Syslog automático', () {
+    Future<void> show(WidgetTester tester, {required bool confirmed}) =>
+        pumpWithApi(
+          tester,
+          _api(),
+          DeviceSyslogSetupPanel(
+            enabled: true,
+            loading: false,
+            onToggle: (_) {},
+            provisionResult: ProvisionLoggingResponse(confirmed: confirmed),
+          ),
+          scroll: true,
+        );
+
+    testWidgets('sem log recebido, avisa em vez de dar por certo', (
+      tester,
+    ) async {
+      await show(tester, confirmed: false);
+      final message = find.text(syslogNotConfirmedMessage);
+      expect(message, findsOneWidget);
+      final panel = tester.widget<NestedPanel>(
+        find.ancestor(of: message, matching: find.byType(NestedPanel)).first,
+      );
+      expect(panel.tone, SemanticTone.warning);
+    });
+
+    testWidgets('com log recebido, confirma', (tester) async {
+      await show(tester, confirmed: true);
+      expect(find.text('Syslog configurado e confirmado!'), findsOneWidget);
+      expect(find.text(syslogNotConfirmedMessage), findsNothing);
+    });
   });
 }

@@ -415,7 +415,7 @@ class AskedScreen {
   const AskedScreen({
     required this.id,
     required this.label,
-    required this.icon,
+    this.icon = 'mdi-view-dashboard-outline',
   });
 
   final String id;

@@ -6,6 +6,7 @@ import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_restore_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -110,10 +111,10 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
       await ref.read(deploysProvider.notifier).approveRun(_runId, when: when);
     } catch (err) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Erro ao aprovar deploy: ${describeError(err)}'),
-          ),
+        setState(() => _acting = false);
+        await showDockerActionError(
+          context,
+          'Não foi possível aprovar o deploy: ${describeActionError(err)}',
         );
       }
     } finally {
@@ -135,10 +136,10 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
           .rejectRun(_runId, reason: reason);
     } catch (err) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Erro ao rejeitar deploy: ${describeError(err)}'),
-          ),
+        setState(() => _acting = false);
+        await showDockerActionError(
+          context,
+          'Não foi possível recusar o deploy: ${describeActionError(err)}',
         );
       }
     } finally {
@@ -161,10 +162,10 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
       await ref.read(deploysProvider.notifier).cancelRun(_runId);
     } catch (err) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Erro ao cancelar deploy: ${describeError(err)}'),
-          ),
+        setState(() => _acting = false);
+        await showDockerActionError(
+          context,
+          'Não foi possível cancelar o deploy: ${describeActionError(err)}',
         );
       }
     } finally {
@@ -173,6 +174,7 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
   }
 
   Future<void> _restoreVersion() async {
+    if (_acting) return;
     final ok = await showConfirmActionDialog(
       context: context,
       title: 'Restaurar versão anterior?',
@@ -198,10 +200,9 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
     } catch (err) {
       if (!mounted) return;
       setState(() => _acting = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Erro ao restaurar versão: ${describeError(err)}'),
-        ),
+      await showDockerActionError(
+        context,
+        'Não foi possível restaurar a versão: ${describeActionError(err)}',
       );
     }
   }

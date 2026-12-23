@@ -152,6 +152,27 @@ StatusVisual deployWorkflowStatusMeta(String workflow) {
   };
 }
 
+/// O que dizer ao terminar o assistente: o próximo passo muda com quem compila
+/// e com o push chegar ou não à central (só com o GitHub App).
+String deploySetupNextStep({
+  required String builder,
+  required bool pushReachesCentral,
+  required bool requiresApproval,
+  required String reference,
+}) {
+  if (builder != 'netmonitor') {
+    return 'Alvo configurado. Falta o workflow no repositório: confira em '
+        '"Ligar o GitHub", na aplicação.';
+  }
+  if (!pushReachesCentral) {
+    return 'Deploy configurado. Sem o GitHub App, o push não avisa a central: '
+        'use "Compilar agora" para publicar.';
+  }
+  final then = requiresApproval ? 'espera a sua aprovação' : 'publica';
+  return 'Deploy configurado: o próximo push em $reference compila e $then. '
+      'Para começar já, use "Compilar agora".';
+}
+
 /// O que o console vazio diz: ainda vem saída ou já não vem mais.
 String emptyConsoleMessage({required bool finished}) => finished
     ? '(Terminou sem registrar saída no console.)'

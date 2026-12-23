@@ -1,12 +1,14 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/core/utils/network_address_utils.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
 import 'package:netmonitor_app/features/network/providers/sites_networks_provider.dart';
+import 'package:netmonitor_app/core/realtime/stream_resync.dart';
 import 'package:netmonitor_app/features/network/widgets/device_delete_dialog.dart';
 import 'package:netmonitor_app/features/network/widgets/device_form_sheet.dart';
 import 'package:netmonitor_app/features/network/widgets/diagnostics_dialogs.dart';
@@ -224,10 +226,17 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
 
   @override
   Widget build(BuildContext context) {
+    listenStreamReconnect(
+      ref,
+      () => ref.read(devicesProvider.notifier).fetchDevices(),
+    );
     final state = ref.watch(devicesProvider);
     final sites = ref.watch(sitesProvider).items;
     final networks = ref.watch(networksProvider).items;
-    final canWrite = ref.watch(authProvider).canWrite;
+    final auth = ref.watch(authProvider);
+    final canWrite = auth.canWriteIn(ProductArea.core);
+    final canWriteNetwork = auth.canWriteIn(ProductArea.network);
+    final canReadNetwork = auth.canRead(ProductArea.network);
 
     final vendors =
         state.items
@@ -360,11 +369,12 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                       ),
                       const SizedBox(width: 8),
                     ],
-                    OutlinedButton.icon(
-                      onPressed: () => showSnmpProfilesDialog(context),
-                      icon: const Icon(Icons.tune, size: 18),
-                      label: const Text('Perfis SNMP'),
-                    ),
+                    if (canReadNetwork)
+                      OutlinedButton.icon(
+                        onPressed: () => showSnmpProfilesDialog(context),
+                        icon: const Icon(Icons.tune, size: 18),
+                        label: const Text('Perfis SNMP'),
+                      ),
                     if (canWrite) ...<Widget>[
                       const SizedBox(width: 8),
                       FilledButton.icon(
@@ -382,38 +392,40 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                         label: const Text('Novo'),
                       ),
                     ],
-                    PopupMenuButton<String>(
-                      tooltip: 'Mais ações',
-                      icon: const Icon(Icons.more_vert),
-                      onSelected: (value) {
-                        if (value == 'snmp_profiles') {
-                          showSnmpProfilesDialog(context);
-                        } else if (value == 'batch_parent') {
-                          _openBatchParentSheet(state.items);
-                        }
-                      },
-                      itemBuilder: (_) => <PopupMenuEntry<String>>[
-                        const PopupMenuItem<String>(
-                          value: 'snmp_profiles',
-                          child: ListTile(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            leading: Icon(Icons.tune),
-                            title: Text('Perfis SNMP'),
-                          ),
-                        ),
-                        if (canWrite && state.items.length > 1)
-                          const PopupMenuItem<String>(
-                            value: 'batch_parent',
-                            child: ListTile(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              leading: Icon(Icons.account_tree_outlined),
-                              title: Text('Definir pai em lote'),
+                    if (canReadNetwork || canWrite)
+                      PopupMenuButton<String>(
+                        tooltip: 'Mais ações',
+                        icon: const Icon(Icons.more_vert),
+                        onSelected: (value) {
+                          if (value == 'snmp_profiles') {
+                            showSnmpProfilesDialog(context);
+                          } else if (value == 'batch_parent') {
+                            _openBatchParentSheet(state.items);
+                          }
+                        },
+                        itemBuilder: (_) => <PopupMenuEntry<String>>[
+                          if (canReadNetwork)
+                            const PopupMenuItem<String>(
+                              value: 'snmp_profiles',
+                              child: ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                leading: Icon(Icons.tune),
+                                title: Text('Perfis SNMP'),
+                              ),
                             ),
-                          ),
-                      ],
-                    ),
+                          if (canWrite && state.items.length > 1)
+                            const PopupMenuItem<String>(
+                              value: 'batch_parent',
+                              child: ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                leading: Icon(Icons.account_tree_outlined),
+                                title: Text('Definir pai em lote'),
+                              ),
+                            ),
+                        ],
+                      ),
                   ],
                 ],
               ),
@@ -686,6 +698,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                         return _DeviceCard(
                           device: device,
                           canWrite: canWrite,
+                          canScanPorts: canWriteNetwork,
                           onOpen: () => context.go('/devices/${device.id}'),
                           onEdit: () => showDeviceFormSheet(
                             context: context,
@@ -710,6 +723,7 @@ class _DeviceCard extends StatelessWidget {
   const _DeviceCard({
     required this.device,
     required this.canWrite,
+    required this.canScanPorts,
     required this.onOpen,
     required this.onEdit,
     required this.onDelete,
@@ -717,6 +731,9 @@ class _DeviceCard extends StatelessWidget {
 
   final DeviceModel device;
   final bool canWrite;
+
+  /// A varredura de portas é da área Rede; o resto do diagnóstico, do Núcleo.
+  final bool canScanPorts;
   final VoidCallback onOpen;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
@@ -847,7 +864,7 @@ class _DeviceCard extends StatelessWidget {
                               deviceName: device.name,
                             ),
                           ),
-                        if (device.hasIp) ...<Widget>[
+                        if (canWrite && device.hasIp)
                           IconButton(
                             tooltip: 'Traceroute',
                             visualDensity: VisualDensity.compact,
@@ -857,6 +874,7 @@ class _DeviceCard extends StatelessWidget {
                               initialHost: device.ipAddress,
                             ),
                           ),
+                        if (canScanPorts && device.hasIp)
                           IconButton(
                             tooltip: 'Port Scan',
                             visualDensity: VisualDensity.compact,
@@ -866,16 +884,16 @@ class _DeviceCard extends StatelessWidget {
                               initialHost: device.ipAddress,
                             ),
                           ),
-                        ],
-                        IconButton(
-                          tooltip: 'Playbook de diagnóstico',
-                          visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.playlist_play, size: 18),
-                          onPressed: () => showDiagnosticPlaybookDialog(
-                            context,
-                            device: device,
+                        if (canWrite)
+                          IconButton(
+                            tooltip: 'Playbook de diagnóstico',
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.playlist_play, size: 18),
+                            onPressed: () => showDiagnosticPlaybookDialog(
+                              context,
+                              device: device,
+                            ),
                           ),
-                        ),
                       ],
                     ),
                   ),

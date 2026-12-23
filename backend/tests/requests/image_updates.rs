@@ -5,24 +5,31 @@
 use backend::app::App;
 use chrono::Utc;
 use loco_rs::{app::AppContext, testing::prelude::*, TestServer};
-use netmonitor_core::models::{image_update_checks, image_update_policies, users};
+use netmonitor_core::{
+    agents::HostKey,
+    events::EventBus,
+    models::{image_update_checks, image_update_policies, image_update_runs, users},
+};
 use netmonitor_servers::{
     deploys::{access, credentials, oidc::GithubClaims},
     dtos::{
         deploys::CredentialInput,
-        image_updates::{ImageHookInput, ImageHookItem},
+        image_updates::{ApplySelection, ImageHookInput, ImageHookItem},
     },
     image_updates::{
-        auto, dispatcher,
+        auto, dispatcher, events,
         runs::{self, NewRun},
         RunStatus, RunTrigger,
     },
 };
-use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
 use serde_json::{json, Value};
 use serial_test::serial;
 
-use super::{agent_harness::enrolled_agent, prepare_data};
+use super::{
+    agent_harness::{connect_tunnel_agent, enrolled_agent},
+    prepare_data,
+};
 
 async fn session(
     request: &mut TestServer,
@@ -294,6 +301,64 @@ async fn visao_do_host_runs_reivindicacao_e_hook_sem_token() {
         let awaiting_id = created[0].id;
         let queued_id = created[1].id;
 
+        // Dois cliques: o segundo pedido do mesmo container é recusado, e com
+        // um deles recriando o container o outro espera a vez.
+        let pick = ApplySelection::Containers(vec!["web".into()]);
+        let (_, first) = runs::enqueue_manual(&ctx.db, agent.id, &pick, "Max")
+            .await
+            .expect("primeiro clique");
+        for selection in [pick, ApplySelection::All] {
+            let error = runs::enqueue_manual(&ctx.db, agent.id, &selection, "Max")
+                .await
+                .expect_err("segundo clique");
+            assert!(error.to_string().contains("já está sendo"), "{error}");
+        }
+        let revert = runs::create(
+            &ctx.db,
+            &[NewRun {
+                probe_id: agent.id,
+                container_name: "web".into(),
+                project: Some("portal".into()),
+                image: "nginx:alpine".into(),
+                trigger: RunTrigger::Revert,
+                status: RunStatus::Queued,
+                batch_id: None,
+                position: 0,
+                from_image_id: None,
+                from_digest: None,
+                expected_digest: None,
+                revert_to: Some(digest_old.clone()),
+                requested_by: Some("Max".into()),
+                github_repository: None,
+                github_ref: None,
+                commit_sha: None,
+                not_before: None,
+            }],
+        )
+        .await
+        .expect("reversão");
+        let now = Utc::now();
+        assert!(runs::claim(&ctx.db, first[0].id, now)
+            .await
+            .expect("claim")
+            .is_some());
+        assert!(runs::claim(&ctx.db, revert[0].id, now)
+            .await
+            .expect("claim")
+            .is_none());
+        assert!(
+            runs::cancel(&ctx.db, agent.id, first[0].id, None, now)
+                .await
+                .is_err(),
+            "a que já começou não é cancelada"
+        );
+        for id in [first[0].id, revert[0].id] {
+            image_update_runs::Entity::delete_by_id(id)
+                .exec(&ctx.db)
+                .await
+                .expect("limpa");
+        }
+
         // Reivindicação atômica: só o primeiro ganha.
         let first_claim = runs::claim(&ctx.db, queued_id, Utc::now())
             .await
@@ -534,6 +599,38 @@ async fn hook_oidc_e_credencial_por_registry() {
             .await
             .expect("mismatch");
         assert!(mismatch.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn agente_que_volta_destrava_a_tela_de_atualizacoes() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let routine = tokio::spawn(dispatcher::run(ctx.clone()));
+        let (agent, _) = enrolled_agent(&ctx, "srv-volta").await;
+        let key = format!("agent-{}", agent.id);
+        let bus = EventBus::from_context(&ctx).expect("barramento");
+        let online = || {
+            bus.current_snapshots().into_iter().find_map(|event| {
+                (event.event_type == "docker:updates" && event.payload["hostKey"] == key)
+                    .then(|| event.payload["online"].as_bool())
+                    .flatten()
+            })
+        };
+        // A tela guardou o estado de quando o agente estava fora.
+        events::publish_host(&ctx, &HostKey::agent(agent.id)).await;
+        assert_eq!(online(), Some(false));
+
+        let _link = connect_tunnel_agent(&ctx, &agent, "127.0.0.1:5432").await;
+        for _ in 0..100 {
+            if online() == Some(true) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(online(), Some(true), "o snapshot acompanha a conexão");
+        routine.abort();
     })
     .await;
 }

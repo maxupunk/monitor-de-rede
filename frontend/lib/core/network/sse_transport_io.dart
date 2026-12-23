@@ -42,7 +42,9 @@ class IoSseTransport implements SseTransport {
 
     unawaited(() async {
       try {
-        final response = await client.send(request);
+        // Sem prazo, uma rede que engole os pacotes deixaria a tela em
+        // "Conectando" para sempre, sem nova tentativa.
+        final response = await client.send(request).timeout(idleTimeout);
         if (_closed) return;
         if (response.statusCode < 200 || response.statusCode >= 300) {
           onError(SseHttpException(response.statusCode));

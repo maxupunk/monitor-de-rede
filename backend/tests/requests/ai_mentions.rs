@@ -248,3 +248,33 @@ async fn pergunta_ao_usuario_encerra_a_rodada_sem_nova_chamada() {
     })
     .await;
 }
+
+/// O `@` só oferece o que é das áreas de quem pergunta (ADR 019).
+#[tokio::test]
+#[serial]
+async fn arroba_nao_oferece_fonte_de_area_sem_acesso() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |request, ctx| async move {
+        let sessao = prepare_data::init_operator(&ctx).await;
+        let (h, v) = prepare_data::auth_header(&sessao.token);
+        let mut active: netmonitor_core::models::_entities::users::ActiveModel = sessao.user.into();
+        active.role = Set("operator".into());
+        active.area_roles = Set(Some(json!({ "network": "viewer" })));
+        active.update(&ctx.db).await.unwrap();
+
+        let lista: Value = request
+            .get("/api/ai/mentions?q=")
+            .add_header(h, v)
+            .await
+            .json();
+        let ids: Vec<&str> = lista
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["kind"] == "source")
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"logs") && ids.contains(&"wifi"), "{ids:?}");
+        assert!(!ids.contains(&"docker"), "sem acesso a Servidores: {ids:?}");
+    })
+    .await;
+}

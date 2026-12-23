@@ -8,6 +8,10 @@ import 'package:netmonitor_app/core/network/sse_transport.dart';
 /// Máximo de espera no backoff exponencial (30s — igual a `events.ts`).
 const int maxSseReconnectDelayMs = 30000;
 
+/// A cada quantas falhas seguidas a sessão é conferida: a primeira vez, quando a
+/// queda já passou de um reinício rápido da central (1 + 2 + 4 + 8 + 16 s).
+const int sessionCheckAttempt = 6;
+
 enum SseConnectionState { disconnected, connecting, connected, reconnecting }
 
 /// Erro HTTP retornado ao tentar abrir um stream SSE (ex.: 401 token expirado).
@@ -136,12 +140,22 @@ class SseClient {
     SseTransport Function()? transportFactory,
     Duration Function(int attempt)? backoffCalculator,
     this.onUnauthorized,
+    this.onOutageProlonged,
   }) : _transportFactory = transportFactory ?? createPlatformSseTransport,
        _backoffCalculator = backoffCalculator ?? computeSseBackoffDelay;
 
   final SseTransport Function() _transportFactory;
   final Duration Function(int attempt) _backoffCalculator;
   final VoidCallback? onUnauthorized;
+
+  /// Chamado a cada [sessionCheckAttempt] falhas seguidas (uns 3 min, depois da
+  /// primeira): numa queda longa, a central pode só voltar depois da primeira
+  /// conferência.
+  ///
+  /// O `EventSource` do navegador não diz o status HTTP: um 401 (sessão que
+  /// venceu enquanto o painel ficou aberto) parece queda de rede e reconectaria
+  /// para sempre. Aqui quem usa o stream confere a sessão por HTTP.
+  final VoidCallback? onOutageProlonged;
 
   final StreamController<SseEvent> _eventController =
       StreamController<SseEvent>.broadcast();
@@ -248,6 +262,9 @@ class SseClient {
       _reconnectTimer = null;
       _openTransport();
     });
+    if (_reconnectAttempts % sessionCheckAttempt == 0) {
+      onOutageProlonged?.call();
+    }
   }
 
   void _closeTransport() {

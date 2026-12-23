@@ -7,6 +7,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -227,8 +228,9 @@ class _DeployEnvBodyState extends ConsumerState<_DeployEnvBody>
       );
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Erro ao abrir versão: ${describeError(err)}')),
+      await showDockerActionError(
+        context,
+        'Não foi possível abrir a versão: ${describeError(err)}',
       );
     }
   }
@@ -444,6 +446,11 @@ class _DeployEnvBodyState extends ConsumerState<_DeployEnvBody>
                             icon: const Icon(Icons.save_outlined),
                             label: const Text('Salvar para o próximo deploy'),
                           ),
+                          if (widget.target.live == null)
+                            const Text(
+                              'Para aplicar agora, publique a primeira versão '
+                              'deste alvo.',
+                            ),
                           FilledButton.icon(
                             onPressed: (_saving || widget.target.live == null)
                                 ? null

@@ -188,6 +188,15 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
     return null;
   }
 
+  /// Motivo de o nome do banco novo não servir. O de origem sempre serve: o
+  /// servidor já o aceitou, e é com ele que se recria um banco que sumiu.
+  String? _newNameError() {
+    final name = _targetDbController.text.trim();
+    return name == widget.sourceDatabaseName
+        ? null
+        : validateDatabaseName(name);
+  }
+
   Future<void> _submit() async {
     if (_submitting) return;
     final target = _target(ref.read(databasesProvider).connections);
@@ -198,9 +207,7 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
     final dbName = _mode == 'new_database'
         ? _targetDbController.text.trim()
         : widget.sourceDatabaseName;
-    final nameError = _mode == 'new_database'
-        ? validateDatabaseName(dbName)
-        : null;
+    final nameError = _mode == 'new_database' ? _newNameError() : null;
     if (nameError != null) {
       setState(() => _error = nameError);
       return;
@@ -340,7 +347,7 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
           : const LoadingStateView(message: 'Carregando conexões...');
     }
 
-    final nameError = validateDatabaseName(_targetDbController.text);
+    final nameError = _newNameError();
     final canSubmit =
         !_submitting &&
         target != null &&

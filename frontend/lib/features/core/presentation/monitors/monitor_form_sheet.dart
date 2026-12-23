@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
@@ -66,6 +68,25 @@ String _normalizeSnmpMode(Object? raw) {
 }
 
 const List<int> _defaultHttpCodes = <int>[200, 201, 202, 204, 301, 302];
+
+/// Teto de repetições que a central aplica (`MAX_RETRIES`).
+const int _maxRetries = 5;
+
+/// Os códigos que o monitor aceita hoje, na mesma leitura da central: um
+/// `expectedStatus` diferente de 200 vale sozinho.
+List<int> _savedHttpCodes(Map<String, dynamic> cfg) {
+  final codes = cfg['acceptedStatusCodes'];
+  final expected = parseIntOrNull(cfg['expectedStatus']);
+  if (codes is List) {
+    return <int>{
+      ...codes.map(parseIntOrNull).whereType<int>(),
+      ?expected,
+    }.toList(growable: false);
+  }
+  return expected != null && expected != 200
+      ? <int>[expected]
+      : _defaultHttpCodes;
+}
 
 /// As chaves da configuração que apontam o alvo, de todos os tipos.
 const List<String> _targetKeys = <String>['host', 'url', 'domain', 'container'];
@@ -183,12 +204,13 @@ class _MonitorFormBodyState extends ConsumerState<_MonitorFormBody> {
       text: '${e?.port ?? parseIntOrNull(cfg['port']) ?? ''}',
     );
     _intervalCtrl = TextEditingController(text: '${e?.intervalSeconds ?? ''}');
-    _retryCtrl = TextEditingController(text: '${e?.retryCount ?? 3}');
+    _retryCtrl = TextEditingController(
+      text: '${math.min(e?.retryCount ?? 3, _maxRetries)}',
+    );
     _oidCtrl = TextEditingController(text: (cfg['oid'] ?? '').toString());
     _ifIndexCtrl = TextEditingController(text: '${savedIfIndex ?? ''}');
-    final codes = cfg['acceptedStatusCodes'];
     _httpCodesCtrl = TextEditingController(
-      text: (codes is List ? codes : _defaultHttpCodes).join(', '),
+      text: _savedHttpCodes(cfg).join(', '),
     );
     _dnsServerCtrl = TextEditingController(
       text: (cfg['dnsServer'] ?? '').toString(),
@@ -540,8 +562,8 @@ class _MonitorFormBodyState extends ConsumerState<_MonitorFormBody> {
         helperMaxLines: 2,
       ),
       validator: FormValidators.compose(<FormFieldValidator<String>>[
-        FormValidators.required('Informe de 0 a 10.'),
-        FormValidators.integerRange(0, 10),
+        FormValidators.required('Informe de 0 a $_maxRetries.'),
+        FormValidators.integerRange(0, _maxRetries),
       ]),
     );
     if (_usesDeviceInterval) {
@@ -614,8 +636,9 @@ class _MonitorFormBodyState extends ConsumerState<_MonitorFormBody> {
           decoration: InputDecoration(
             labelText: 'Códigos HTTP aceitos',
             helperText:
-                'Separe por vírgula. Outro código marca o monitor como fora do '
-                'ar. Vazio usa ${_defaultHttpCodes.join(', ')}.',
+                'Separe por vírgula. Outro código deixa o monitor em Atenção; '
+                'sem resposta, ele fica Fora do ar. Vazio usa '
+                '${_defaultHttpCodes.join(', ')}.',
             helperMaxLines: 3,
           ),
           validator: (v) => _parseCodes(v) == null
@@ -645,22 +668,12 @@ class _MonitorFormBodyState extends ConsumerState<_MonitorFormBody> {
 
   Widget _deviceField(MonitorsState refs) {
     final known = refs.devices.any((d) => d.id == _deviceId);
-    // A central não desfaz o vínculo numa edição: não oferecer o que ela
-    // ignoraria em silêncio.
-    final locked = widget.existing?.deviceId != null;
     return AppDropdownFormField<int?>(
       key: ValueKey<String>('device-$known-$_deviceId'),
       initialValue: _deviceId,
-      decoration: InputDecoration(
-        labelText: 'Dispositivo vinculado',
-        helperText: locked
-            ? 'Para desvincular, crie outro monitor sem dispositivo.'
-            : null,
-        helperMaxLines: 2,
-      ),
+      decoration: const InputDecoration(labelText: 'Dispositivo vinculado'),
       items: <DropdownMenuItem<int?>>[
-        if (!locked)
-          const DropdownMenuItem<int?>(value: null, child: Text('Sem vínculo')),
+        const DropdownMenuItem<int?>(value: null, child: Text('Sem vínculo')),
         if (_deviceId != null && !known)
           DropdownMenuItem<int?>(
             value: _deviceId,
@@ -682,27 +695,19 @@ class _MonitorFormBodyState extends ConsumerState<_MonitorFormBody> {
 
   Widget _probeField(MonitorsState refs) {
     final known = refs.probes.any((p) => p.id == _probeId);
-    final locked = widget.existing?.probeId != null;
     return AppDropdownFormField<int?>(
       key: ValueKey<String>('probe-$known-$_probeId'),
       initialValue: _probeId,
-      decoration: InputDecoration(
-        labelText: 'Executar a partir de',
-        helperText: locked
-            ? 'Para voltar à central, crie outro monitor.'
-            : null,
-        helperMaxLines: 2,
-      ),
+      decoration: const InputDecoration(labelText: 'Executar a partir de'),
       items: <DropdownMenuItem<int?>>[
-        if (!locked)
-          DropdownMenuItem<int?>(
-            value: null,
-            child: Text(
-              _type == 'container'
-                  ? 'Docker desta central'
-                  : 'Central (execução local)',
-            ),
+        DropdownMenuItem<int?>(
+          value: null,
+          child: Text(
+            _type == 'container'
+                ? 'Docker desta central'
+                : 'Central (execução local)',
           ),
+        ),
         if (_probeId != null && !known)
           DropdownMenuItem<int?>(
             value: _probeId,

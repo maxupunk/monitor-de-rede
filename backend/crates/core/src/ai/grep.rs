@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use loco_rs::prelude::AppContext;
 
-use crate::{models::devices, shared::errors::AppResult};
+use crate::{areas::Area, models::devices, shared::errors::AppResult};
 
 /// Uma ocorrência vinda de qualquer fonte (log, alerta, checagem).
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +51,11 @@ pub struct Scan {
 
 #[async_trait]
 pub trait GrepSource: Send + Sync {
+    /// A área dona dos dados: quem não a enxerga não procura nela.
+    fn area(&self) -> Area {
+        Area::Core
+    }
+
     /// Lê a janela. `Err(mensagem)` quando a fonte não existe neste servidor.
     async fn scan(&self, ctx: &AppContext, filter: &GrepFilter) -> AppResult<Result<Scan, String>>;
 

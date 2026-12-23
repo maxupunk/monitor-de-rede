@@ -19,7 +19,8 @@ use crate::{
     services::{
         alerts::recovery,
         audit::{
-            AuditAction, AuditActor, AuditChanges, AuditEntryInput, AuditService, ResourceType,
+            self, AuditAction, AuditActor, AuditChanges, AuditEntryInput, AuditService,
+            ResourceType,
         },
         maintenance::resource_cleanup::ResourceCleanupService,
         monitoring::{
@@ -469,8 +470,9 @@ async fn refresh_devices(
 }
 
 async fn toggle(
-    State(ctx): State<AppContext>,
-    Path(id): Path<i64>,
+    ctx: AppContext,
+    headers: HeaderMap,
+    id: i64,
     enabled: bool,
 ) -> AppResult<Response> {
     let current = monitors::Entity::find_by_id(id)
@@ -486,6 +488,10 @@ async fn toggle(
     )?;
     let mut active: monitors::ActiveModel = current.clone().into();
     active.enabled = Set(enabled);
+    if enabled && !current.enabled {
+        // Como no `PUT`: um monitor de uma hora só voltaria a medir na próxima.
+        active.next_run_at = Set(None);
+    }
     let row = active.update(&ctx.db).await?;
     // Desabilitar cala a fonte do alerta: manter o evento aberto deixaria a
     // Central de Alertas apontando para algo que ninguém mais mede.
@@ -493,15 +499,38 @@ async fn toggle(
         recovery::resolve_alerts_for_monitor(&ctx, id, "Monitor desativado").await?;
     }
     refresh_devices(&ctx, [row.device_id]).await?;
+    if enabled != current.enabled {
+        audit::record(
+            &ctx.db,
+            &headers,
+            AuditAction::Update,
+            ResourceType::Monitor,
+            (row.id, &row.name),
+            if enabled {
+                "Reativou o monitor"
+            } else {
+                "Pausou o monitor"
+            },
+        )
+        .await;
+    }
     let mut output = present_monitors(&ctx.db, vec![row], RECENT_RESULTS_LIMIT).await?;
     Ok(format::json(output.remove(0))?)
 }
 
-async fn enable(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
-    toggle(State(ctx), Path(id), true).await
+async fn enable(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    toggle(ctx, headers, id, true).await
 }
-async fn disable(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
-    toggle(State(ctx), Path(id), false).await
+async fn disable(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    toggle(ctx, headers, id, false).await
 }
 
 async fn results(

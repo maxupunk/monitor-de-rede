@@ -664,6 +664,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
           _buildStepServer(
             context,
             loading: agentsState.loading && dockerAgents.isEmpty,
+            loadError: agentsState.error,
             eligible: eligibleAgents,
             ineligible: ineligibleAgents,
             runnersState: runnersState,
@@ -736,12 +737,19 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   Widget _buildStepServer(
     BuildContext context, {
     required bool loading,
+    required String? loadError,
     required List<AgentView> eligible,
     required List<AgentView> ineligible,
     required CiRunnersState runnersState,
   }) {
     if (loading) {
       return const LoadingStateView(message: 'Carregando servidores Docker...');
+    }
+    if (eligible.isEmpty && ineligible.isEmpty && loadError != null) {
+      return InlineErrorPanel(
+        message: loadError,
+        onRetry: ref.read(agentsProvider.notifier).fetchAgents,
+      );
     }
     if (eligible.isEmpty && ineligible.isEmpty) {
       return const NestedPanel(
@@ -830,9 +838,9 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
               'Nenhuma conexão GitHub App encontrada. Conecte o GitHub App primeiro.',
             ),
           )
-        else if (connections.length == 1)
+        else if (connections.length == 1 && selectedConnection != null)
           NestedPanel(
-            tone: selectedConnection!.canManageRunners
+            tone: selectedConnection.canManageRunners
                 ? SemanticTone.success
                 : SemanticTone.warning,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),

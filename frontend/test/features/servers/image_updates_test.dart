@@ -23,6 +23,7 @@ import 'package:netmonitor_app/features/servers/utils/image_update_presentation.
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_batch_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_policy_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_row.dart';
+import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_settings_card.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 Map<String, dynamic> _hostUpdatesJson({
@@ -625,4 +626,45 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('configurações que não carregaram não abrem com o padrão', (
+    tester,
+  ) async {
+    final updates = _SettingsFailOnce();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          authProvider.overrideWith(_FakeAuthNotifier.new),
+          imageUpdatesProvider.overrideWith(() => updates),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          home: const Scaffold(
+            body: SingleChildScrollView(child: ImageUpdateSettingsCard()),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Salvar'), findsNothing);
+
+    await tester.tap(find.text('Tentar novamente'));
+    await tester.pumpAndSettle();
+    expect(find.text('Salvar'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '48'), findsOneWidget);
+  });
+}
+
+class _SettingsFailOnce extends ImageUpdatesNotifier {
+  int attempts = 0;
+
+  @override
+  ImageUpdatesState build() => const ImageUpdatesState(loaded: true);
+
+  @override
+  Future<ImageUpdateSettings> fetchSettings() async {
+    attempts++;
+    if (attempts == 1) throw const NetworkException();
+    return const ImageUpdateSettings(intervalHours: 48);
+  }
 }

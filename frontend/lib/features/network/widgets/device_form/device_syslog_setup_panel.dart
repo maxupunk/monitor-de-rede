@@ -893,6 +893,10 @@ class _SyslogOneTimeLoginFields extends StatelessWidget {
   }
 }
 
+/// O equipamento aceitou os comandos, mas o servidor não recebeu nenhum log.
+const String syslogNotConfirmedMessage =
+    'Os comandos rodaram, mas nenhum log chegou até aqui.';
+
 class _SyslogProvisionResultBanner extends StatelessWidget {
   const _SyslogProvisionResultBanner({required this.result});
 
@@ -900,24 +904,37 @@ class _SyslogProvisionResultBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final confirmed = result.confirmed == true;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         NestedPanel(
-          tone: confirmed ? SemanticTone.success : SemanticTone.info,
+          tone: switch (result.confirmed) {
+            true => SemanticTone.success,
+            false => SemanticTone.warning,
+            null => SemanticTone.info,
+          },
           padding: const EdgeInsets.all(12),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(
-                confirmed
-                    ? 'Syslog configurado e confirmado!'
-                    : 'Comandos Syslog aplicados no equipamento.',
+                switch (result.confirmed) {
+                  true => 'Syslog configurado e confirmado!',
+                  false => syslogNotConfirmedMessage,
+                  null => 'Comandos Syslog aplicados no equipamento.',
+                },
                 style: context.textTheme.titleSmall?.copyWith(
                   fontWeight: FontWeight.w700,
                 ),
               ),
+              if (result.confirmed == false) ...<Widget>[
+                const SizedBox(height: 4),
+                Text(
+                  'Confira se o equipamento alcança o endereço do servidor e '
+                  'se o firewall libera a porta do Syslog.',
+                  style: context.textTheme.bodySmall,
+                ),
+              ],
               if (result.identifiedHostname != null &&
                   result.identifiedHostname!.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 4),

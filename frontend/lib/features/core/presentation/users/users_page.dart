@@ -40,10 +40,33 @@ class _UsersPageState extends ConsumerState<UsersPage> {
     await showAdaptiveFormSheet<void>(
       context: context,
       title: existing == null ? 'Novo usuário' : 'Editar usuário',
-      subtitle:
-          'Defina o papel global e as permissões por área do sistema (ADR 019).',
+      subtitle: 'Defina o papel global e o acesso a cada área do sistema.',
       maxWidth: 620,
       builder: (_) => _UserFormSheetBody(existing: existing),
+    );
+  }
+
+  Future<void> _deleteUser(ManagedUser user) async {
+    final ok = await showConfirmActionDialog(
+      context: context,
+      title: 'Excluir usuário?',
+      message:
+          'A conta de "${user.fullName}" será removida permanentemente, e as '
+          'sessões abertas dela terminam na hora.',
+      confirmLabel: 'Excluir',
+    );
+    if (!ok || !mounted) return;
+    final deleted = await ref.read(usersProvider.notifier).deleteUser(user.id);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          deleted
+              ? 'Usuário "${user.fullName}" excluído.'
+              : ref.read(usersProvider).error ??
+                    'Não foi possível excluir o usuário.',
+        ),
+      ),
     );
   }
 
@@ -131,7 +154,7 @@ class _UsersPageState extends ConsumerState<UsersPage> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'Papéis globais e permissões por área do produto (ADR 019)',
+                          'Quem entra na central, com que papel e em quais áreas',
                           style: context.textTheme.bodyMedium?.copyWith(
                             color: scheme.onSurfaceVariant,
                           ),
@@ -159,13 +182,26 @@ class _UsersPageState extends ConsumerState<UsersPage> {
                   message: state.error!,
                   onRetry: () => ref.read(usersProvider.notifier).fetchUsers(),
                 )
+              else if (filtered.isEmpty && q.isNotEmpty)
+                EmptyStateView(
+                  title: 'Nenhum usuário encontrado',
+                  description:
+                      'Ninguém com "${_searchCtrl.text.trim()}" no nome ou no e-mail.',
+                  icon: Icons.person_search_outlined,
+                  action: OutlinedButton(
+                    onPressed: () => setState(_searchCtrl.clear),
+                    child: const Text('Limpar busca'),
+                  ),
+                )
               else
                 for (final user in filtered) ...<Widget>[
                   Builder(
                     builder: (context) {
                       final isSelf = auth.user?.id == user.id;
                       final isLastAdmin =
-                          user.role == UserRole.admin && adminCount <= 1;
+                          user.role == UserRole.admin &&
+                          user.active &&
+                          adminCount <= 1;
                       final roleTone = switch (user.role) {
                         UserRole.admin => SemanticTone.primary,
                         UserRole.operator => SemanticTone.info,
@@ -202,6 +238,12 @@ class _UsersPageState extends ConsumerState<UsersPage> {
                                     tone: SemanticTone.success,
                                     compact: true,
                                   )
+                                else if (user.areaRoles.isEmpty)
+                                  const SemanticChip(
+                                    label: 'Só o Núcleo',
+                                    tone: SemanticTone.warning,
+                                    compact: true,
+                                  )
                                 else
                                   for (final entry in user.areaRoles.entries)
                                     SemanticChip(
@@ -216,7 +258,7 @@ class _UsersPageState extends ConsumerState<UsersPage> {
                             ),
                             const SizedBox(height: 8),
                             Text(
-                              'Último acesso: ${formatRelativeTime(user.lastLoginAt)}',
+                              'Último login: ${formatRelativeTime(user.lastLoginAt, emptyLabel: 'sem registro')}',
                               style: context.textTheme.bodySmall?.copyWith(
                                 color: context.colorScheme.onSurfaceVariant,
                               ),
@@ -237,20 +279,7 @@ class _UsersPageState extends ConsumerState<UsersPage> {
                                 OutlinedButton.icon(
                                   onPressed: isSelf || isLastAdmin
                                       ? null
-                                      : () async {
-                                          final ok = await showConfirmActionDialog(
-                                            context: context,
-                                            title: 'Excluir usuário?',
-                                            message:
-                                                'A conta de "${user.fullName}" será removida permanentemente.',
-                                            confirmLabel: 'Excluir',
-                                          );
-                                          if (ok) {
-                                            await ref
-                                                .read(usersProvider.notifier)
-                                                .deleteUser(user.id);
-                                          }
-                                        },
+                                      : () => _deleteUser(user),
                                   icon: Icon(
                                     Icons.delete_outline,
                                     size: 18,
@@ -301,6 +330,7 @@ class _UserFormSheetBodyState extends ConsumerState<_UserFormSheetBody> {
   late UserRole _role;
   late final Map<ProductArea, UserRole?> _areaRoles;
   late bool _active;
+  bool _obscurePassword = true;
   bool _saving = false;
   String? _error;
 
@@ -367,6 +397,8 @@ class _UserFormSheetBodyState extends ConsumerState<_UserFormSheetBody> {
   Widget build(BuildContext context) {
     final areasState = ref.watch(areasProvider);
     final existing = widget.existing;
+    final isSelf =
+        existing != null && ref.watch(authProvider).user?.id == existing.id;
 
     return Form(
       key: _formKey,
@@ -383,7 +415,13 @@ class _UserFormSheetBodyState extends ConsumerState<_UserFormSheetBody> {
               labelText: 'Nome completo',
               prefixIcon: Icon(Icons.person_outline),
             ),
-            validator: FormValidators.required('Informe o nome completo.'),
+            validator: FormValidators.compose(<FormFieldValidator<String>>[
+              FormValidators.required('Informe o nome completo.'),
+              FormValidators.minLength(
+                FormValidators.minNameLength,
+                'O nome precisa ter ao menos ${FormValidators.minNameLength} caracteres.',
+              ),
+            ]),
           ),
           const SizedBox(height: 12),
           TextFormField(
@@ -401,12 +439,25 @@ class _UserFormSheetBodyState extends ConsumerState<_UserFormSheetBody> {
           const SizedBox(height: 12),
           TextFormField(
             controller: _passCtrl,
-            obscureText: true,
+            obscureText: _obscurePassword,
             decoration: InputDecoration(
-              labelText: existing == null
-                  ? 'Senha'
-                  : 'Nova senha (deixe em branco para manter)',
+              labelText: existing == null ? 'Senha' : 'Nova senha',
+              helperText: existing == null
+                  ? 'Ao menos 8 caracteres e uma letra maiúscula.'
+                  : 'Em branco, a atual continua. Trocar encerra as sessões '
+                        'abertas ${isSelf ? '— inclusive esta' : 'deste usuário'}.',
+              helperMaxLines: 3,
               prefixIcon: const Icon(Icons.lock_outline),
+              suffixIcon: IconButton(
+                tooltip: _obscurePassword ? 'Mostrar senha' : 'Ocultar senha',
+                icon: Icon(
+                  _obscurePassword
+                      ? Icons.visibility_outlined
+                      : Icons.visibility_off_outlined,
+                ),
+                onPressed: () =>
+                    setState(() => _obscurePassword = !_obscurePassword),
+              ),
             ),
             validator: existing == null
                 ? FormValidators.password()
@@ -431,9 +482,12 @@ class _UserFormSheetBodyState extends ConsumerState<_UserFormSheetBody> {
                   ),
                 ),
             ],
-            onChanged: (v) {
-              if (v != null) setState(() => _role = v);
-            },
+            // A central recusa mudar o próprio papel: ninguém se tranca fora.
+            onChanged: isSelf
+                ? null
+                : (v) {
+                    if (v != null) setState(() => _role = v);
+                  },
           ),
           const SizedBox(height: 14),
           if (_role == UserRole.admin)
@@ -547,6 +601,24 @@ class _UserFormSheetBodyState extends ConsumerState<_UserFormSheetBody> {
                           ),
                         ),
                       ],
+                      if (_areaRoles.values.every((role) => role == null))
+                        const Text(
+                          'Sem nenhuma área, esta pessoa só vê o Núcleo: painel, '
+                          'dispositivos, monitores, alertas e logs.',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          onPressed: () => setState(() {
+                            for (final area in ProductArea.optionalAreas) {
+                              _areaRoles[area] = _role;
+                            }
+                          }),
+                          icon: const Icon(Icons.done_all, size: 18),
+                          label: Text('${_role.label} em todas as áreas'),
+                        ),
+                      ),
                     ],
                   );
                 },
@@ -556,8 +628,15 @@ class _UserFormSheetBodyState extends ConsumerState<_UserFormSheetBody> {
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             value: _active,
-            onChanged: (v) => setState(() => _active = v),
+            onChanged: isSelf ? null : (v) => setState(() => _active = v),
             title: const Text('Conta ativa'),
+            subtitle: Text(
+              isSelf
+                  ? 'Você não pode desativar a própria conta nem mudar o próprio '
+                        'papel. Peça a outro administrador.'
+                  : 'Desativada, a pessoa sai na hora de todas as sessões e não '
+                        'entra mais. Nada do que ela fez é apagado.',
+            ),
           ),
           const SizedBox(height: 14),
           FilledButton.icon(

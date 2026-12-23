@@ -97,27 +97,20 @@ Binários: `backend-cli` (a central) e `netmonitor-agent` (o agente remoto, sem
 Loco nem banco — `cargo build --release --bin netmonitor-agent`).
 
 Tarefas de CLI: `task auth_setup_token`, `task user:create`, `task probe_register`,
-`task vpn_probe_register`, `task probe_run` (agente de um probe remoto),
+`task vpn_probe_register`, `task probe_run` (o agente do `vpn-probe` à parte),
 `task scheduler_loop` (o ciclo em processo próprio, quando não se quer o
 in-process) e `task scheduler_run` (um ciclo só, para depurar).
 
-### Probe remoto
+### Monitorar uma rede que a central não alcança
 
-É o único caso que pede um segundo container — um agente onde o servidor não
-alcança. Mesma imagem, outro comando:
+Use o **agente remoto** (abaixo) com `AGENT_ALLOW=read,monitor,discovery`: ele
+executa os monitores e a descoberta a partir daquele site, só com o endereço da
+central e o código da tela.
 
-```yaml
-services:
-  probe:
-    image: ghcr.io/maxupunk/netmonitor:latest
-    command: ["backend-cli", "task", "probe_run"]
-    environment:
-      PROBE_SERVER_URL: http://IP-DO-SERVIDOR:3333
-      PROBE_TOKEN: <token gerado por `task probe_register`>
-    sysctls:
-      net.ipv4.ping_group_range: "0 2147483647"
-    restart: unless-stopped
-```
+A tarefa `probe_run`, mais antiga, é a que sustenta o `vpn-probe` à parte
+(`VPN_PROBE_EXTERNAL=true`). Ela sobe pelo mesmo `backend-cli` da central e por
+isso só parte com `DATABASE_URL` e `JWT_SECRET` válidos no ambiente — não serve
+para um site sem acesso ao banco.
 
 ### Agente remoto (Docker, host e monitores de outros servidores)
 

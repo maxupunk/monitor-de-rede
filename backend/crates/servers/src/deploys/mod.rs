@@ -43,7 +43,6 @@
 pub mod access;
 pub mod ai_tools;
 pub mod applications;
-pub mod backoff;
 pub mod builds;
 pub mod catalog;
 pub mod connections;

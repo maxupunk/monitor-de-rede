@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -22,6 +23,57 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 
 export 'menu_customize_sheet.dart';
 export 'shell_navigation_bars.dart';
+
+/// Marca na barra do topo. Em tela estreita as ações ficam com o espaço: o nome
+/// só aparece quando cabe inteiro, e o símbolo some antes de estourar a barra
+/// (letra grande num celular de 360 px).
+class _ShellBrand extends StatelessWidget {
+  const _ShellBrand();
+
+  static const double _markSize = 32;
+  static const double _gap = 10;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < _markSize) return const SizedBox.shrink();
+        final style = DefaultTextStyle.of(context).style;
+        final name = TextPainter(
+          text: TextSpan(text: 'NetMonitor', style: style),
+          textDirection: TextDirection.ltr,
+          textScaler: MediaQuery.textScalerOf(context),
+          maxLines: 1,
+        )..layout();
+        final nameFits = _markSize + _gap + name.width <= constraints.maxWidth;
+        name.dispose();
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Container(
+              width: _markSize,
+              height: _markSize,
+              decoration: BoxDecoration(
+                color: context.colorScheme.primary,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Icon(
+                Icons.hub_outlined,
+                size: 18,
+                color: context.colorScheme.onPrimary,
+                semanticLabel: nameFits ? null : 'NetMonitor',
+              ),
+            ),
+            if (nameFits) ...const <Widget>[
+              SizedBox(width: _gap),
+              Flexible(child: Text('NetMonitor', maxLines: 1)),
+            ],
+          ],
+        );
+      },
+    );
+  }
+}
 
 /// Shell principal responsivo em Material Design 3:
 /// - Compact (< 600px): AppBar + `NavigationBar` inferior + Drawer "Mais".
@@ -50,6 +102,13 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
 
   String? _lastAutoExpandedLocation;
 
+  /// Telas por onde o operador passou desde o Dashboard, para o "voltar" do
+  /// Android: a navegação por `go` troca a tela em vez de empilhá-la, e sem
+  /// isto o botão voltar fechava o app a partir de qualquer tela.
+  final List<String> _backStack = <String>[];
+  static const int _maxBackStack = 20;
+  bool _goingBack = false;
+
   @override
   void initState() {
     super.initState();
@@ -70,15 +129,59 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (mounted && state == AppLifecycleState.resumed) {
+    if (!mounted) return;
+    if (state == AppLifecycleState.paused) {
+      _sseNotifier?.onAppBackgrounded(DateTime.now());
+    }
+    if (state == AppLifecycleState.resumed) {
+      _sseNotifier?.onAppResumed(DateTime.now());
       _updateNotifier?.onAppResumed();
     }
+  }
+
+  static String _pathOf(String location) =>
+      Uri.tryParse(location)?.path ?? location;
+
+  void _recordNavigation(String from, String to) {
+    final wentBack = _goingBack;
+    _goingBack = false;
+    final target = _pathOf(to);
+    if (target == '/') {
+      _backStack.clear();
+      return;
+    }
+    if (wentBack) return;
+    if (_backStack.isNotEmpty && _pathOf(_backStack.last) == target) {
+      _backStack.removeLast();
+      return;
+    }
+    // Trocar de aba ou de filtro na mesma tela não é uma tela nova, e a de
+    // área desligada só existe enquanto a área estiver assim.
+    final left = _pathOf(from);
+    if (left == target || left.startsWith('/area-desligada')) return;
+    _backStack.add(from);
+    if (_backStack.length > _maxBackStack) _backStack.removeAt(0);
+  }
+
+  void _handleSystemBack() {
+    final scaffold = _scaffoldKey.currentState;
+    if (scaffold?.isDrawerOpen ?? false) {
+      scaffold!.closeDrawer();
+      return;
+    }
+    if (scaffold?.isEndDrawerOpen ?? false) {
+      scaffold!.closeEndDrawer();
+      return;
+    }
+    _goingBack = true;
+    context.go(_backStack.isEmpty ? '/' : _backStack.removeLast());
   }
 
   @override
   void didUpdateWidget(covariant AdaptiveAppShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.location != widget.location) {
+      _recordNavigation(oldWidget.location, widget.location);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         _syncCurrentArea(widget.location);
@@ -110,7 +213,8 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
 
     final auth = ref.watch(authProvider);
     final visibleAreas = ref.watch(visibleAreasProvider);
-    final realtime = ref.watch(sseServiceProvider);
+    // Só o estado da conexão: o feed muda a cada evento e reconstruiria a casca.
+    final isLive = ref.watch(sseServiceProvider.select((s) => s.isConnected));
     final pwa = ref.watch(pwaInstallProvider);
     final appVersionLabel = ref.watch(
       appUpdateProvider.select((s) => s.installedVersion?.shortLabel),
@@ -134,11 +238,13 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
       }
     });
 
+    final writableAreas = ref.watch(writableAreasProvider);
     final navCtx = NavContext(
       isAdmin: auth.isAdmin,
       apps: apps,
       canInstallPwa: pwa.showInstallAction,
       enabledAreas: visibleAreas,
+      writableAreas: writableAreas,
       menu: auth.menuPrefs,
     );
     final baseSections = buildBaseSections(
@@ -147,6 +253,7 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
         apps: apps,
         canInstallPwa: pwa.showInstallAction,
         enabledAreas: visibleAreas,
+        writableAreas: writableAreas,
       ),
       allNavEntries,
     );
@@ -287,7 +394,7 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
       ],
     );
 
-    return Scaffold(
+    final scaffold = Scaffold(
       key: _scaffoldKey,
       drawer: isExpanded ? null : Drawer(width: 304, child: drawerWidget),
       endDrawer: width < 900 && aiBuilder != null
@@ -308,42 +415,16 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
                 onPressed: () => _scaffoldKey.currentState?.openDrawer(),
               ),
         titleSpacing: isExpanded ? 16 : 4,
-        title: Row(
-          children: <Widget>[
-            if (!isExpanded) ...<Widget>[
-              Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  color: context.colorScheme.primary,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Icon(
-                  Icons.hub_outlined,
-                  size: 18,
-                  color: context.colorScheme.onPrimary,
-                ),
-              ),
-              const SizedBox(width: 10),
-              const Flexible(
-                child: Text('NetMonitor', overflow: TextOverflow.ellipsis),
-              ),
-            ],
-          ],
-        ),
+        title: isExpanded ? null : const _ShellBrand(),
         actions: <Widget>[
           Padding(
             padding: const EdgeInsets.only(right: 6),
             child: SemanticChip(
-              label: realtime.isConnected
-                  ? (isCompact ? 'Ao vivo' : 'Tempo Real Ativo')
-                  : (isCompact ? 'SSE...' : 'Conectando SSE...'),
-              tone: realtime.isConnected
-                  ? SemanticTone.success
-                  : SemanticTone.warning,
-              icon: realtime.isConnected
-                  ? Icons.radio_button_checked
-                  : Icons.sync,
+              label: isLive
+                  ? (isCompact ? 'Ao vivo' : 'Tempo real ativo')
+                  : (isCompact ? 'Conectando' : 'Conectando ao tempo real'),
+              tone: isLive ? SemanticTone.success : SemanticTone.warning,
+              icon: isLive ? Icons.radio_button_checked : Icons.sync,
               compact: true,
             ),
           ),
@@ -387,7 +468,9 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
       ),
       body: Stack(
         children: <Widget>[
-          mainWithAi,
+          // Recorte da câmera, barra de navegação lateral e barra de gestos: sem
+          // a barra inferior (tablet, celular deitado) nada os descontava.
+          SafeArea(top: false, child: mainWithAi),
           for (final overlayBuilder in visibleShellOverlays(visibleAreas))
             overlayBuilder(context),
         ],
@@ -399,6 +482,15 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
               onOpenMore: () => _scaffoldKey.currentState?.openDrawer(),
             )
           : null,
+    );
+
+    // No navegador o voltar é o do histórico; no Dashboard, sai do app.
+    return PopScope(
+      canPop: kIsWeb || currentUri.path == '/',
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _handleSystemBack();
+      },
+      child: scaffold,
     );
   }
 

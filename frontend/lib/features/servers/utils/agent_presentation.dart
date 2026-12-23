@@ -43,11 +43,33 @@ String? agentRefusalMessage(AgentView agent) {
       'de instalação e rode o comando no servidor uma vez.';
 }
 
+/// O que fazer com um servidor que já se conectou e está fora do ar; `null`
+/// quando ele está conectado ou quando outro aviso já explica (recusa por
+/// versão, instalação pendente, acesso revogado).
+String? agentOfflineMessage(AgentView agent) {
+  if (agent.connected ||
+      agent.refusal != null ||
+      agent.status == 'pending' ||
+      agent.status == 'revoked') {
+    return null;
+  }
+  const effect =
+      'Docker, backups e deploys deste servidor ficam indisponíveis até ele '
+      'voltar; o que está rodando nele não para.';
+  if (agent.local) {
+    return '$effect Confira se o container netmonitor-agent desta central '
+        'está de pé (docker compose ps) e o log dele.';
+  }
+  return '$effect Ele se reconecta sozinho. Se não voltar, veja o log no '
+      'servidor: journalctl -u netmonitor-agent ou docker logs '
+      'netmonitor-agent.';
+}
+
 SemanticTone permissionTone(String key) =>
     permissionMeta(key).sensitive ? SemanticTone.warning : SemanticTone.primary;
 
 StatusVisual agentStatusVisual(AgentView agent) {
-  if (agent.connected || agent.status == 'online') {
+  if (agent.connected) {
     return const StatusVisual(
       label: 'Conectado',
       tone: SemanticTone.success,

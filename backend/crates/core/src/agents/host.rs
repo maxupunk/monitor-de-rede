@@ -18,8 +18,12 @@ use async_trait::async_trait;
 /// O Docker deste host, contribuído por Servidores.
 #[async_trait]
 pub trait HostDocker: Send + Sync {
-    /// Docker e compose, como o `Hello` os anuncia.
-    async fn capabilities(&self) -> (Capability, Capability);
+    /// A Engine, como o `Hello` a anuncia. Separada do compose para cada uma
+    /// ter o próprio prazo: uma CLI lenta não pode esconder a Engine.
+    async fn docker_capability(&self) -> Capability;
+
+    /// O compose, como o `Hello` o anuncia.
+    async fn compose_capability(&self) -> Capability;
 
     /// As métricas dos containers, para o histórico de telemetria.
     async fn metrics(&self) -> DockerMetricsResponse;
@@ -123,8 +127,12 @@ fn unavailable() -> Capability {
 
 #[async_trait]
 impl HostDocker for NoHostDocker {
-    async fn capabilities(&self) -> (Capability, Capability) {
-        (unavailable(), unavailable())
+    async fn docker_capability(&self) -> Capability {
+        unavailable()
+    }
+
+    async fn compose_capability(&self) -> Capability {
+        unavailable()
     }
 
     async fn metrics(&self) -> DockerMetricsResponse {

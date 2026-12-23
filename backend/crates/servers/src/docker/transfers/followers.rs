@@ -76,6 +76,17 @@ impl Followers {
     pub fn is_empty(&self) -> bool {
         self.monitors.is_empty() && self.deploy_targets.is_empty()
     }
+
+    /// Junta `newer`; o mesmo item anotado antes é substituído.
+    fn merge(&mut self, newer: &Self) {
+        self.monitors
+            .retain(|old| newer.monitors.iter().all(|new| new.id != old.id));
+        self.monitors.extend(newer.monitors.iter().cloned());
+        self.deploy_targets
+            .retain(|old| newer.deploy_targets.iter().all(|new| new.id != old.id));
+        self.deploy_targets
+            .extend(newer.deploy_targets.iter().cloned());
+    }
 }
 
 /// O nome que um container da origem ganha no destino: o padrão do compose
@@ -120,6 +131,39 @@ fn agent_of(key: &str) -> AppResult<i64> {
     Ok(key.parse::<HostKey>()?.probe_id())
 }
 
+/// O projeto da origem; vazio num container avulso.
+fn source_project_of(transfer: &docker_transfers::Model) -> AppResult<String> {
+    Ok(match TransferKind::parse(&transfer.kind)? {
+        TransferKind::Project => transfer.source_ref.clone(),
+        TransferKind::Container => String::new(),
+    })
+}
+
+/// Os monitores de container do servidor `agent` que `destination` reconhece:
+/// do container vigiado para o que ele passa a vigiar.
+async fn monitors_on<C: ConnectionTrait>(
+    db: &C,
+    agent: i64,
+    destination: impl Fn(&str) -> Option<String>,
+) -> AppResult<Vec<FollowerMonitor>> {
+    Ok(monitors::Entity::find()
+        .filter(monitors::Column::Type.eq(CONTAINER_MONITOR))
+        .filter(monitors::Column::ProbeId.eq(agent))
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|monitor| {
+            let container = monitored_container(&monitor)?;
+            Some(FollowerMonitor {
+                id: monitor.id,
+                name: monitor.name.clone(),
+                target_container: destination(&container)?,
+                container,
+            })
+        })
+        .collect())
+}
+
 /// O que ainda aponta para a origem desta migração.
 ///
 /// # Errors
@@ -131,31 +175,12 @@ pub async fn of<C: ConnectionTrait>(
 ) -> AppResult<Followers> {
     let spec = repository::spec_of(transfer)?;
     let source_agent = agent_of(&transfer.source_host_key)?;
-    let source_project = match TransferKind::parse(&transfer.kind)? {
-        TransferKind::Project => transfer.source_ref.clone(),
-        TransferKind::Container => String::new(),
-    };
-    let monitors = monitors::Entity::find()
-        .filter(monitors::Column::Type.eq(CONTAINER_MONITOR))
-        .filter(monitors::Column::ProbeId.eq(source_agent))
-        .all(db)
-        .await?
-        .into_iter()
-        .filter_map(|monitor| {
-            let watched = monitored_container(&monitor)?;
-            let name = source_match(&spec, &watched)?;
-            Some(FollowerMonitor {
-                id: monitor.id,
-                name: monitor.name.clone(),
-                container: watched,
-                target_container: target_container_name(
-                    &source_project,
-                    &transfer.target_project,
-                    name,
-                ),
-            })
-        })
-        .collect();
+    let source_project = source_project_of(transfer)?;
+    let monitors = monitors_on(db, source_agent, |watched| {
+        source_match(&spec, watched)
+            .map(|name| target_container_name(&source_project, &transfer.target_project, name))
+    })
+    .await?;
     let deploy_targets = if source_project.is_empty() {
         Vec::new()
     } else {
@@ -199,7 +224,8 @@ pub async fn deploy_targets_of<C: ConnectionTrait>(
 }
 
 /// Aponta para o destino os monitores e o alvo do deploy que acompanhavam a
-/// origem, numa transação. Devolve o que mudou.
+/// origem, numa transação, e anota na migração o que mudou: só isso volta se
+/// ela for desfeita. Devolve o que mudou.
 ///
 /// # Errors
 ///
@@ -212,38 +238,130 @@ pub async fn repoint(
     if followers.is_empty() {
         return Ok(followers);
     }
+    let source_agent = agent_of(&transfer.source_host_key)?;
     let target_agent = agent_of(&transfer.target_host_key)?;
+    let source_project = source_project_of(transfer)?;
     let txn = begin_write(db).await?;
-    for follower in &followers.monitors {
-        let Some(monitor) = monitors::Entity::find_by_id(follower.id).one(&txn).await? else {
-            continue;
-        };
-        let mut configuration = monitor.configuration.clone();
-        if let Some(object) = configuration.as_object_mut() {
-            object.insert(
-                "container".to_string(),
-                Value::String(follower.target_container.clone()),
-            );
+    let mut moved = Followers::default();
+    for follower in followers.monitors {
+        let from = (source_agent, follower.container.as_str());
+        let to = (target_agent, follower.target_container.as_str());
+        if move_monitor(&txn, follower.id, from, to).await? {
+            moved.monitors.push(follower);
         }
-        let mut active = monitor.into_active_model();
-        active.probe_id = Set(Some(target_agent));
-        active.configuration = Set(configuration);
-        active.update(&txn).await?;
     }
-    for follower in &followers.deploy_targets {
-        let Some(target) = deploy_targets::Entity::find_by_id(follower.id)
-            .one(&txn)
-            .await?
-        else {
-            continue;
-        };
-        let mut active = target.into_active_model();
-        active.probe_id = Set(Some(target_agent));
-        active.project = Set(transfer.target_project.clone());
-        active.update(&txn).await?;
+    for follower in followers.deploy_targets {
+        let from = (source_agent, source_project.as_str());
+        let to = (target_agent, transfer.target_project.as_str());
+        if move_deploy_target(&txn, follower.id, from, to).await? {
+            moved.deploy_targets.push(follower);
+        }
     }
+    let mut spec = repository::spec_of(&repository::find(&txn, transfer.id).await?)?;
+    spec.moved.merge(&moved);
+    repository::save_spec(&txn, transfer.id, &spec).await?;
     txn.commit().await?;
-    Ok(followers)
+    Ok(moved)
+}
+
+/// O que aconteceu com quem acompanhava, quando a migração foi desfeita.
+#[derive(Debug, Default)]
+pub struct PointedBack {
+    pub back: Followers,
+    /// Alvos de deploy que seguem no destino que saiu do ar: não foi a
+    /// migração que os pôs lá, ou a origem já tem outro no lugar.
+    pub left: Vec<FollowerTarget>,
+}
+
+/// O contrário de [`repoint`], quando a migração é desfeita: o destino saiu do
+/// ar, e o que **ela** levou para ele volta à origem — senão os monitores
+/// acusariam queda e o próximo deploy recriaria o destino. O que o operador
+/// criou para o destino (um alvo de homologação sobre um clone) fica: levá-lo
+/// à origem publicaria a homologação na produção.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn point_back(
+    db: &DatabaseConnection,
+    transfer: &docker_transfers::Model,
+) -> AppResult<PointedBack> {
+    let source_agent = agent_of(&transfer.source_host_key)?;
+    let target_agent = agent_of(&transfer.target_host_key)?;
+    let source_project = source_project_of(transfer)?;
+    let txn = begin_write(db).await?;
+    // Relida: o `repoint` pode ter anotado depois da leitura de quem chama.
+    let moved = repository::spec_of(&repository::find(&txn, transfer.id).await?)?.moved;
+    let mut back = Followers::default();
+    for follower in moved.monitors {
+        let from = (target_agent, follower.target_container.as_str());
+        let to = (source_agent, follower.container.as_str());
+        if move_monitor(&txn, follower.id, from, to).await? {
+            back.monitors.push(follower);
+        }
+    }
+    let source_is_free = source_project.is_empty()
+        || deploy_targets_of(&txn, &transfer.source_host_key, &source_project)
+            .await?
+            .is_empty();
+    if source_is_free {
+        for follower in moved.deploy_targets {
+            let from = (target_agent, transfer.target_project.as_str());
+            let to = (source_agent, source_project.as_str());
+            if move_deploy_target(&txn, follower.id, from, to).await? {
+                back.deploy_targets.push(follower);
+            }
+        }
+    }
+    let left = deploy_targets_of(&txn, &transfer.target_host_key, &transfer.target_project).await?;
+    txn.commit().await?;
+    Ok(PointedBack { back, left })
+}
+
+/// Leva o monitor de `(servidor, container)` para outro, se ele ainda é o de
+/// `from`: o operador pode tê-lo editado.
+async fn move_monitor<C: ConnectionTrait>(
+    db: &C,
+    id: i64,
+    from: (i64, &str),
+    to: (i64, &str),
+) -> AppResult<bool> {
+    let Some(monitor) = monitors::Entity::find_by_id(id).one(db).await? else {
+        return Ok(false);
+    };
+    if monitor.probe_id != Some(from.0) || monitored_container(&monitor).as_deref() != Some(from.1)
+    {
+        return Ok(false);
+    }
+    let mut configuration = monitor.configuration.clone();
+    if let Some(object) = configuration.as_object_mut() {
+        object.insert("container".to_string(), Value::String(to.1.to_string()));
+    }
+    let mut active = monitor.into_active_model();
+    active.probe_id = Set(Some(to.0));
+    active.configuration = Set(configuration);
+    active.update(db).await?;
+    Ok(true)
+}
+
+/// Leva o alvo de `(servidor, projeto)` para outro, se ele ainda é o de `from`.
+async fn move_deploy_target<C: ConnectionTrait>(
+    db: &C,
+    id: i64,
+    from: (i64, &str),
+    to: (i64, &str),
+) -> AppResult<bool> {
+    let Some(target) = deploy_targets::Entity::find_by_id(id).one(db).await? else {
+        return Ok(false);
+    };
+    if target.probe_id != Some(from.0) || target.project != from.1 {
+        return Ok(false);
+    }
+    let mut active = target.into_active_model();
+    active.probe_id = Set(Some(to.0));
+    active.project = Set(to.1.to_string());
+    active.update(db).await?;
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -37,6 +37,9 @@ String describeError(
     return msg.isNotEmpty ? msg : 'Resposta em formato inválido.';
   }
 
+  // Resposta com formato que a tela não espera: o texto do `TypeError` é técnico.
+  if (err is TypeError) return fallback;
+
   final raw = err.toString().trim();
   if (raw.isEmpty || raw.startsWith('Instance of ')) {
     return fallback;

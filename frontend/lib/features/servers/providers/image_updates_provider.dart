@@ -4,6 +4,7 @@ import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
+import 'package:netmonitor_app/core/realtime/stream_resync.dart';
 
 /// Estado em memória das atualizações de imagens Docker por host (ADR 030).
 ///
@@ -70,7 +71,13 @@ class ImageUpdatesState {
 /// [applyHostPayload] (evento SSE `docker:updates`).
 class ImageUpdatesNotifier extends Notifier<ImageUpdatesState> {
   @override
-  ImageUpdatesState build() => const ImageUpdatesState();
+  ImageUpdatesState build() {
+    // O servidor removido com o SSE caído não é avisado de novo.
+    onSseReconnected(ref, () {
+      if (state.loaded) fetchInitial();
+    });
+    return const ImageUpdatesState();
+  }
 
   ApiClient get _api => ref.read(apiClientProvider);
 

@@ -23,6 +23,9 @@ class _AuditPageState extends ConsumerState<AuditPage> {
   @override
   void initState() {
     super.initState();
+    // Os filtros sobrevivem à saída da tela: sem repor o texto, a lista
+    // voltaria filtrada com o campo de busca vazio.
+    _searchCtrl.text = ref.read(auditProvider).filters.search;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) ref.read(auditProvider.notifier).fetchPage(page: 1);
     });
@@ -43,7 +46,13 @@ class _AuditPageState extends ConsumerState<AuditPage> {
   };
 
   int _activeFilterCount(AuditFilters f) =>
-      (f.action != null ? 1 : 0) + (f.resourceType != null ? 1 : 0);
+      (f.action != null ? 1 : 0) +
+      (f.resourceType != null ? 1 : 0) +
+      (f.periodDays != null ? 1 : 0);
+
+  String _periodLabel(int days) => kAuditPeriodOptions
+      .firstWhere((p) => p.$1 == days, orElse: () => (days, '$days dias'))
+      .$2;
 
   void _clearAllFilters() {
     _searchCtrl.clear();
@@ -112,6 +121,17 @@ class _AuditPageState extends ConsumerState<AuditPage> {
           onDeleted: () => ref
               .read(auditProvider.notifier)
               .applyFilters(f.copyWith(clearResource: true)),
+        ),
+      );
+    }
+    if (f.periodDays != null) {
+      chips.add(
+        ActiveFilterChipData(
+          icon: Icons.schedule,
+          label: _periodLabel(f.periodDays!),
+          onDeleted: () => ref
+              .read(auditProvider.notifier)
+              .applyFilters(f.copyWith(clearPeriod: true)),
         ),
       );
     }
@@ -214,14 +234,14 @@ class _AuditPageState extends ConsumerState<AuditPage> {
                     const SizedBox(height: 10),
                     UnifiedFilterBar(
                       searchController: _searchCtrl,
-                      searchHint: 'Buscar descrição, recurso ou e-mail...',
-                      onSearchChanged: (v) => ref
+                      searchHint: 'Buscar descrição, recurso, e-mail ou IP...',
+                      onSearchChanged: ref
                           .read(auditProvider.notifier)
-                          .applyFilters(state.filters.copyWith(search: v)),
+                          .searchChanged,
                       activeFilterCount: activeCount,
                       filterSheetTitle: 'Filtrar auditoria',
                       filterSheetSubtitle:
-                          'Filtre registros por tipo de ação ou recurso afetado.',
+                          'Filtre registros por ação, recurso afetado ou período.',
                       filterSheetBuilder: (sheetCtx, setSheetState) {
                         final current = ref.read(auditProvider).filters;
                         return ResponsiveFieldRow(
@@ -305,6 +325,44 @@ class _AuditPageState extends ConsumerState<AuditPage> {
                                 setSheetState(() {});
                               },
                             ),
+                            AppDropdownFormField<int?>(
+                              initialValue:
+                                  kAuditPeriodOptions.any(
+                                    (p) => p.$1 == current.periodDays,
+                                  )
+                                  ? current.periodDays
+                                  : null,
+                              decoration: const InputDecoration(
+                                labelText: 'Período',
+                              ),
+                              items: <DropdownMenuItem<int?>>[
+                                const DropdownMenuItem<int?>(
+                                  value: null,
+                                  child: Text(
+                                    'Todo o histórico',
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                for (final (v, label) in kAuditPeriodOptions)
+                                  DropdownMenuItem<int?>(
+                                    value: v,
+                                    child: Text(
+                                      label,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                              ],
+                              onChanged: (v) {
+                                ref
+                                    .read(auditProvider.notifier)
+                                    .applyFilters(
+                                      v == null
+                                          ? current.copyWith(clearPeriod: true)
+                                          : current.copyWith(periodDays: v),
+                                    );
+                                setSheetState(() {});
+                              },
+                            ),
                           ],
                         );
                       },
@@ -312,6 +370,18 @@ class _AuditPageState extends ConsumerState<AuditPage> {
                       activeChips: _buildActiveChips(state),
                     ),
                     const SizedBox(height: 12),
+                    if (state.loading && state.entries.isNotEmpty)
+                      const LinearProgressIndicator(minHeight: 2),
+                    if (state.error != null &&
+                        state.entries.isNotEmpty) ...<Widget>[
+                      InlineErrorPanel(
+                        message: state.error!,
+                        onRetry: () => ref
+                            .read(auditProvider.notifier)
+                            .fetchPage(page: state.meta?.currentPage ?? 1),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
                   ],
                 ),
               ),

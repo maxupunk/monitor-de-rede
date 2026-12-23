@@ -441,10 +441,29 @@ jobs:
           view_err=$(cat "${view_err_file}")
           rm -f "${view_err_file}"
 
+          # A release vira `latest` agora, e as imagens dela só ficam prontas uma
+          # hora depois. Até lá ela leva o compose da release anterior — o que
+          # combina com as imagens publicadas —, e o `docker-images.yml` o troca
+          # pelo novo no fim. Sem isso, o comando de instalação do guia
+          # (`releases/latest/download/docker-compose.yml`) respondia 404 a cada
+          # push, e de vez se a compilação das imagens falhasse.
+          install_dir="${RUNNER_TEMP}/install-files"
+          mkdir -p "${install_dir}"
+          if ! gh release download --dir "${install_dir}" \
+            --pattern docker-compose.yml --pattern docker-compose.host.yml --pattern env.example; then
+            echo "::warning::Release anterior sem os arquivos de instalação; eles chegam com as imagens."
+          fi
+          shopt -s nullglob
+          install_files=("${install_dir}"/*)
+          shopt -u nullglob
+
           if (( view_rc == 0 )); then
             gh release upload "${RELEASE_TAG}" "${apk_file}" "${sha_file}" --clobber
             is_draft=$(jq -r '.isDraft' <<< "${view_json}")
             if [[ "${is_draft}" == "true" ]]; then
+              if (( ${#install_files[@]} > 0 )); then
+                gh release upload "${RELEASE_TAG}" "${install_files[@]}" --clobber
+              fi
               edit_cmd=(gh release edit "${RELEASE_TAG}" --draft=false)
               if [[ "${IS_PRERELEASE}" == "true" ]]; then
                 edit_cmd+=(--prerelease)
@@ -458,6 +477,7 @@ jobs:
               gh release create "${RELEASE_TAG}"
               "${apk_file}"
               "${sha_file}"
+              "${install_files[@]}"
               --target "${GITHUB_SHA}"
               --title "${RELEASE_TAG}"
               --generate-notes

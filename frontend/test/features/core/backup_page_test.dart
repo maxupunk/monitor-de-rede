@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -361,6 +362,8 @@ void main() {
       (tester) async {
         final result = await openConfirm(tester, 'config');
         expect(find.textContaining('histórico ligado a eles'), findsOneWidget);
+        // Elas ficam: o servidor só as desliga se citarem outro equipamento.
+        expect(find.textContaining('tarefas agendadas'), findsNothing);
         expect(find.textContaining('Usuários e senhas'), findsOneWidget);
         expect(find.textContaining('não é copiado antes'), findsOneWidget);
         expect(find.text('Feita por uma versão mais nova'), findsOneWidget);
@@ -439,6 +442,33 @@ void main() {
       expect(find.text('De outro NetMonitor'), findsOneWidget);
       expect(api.count('GET /backup/system/copies'), 2);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a prévia do arquivo diz quando e por qual versão foi feito', (
+      tester,
+    ) async {
+      final api = _FakeApi(<String, _Reply>{
+        'POST /backup/preview': (_) => <String, dynamic>{
+          'scope': 'config',
+          'tables': const <Object>[],
+          'totalRows': 3,
+          'warnings': const <Object>[],
+          'appVersion': 'v1.0.9',
+          'generatedAt': '2026-12-01T12:00:00Z',
+        },
+      });
+      final container = _container(api);
+      await _pump(tester, container, BackupFileRestoreCard(onRestored: (_) {}));
+      // Sem `await`: aqui o relógio só anda com o `pump`.
+      final preview = container
+          .read(backupProvider.notifier)
+          .previewUploadedFile(Uint8List(2), 'a.json');
+      await tester.pumpAndSettle();
+      expect(await preview, isTrue);
+      expect(find.textContaining('Feito em'), findsOneWidget);
+      expect(find.textContaining('versão v1.0.9'), findsOneWidget);
+      container.read(backupProvider.notifier).clearPendingFile();
+      expect(container.read(backupProvider).pendingOrigin, isNull);
     });
 
     testWidgets(

@@ -96,6 +96,7 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
     setState(() {
       _loading = true;
       _loadError = null;
+      _pruneError = null;
     });
     try {
       final plan = await widget.loadPlan();
@@ -129,7 +130,7 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
       if (!mounted) return;
       setState(() {
         _pruning = false;
-        _pruneError = describeError(
+        _pruneError = describeActionError(
           err,
           fallback: 'A limpeza não foi concluída.',
         );
@@ -147,7 +148,9 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
     }
     if (_loading) {
       return const LoadingStateView(
-        message: 'Lendo a pasta do projeto no servidor...',
+        message:
+            'Lendo a pasta do projeto no servidor… Em pasta grande, leva '
+            'alguns minutos.',
       );
     }
     if (_loadError != null) {
@@ -241,6 +244,15 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
             tone: SemanticTone.error,
             icon: Icons.error_outline,
             text: _pruneError!,
+          ),
+          // A pasta pode ter mudado desde a prévia: só uma nova destrava.
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: _load,
+              icon: const Icon(Icons.refresh, size: 18),
+              label: const Text('Refazer a prévia'),
+            ),
           ),
         ],
         const SizedBox(height: 16),

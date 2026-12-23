@@ -13,7 +13,7 @@ use loco_rs::prelude::AppContext;
 use netmonitor_core::roles::AreaAccess;
 use serde_json::Value;
 
-use super::tools::{ToolArgs, ToolOutput, ToolPolicy, ToolRegistry};
+use super::tools::{run_to_completion, ToolArgs, ToolOutput, ToolPolicy, ToolRegistry};
 use crate::{
     approvals::{self, Decision, Proposal, Settled},
     settings::AiSettings,
@@ -23,8 +23,21 @@ use netmonitor_core::{
     shared::errors::{AppError, AppResult},
 };
 
+/// Com o assistente desligado nada roda — e nada é decidido: conferido antes
+/// de tirar a pendência do balcão, o pedido continua confirmável quando ele
+/// for religado.
+fn ensure_enabled(settings: &AiSettings) -> AppResult<()> {
+    if settings.enabled {
+        return Ok(());
+    }
+    Err(AppError::validation(
+        "O Assistente IA está desativado nas configurações do sistema.",
+    ))
+}
+
 /// Executa a ferramenta confirmada, respeitando as configurações atuais: se
 /// o administrador desligou as ações entre a proposta e o clique, ela não roda.
+/// Uma vez começada, vai até o fim mesmo que a tela feche.
 ///
 /// # Errors
 ///
@@ -38,11 +51,7 @@ pub async fn execute_confirmed(
     actor: AuditActor,
     conversation: Option<String>,
 ) -> AppResult<ToolOutput> {
-    if !settings.enabled {
-        return Err(AppError::validation(
-            "O Assistente IA está desativado nas configurações do sistema.",
-        ));
-    }
+    ensure_enabled(settings)?;
     let areas = netmonitor_core::areas::load(&ctx.db)
         .await
         .map(|enabled| netmonitor_core::areas::AreaSet::from_enabled(&enabled))
@@ -51,15 +60,16 @@ pub async fn execute_confirmed(
     if let Some(user_id) = actor.user_id {
         policy = policy.with_access(&AreaAccess::load(&ctx.db, Some(user_id)).await);
     }
-    ToolRegistry::new(policy)
-        .execute_confirmed(
-            ctx,
-            name,
-            ToolArgs::from_value(arguments)
-                .with_actor(actor)
-                .with_conversation(conversation),
-        )
-        .await
+    let args = ToolArgs::from_value(arguments)
+        .with_actor(actor)
+        .with_conversation(conversation);
+    let (ctx, name) = (ctx.clone(), name.to_string());
+    run_to_completion(async move {
+        ToolRegistry::new(policy)
+            .execute_confirmed(&ctx, &name, args)
+            .await
+    })
+    .await
 }
 
 /// Confirmação pelo card do chat: tira a pendência do balcão (recusando a já
@@ -67,7 +77,8 @@ pub async fn execute_confirmed(
 ///
 /// # Errors
 ///
-/// Proposta já decidida, ou os mesmos de [`execute_confirmed`].
+/// Proposta já decidida ou diferente da do cartão, ou os mesmos de
+/// [`execute_confirmed`].
 pub async fn confirm_in_chat(
     ctx: &AppContext,
     settings: &AiSettings,
@@ -77,7 +88,9 @@ pub async fn confirm_in_chat(
     actor: AuditActor,
     conversation: Option<String>,
 ) -> AppResult<ToolOutput> {
+    ensure_enabled(settings)?;
     if let (Some(call_id), Some(user_id)) = (call_id, actor.user_id) {
+        approvals::ensure_matches(ctx, user_id, call_id, name, &arguments)?;
         let settled = approvals::settle(ctx, user_id, call_id, Decision::Confirmed);
         approvals::ensure_undecided(&settled)?;
         // Pendência conhecida: roda o que a IA propôs e o usuário viu, não uma
@@ -98,8 +111,10 @@ pub async fn confirm_in_chat(
             )
             .await;
         }
+        // Desconhecida (processo reiniciou, expirou): vale o card da conversa,
+        // uma vez só.
+        approvals::claim_unknown(ctx, user_id, call_id, name, &arguments)?;
     }
-    // Desconhecida (processo reiniciou, expirou): vale o card da conversa.
     execute_confirmed(ctx, settings, name, arguments, actor, conversation).await
 }
 
@@ -119,6 +134,7 @@ pub async fn confirm_pending(
     let user_id = actor
         .user_id
         .ok_or_else(|| AppError::unauthorized("Não autenticado"))?;
+    ensure_enabled(settings)?;
     match approvals::settle(ctx, user_id, call_id, Decision::Confirmed) {
         Settled::Pending(proposal) => {
             let Proposal {

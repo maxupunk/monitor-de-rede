@@ -15,7 +15,7 @@ Todo push na branch `main` que altere `frontend/**` (ou o próprio workflow `.gi
    - Se o `pubspec.yaml` avançar a série (ex.: subir para `1.1.0+1` ou `2.0.0+1`), a próxima release assume `v1.1.0` / `v2.0.0` automaticamente.
 3. Calcula `--build-name` (ex.: `1.0.2`) e `--build-number` estritamente crescente (`major * 1000000 + minor * 1000 + patch`, ex.: `1000002`).
 4. Compila `flutter build apk --release` assinado com a keystore de release e `APP_UPDATE_REPO` apontando para o repositório atual.
-5. Gera `netmonitor-<tag>.apk` e `netmonitor-<tag>.apk.sha256` e publica (ou atualiza com `--clobber`) a GitHub Release naquele commit (`--target "$GITHUB_SHA"`), disponibilizando a atualização imediatamente para o auto-updater do app.
+5. Gera `netmonitor-<tag>.apk` e `netmonitor-<tag>.apk.sha256` e publica (ou atualiza com `--clobber`) a GitHub Release naquele commit (`--target "$GITHUB_SHA"`), disponibilizando a atualização imediatamente para o auto-updater do app. A release nasce com os arquivos de instalação (compose) da anterior; o `docker-images.yml` os troca pelos novos quando as imagens ficam prontas.
 
 ### Por tag Git manual (`vX.Y.Z`)
 

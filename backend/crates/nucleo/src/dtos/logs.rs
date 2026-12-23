@@ -351,6 +351,9 @@ pub struct ProvisionHintsResponse {
     /// Se este processo alcança a camada 2 da rede do equipamento. Falso num
     /// container em rede bridge, onde o MAC-Telnet não tem como funcionar.
     pub layer2_reachable: bool,
+    /// Meios cujo login já está guardado e pronto (`ssh`, `telnet`): a tela
+    /// oferece usá-lo em vez de pedir a senha.
+    pub saved_credentials: Vec<TransportKind>,
 }
 
 /// O que a tela mostra depois da ativação automática.
@@ -397,6 +400,9 @@ pub struct BindSourceResponse {
 pub struct LogStreamQuery {
     pub device_id: Option<i64>,
     pub severity: Option<i16>,
+    /// Texto na mensagem, sem distinguir caixa.
+    pub q: Option<String>,
+    pub category: Option<String>,
 }
 
 #[cfg(test)]

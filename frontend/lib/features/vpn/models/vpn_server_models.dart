@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:netmonitor_app/core/utils/form_validators.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/core/utils/mdi_icons.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -135,6 +136,7 @@ class VpnServerStateModel {
     required this.peersConnected,
     required this.bytesRx,
     required this.bytesTx,
+    this.interfaceUp,
     required this.persistentKeepalive,
     this.profiles = const <VpnProfileCard>[],
   });
@@ -147,8 +149,38 @@ class VpnServerStateModel {
   final int peersConnected;
   final int bytesRx;
   final int bytesTx;
+
+  /// `false` quando o serviço WireGuard não publica o estado da interface —
+  /// nenhum dispositivo conecta. `null` quando a central não sabe dizer.
+  final bool? interfaceUp;
   final int persistentKeepalive;
   final List<VpnProfileCard> profiles;
+
+  /// Servidor cadastrado e desativado pelo operador.
+  bool get isDisabled => server != null && !server!.active;
+
+  /// Os totais recalculados a partir dos peers que o SSE atualizou.
+  VpnServerStateModel withPeerTotals({
+    required int peersTotal,
+    required int peersConnected,
+    required int bytesRx,
+    required int bytesTx,
+  }) {
+    return VpnServerStateModel(
+      configured: configured,
+      server: server,
+      cidr: cidr,
+      serverAddress: serverAddress,
+      peersTotal: peersTotal,
+      peersConnected: peersConnected,
+      bytesRx: bytesRx,
+      bytesTx: bytesTx,
+      // Um túnel de pé prova que a interface voltou.
+      interfaceUp: peersConnected > 0 ? true : interfaceUp,
+      persistentKeepalive: persistentKeepalive,
+      profiles: profiles,
+    );
+  }
 
   factory VpnServerStateModel.fromJson(Map<String, dynamic> json) {
     final rawServer = json['server'];
@@ -163,6 +195,7 @@ class VpnServerStateModel {
       peersConnected: parseIntOrNull(json['peersConnected']) ?? 0,
       bytesRx: parseIntOrNull(json['bytesRx']) ?? 0,
       bytesTx: parseIntOrNull(json['bytesTx']) ?? 0,
+      interfaceUp: json['interfaceUp'] as bool?,
       persistentKeepalive: parseIntOrNull(json['persistentKeepalive']) ?? 25,
       profiles: asJsonList<VpnProfileCard>(
         json['profiles'],
@@ -241,15 +274,57 @@ class VpnServerAddressHint {
   final String address;
   final bool overridden;
 
+  /// Serve de endereço público da VPN: o da rede local e o do próprio túnel
+  /// não são alcançados por quem está fora.
+  bool get reachableFromOutside => kind != 'lan' && kind != 'vpn';
+
   factory VpnServerAddressHint.fromJson(Map<String, dynamic> json) {
     return VpnServerAddressHint(
       id: (json['id'] as String?) ?? '',
       kind: (json['kind'] as String?) ?? '',
       label: (json['label'] as String?) ?? '',
-      address: (json['address'] as String?) ?? '',
+      address: _hostOnly((json['value'] as String?) ?? ''),
       overridden: parseBool(json['overridden']),
     );
   }
+}
+
+/// O endereço sem a porta da interface web: o endpoint da VPN tem a dele.
+String _hostOnly(String value) {
+  final trimmed = value.trim();
+  final separator = trimmed.lastIndexOf(':');
+  if (separator < 0 || trimmed.indexOf(':') != separator) return trimmed;
+  return trimmed.substring(0, separator);
+}
+
+/// Erro do campo "Endpoint público", ou `null` quando ele serve. A mesma régua
+/// do backend: o valor vira `Endpoint = <host>:<porta>` em cada dispositivo.
+String? vpnEndpointError(String? raw) {
+  final value = raw?.trim() ?? '';
+  if (value.isEmpty) return null;
+  if (value.contains('/')) {
+    return 'Só o endereço, sem http:// nem caminho.';
+  }
+  if (value.contains(':') && !value.startsWith('[')) {
+    return 'Sem a porta: ela vai no campo Porta UDP.';
+  }
+  if (value.contains(RegExp(r'\s'))) return 'O endereço não pode ter espaços.';
+  return null;
+}
+
+/// Erro do campo de servidores DNS (IPs separados por vírgula).
+String? vpnDnsServersError(String? raw) {
+  final isIpv4 = FormValidators.ipv4('');
+  for (final entry in (raw ?? '').split(',')) {
+    final value = entry.trim();
+    if (value.isEmpty || isIpv4(value) == null) continue;
+    try {
+      Uri.parseIPv6Address(value);
+    } on FormatException {
+      return '"$value" não é um endereço IP.';
+    }
+  }
+  return null;
 }
 
 /// Site simplificado para seleção no wizard VPN.

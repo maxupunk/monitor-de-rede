@@ -6,6 +6,7 @@
 //! ninguém do outro lado ([`UnattendedTools`]): consultas, testes ativos,
 //! ações e containers; nunca acesso a equipamento nem pergunta ao usuário.
 //!
+//! - [`access`]: quem pode agendar, rodar e ler, pela área da ferramenta.
 //! - [`schedule`]: a expressão cron, as próximas execuções e a frase.
 //! - [`arguments`]: os argumentos conferidos contra o JSON Schema.
 //! - [`service`]: catálogo, conferência, cadastro e histórico.
@@ -13,6 +14,7 @@
 //!
 //! [`UnattendedTools`]: netmonitor_core::ai::tools::UnattendedTools
 
+pub mod access;
 pub mod areas;
 pub mod arguments;
 pub mod events;

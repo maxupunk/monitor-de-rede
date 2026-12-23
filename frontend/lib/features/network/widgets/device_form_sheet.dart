@@ -130,6 +130,26 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
 
   int? get _effectiveDeviceId => widget.existing?.id ?? _createdDevice?.id;
 
+  bool _isInVpnRange(String? ip) {
+    final cidr = widget.existing?.vpnNetworkCidr;
+    return cidr != null && cidrOverlaps('${ip?.trim()}/32', cidr);
+  }
+
+  /// O cadastro já tem o IP do túnel: trocá-lo derrubaria a conexão. Com um IP
+  /// de fora da faixa, o campo fica aberto para o conserto; sem saber a faixa,
+  /// não dá para dizer que está errado.
+  bool get _ipFixedByVpn {
+    final device = widget.existing;
+    return device != null &&
+        device.hasVpnPeer &&
+        (device.vpnNetworkCidr == null || _isInVpnRange(device.ipAddress));
+  }
+
+  bool get _ipOutOfVpnRange =>
+      (widget.existing?.hasVpnPeer ?? false) &&
+      !_ipFixedByVpn &&
+      !_isInVpnRange(_ipCtrl.text);
+
   DeviceCredentialView? get _reusableSyslogCredential {
     final creds =
         _existingAccessView?.credentials ?? const <DeviceCredentialView>[];
@@ -834,14 +854,16 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
       if (!mounted) return;
       setState(() => _saving = false);
       if (provisioned) {
-        final confirmed = _syslogProvisionResult?.confirmed == true;
+        final confirmed = _syslogProvisionResult?.confirmed;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(
-              confirmed
-                  ? 'Dispositivo salvo e Syslog configurado e confirmado!'
-                  : 'Dispositivo salvo e Syslog configurado automaticamente.',
-            ),
+            content: Text(switch (confirmed) {
+              true => 'Dispositivo salvo e Syslog configurado e confirmado!',
+              false =>
+                'Dispositivo salvo. $syslogNotConfirmedMessage Confira o '
+                    'firewall e o endereço do servidor.',
+              null => 'Dispositivo salvo e Syslog configurado automaticamente.',
+            }),
           ),
         );
         widget.onDone(saved);
@@ -948,9 +970,37 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
               ),
               TextFormField(
                 controller: _ipCtrl,
-                decoration: const InputDecoration(labelText: 'Endereço IP'),
+                readOnly: _ipFixedByVpn,
+                decoration: InputDecoration(
+                  labelText: 'Endereço IP',
+                  helperText: _ipFixedByVpn
+                      ? 'IP fixo do túnel VPN'
+                      : _ipOutOfVpnRange
+                      ? 'Fora da faixa da VPN: informe o IP do túnel'
+                            ' (${widget.existing!.vpnNetworkCidr})'
+                      : null,
+                  helperMaxLines: 2,
+                  helperStyle: _ipOutOfVpnRange
+                      ? TextStyle(
+                          color: context.semanticColors.warning,
+                          fontWeight: FontWeight.w600,
+                        )
+                      : null,
+                  suffixIcon: _ipFixedByVpn
+                      ? const Icon(Icons.lock_outline, size: 18)
+                      : _ipOutOfVpnRange
+                      ? Icon(
+                          Icons.warning_amber_rounded,
+                          size: 18,
+                          color: context.semanticColors.warning,
+                        )
+                      : null,
+                ),
                 validator: _validateIp,
-                onChanged: (_) => _scheduleAutoIdentify(),
+                onChanged: (_) {
+                  if (widget.existing?.hasVpnPeer ?? false) setState(() {});
+                  _scheduleAutoIdentify();
+                },
               ),
             ],
           ),

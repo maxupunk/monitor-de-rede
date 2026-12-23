@@ -15,9 +15,12 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 /// - Desambiguação de tela ("Sobre qual tela é a pergunta?").
 /// - Medidor da janela de contexto + opção "Compactar na próxima pergunta".
 class AiChatComposer extends ConsumerStatefulWidget {
-  const AiChatComposer({super.key, this.compact = false});
+  const AiChatComposer({super.key, this.compact = false, this.enabled = true});
 
   final bool compact;
+
+  /// Falso quando o chat não aceita perguntas (`aiChatBlockedProvider`).
+  final bool enabled;
 
   @override
   ConsumerState<AiChatComposer> createState() => _AiChatComposerState();
@@ -30,11 +33,24 @@ class _AiChatComposerState extends ConsumerState<AiChatComposer> {
   List<AiMention> _suggestions = const <AiMention>[];
   MentionQuery? _activeQuery;
   Timer? _debounce;
-  int _appliedDraftRevision = 0;
+  late int _appliedDraftRevision;
+  late final AiComposerDraft _draft;
 
-  // Estado da desambiguação de tela ambígua.
-  String? _pendingDisambiguationText;
+  // Desambiguação de tela: a pergunta continua no campo, e editá-la a cancela.
   List<AskedScreen>? _disambiguationOptions;
+
+  @override
+  void initState() {
+    super.initState();
+    _draft = ref.read(aiComposerDraftProvider);
+    _appliedDraftRevision = ref.read(aiChatProvider).draftRevision;
+    _textCtrl.value = TextEditingValue(
+      text: _draft.text,
+      selection: TextSelection.collapsed(offset: _draft.text.length),
+    );
+    _mentions = _draft.mentions;
+    _textCtrl.addListener(() => _draft.text = _textCtrl.text);
+  }
 
   @override
   void dispose() {
@@ -44,11 +60,23 @@ class _AiChatComposerState extends ConsumerState<AiChatComposer> {
     super.dispose();
   }
 
+  void _setMentions(List<AiMention> mentions) {
+    _mentions = mentions;
+    _draft.mentions = mentions;
+  }
+
+  void _onTextChanged() {
+    if (_disambiguationOptions != null) {
+      setState(() => _disambiguationOptions = null);
+    }
+    _syncMentionsAndQuery();
+  }
+
   void _syncMentionsAndQuery() {
     final text = _textCtrl.text;
     final kept = mentionsInText(text, _mentions);
     if (kept.length != _mentions.length) {
-      setState(() => _mentions = kept);
+      setState(() => _setMentions(kept));
     }
     final caret = _textCtrl.selection.baseOffset;
     final query = findMentionQuery(text, caret < 0 ? text.length : caret);
@@ -92,7 +120,7 @@ class _AiChatComposerState extends ConsumerState<AiChatComposer> {
       selection: TextSelection.collapsed(offset: result.caret),
     );
     setState(() {
-      _mentions = addMention(_mentions, mention);
+      _setMentions(addMention(_mentions, mention));
       _activeQuery = null;
       _suggestions = const <AiMention>[];
     });
@@ -114,10 +142,11 @@ class _AiChatComposerState extends ConsumerState<AiChatComposer> {
   }
 
   Future<void> _submit({AskedScreen? explicitScreen}) async {
-    final text = (_pendingDisambiguationText ?? _textCtrl.text).trim();
-    if (text.isEmpty) return;
-
+    final text = _textCtrl.text.trim();
     final chat = ref.read(aiChatProvider);
+    // Dá para escrever a próxima pergunta durante a resposta, não para enviar.
+    if (text.isEmpty || chat.isStreaming || !widget.enabled) return;
+
     final screenState = ref.read(aiScreenProvider);
 
     if (explicitScreen == null &&
@@ -130,21 +159,18 @@ class _AiChatComposerState extends ConsumerState<AiChatComposer> {
         hasMentions: _mentions.isNotEmpty,
       );
       if (options != null) {
-        setState(() {
-          _pendingDisambiguationText = text;
-          _disambiguationOptions = options;
-        });
+        setState(() => _disambiguationOptions = options);
         return;
       }
     }
 
     final mentionsToSend = List<AiMention>.from(_mentions);
     _textCtrl.clear();
+    _debounce?.cancel();
     setState(() {
-      _mentions = <AiMention>[];
+      _setMentions(const <AiMention>[]);
       _activeQuery = null;
       _suggestions = const <AiMention>[];
-      _pendingDisambiguationText = null;
       _disambiguationOptions = null;
     });
 
@@ -231,7 +257,7 @@ class _AiChatComposerState extends ConsumerState<AiChatComposer> {
         _textCtrl.selection = TextSelection.collapsed(
           offset: _textCtrl.text.length,
         );
-        _mentions = List<AiMention>.from(chat.draftMentions);
+        _setMentions(chat.draftMentions);
       }
     }
 
@@ -279,10 +305,8 @@ class _AiChatComposerState extends ConsumerState<AiChatComposer> {
                             child: Text(opt.label),
                           ),
                         TextButton(
-                          onPressed: () => setState(() {
-                            _pendingDisambiguationText = null;
-                            _disambiguationOptions = null;
-                          }),
+                          onPressed: () =>
+                              setState(() => _disambiguationOptions = null),
                           child: const Text('Editar pergunta'),
                         ),
                       ],
@@ -354,9 +378,13 @@ class _AiChatComposerState extends ConsumerState<AiChatComposer> {
                       avatar: Icon(m.kind.icon, size: 15),
                       onDeleted: () {
                         setState(() {
-                          _mentions = _mentions
-                              .where((x) => !(x.kind == m.kind && x.id == m.id))
-                              .toList(growable: false);
+                          _setMentions(
+                            _mentions
+                                .where(
+                                  (x) => !(x.kind == m.kind && x.id == m.id),
+                                )
+                                .toList(growable: false),
+                          );
                         });
                       },
                     ),
@@ -370,18 +398,18 @@ class _AiChatComposerState extends ConsumerState<AiChatComposer> {
               children: <Widget>[
                 IconButton(
                   tooltip: 'Marcar recurso (@)',
-                  onPressed: chat.isStreaming ? null : _insertAtSymbol,
+                  onPressed: widget.enabled ? _insertAtSymbol : null,
                   icon: const Icon(Icons.alternate_email),
                 ),
                 Expanded(
                   child: TextField(
                     controller: _textCtrl,
                     focusNode: _focusNode,
-                    enabled: !chat.isStreaming,
+                    enabled: widget.enabled,
                     minLines: 1,
                     maxLines: widget.compact ? 4 : 6,
                     textInputAction: TextInputAction.send,
-                    onChanged: (_) => _syncMentionsAndQuery(),
+                    onChanged: (_) => _onTextChanged(),
                     onSubmitted: (_) => _submit(),
                     decoration: const InputDecoration(
                       hintText:
@@ -404,9 +432,12 @@ class _AiChatComposerState extends ConsumerState<AiChatComposer> {
                     label: const Text('Parar'),
                   )
                 else
-                  FilledButton(
-                    onPressed: () => _submit(),
-                    child: const Icon(Icons.send, size: 18),
+                  Tooltip(
+                    message: 'Enviar pergunta',
+                    child: FilledButton(
+                      onPressed: widget.enabled ? _submit : null,
+                      child: const Icon(Icons.send, size: 18),
+                    ),
                   ),
               ],
             ),

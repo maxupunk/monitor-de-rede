@@ -98,6 +98,15 @@ impl AddressKind {
         }
     }
 
+    /// O tipo de um endereço fixo da lista; `None` para o personalizado, que
+    /// tem id próprio.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        [Self::Lan, Self::Vpn, Self::Public, Self::Domain]
+            .into_iter()
+            .find(|kind| kind.id() == id)
+    }
+
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -231,6 +240,13 @@ pub async fn save<C: ConnectionTrait>(db: &C, mut documento: StoredAddresses) ->
             entrada.id = format!("custom:{}", uuid::Uuid::new_v4());
         }
     }
+    // O padrão que apontava para um endereço removido volta ao automático: um
+    // id órfão ficaria gravado sem nada na tela que o mostrasse.
+    if documento.preferred_id.as_deref().is_some_and(|id| {
+        AddressKind::from_id(id).is_none() && !documento.custom.iter().any(|item| item.id == id)
+    }) {
+        documento.preferred_id = None;
+    }
     let texto = serde_json::to_string(&documento)
         .map_err(|error| AppError::Internal(anyhow::Error::new(error)))?;
     system_settings::Model::set(db, STORAGE_KEY, Some(texto)).await?;
@@ -273,13 +289,9 @@ pub async fn forget_override_if(
 }
 
 fn rotulo_do_tipo(tipo: &str) -> &'static str {
-    match tipo {
-        "lan" => AddressKind::Lan.label(),
-        "vpn" => AddressKind::Vpn.label(),
-        "public" => AddressKind::Public.label(),
-        "domain" => AddressKind::Domain.label(),
-        _ => AddressKind::Custom.label(),
-    }
+    AddressKind::from_id(tipo)
+        .unwrap_or(AddressKind::Custom)
+        .label()
 }
 
 /// Recusa o que não serve para ser gravado num equipamento.

@@ -12,7 +12,7 @@ use crate::views::docker::DockerActionResponse;
 
 use super::{
     call, call_within, client,
-    lifecycle_guard::refuse_auto_remove,
+    lifecycle_guard::{refuse_auto_remove, ContainerTurn},
     protection::{is_current_container, is_protected},
     remove_helper, volume_export, DockerError, LIFECYCLE_TIMEOUT,
 };
@@ -36,6 +36,7 @@ pub async fn clear(id: &str) -> Result<DockerActionResponse, DockerError> {
     let client = client()?;
     let inspected = call(client.inspect_container(id, None)).await?;
     let target = log_target(&inspected)?;
+    let _turn = ContainerTurn::acquire(&target.id, inspected.name.as_deref().unwrap_or(id))?;
 
     // O pull não pode ampliar a indisponibilidade do container alvo.
     volume_export::ensure_image(&client).await?;

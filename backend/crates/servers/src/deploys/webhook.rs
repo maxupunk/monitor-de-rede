@@ -10,19 +10,20 @@ use ts_rs::TS;
 
 use agent_protocol::docker::stacks::{validate_commit, validate_image_tag};
 use netmonitor_core::{
-    models::{deploy_applications, deploy_runs, deploy_targets},
+    models::{deploy_applications, deploy_targets},
     shared::errors::{AppError, AppResult},
 };
 
 use super::{
     applications,
+    builds::reuse,
     oidc::GithubClaims,
     orchestrator::{self, Revision},
     refs::{self, GitRef},
-    runs::{self, status_of},
-    RunStatus,
+    runs::status_of,
+    short_sha, RunStatus,
 };
-use crate::dtos::deploys::HookInput;
+use crate::dtos::deploys::{Builder, HookInput};
 
 /// O que a chamada do workflow recebe de volta (aparece no log do Actions).
 #[derive(Debug, Clone, Serialize, TS)]
@@ -49,15 +50,6 @@ pub struct HookRun {
     pub id: i64,
     pub target: String,
     pub status: RunStatus,
-}
-
-/// O alvo já está nesta versão, ou a caminho dela?
-fn already_there(history: &[deploy_runs::Model], commit: &str, tag: &str) -> bool {
-    let latest_relevant = history.iter().find(|run| {
-        let status = status_of(run);
-        status == RunStatus::Succeeded || status == RunStatus::Running || status.is_pending()
-    });
-    latest_relevant.is_some_and(|run| run.commit_sha == commit && run.image_tag == tag)
 }
 
 fn wanted(target: &deploy_targets::Model, reference: &GitRef) -> bool {
@@ -115,7 +107,16 @@ pub async fn handle(
         build_id: None,
     };
     let mut created = Vec::new();
+    let mut not_built = false;
     for application in &applications {
+        // Quem compila esta é a central (ADR 023): sem a imagem no registry o
+        // deploy só falharia, e ele já sai sozinho quando a compilação termina.
+        if Builder::parse(&application.builder) == Builder::Netmonitor
+            && reuse::missing_images(ctx, application, &revision.image_tag).await?
+        {
+            not_built = true;
+            continue;
+        }
         created.extend(
             request_revision(
                 ctx,
@@ -127,7 +128,14 @@ pub async fn handle(
             .await?,
         );
     }
-    let message = if created.is_empty() {
+    let message = if created.is_empty() && not_built {
+        format!(
+            "Quem compila {} é o NetMonitor, e a versão {} ainda não está no Registry: o deploy \
+             sai sozinho quando a compilação terminar",
+            claims.repository,
+            short_sha(&revision.commit_sha)
+        )
+    } else if created.is_empty() {
         format!(
             "Nenhum alvo ativo acompanha {} (ou todos já estão nesta versão)",
             reference.name()
@@ -155,16 +163,11 @@ pub async fn request_revision(
     revision: &Revision,
     actor: Option<String>,
 ) -> AppResult<Vec<HookRun>> {
-    let mut targets = Vec::new();
-    for target in applications::targets_of(&ctx.db, application.id).await? {
-        if !wanted(&target, reference) {
-            continue;
-        }
-        let history = runs::recent(&ctx.db, Some(target.id), 20).await?;
-        if !already_there(&history, &revision.commit_sha, &revision.image_tag) {
-            targets.push(target);
-        }
-    }
+    let targets: Vec<deploy_targets::Model> = applications::targets_of(&ctx.db, application.id)
+        .await?
+        .into_iter()
+        .filter(|target| wanted(target, reference))
+        .collect();
     let mut created = Vec::new();
     for run in orchestrator::request_from_hook(ctx, application, &targets, revision, actor).await? {
         let target = targets
@@ -182,8 +185,6 @@ pub async fn request_revision(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-
     use super::*;
 
     #[test]
@@ -201,60 +202,6 @@ mod tests {
             assert!(!is_deploy_event(Some(event)), "{event}");
         }
         assert!(!is_deploy_event(None));
-    }
-
-    fn run(id: i64, status: RunStatus, commit: &str) -> deploy_runs::Model {
-        let now = Utc::now().into();
-        deploy_runs::Model {
-            id,
-            application_id: 1,
-            target_id: 1,
-            trigger: "webhook".into(),
-            triggered_by: None,
-            reference: Some("main".into()),
-            commit_sha: commit.into(),
-            commit_message: None,
-            image_tag: commit.into(),
-            env_version_id: None,
-            status: status.as_str().into(),
-            stage: None,
-            rollback_of_run_id: None,
-            after_run_id: None,
-            backup_id: None,
-            approved_by: None,
-            approved_at: None,
-            scheduled_for: None,
-            error: None,
-            log: None,
-            started_at: None,
-            finished_at: None,
-            duration_ms: None,
-            build_id: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
-    #[test]
-    fn mesma_versao_no_ar_ou_na_fila_nao_repete() {
-        let history = vec![
-            run(3, RunStatus::Failed, "b"),
-            run(2, RunStatus::Succeeded, "a"),
-        ];
-        assert!(already_there(&history, "a", "a"));
-        assert!(
-            !already_there(&history, "b", "b"),
-            "falha não conta como versão no ar"
-        );
-        let queued = vec![
-            run(4, RunStatus::Queued, "c"),
-            run(2, RunStatus::Succeeded, "a"),
-        ];
-        assert!(already_there(&queued, "c", "c"));
-        assert!(
-            !already_there(&queued, "a", "a"),
-            "a fila já leva outra versão"
-        );
     }
 
     #[test]

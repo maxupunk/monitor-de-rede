@@ -348,8 +348,12 @@ async fn compose_capability() -> Capability {
 
 #[async_trait]
 impl HostDocker for LocalHostDocker {
-    async fn capabilities(&self) -> (Capability, Capability) {
-        tokio::join!(docker_capability(), compose_capability())
+    async fn docker_capability(&self) -> Capability {
+        docker_capability().await
+    }
+
+    async fn compose_capability(&self) -> Capability {
+        compose_capability().await
     }
 
     async fn metrics(&self) -> DockerMetricsResponse {

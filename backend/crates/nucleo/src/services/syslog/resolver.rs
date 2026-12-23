@@ -33,13 +33,12 @@
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
     time::{Duration, Instant},
 };
 
 use ipnet::IpNet;
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter};
-use tokio::sync::RwLock;
 
 use super::nat::NatDetector;
 use crate::{
@@ -91,6 +90,18 @@ pub fn normalize_bind_key(key: &str) -> String {
     trimmed
         .strip_prefix(HOSTNAME_BIND_PREFIX)
         .map_or_else(|| trimmed.to_owned(), hostname_bind_key)
+}
+
+/// Nomes com que o equipamento sai de fábrica. Não identificam ninguém: num
+/// parque com dois roteadores `MikroTik`, o vínculo do primeiro levaria os logs
+/// do segundo.
+const FACTORY_HOSTNAMES: [&str; 4] = ["mikrotik", "openwrt", "ubnt", "localhost"];
+
+fn is_factory_hostname(hostname: &str) -> bool {
+    let nome = hostname.trim_end_matches('.');
+    FACTORY_HOSTNAMES
+        .iter()
+        .any(|fabrica| nome.eq_ignore_ascii_case(fabrica))
 }
 
 /// Por quanto tempo uma resolução vale sem reconsultar o banco.
@@ -174,9 +185,13 @@ impl Resolver {
     /// A chave inclui o hostname porque ele participa da decisão: duas linhas
     /// do mesmo IP com hostnames diferentes são casos diferentes.
     ///
+    /// Com o inventário fora do ar vale a última resposta conhecida, mesmo
+    /// vencida: tratar um roteador cadastrado como "desconhecido" descartaria
+    /// os logs dele justamente durante o problema.
+    ///
     /// # Errors
     ///
-    /// Propaga erro do banco.
+    /// Erro do banco numa origem que ainda não tinha resposta.
     pub async fn resolve(
         &self,
         db: &DatabaseConnection,
@@ -184,13 +199,21 @@ impl Resolver {
         hostname: Option<&str>,
     ) -> AppResult<Resolution> {
         let chave = format!("{origem}|{}", hostname.unwrap_or_default());
-        if let Some((resolucao, gravado_em)) = self.cache.read().await.get(&chave) {
-            if gravado_em.elapsed() < TTL {
-                return Ok(resolucao.clone());
-            }
+        if let Some(resolucao) = self.em_cache(&chave) {
+            return Ok(resolucao);
         }
-        let resolucao = consulta(db, origem, hostname, &self.nat).await?;
-        let mut cache = self.cache.write().await;
+        let resolucao = match consulta(db, origem, hostname, &self.nat).await {
+            Ok(resolucao) => resolucao,
+            Err(error) => {
+                return self
+                    .renova(&chave)
+                    .inspect(|_| {
+                        tracing::warn!(%error, %origem, "inventário indisponível; vale o último vínculo conhecido da origem");
+                    })
+                    .ok_or(error);
+            }
+        };
+        let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
         if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&chave) {
             cache.retain(|_, (_, gravado_em)| gravado_em.elapsed() < TTL);
             if cache.len() >= MAX_CACHE_ENTRIES {
@@ -209,8 +232,29 @@ impl Resolver {
 
     /// Esvazia o cache. Usado quando o inventário muda por ação do usuário —
     /// cadastro de dispositivo, *bind* manual de IP.
-    pub async fn invalidate(&self) {
-        self.cache.write().await.clear();
+    pub fn invalidate(&self) {
+        self.cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn em_cache(&self, chave: &str) -> Option<Resolution> {
+        self.cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(chave)
+            .filter(|(_, gravado_em)| gravado_em.elapsed() < TTL)
+            .map(|(resolucao, _)| resolucao.clone())
+    }
+
+    /// A resposta vencida volta a valer por um [`TTL`]: sem isso cada linha
+    /// esperaria de novo o prazo de conexão do banco.
+    fn renova(&self, chave: &str) -> Option<Resolution> {
+        let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
+        let (resolucao, gravado_em) = cache.get_mut(chave)?;
+        *gravado_em = Instant::now();
+        Some(resolucao.clone())
     }
 }
 
@@ -234,16 +278,23 @@ async fn consulta(
     // específico dos dois: atrás de NAT o IP é o mesmo para todo mundo, e um
     // vínculo de endereço herdado de antes do mascaramento arrastaria o parque
     // inteiro para um dispositivo só.
-    if let Some(nome) = nome {
-        if let Some(id) = vinculado(db, &mapa, &hostname_bind_key(nome)).await? {
-            return Ok(Resolution::Device(id));
-        }
+    //
+    // A exceção é o nome de fábrica com o endereço real à vista: aí quem
+    // distingue os equipamentos é o IP, e o vínculo por nome espera a vez dele.
+    let mascarada = nat.is_masked(origem);
+    let nome_de_fabrica = !mascarada && nome.is_some_and(is_factory_hostname);
+    let pelo_nome = match nome {
+        Some(nome) => vinculado(db, &mapa, &hostname_bind_key(nome)).await?,
+        None => None,
+    };
+    if let Some(id) = pelo_nome.filter(|_| !nome_de_fabrica) {
+        return Ok(Resolution::Device(id));
     }
 
     // Atrás de NAT o endereço de origem não identifica ninguém: pular os passos
     // que dependem dele é o que impede o parque inteiro de virar um dispositivo
     // só. Sobra o hostname — e, sem ele, a fonte é honestamente desconhecida.
-    if nat.is_masked(origem) {
+    if mascarada {
         return Ok(por_hostname(db, nome).await?.unwrap_or(Resolution::Unknown));
     }
 
@@ -260,6 +311,12 @@ async fn consulta(
         1 => return Ok(Resolution::Device(candidatos[0].id)),
         0 => {}
         _ => return desempata(db, &candidatos, origem).await,
+    }
+
+    // Nenhum cadastro com este IP: o vínculo pelo nome de fábrica volta a ser a
+    // melhor resposta.
+    if let Some(id) = pelo_nome {
+        return Ok(Resolution::Device(id));
     }
 
     // O roteador pode enviar por um IP que não é o cadastrado (RouterOS com
@@ -439,8 +496,14 @@ async fn bind_tx(
     let mut mapa = bindings(&txn).await?;
     let chave = normalize_bind_key(chave);
     if let (Some(target_id), Some(message)) = (device_id, conflict_message) {
+        // O vínculo de um dispositivo já excluído não prende o nome: recadastrar
+        // o equipamento e ativar o log de novo tem de funcionar.
         if let Some(&existing_id) = mapa.get(&chave) {
-            if existing_id != target_id {
+            let ainda_existe = devices::Entity::find_by_id(existing_id)
+                .one(&txn)
+                .await?
+                .is_some();
+            if existing_id != target_id && ainda_existe {
                 return Err(AppError::business_rule(message));
             }
         }
@@ -628,6 +691,81 @@ mod tests {
             Resolution::Unknown,
             "id órfão gravaria log apontando para lugar nenhum"
         );
+    }
+
+    #[tokio::test]
+    async fn o_nome_de_fabrica_nao_leva_o_log_do_vizinho() {
+        // Dois MikroTik com o nome de fábrica: ativar o log no primeiro cria o
+        // vínculo `host:mikrotik`, e as linhas do segundo iam para ele.
+        let db = inventario().await;
+        let matriz = dispositivo(&db, "Borda Matriz", "192.168.88.1").await;
+        let filial = dispositivo(&db, "Borda Filial", "192.168.99.1").await;
+        bind(&db, &hostname_bind_key("MikroTik"), Some(matriz))
+            .await
+            .expect("bind");
+
+        assert_eq!(
+            resolve(&db, "192.168.99.1", Some("MikroTik")).await,
+            Resolution::Device(filial)
+        );
+        // Sem cadastro para o IP, ou atrás do NAT, o vínculo continua valendo.
+        assert_eq!(
+            resolve(&db, "192.168.77.1", Some("MikroTik")).await,
+            Resolution::Device(matriz)
+        );
+        assert_eq!(
+            resolve(&db, "172.17.0.1", Some("MikroTik")).await,
+            Resolution::Device(matriz)
+        );
+        // Um nome próprio segue acima do IP (equipamento atrás de outro).
+        bind(&db, &hostname_bind_key("rb-torre"), Some(matriz))
+            .await
+            .expect("bind");
+        assert_eq!(
+            resolve(&db, "192.168.99.1", Some("rb-torre")).await,
+            Resolution::Device(matriz)
+        );
+    }
+
+    #[tokio::test]
+    async fn com_o_inventario_fora_do_ar_vale_o_ultimo_vinculo() {
+        let db = inventario().await;
+        let id = dispositivo(&db, "Borda", "192.168.88.1").await;
+        let resolver = Resolver::with_nat(nat());
+        let origem = ip("192.168.88.1");
+        assert_eq!(
+            resolver.resolve(&db, origem, None).await.expect("resolve"),
+            Resolution::Device(id)
+        );
+        // Resposta vencida e banco indisponível ao mesmo tempo.
+        if let Some(vencida) = Instant::now().checked_sub(TTL * 2) {
+            for (_, gravado_em) in resolver.cache.write().expect("cache").values_mut() {
+                *gravado_em = vencida;
+            }
+        }
+        db.close_by_ref().await.expect("fecha o banco");
+        assert_eq!(
+            resolver.resolve(&db, origem, None).await.expect("resolve"),
+            Resolution::Device(id),
+            "o log de um equipamento cadastrado seria descartado como desconhecido"
+        );
+        assert!(resolver
+            .resolve(&db, ip("192.168.88.2"), None)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn o_vinculo_de_um_dispositivo_excluido_nao_prende_o_nome() {
+        let db = inventario().await;
+        let novo = dispositivo(&db, "Borda", "192.168.88.1").await;
+        let chave = hostname_bind_key("rb-matriz");
+        bind(&db, &chave, Some(4242)).await.expect("bind órfão");
+        bind_exclusive(&db, &chave, novo, "em uso")
+            .await
+            .expect("o dono anterior não existe mais");
+        let outro = dispositivo(&db, "Outro", "192.168.88.2").await;
+        assert!(bind_exclusive(&db, &chave, outro, "em uso").await.is_err());
     }
 
     #[test]

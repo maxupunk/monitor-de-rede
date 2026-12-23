@@ -703,6 +703,7 @@ async fn topologia_mostra_acoes_do_no_e_servico_executa_com_andamento() {
                 reason: Some("teste de enlace".into()),
                 progress: Some(sender),
                 cancel: None,
+                cancel_in_queue: None,
             },
         )
         .await
@@ -729,6 +730,7 @@ async fn topologia_mostra_acoes_do_no_e_servico_executa_com_andamento() {
                 reason: None,
                 progress: None,
                 cancel: None,
+                cancel_in_queue: None,
             },
         )
         .await;

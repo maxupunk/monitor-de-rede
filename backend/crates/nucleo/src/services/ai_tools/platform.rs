@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 pub use netmonitor_core::ai::platform::{network_names, MAX_LIMIT};
 use netmonitor_core::ai::platform::{rfc3339, PlatformSection};
 
-use super::{lookup::device_names, AiToolHandler, ToolArgs, ToolGroup, ToolOutput};
+use super::{access, lookup::device_names, AiToolHandler, ToolArgs, ToolGroup, ToolOutput};
 use crate::{
     models::_entities::{dns_servers, networks, notification_outbox, sites},
     services::{
@@ -32,6 +32,7 @@ use crate::{
             service::{to_view, AgentService},
         },
         maintenance_windows,
+        notifications::redelivery,
         shared::errors::AppResult,
     },
 };
@@ -107,11 +108,19 @@ e 'notifications' (envios recentes, pendentes e suprimidos, com hours)."
         let area = args.text("area").unwrap_or_default().to_lowercase();
         let data = match area.as_str() {
             "agents" => agents(ctx, limit).await?,
-            "networks" => networks_overview(ctx, limit).await?,
+            "networks" => {
+                let networks_refusal = access::area_refusal(ctx, args, Area::Network).await?;
+                networks_overview(ctx, limit, networks_refusal).await?
+            }
             "maintenance" => maintenance(ctx, limit).await?,
             "notifications" => notifications(ctx, since, limit).await?,
             other => match self.section(other) {
-                Some(section) => section.report(ctx, since, limit).await?,
+                Some(section) => {
+                    if let Some(refusal) = access::area_refusal(ctx, args, section.area()).await? {
+                        return Ok(ToolOutput::not_found(refusal));
+                    }
+                    section.report(ctx, since, limit).await?
+                }
                 None => {
                     return Ok(ToolOutput::not_found(format!(
                         "Área '{area}' desconhecida; use {}",
@@ -163,12 +172,23 @@ async fn agents(ctx: &AppContext, limit: usize) -> AppResult<Value> {
     }))
 }
 
-async fn networks_overview(ctx: &AppContext, limit: usize) -> AppResult<Value> {
+/// Sites e DNS são do Núcleo; as redes, da área Rede: com `networks_refusal`,
+/// a lista sai vazia e diz por quê.
+async fn networks_overview(
+    ctx: &AppContext,
+    limit: usize,
+    networks_refusal: Option<String>,
+) -> AppResult<Value> {
     let (networks, sites, dns) = tokio::try_join!(
         networks::Entity::find().all(&ctx.db),
         sites::Entity::find().all(&ctx.db),
         dns_servers::Entity::find().all(&ctx.db),
     )?;
+    let networks = if networks_refusal.is_some() {
+        Vec::new()
+    } else {
+        networks
+    };
     let site_names: HashMap<i64, &str> = sites
         .iter()
         .map(|site| (site.id, site.name.as_str()))
@@ -185,6 +205,7 @@ async fn networks_overview(ctx: &AppContext, limit: usize) -> AppResult<Value> {
             "active": network.active,
         })).collect::<Vec<_>>(),
         "networks_omitted": networks.len().saturating_sub(limit),
+        "networks_note": networks_refusal,
         "sites": sites.iter().take(limit).map(|site| json!({
             "name": site.name,
             "location": site.location,
@@ -231,21 +252,76 @@ async fn notifications(ctx: &AppContext, since: DateTime<Utc>, limit: usize) -> 
         .order_by_desc(notification_outbox::Column::CreatedAt)
         .all(&ctx.db)
         .await?;
+    Ok(notifications_report(&rows, limit))
+}
+
+/// As repetições por canal são contadas à parte: são a mesma mensagem de novo,
+/// e somá-las inflaria o total de avisos.
+fn notifications_report(rows: &[notification_outbox::Model], limit: usize) -> Value {
     let mut by_status: HashMap<&str, usize> = HashMap::new();
-    for row in &rows {
-        *by_status.entry(row.status.as_str()).or_default() += 1;
+    let mut redeliveries: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+    for row in rows {
+        let counts = match redelivery::channel_of(row) {
+            Some(channel) => redeliveries.entry(channel).or_default(),
+            None => &mut by_status,
+        };
+        *counts.entry(row.status.as_str()).or_default() += 1;
     }
-    Ok(json!({
+    json!({
         "by_status": by_status,
+        "redeliveries_by_channel": redeliveries,
         "recent": rows.iter().take(limit).map(|row| json!({
             "at": rfc3339(&row.created_at),
             "status": row.status,
             "kind": row.kind,
+            "channel": redelivery::channel_of(row),
             "severity": row.severity,
             "title": row.title,
             "suppress_reason": row.suppress_reason,
             "sent_at": row.sent_at.as_ref().map(rfc3339),
         })).collect::<Vec<_>>(),
-        "note": "suppress_reason 'undelivered' = nenhum canal aceitou em 24 h. Falha de um canal só, com outro aceitando, não fica gravada: grep source='logs' com pattern do canal (telegram, email, webhook).",
-    }))
+        "note": "kind 'redelivery' = um canal ('channel') falhou numa mensagem que outro canal já entregou; ela é repetida só nesse canal por até 24 h e é contada em redeliveries_by_channel, fora de by_status. suppress_reason 'undelivered' = ninguém recebeu em 24 h (ou, numa redelivery, esse canal não recebeu); 'withdrawn' = o alerta foi encerrado ou apagado antes do envio. O motivo da falha de um canal: grep source='logs' com pattern do canal (telegram, discord, email, webhook).",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeticao_por_canal_nao_infla_o_total_de_avisos() {
+        let now = Utc::now().into();
+        let row = |id: i64, kind: &str, group: &str, status: &str| notification_outbox::Model {
+            id,
+            alert_rule_id: None,
+            scope_key: None,
+            device_id: None,
+            group_key: group.into(),
+            kind: kind.into(),
+            title: "Queda".into(),
+            body: "Corpo".into(),
+            severity: "critical".into(),
+            metadata: json!({}),
+            status: status.into(),
+            suppress_reason: None,
+            inhibitable: false,
+            deliver_after: now,
+            sent_at: None,
+            created_at: now,
+        };
+        let report = notifications_report(
+            &[
+                row(2, redelivery::KIND, "channel:discord", "pending"),
+                row(1, "problem", "site:1", "sent"),
+            ],
+            10,
+        );
+        assert_eq!(report["by_status"], json!({ "sent": 1 }));
+        assert_eq!(
+            report["redeliveries_by_channel"],
+            json!({ "discord": { "pending": 1 } })
+        );
+        assert_eq!(report["recent"][0]["channel"], "discord");
+        assert!(report["recent"][1]["channel"].is_null());
+    }
 }

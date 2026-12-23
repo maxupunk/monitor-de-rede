@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/features/core/providers/backup_provider.dart';
 import 'package:netmonitor_app/features/servers/models/storage_models.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
@@ -92,12 +93,18 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
     StorageDestinationResponse storage,
     int linkedDbCount,
   ) async {
+    final plan = ref.read(backupProvider).plan;
+    final systemNote = plan == null
+        ? 'Se o backup do NetMonitor usa este destino, ele também para.'
+        : plan.storageDestinationId == storage.id
+        ? 'O backup automático do NetMonitor usa este destino e também para.'
+        : 'O backup do NetMonitor não usa este destino.';
     final confirmed = await showConfirmActionDialog(
       context: context,
       title: 'Excluir destino ${storage.name}?',
       message:
           '${linkedDbCount > 0 ? '${countNoun(linkedDbCount, 'banco fica', 'bancos ficam')} sem destino e sem backup automático até você escolher outro. ' : ''}'
-          'Se o backup do NetMonitor usa este destino, ele também para.\n\n'
+          '$systemNote\n\n'
           'Os arquivos guardados não são apagados, mas as cópias dele deixam de '
           'poder ser baixadas ou restauradas pelo histórico: será preciso '
           'buscar o arquivo no destino e usar "Importar cópia".',
@@ -109,6 +116,7 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
       await ref.read(storagesProvider.notifier).remove(storage.id);
       if (!mounted) return;
       ref.read(databasesProvider.notifier).fetchConnections();
+      ref.read(backupProvider.notifier).refreshPlanIfLoaded();
       _notify('Destino ${storage.name} excluído.');
     } catch (err) {
       if (mounted) {
@@ -123,6 +131,9 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
   Widget build(BuildContext context) {
     final state = ref.watch(storagesProvider);
     final dbConnections = ref.watch(databasesProvider).connections;
+    final systemStorageId = ref.watch(
+      backupProvider.select((s) => s.plan?.storageDestinationId),
+    );
     final isCompact = MediaQuery.sizeOf(context).width < 680;
 
     return RefreshIndicator(
@@ -220,6 +231,11 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
                     final usedByDbs = dbConnections
                         .where((c) => c.storageDestinationId == storage.id)
                         .toList(growable: false);
+                    final usedBySystem = systemStorageId == storage.id;
+                    final users = <String>[
+                      if (usedBySystem) 'NetMonitor',
+                      ...usedByDbs.map((c) => c.name),
+                    ];
                     return SectionCard(
                       title: storage.name,
                       subtitle: info.label,
@@ -228,8 +244,8 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
                           ? SemanticTone.error
                           : info.tone,
                       trailing: SemanticChip(
-                        label: countNoun(usedByDbs.length, 'banco'),
-                        tone: usedByDbs.isNotEmpty
+                        label: users.isEmpty ? 'Sem uso' : 'Em uso',
+                        tone: users.isNotEmpty
                             ? SemanticTone.info
                             : SemanticTone.secondary,
                         compact: true,
@@ -301,10 +317,10 @@ class _StoragesBackupTabState extends ConsumerState<StoragesBackupTab> {
                               value: storage.target ?? '—',
                               monospace: true,
                             ),
-                          if (usedByDbs.isNotEmpty)
+                          if (users.isNotEmpty)
                             KeyValueRow(
                               label: 'Usado por',
-                              value: usedByDbs.map((c) => c.name).join(', '),
+                              value: users.join(', '),
                             ),
                         ],
                       ),

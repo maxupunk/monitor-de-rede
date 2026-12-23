@@ -20,7 +20,7 @@
 //! sobreviver a um reinício que reinicia a janela de qualquer forma.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Mutex, PoisonError},
 };
 
@@ -61,7 +61,9 @@ pub const DEFAULT_WINDOW_SECONDS: i64 = 300;
 ///
 /// Uma tempestade de log poderia guardar milhões de instantes para responder
 /// "quantos na janela". Passado o teto, a contagem satura — e saturada ela já
-/// disparou qualquer limiar plausível.
+/// disparou qualquer limiar plausível. O casamento novo toma o lugar do mais
+/// antigo: descartar o novo faria a janela esvaziar com a tempestade ainda em
+/// curso, e o alerta resolveria sozinho para reabrir em seguida.
 const MAX_HITS_PER_KEY: usize = 1_000;
 
 /// A configuração de casamento, lida da `condition` da regra.
@@ -162,7 +164,7 @@ struct Hit {
 /// Estado da janela por `(rule_id, device_id)`.
 #[derive(Debug, Default)]
 struct WindowBucket {
-    hits: Vec<Hit>,
+    hits: VecDeque<Hit>,
     last_message: String,
     /// Instante em que a contagem chegou a zero; mantemos a chave viva durante
     /// a `recovery_window_seconds` da regra para continuar emitindo ticks de
@@ -252,14 +254,24 @@ impl PatternMatcher {
         for rule_id in casadas {
             let bucket = hits.entry((rule_id, device_id)).or_default();
             bucket.empty_since = None;
-            if bucket.hits.len() < MAX_HITS_PER_KEY {
-                bucket.hits.push(Hit {
-                    at: agora,
-                    severity: parsed.severity,
-                });
+            if bucket.hits.len() >= MAX_HITS_PER_KEY {
+                bucket.hits.pop_front();
             }
+            bucket.hits.push_back(Hit {
+                at: agora,
+                severity: parsed.severity,
+            });
             bucket.last_message.clone_from(&parsed.message);
         }
+    }
+
+    /// Esquece as janelas: os ids de regra e de dispositivo deixaram de valer.
+    pub fn reset(&self) {
+        self.hits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.set_rules(Vec::new());
     }
 
     /// Descarta o que saiu da janela e devolve o que sobrou por chave.
@@ -594,6 +606,31 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty());
+    }
+
+    #[test]
+    fn a_tempestade_que_dura_mais_que_a_janela_nao_parece_recuperada() {
+        // 1 msg/s por 20 min estoura o teto de 1 000. Se o casamento novo fosse
+        // descartado, a janela guardaria só o começo, esvaziaria com a
+        // tempestade em curso e o alerta resolveria sozinho.
+        let matcher = PatternMatcher::create();
+        let compilada = PatternRule::from_rule(&regra(
+            json!({ "pattern": "erro", "windowSeconds": 60 }),
+            None,
+        ))
+        .expect("compila");
+        matcher.set_rules(vec![compilada.clone()]);
+
+        let base = Utc::now();
+        for segundo in 0..1_200 {
+            matcher.record(
+                Some(1),
+                &linha("erro repetido", Some(3)),
+                base + Duration::seconds(segundo),
+            );
+        }
+        let observacoes = matcher.drain_window(&[compilada], base + Duration::seconds(1_200));
+        assert_eq!(observacoes[0].count, 60, "a janela tem o fim da tempestade");
     }
 
     #[test]

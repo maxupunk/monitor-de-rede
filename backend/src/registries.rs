@@ -91,6 +91,16 @@ impl CentralServices for VpnCentral {
         alert_manager::evaluate(ctx, context).await
     }
 
+    async fn close_device_alerts(
+        &self,
+        ctx: &AppContext,
+        device_id: i64,
+        reason: &str,
+    ) -> AppResult<()> {
+        alert_recovery::close_for_removal(ctx, alert_recovery::Removal::Device(device_id), reason)
+            .await
+    }
+
     async fn present_device(
         &self,
         db: &DatabaseConnection,
@@ -335,6 +345,7 @@ pub fn image_stores() -> netmonitor_servers::deploys::images::ImageStores {
 /// único — o que a restauração de backup, o "apagar todos os itens" e o
 /// `truncate` chamam sem conhecer área nenhuma. Memória nova entra aqui.
 pub fn install_id_keyed_memories(ctx: &AppContext) {
+    use netmonitor_core::shared::secret_store::{client_key_store, IdKeyedSecrets};
     use netmonitor_network::topology::fdb::coordinator::FdbCoordinator;
     use netmonitor_nucleo::services::{
         alerts::AlertMemory, monitoring::ip_reconciliation::MacLearnCooldown,
@@ -344,6 +355,7 @@ pub fn install_id_keyed_memories(ctx: &AppContext) {
         Arc::new(AlertMemory::install(ctx)),
         Arc::new(MacLearnCooldown::install(ctx)),
         Arc::new(DeviceCadence::install(ctx)),
+        Arc::new(netmonitor_nucleo::services::syslog::SyslogMemory::new(ctx)),
         // Instalado antes, com o worker de resolução da topologia.
         Arc::new(FdbCoordinator::from_context(ctx)),
         Arc::new(netmonitor_servers::deploys::live::LiveExecutions::install(
@@ -354,6 +366,18 @@ pub fn install_id_keyed_memories(ctx: &AppContext) {
         )),
         Arc::new(netmonitor_network_wifi::roaming::RoamingMemory::install(
             ctx,
+        )),
+        Arc::new(IdKeyedSecrets::install(
+            "senhas de sessão dos equipamentos",
+            netmonitor_network::plugins::credentials::session_store,
+        )),
+        Arc::new(IdKeyedSecrets::install(
+            "chaves de peers da VPN",
+            client_key_store,
+        )),
+        Arc::new(IdKeyedSecrets::install(
+            "códigos de instalação de agentes",
+            netmonitor_core::agents::enrollment::vault,
         )),
     ];
     IdKeyedMemories::install(ctx, memories);

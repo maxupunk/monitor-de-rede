@@ -30,6 +30,23 @@ import 'package:netmonitor_app/features/vpn/widgets/device_vpn_tab.dart';
 import 'package:netmonitor_app/features/vpn/widgets/vpn_server_connect.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
+/// Recomeça a lista de pedidos de aprovação quando os abertos vão chegar de
+/// novo: a central manda os snapshots logo depois de `stream:connected` e de
+/// `stream:resync`, e o que foi respondido nesse meio não é reenviado.
+///
+/// O `stream:resync` de uma restauração (`restored`) vem **sem** snapshots:
+/// limpar ali esconderia um pedido que ainda espera resposta.
+Map<String, SseRoute> _onApprovalSnapshots(void Function() restart) =>
+    <String, SseRoute>{
+      for (final type in const <String>['stream:connected', 'stream:resync'])
+        type: SseRoute(
+          ephemeral: true,
+          handle: (data, _, _) {
+            if (data['restored'] != true) restart();
+          },
+        ),
+    };
+
 /// Contribuição do Bucket 4 (VPN WireGuard, Assistente IA & Plugins de Dispositivo).
 ///
 /// Preserva estritamente as áreas ADR 017 / ADR 019:
@@ -142,12 +159,22 @@ final AreaContribution vpnArea = AreaContribution(
       handle: (data, _, _) =>
           ref.read(vpnProvider.notifier).applyRealtimePeers(data),
     ),
+    // O que mudou com o stream fora do ar não é reenviado: revogar o último
+    // dispositivo, por exemplo, não deixa snapshot nenhum.
+    for (final type in const <String>['stream:connected', 'stream:resync'])
+      type: SseRoute(
+        ephemeral: true,
+        handle: (_, _, bus) => bus.scheduleRefresh(
+          'vpn',
+          () => ref.read(vpnProvider.notifier).refreshIfLoaded(),
+        ),
+      ),
   },
   // 2. SSE das áreas Core (IA) e Network (Plugins), com gating independente ADR 017
   extraSseBuilders: <ProductArea, AreaSseRoutesBuilder>{
     ProductArea.core: (ref) => <String, SseRoute>{
-      'stream:connected': SseRoute(
-        handle: (_, _, _) => ref.read(aiApprovalsProvider.notifier).reset(),
+      ..._onApprovalSnapshots(
+        () => ref.read(aiApprovalsProvider.notifier).reset(),
       ),
       'ai:approval_pending': SseRoute(
         handle: (data, _, _) =>
@@ -180,9 +207,8 @@ final AreaContribution vpnArea = AreaContribution(
       ),
     },
     ProductArea.network: (ref) => <String, SseRoute>{
-      'stream:connected': SseRoute(
-        handle: (_, _, _) =>
-            ref.read(pluginsProvider.notifier).resetApprovals(),
+      ..._onApprovalSnapshots(
+        () => ref.read(pluginsProvider.notifier).resetApprovals(),
       ),
       'plugin:run_started': SseRoute(
         handle: (data, _, _) =>

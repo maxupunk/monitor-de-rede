@@ -645,7 +645,9 @@ class _DatabaseConnectionFormBodyState
             ),
           ],
           onChanged: (v) {
-            if (v != null) setState(() => _sslMode = v);
+            if (v == null) return;
+            _sslMode = v;
+            _forgetProbe();
           },
         ),
         const SizedBox(height: 12),

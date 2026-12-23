@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/areas/area_contribution.dart';
+import 'package:netmonitor_app/core/areas/area_models.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/clipboard_utils.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
@@ -712,7 +714,7 @@ enum _NodeInspectorActionGroup { diagnostic, topology, assistant }
 /// grade simétrica sem rolagem horizontal para ações primárias mais frequentes
 /// (Detalhes, Ping rápido, Traceroute, Traçar caminho) + acesso direto ou menu
 /// categorizado "Mais ações" para as demais operações.
-class _NodeInspectorActionsSection extends StatelessWidget {
+class _NodeInspectorActionsSection extends ConsumerWidget {
   const _NodeInspectorActionsSection({
     required this.node,
     required this.hasIp,
@@ -745,7 +747,9 @@ class _NodeInspectorActionsSection extends StatelessWidget {
   final VoidCallback onEditDevice;
   final VoidCallback? onAskAi;
 
-  List<ActionBarItem> _buildPrimaryActions() {
+  /// [canWriteCore]: o diagnóstico e o cadastro do dispositivo são do Núcleo;
+  /// [canWrite] é o papel na área Rede, dona dos enlaces.
+  List<ActionBarItem> _buildPrimaryActions(bool canWriteCore) {
     return <ActionBarItem>[
       ActionBarItem(
         id: 'details',
@@ -754,7 +758,7 @@ class _NodeInspectorActionsSection extends StatelessWidget {
         icon: Icons.open_in_new,
         onPressed: onOpenDetails,
       ),
-      if (!node.isSystem && hasIp)
+      if (canWriteCore && !node.isSystem && hasIp)
         ActionBarItem(
           id: 'quick_ping',
           label: 'Ping rápido',
@@ -763,7 +767,7 @@ class _NodeInspectorActionsSection extends StatelessWidget {
           onPressed: pingLoading ? null : onQuickPing,
           loading: pingLoading,
         ),
-      if (hasIp)
+      if (canWriteCore && hasIp)
         ActionBarItem(
           id: 'traceroute',
           label: 'Traceroute',
@@ -781,7 +785,7 @@ class _NodeInspectorActionsSection extends StatelessWidget {
     ];
   }
 
-  List<ActionBarItem> _buildSecondaryActions() {
+  List<ActionBarItem> _buildSecondaryActions(bool canWriteCore) {
     return <ActionBarItem>[
       ActionBarItem(
         id: 'trace_upstream',
@@ -817,7 +821,7 @@ class _NodeInspectorActionsSection extends StatelessWidget {
           group: _NodeInspectorActionGroup.topology,
           onPressed: onNewLinkFromNode,
         ),
-      if (canWrite && !node.isSystem)
+      if (canWriteCore && !node.isSystem)
         ActionBarItem(
           id: 'edit_device',
           label: 'Editar',
@@ -840,10 +844,11 @@ class _NodeInspectorActionsSection extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final canWriteCore = ref.watch(authProvider).canWriteIn(ProductArea.core);
     return AdaptiveActionsBar.symmetrical(
-      primaryActions: _buildPrimaryActions(),
-      secondaryActions: _buildSecondaryActions(),
+      primaryActions: _buildPrimaryActions(canWriteCore),
+      secondaryActions: _buildSecondaryActions(canWriteCore),
       primaryGroupKey: const ValueKey<String>('node-inspector-primary-actions'),
       secondaryInlineGroupKey: const ValueKey<String>(
         'node-inspector-secondary-inline',

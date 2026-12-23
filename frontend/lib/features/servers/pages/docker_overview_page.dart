@@ -6,6 +6,7 @@ import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/stacked_usage.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_empty_list.dart';
 import 'package:netmonitor_app/features/servers/widgets/stacked_container_usage_chart.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -24,9 +25,12 @@ class DockerOverviewPage extends ConsumerWidget {
     final status = current.status;
     final suffix = docker.hostQuerySuffix;
 
-    if (docker.loading && status == null) {
-      return const LoadingStateView(
-        message: 'Aguardando snapshot da Docker Engine...',
+    // Sem a primeira resposta, os zeros dos cartões pareceriam verdade.
+    if (status == null) {
+      return const DockerEmptyList(
+        loaded: false,
+        title: 'Sem dados deste servidor',
+        icon: Icons.view_in_ar_outlined,
       );
     }
 
@@ -239,33 +243,32 @@ class DockerOverviewPage extends ConsumerWidget {
               title: 'Docker Engine',
               icon: Icons.info_outline,
               iconTone: SemanticTone.secondary,
-              child: status == null
-                  ? const Text('Aguardando status do host...')
-                  : Column(
-                      children: <Widget>[
-                        KeyValueRow(label: 'Host', value: status.name ?? '—'),
-                        KeyValueRow(
-                          label: 'Engine / API',
-                          value:
-                              '${status.engineVersion ?? '—'} / ${status.apiVersion ?? '—'}',
-                        ),
-                        KeyValueRow(
-                          label: 'Sistema / Arquitetura',
-                          value:
-                              '${status.operatingSystem ?? '—'} · ${status.architecture ?? '—'}',
-                        ),
-                        KeyValueRow(
-                          label: 'CPUs / Memória total',
-                          value:
-                              '${status.cpus} vCPU · ${formatBinaryBytes(status.memoryTotalBytes)}',
-                        ),
-                        KeyValueRow(
-                          label: 'Redes / Imagens',
-                          value:
-                              '${current.networks.length} redes · ${current.images.length} imagens',
-                        ),
-                      ],
-                    ),
+              child: Column(
+                children: <Widget>[
+                  KeyValueRow(label: 'Host', value: status.name ?? '—'),
+                  KeyValueRow(
+                    label: 'Engine / API',
+                    value:
+                        '${status.engineVersion ?? '—'} / ${status.apiVersion ?? '—'}',
+                  ),
+                  KeyValueRow(
+                    label: 'Sistema / Arquitetura',
+                    value:
+                        '${status.operatingSystem ?? '—'} · ${status.architecture ?? '—'}',
+                  ),
+                  KeyValueRow(
+                    label: 'CPUs / Memória total',
+                    value:
+                        '${status.cpus} vCPU · ${formatBinaryBytes(status.memoryTotalBytes)}',
+                  ),
+                  KeyValueRow(
+                    label: 'Redes / Imagens',
+                    value:
+                        '${countNoun(current.networks.length, 'rede')} · '
+                        '${countNoun(current.images.length, 'imagem', 'imagens')}',
+                  ),
+                ],
+              ),
             ),
             SectionCard(
               title: 'Top containers em execução',

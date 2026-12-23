@@ -84,11 +84,17 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
   }
 
   Future<void> _bootstrap() async {
+    await _refresh();
+    if (!mounted) return;
+    // Só ao chegar pelo link: atualizar a página não reabre a imagem.
+    _openRequestedRepository();
+  }
+
+  Future<void> _refresh() async {
     final notifier = ref.read(registryProvider.notifier);
     await notifier.fetchOverview();
     if (!mounted) return;
     _syncSettingsFields();
-    _openRequestedRepository();
     await Future.wait<void>(<Future<void>>[
       notifier.fetchTokens(),
       notifier.fetchExceptions(),
@@ -170,7 +176,10 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            describeError(err, fallback: 'Não foi possível fazer a limpeza.'),
+            describeActionError(
+              err,
+              fallback: 'Não foi possível fazer a limpeza.',
+            ),
           ),
         ),
       );
@@ -186,12 +195,14 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
         ref.watch(authProvider).roleIn(ProductArea.servers) == UserRole.admin;
     final overview = reg.overview;
     final isCompact = MediaQuery.sizeOf(context).width < 680;
+    // "Configurações" é só do administrador: o link dela cai em Imagens.
+    final tabIndex = _tabIndex > 2 && !canAdmin ? 0 : _tabIndex;
     if (overview != null && !_settingsDirty && _keepVersionsCtrl.text.isEmpty) {
       _syncSettingsFields();
     }
 
     return RefreshIndicator(
-      onRefresh: _bootstrap,
+      onRefresh: _refresh,
       child: ListView(
         padding: isCompact
             ? const EdgeInsets.only(bottom: 16)
@@ -212,7 +223,7 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
                 ),
                 IconButton(
                   tooltip: 'Atualizar',
-                  onPressed: reg.loading ? null : _bootstrap,
+                  onPressed: reg.loading ? null : _refresh,
                   icon: const Icon(Icons.refresh, size: 20),
                 ),
                 PopupMenuButton<String>(
@@ -253,7 +264,7 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
                   label: const Text('Usar pelo Docker'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: reg.loading ? null : _bootstrap,
+                  onPressed: reg.loading ? null : _refresh,
                   icon: const Icon(Icons.refresh, size: 18),
                   label: const Text('Atualizar'),
                 ),
@@ -275,26 +286,29 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
               if (canAdmin)
                 const AppTabItem(label: 'Configurações', icon: Icons.tune),
             ],
-            selectedIndex: _tabIndex > 2 && !canAdmin ? 0 : _tabIndex,
+            selectedIndex: tabIndex,
             onSelected: (index) => setState(() => _tabIndex = index),
           ),
           const Divider(height: 1),
           const SizedBox(height: 16),
 
           if (reg.error != null) ...<Widget>[
-            NestedPanel(tone: SemanticTone.error, child: Text(reg.error!)),
+            InlineErrorPanel(message: reg.error!, onRetry: _refresh),
             const SizedBox(height: 12),
           ],
 
           if (reg.loading && overview == null)
             const LoadingStateView(message: 'Carregando registry...')
-          else if (_tabIndex == 0)
+          else if (tabIndex == 0)
             _buildRepositoriesTab(overview, canAdmin)
-          else if (_tabIndex == 1)
+          else if (tabIndex == 1)
             RegistryTokensTab(origin: _currentOrigin())
-          else if (_tabIndex == 2)
+          else if (tabIndex == 2)
             RegistryVulnerabilitiesTab(overview: overview, canAdmin: canAdmin)
-          else if (canAdmin)
+          else if (overview == null)
+            // Salvar sem ter lido gravaria o padrão por cima do que existe.
+            const EmptyStateView(title: 'Configurações não carregadas')
+          else
             _buildSettingsTab(),
         ],
       ),

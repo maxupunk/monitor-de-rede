@@ -10,15 +10,20 @@
 //! Trabalha por `scope_key`, então serve tanto para monitores quanto para
 //! alvos sem monitor (interfaces e túneis, por exemplo).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
 use loco_rs::app::AppContext;
-use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Set,
+};
 use serde_json::{json, Value};
 
 use crate::{
-    models::{_entities::alert_events as alert_events_entity, alert_events, alert_rules},
+    models::{
+        _entities::alert_events as alert_events_entity, alert_events, alert_rules, devices,
+        monitors,
+    },
     services::{
         alerts::{
             contracts::{AlertScopeKey, AlertStatus},
@@ -74,6 +79,70 @@ pub async fn resolve_scope(
 /// Propaga erro do banco.
 pub async fn close_scope(ctx: &AppContext, scope_key: &str, reason: &str) -> AppResult<usize> {
     run(ctx, scope_key, reason, false, &HashSet::new()).await
+}
+
+/// Recurso que está para ser excluído com tudo o que pertence a ele.
+#[derive(Debug, Clone, Copy)]
+pub enum Removal {
+    Device(i64),
+    Site(i64),
+    Probe(i64),
+}
+
+/// Fecha os alertas abertos do que vai ser excluído.
+///
+/// A limpeza do recurso apaga os eventos: sem esta passagem antes dela, o
+/// alerta some das outras abas sem aviso e a normalização nunca sai.
+///
+/// # Errors
+///
+/// Propaga erro do banco.
+pub async fn close_for_removal(ctx: &AppContext, removal: Removal, reason: &str) -> AppResult<()> {
+    let device_ids: Vec<i64> = match removal {
+        Removal::Device(id) => vec![id],
+        Removal::Site(id) => {
+            devices::Entity::find()
+                .select_only()
+                .column(devices::Column::Id)
+                .filter(devices::Column::SiteId.eq(id))
+                .into_tuple()
+                .all(&ctx.db)
+                .await?
+        }
+        Removal::Probe(_) => Vec::new(),
+    };
+    let owned = match removal {
+        Removal::Probe(id) => monitors::Column::ProbeId.eq(id),
+        _ => monitors::Column::DeviceId.is_in(device_ids.iter().copied()),
+    };
+    let monitor_ids: HashSet<i64> = monitors::Entity::find()
+        .select_only()
+        .column(monitors::Column::Id)
+        .filter(owned)
+        .into_tuple::<i64>()
+        .all(&ctx.db)
+        .await?
+        .into_iter()
+        .collect();
+    let scopes: BTreeSet<String> = alert_events::Entity::find()
+        .filter(alert_events_entity::Column::Status.is_in(AlertStatus::OPEN))
+        .all(&ctx.db)
+        .await?
+        .into_iter()
+        .filter(|event| {
+            event.device_id.is_some_and(|id| device_ids.contains(&id))
+                || event.monitor_id.is_some_and(|id| monitor_ids.contains(&id))
+        })
+        .filter_map(|event| {
+            event
+                .scope_key
+                .or_else(|| event.monitor_id.map(AlertScopeKey::monitor))
+        })
+        .collect();
+    for scope_key in scopes {
+        close_scope(ctx, &scope_key, reason).await?;
+    }
+    Ok(())
 }
 
 /// Atalho para o alvo mais comum: os alertas abertos de um monitor.

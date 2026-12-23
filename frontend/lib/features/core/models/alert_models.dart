@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -230,9 +231,9 @@ class AlertsAttention {
       : SemanticTone.success;
 
   String get headline => critical > 0
-      ? '$critical críticos'
+      ? countNoun(critical, 'crítico')
       : needingAttention > 0
-      ? '$needingAttention exigem atenção'
+      ? countNoun(needingAttention, 'exige atenção', 'exigem atenção')
       : open > 0
       ? 'Todos reconhecidos ou silenciados'
       : 'Operação estável';
@@ -292,6 +293,16 @@ class AlertEvent {
       !isResolved &&
       status != 'acknowledged' &&
       effectiveStatus(now) != 'silenced';
+
+  /// Ordem de quem precisa ser visto primeiro: pendente antes do que já foi
+  /// assumido, e o crítico antes do resto.
+  int attentionRank(DateTime now) =>
+      (needsAttention(now) ? 0 : 3) +
+      switch (severity) {
+        'critical' || 'error' => 0,
+        'warning' => 1,
+        _ => 2,
+      };
 
   /// O backend reconhece qualquer alerta não resolvido
   /// (`alerts::actions::acknowledge`); reconhecer de novo não muda nada.

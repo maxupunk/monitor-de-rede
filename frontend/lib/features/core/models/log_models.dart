@@ -38,6 +38,9 @@ class LogEntry {
   final String message;
   final String? templateHash;
 
+  /// O remetente nem sempre manda severidade; a tela diz isso com palavras.
+  String get severityText => severityLabel ?? 'sem severidade';
+
   SemanticTone get severityTone {
     final s = severity;
     if (s == null) return SemanticTone.secondary;
@@ -125,7 +128,7 @@ class LogSourceEntry {
     this.droppedCount = 0,
     this.lastMessage,
     this.lastSeenAt,
-    this.candidates = const <int>[],
+    this.candidateNames = const <String>[],
   });
 
   final String bindKey;
@@ -139,18 +142,23 @@ class LogSourceEntry {
   final int droppedCount;
   final String? lastMessage;
   final String? lastSeenAt;
-  final List<int> candidates;
+
+  /// Os dispositivos que dividem este IP, quando a origem é ambígua.
+  final List<String> candidateNames;
+
+  /// Chegou pelo gateway do Docker e sem nome próprio: nada distingue o
+  /// equipamento, e a central recusa vincular o gateway.
+  bool get cannotBind => masked && !bindKey.startsWith('host:');
 
   factory LogSourceEntry.fromJson(Map<String, dynamic> json) {
     final rawCandidates = json['candidates'];
-    final parsedCandidates = rawCandidates is List
+    final candidateNames = rawCandidates is List
         ? rawCandidates
-              .map(
-                (e) => e is Map ? parseIntOrNull(e['id']) : parseIntOrNull(e),
-              )
-              .whereType<int>()
+              .whereType<Map<dynamic, dynamic>>()
+              .map((e) => (e['name'] ?? '').toString())
+              .where((name) => name.isNotEmpty)
               .toList(growable: false)
-        : const <int>[];
+        : const <String>[];
     return LogSourceEntry(
       bindKey: (json['bindKey'] ?? json['sourceIp'] ?? '').toString(),
       sourceIp: (json['sourceIp'] ?? '').toString(),
@@ -163,7 +171,7 @@ class LogSourceEntry {
       droppedCount: parseIntOrNull(json['droppedCount']) ?? 0,
       lastMessage: json['lastMessage'] as String?,
       lastSeenAt: json['lastSeenAt'] as String?,
-      candidates: parsedCandidates,
+      candidateNames: candidateNames,
     );
   }
 }
@@ -172,19 +180,51 @@ class LogSourceEntry {
 class LogNatDiagnostics {
   const LogNatDiagnostics({
     this.unresolvedMaskedCount = 0,
-    this.maskedIps = const <String>[],
-    this.explanation,
+    this.gateways = const <String>[],
   });
 
   final int unresolvedMaskedCount;
-  final List<String> maskedIps;
-  final String? explanation;
+
+  /// Os endereços reconhecidos como gateway do Docker.
+  final List<String> gateways;
 
   factory LogNatDiagnostics.fromJson(Map<String, dynamic> json) {
     return LogNatDiagnostics(
       unresolvedMaskedCount: parseIntOrNull(json['unresolvedMaskedCount']) ?? 0,
-      maskedIps: asStringList(json['maskedIps']),
-      explanation: json['explanation'] as String?,
+      gateways: asStringList(json['gateways']),
+    );
+  }
+}
+
+/// O que a central recebeu e o que se perdeu desde que ela iniciou.
+@immutable
+class LogIngestMetrics {
+  const LogIngestMetrics({
+    this.received = 0,
+    this.droppedQueueFull = 0,
+    this.droppedRateLimit = 0,
+    this.truncated = 0,
+  });
+
+  final int received;
+
+  /// O banco de logs não acompanhou.
+  final int droppedQueueFull;
+
+  /// Uma origem passou do limite de mensagens por segundo.
+  final int droppedRateLimit;
+
+  /// Gravadas, mas cortadas no tamanho máximo.
+  final int truncated;
+
+  bool get hasLoss => droppedQueueFull > 0 || droppedRateLimit > 0;
+
+  factory LogIngestMetrics.fromJson(Map<String, dynamic> json) {
+    return LogIngestMetrics(
+      received: parseIntOrNull(json['received']) ?? 0,
+      droppedQueueFull: parseIntOrNull(json['droppedQueueFull']) ?? 0,
+      droppedRateLimit: parseIntOrNull(json['droppedRateLimit']) ?? 0,
+      truncated: parseIntOrNull(json['droppedOversized']) ?? 0,
     );
   }
 }
@@ -209,7 +249,7 @@ class SetupSnippet {
         ? asStringList(rawCmds).join('\n')
         : rawCmds.toString();
     return SetupSnippet(
-      id: (json['id'] ?? json['os'] ?? '').toString(),
+      id: (json['system'] ?? json['id'] ?? '').toString(),
       label: (json['label'] ?? json['title'] ?? json['name'] ?? '').toString(),
       commands: commands,
       notes: (json['note'] ?? json['notes'] ?? json['description']) as String?,
@@ -372,17 +412,19 @@ const List<(int, String)> kSyslogWindowOptions = <(int, String)>[
   (168, '7 dias'),
 ];
 
+/// Os ids são os do servidor (`LOG_CATEGORIES`, em `classifier/log_category.rs`):
+/// um id a mais aqui é recusado ao confirmar e não acha nada ao filtrar.
 const List<(String, String)> kLogCategories = <(String, String)>[
   ('auth_failure', 'Falha de autenticação'),
   ('link_change', 'Mudança de enlace'),
-  ('dhcp', 'DHCP'),
-  ('wireless', 'Wi-Fi / Wireless'),
-  ('firewall', 'Firewall'),
+  ('reboot', 'Reinício'),
   ('routing', 'Roteamento'),
-  ('system', 'Sistema'),
+  ('config_change', 'Mudança de configuração'),
+  ('dhcp', 'DHCP'),
+  ('resource_exhaustion', 'Falta de recursos'),
+  ('security', 'Segurança / Firewall'),
   ('hardware', 'Hardware'),
-  ('vpn', 'VPN'),
-  ('noise', 'Ruído / Informativo'),
+  ('informational', 'Informativo'),
 ];
 
 String logCategoryLabel(String? category) {

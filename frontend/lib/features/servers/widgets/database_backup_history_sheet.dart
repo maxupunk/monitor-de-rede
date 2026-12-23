@@ -74,7 +74,7 @@ class _DatabaseBackupHistoryBodyState
   String _statusFilter = 'all';
   final LatestRequest _historyRequest = LatestRequest();
 
-  /// O servidor devolve até 500 cópias; a tela as mostra aos poucos.
+  /// O servidor devolve todas as cópias guardadas; a tela as mostra aos poucos.
   static const int _pageSize = 30;
   int _visible = _pageSize;
 
@@ -336,16 +336,19 @@ class _DatabaseBackupHistoryBodyState
 
   @override
   Widget build(BuildContext context) {
-    // Um backup que começa ou termina com o histórico aberto entra na lista.
-    ref.listen(
-      databasesProvider.select((s) {
-        final job = s.jobFor('backup', widget.connection.id);
-        return (job?.id, job?.status);
-      }),
-      (_, next) {
-        if (next.$1 != null) _load();
-      },
-    );
+    // Um backup que começa ou termina com o histórico aberto entra na lista; a
+    // restauração também, pela cópia de segurança que ela faz.
+    for (final kind in const <String>['backup', 'restore']) {
+      ref.listen(
+        databasesProvider.select((s) {
+          final job = s.jobFor(kind, widget.connection.id);
+          return (job?.id, job?.status);
+        }),
+        (_, next) {
+          if (next.$1 != null) _load();
+        },
+      );
+    }
 
     final filtered = _items
         .where((i) {

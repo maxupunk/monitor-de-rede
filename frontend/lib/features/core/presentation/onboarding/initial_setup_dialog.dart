@@ -10,6 +10,7 @@ import 'package:netmonitor_app/core/notifications/notifications_service.dart';
 import 'package:netmonitor_app/core/notifications/web_notifications_interop.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/form_validators.dart';
 import 'package:netmonitor_app/core/utils/network_address_utils.dart';
 import 'package:netmonitor_app/features/core/models/settings_models.dart';
 import 'package:netmonitor_app/features/core/presentation/backup/backup_page.dart';
@@ -146,26 +147,14 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
   final TextEditingController _pingIntervalCtrl = TextEditingController(
     text: '60',
   );
-  final TextEditingController _snmpCommCtrl = TextEditingController(
-    text: 'public',
-  );
+  final TextEditingController _snmpCommCtrl = TextEditingController();
   bool _autoDiscovery = true;
 
-  final TextEditingController _siteNameCtrl = TextEditingController(
-    text: 'Matriz',
-  );
-  final TextEditingController _networkNameCtrl = TextEditingController(
-    text: 'LAN Principal',
-  );
-  final TextEditingController _networkCidrCtrl = TextEditingController(
-    text: '192.168.1.0/24',
-  );
-  final TextEditingController _dnsNameCtrl = TextEditingController(
-    text: 'Cloudflare DNS',
-  );
-  final TextEditingController _dnsIpCtrl = TextEditingController(
-    text: '1.1.1.1',
-  );
+  final TextEditingController _siteNameCtrl = TextEditingController();
+  final TextEditingController _networkNameCtrl = TextEditingController();
+  final TextEditingController _networkCidrCtrl = TextEditingController();
+  final TextEditingController _dnsNameCtrl = TextEditingController();
+  final TextEditingController _dnsIpCtrl = TextEditingController();
   final TextEditingController _agentNameCtrl = TextEditingController();
   final TextEditingController _vpnEndpointCtrl = TextEditingController();
   final Set<String> _selectedSaas = <String>{};
@@ -177,25 +166,112 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
   SemanticTone _notifFeedbackTone = SemanticTone.info;
   String? _error;
   String? _createdAgentToken;
+  List<String> _failures = const <String>[];
   Map<String, dynamic>? _vpnPreflight;
+
+  /// A central já passou por aqui (ou já está em uso): o assistente revisa o
+  /// que existe. Valor de exemplo só entra em instalação nova — aqui ele
+  /// desligaria áreas, trocaria a credencial SNMP e duplicaria cadastros.
+  bool _rerun = false;
+
+  /// Já concluído antes: fechar não registra nada no servidor.
+  bool _alreadyCompleted = false;
+
+  /// O operador mexeu nas preferências, ou elas foram lidas do servidor: só
+  /// então vale gravá-las.
+  bool _prefsKnown = false;
 
   @override
   void initState() {
     super.initState();
     final st = ref.read(onboardingProvider).status;
+    final areas = ref.read(areasProvider);
+    _rerun = st == null
+        ? areas.snapshot != null
+        : st.completed || st.intentChosen;
+    _alreadyCompleted = st?.completed ?? false;
+    _prefsKnown = !_rerun;
+    if (_rerun && areas.snapshot != null) {
+      _enableNetwork = areas.isEnabled(ProductArea.network);
+      _enableServers = areas.isEnabled(ProductArea.servers);
+      _enableVpn = areas.isEnabled(ProductArea.vpn);
+    }
     if (st?.detectedLanIp != null) _lanAddrCtrl.text = st!.detectedLanIp!;
+    if (!_rerun) _snmpCommCtrl.text = 'public';
+    if (_suggests(st?.sitesCount)) _siteNameCtrl.text = 'Matriz';
+    if (_suggests(st?.networksCount)) {
+      _networkNameCtrl.text = 'LAN Principal';
+      _networkCidrCtrl.text = '192.168.1.0/24';
+    }
+    if (_suggests(st?.dnsServersCount)) {
+      _dnsNameCtrl.text = 'Cloudflare DNS';
+      _dnsIpCtrl.text = '1.1.1.1';
+    }
     // Endpoint da VPN: o domínio pelo qual a central é acessada (navegador na
-    // Web, URL configurada no Android); IP não vira sugestão.
-    _vpnEndpointCtrl.text =
-        suggestPublicEndpoint(
-          resolveCentralOrigin(ref.read(serverConfigProvider).baseUrl),
-        ) ??
-        '';
+    // Web, URL configurada no Android); IP não vira sugestão. Com o servidor
+    // já criado, o endpoint dele fica como está.
+    if (st?.vpnConfigured != true) {
+      _vpnEndpointCtrl.text =
+          suggestPublicEndpoint(
+            resolveCentralOrigin(ref.read(serverConfigProvider).baseUrl),
+          ) ??
+          '';
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        ref.read(coreSettingsProvider.notifier).fetchServerAddresses();
+      if (!mounted) return;
+      ref.read(coreSettingsProvider.notifier).fetchServerAddresses();
+      _loadPreferences();
+    });
+  }
+
+  /// Sem cadastro nenhum, o exemplo ajuda; com algum, criaria outro.
+  bool _suggests(int? count) => count == null ? !_rerun : count == 0;
+
+  Future<void> _loadPreferences() async {
+    final before = _pingIntervalCtrl.text;
+    final discoveryBefore = _autoDiscovery;
+    await ref.read(coreSettingsProvider.notifier).fetchPreferences(force: true);
+    if (!mounted) return;
+    final settings = ref.read(coreSettingsProvider);
+    if (settings.preferencesError != null || !settings.preferencesLoaded) {
+      return;
+    }
+    setState(() {
+      _prefsKnown = true;
+      if (_pingIntervalCtrl.text == before) {
+        _pingIntervalCtrl.text =
+            '${settings.preferences.defaultPingIntervalSeconds}';
+      }
+      if (_autoDiscovery == discoveryBefore) {
+        _autoDiscovery = settings.preferences.autoDiscoveryEnabled;
       }
     });
+  }
+
+  /// O que está errado na etapa atual; campo em branco é etapa pulada.
+  String? _stepProblem() {
+    return switch (_step) {
+      _WizardStep.general =>
+        FormValidators.required('Informe o intervalo de ping.')(
+              _pingIntervalCtrl.text,
+            ) ??
+            FormValidators.integerRange(
+              10,
+              86400,
+              message: 'O intervalo de ping vai de 10 a 86400 segundos.',
+            )(_pingIntervalCtrl.text),
+      _WizardStep.network => FormValidators.cidr()(_networkCidrCtrl.text),
+      _WizardStep.dns
+          when _dnsIpCtrl.text.trim().isNotEmpty &&
+              !isIpLiteral(_dnsIpCtrl.text) =>
+        'Informe um IP de DNS válido (ex.: 1.1.1.1).',
+      _ => null,
+    };
+  }
+
+  void _leaveForLater() {
+    ref.read(onboardingProvider.notifier).dismissWizard();
+    Navigator.of(context).pop();
   }
 
   @override
@@ -230,7 +306,9 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
   ];
 
   Future<void> _goNext() async {
-    setState(() => _error = null);
+    final problem = _stepProblem();
+    setState(() => _error = problem);
+    if (problem != null) return;
     if (_step == _WizardStep.intent) {
       setState(() => _applying = true);
       try {
@@ -268,6 +346,7 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
   }
 
   void _goBack() {
+    _error = null;
     if (_step == _WizardStep.restore) {
       setState(() => _step = _WizardStep.start);
       return;
@@ -291,17 +370,17 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
     });
 
     try {
-      final createdToken = await ref
+      final result = await ref
           .read(onboardingProvider.notifier)
           .commitInitialSetup(
-            preferences: SystemPreferences(
-              defaultPingIntervalSeconds:
-                  (int.tryParse(_pingIntervalCtrl.text.trim()) ?? 60).clamp(
-                    10,
-                    86400,
-                  ),
-              autoDiscoveryEnabled: _autoDiscovery,
-            ),
+            preferences: _prefsKnown
+                ? SystemPreferences(
+                    defaultPingIntervalSeconds: int.parse(
+                      _pingIntervalCtrl.text.trim(),
+                    ),
+                    autoDiscoveryEnabled: _autoDiscovery,
+                  )
+                : null,
             defaultSnmpCommunity: _snmpCommCtrl.text,
             lanAddressOverride: _lanAddrCtrl.text,
             vpnPublicEndpoint: _enableVpn ? _vpnEndpointCtrl.text : null,
@@ -318,7 +397,8 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
           );
       if (!mounted) return;
       setState(() {
-        _createdAgentToken = createdToken;
+        _createdAgentToken = result.agentCommand;
+        _failures = result.failures;
         _applying = false;
         _step = _WizardStep.done;
       });
@@ -383,6 +463,11 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
                 icon: const Icon(Icons.arrow_back, size: 18),
                 label: const Text('Voltar'),
               ),
+              if (_step != _WizardStep.restore)
+                TextButton(
+                  onPressed: _applying ? null : _leaveForLater,
+                  child: const Text('Continuar depois'),
+                ),
               if (_step == _WizardStep.review)
                 FilledButton.icon(
                   onPressed: _applying ? null : _commitAll,
@@ -590,15 +675,23 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
     );
   }
 
+  static const String _blankSkips = 'Em branco, nada é criado nesta etapa.';
+
+  static String _orKept(TextEditingController field, String whenBlank) {
+    final text = field.text.trim();
+    return text.isEmpty ? whenBlank : text;
+  }
+
   Widget _buildStepBody(BuildContext context) {
     return switch (_step) {
       _WizardStep.start => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           ChoiceCard(
-            title: 'Começar do zero',
-            subtitle:
-                'Escolha quais áreas ativar e configure rede, servidores e alertas.',
+            title: _rerun ? 'Revisar a configuração' : 'Começar do zero',
+            subtitle: _rerun
+                ? 'Ajuste as áreas e acrescente o que faltar. O que já está cadastrado é mantido.'
+                : 'Escolha quais áreas ativar e configure rede, servidores e alertas.',
             icon: Icons.rocket_launch_outlined,
             tone: SemanticTone.primary,
             onTap: () => setState(() => _step = _WizardStep.intent),
@@ -619,12 +712,18 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
               onPressed: () {
                 ref
                     .read(onboardingProvider.notifier)
-                    .dismissWizard(persistOnServer: true);
+                    .dismissWizard(persistOnServer: !_alreadyCompleted);
                 Navigator.of(context).pop();
               },
-              child: const Text('Pular por enquanto'),
+              child: Text(_alreadyCompleted ? 'Fechar' : 'Pular por enquanto'),
             ),
           ),
+          if (!_alreadyCompleted)
+            Text(
+              'Você pode reabrir este assistente em Configurações › Geral.',
+              textAlign: TextAlign.end,
+              style: context.textTheme.bodySmall,
+            ),
         ],
       ),
       _WizardStep.restore => BackupFileRestoreCard(
@@ -700,6 +799,7 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
           TextField(
             controller: _pingIntervalCtrl,
             keyboardType: TextInputType.number,
+            onChanged: (_) => _prefsKnown = true,
             decoration: const InputDecoration(
               labelText: 'Intervalo padrão de Ping (s)',
             ),
@@ -708,18 +808,22 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
           TextField(
             controller: _snmpCommCtrl,
             obscureText: true,
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               labelText: 'Comunidade SNMP padrão (v2c)',
-              helperText:
-                  'Vira a credencial SNMP padrão. Usuários v3 e outras '
-                  'comunidades: Configurações › Rede.',
+              helperText: _rerun
+                  ? 'Em branco, a credencial padrão atual é mantida.'
+                  : 'Vira a credencial SNMP padrão. Usuários v3 e outras '
+                        'comunidades: Configurações › Rede.',
               helperMaxLines: 2,
             ),
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             value: _autoDiscovery,
-            onChanged: (v) => setState(() => _autoDiscovery = v),
+            onChanged: (v) => setState(() {
+              _autoDiscovery = v;
+              _prefsKnown = true;
+            }),
             title: const Text('Ativar descoberta periódica'),
           ),
         ],
@@ -729,6 +833,8 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
         decoration: const InputDecoration(
           labelText: 'Nome do local / site inicial',
           hintText: 'Ex.: Matriz, Escritório SP',
+          helperText: _blankSkips,
+          helperMaxLines: 2,
         ),
       ),
       _WizardStep.network => Column(
@@ -744,6 +850,8 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
             decoration: const InputDecoration(
               labelText: 'Sub-rede CIDR',
               hintText: '192.168.1.0/24',
+              helperText: _blankSkips,
+              helperMaxLines: 2,
             ),
           ),
         ],
@@ -763,6 +871,8 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
             decoration: const InputDecoration(
               labelText: 'IP do DNS',
               hintText: '1.1.1.1 ou 8.8.8.8',
+              helperText: _blankSkips,
+              helperMaxLines: 2,
             ),
           ),
         ],
@@ -850,30 +960,59 @@ class _OnboardingWizardBodyState extends ConsumerState<_OnboardingWizardBody> {
               '${_enableServers ? ', Servidores' : ''}'
               '${_enableVpn ? ', VPN' : ''}',
             ),
-            Text(
-              'Ping padrão: ${_pingIntervalCtrl.text}s · SNMP: credencial padrão v2c',
-            ),
-            if (_enableNetwork)
+            Text('Endereço na LAN: ${_orKept(_lanAddrCtrl, 'automático')}'),
+            Text('Ping padrão: ${_pingIntervalCtrl.text}s'),
+            if (_enableNetwork) ...<Widget>[
               Text(
-                'Site: ${_siteNameCtrl.text} · Rede: ${_networkCidrCtrl.text}',
+                'SNMP: ${_snmpCommCtrl.text.trim().isEmpty ? 'credencial padrão atual' : 'nova credencial padrão v2c'}',
               ),
-            if (_selectedSaas.isNotEmpty)
-              Text('Serviços SaaS: ${_selectedSaas.join(', ')}'),
+              Text('Site: ${_orKept(_siteNameCtrl, 'nenhum novo')}'),
+              Text('Rede: ${_orKept(_networkCidrCtrl, 'nenhuma nova')}'),
+              Text('DNS: ${_orKept(_dnsIpCtrl, 'nenhum novo')}'),
+              if (_selectedSaas.isNotEmpty)
+                Text('Serviços SaaS: ${_selectedSaas.join(', ')}'),
+            ],
+            if (_enableServers)
+              Text('Agente remoto: ${_orKept(_agentNameCtrl, 'nenhum')}'),
+            if (_enableVpn)
+              Text(
+                'Endpoint da VPN: ${_orKept(_vpnEndpointCtrl, 'sem alteração')}',
+              ),
           ],
         ),
       ),
       _WizardStep.done => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          const EmptyStateView(
-            title: 'Configuração concluída!',
-            description: 'Sua central NetMonitor está pronta para uso.',
-            icon: Icons.verified_outlined,
-            tone: SemanticTone.success,
+          EmptyStateView(
+            title: _failures.isEmpty
+                ? 'Configuração concluída!'
+                : 'Configuração concluída com pendências',
+            description: _failures.isEmpty
+                ? 'Sua central NetMonitor está pronta para uso.'
+                : 'O restante foi gravado. Refaça o que está abaixo pelas telas do sistema.',
+            icon: _failures.isEmpty
+                ? Icons.verified_outlined
+                : Icons.warning_amber_rounded,
+            tone: _failures.isEmpty
+                ? SemanticTone.success
+                : SemanticTone.warning,
           ),
+          if (_failures.isNotEmpty) ...<Widget>[
+            NestedPanel(
+              tone: SemanticTone.warning,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  for (final failure in _failures) Text('• $failure'),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           if (_createdAgentToken != null) ...<Widget>[
             CodeViewer(
-              title: 'Token do agente criado',
+              title: 'Instale o agente com este comando',
               code: _createdAgentToken!,
             ),
             const SizedBox(height: 12),

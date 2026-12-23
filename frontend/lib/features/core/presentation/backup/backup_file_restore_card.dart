@@ -85,6 +85,10 @@ class BackupFileRestoreCard extends ConsumerWidget {
                     'Prévia de ${state.pendingName ?? 'arquivo'}',
                     style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
+                  if (state.pendingOrigin != null) ...<Widget>[
+                    const SizedBox(height: 4),
+                    Text(state.pendingOrigin!),
+                  ],
                   const SizedBox(height: 6),
                   BackupCountsSummaryWidget(counts: state.pendingCounts!),
                   for (final warning in state.pendingWarnings)

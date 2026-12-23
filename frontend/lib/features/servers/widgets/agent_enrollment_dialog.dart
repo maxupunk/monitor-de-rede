@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/agent_models.dart';
 import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
@@ -47,19 +48,37 @@ class _AgentEnrollmentBody extends ConsumerStatefulWidget {
 }
 
 class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
+  /// Quanto a digitação dos destinos de banco espera antes de refazer o comando.
+  static const Duration _targetsDebounce = Duration(milliseconds: 600);
+
+  late AgentEnrollmentView _enrollment;
   late AgentInstallCommands _commands;
   late InstallPolicyView _policy;
   late TextEditingController _targetsController;
   String? _selectedAddressId;
-  bool _reloading = false;
   bool _connectedNow = false;
-  bool _wasConnectedInitially = false;
+
+  /// O servidor já foi visto fora do ar com o diálogo aberto: a próxima conexão
+  /// é a desta instalação. Numa reinstalação ele começa conectado, cai quando o
+  /// código é usado e volta.
+  late bool _awaitingConnection;
   int _selectedCommandTab = 0;
+
+  /// O comando na tela não corresponde mais ao que está marcado.
+  bool _commandsStale = false;
+  String? _commandsError;
+  int _commandsRequest = 0;
+  Timer? _targetsTimer;
+
+  Timer? _expiryTimer;
+  late DateTime _expiresAt;
+  bool _expired = false;
+  bool _renewing = false;
 
   @override
   void initState() {
     super.initState();
-    _commands = widget.initialEnrollment.commands;
+    _adoptEnrollment(widget.initialEnrollment);
     _policy = _commands.policy.allow.isNotEmpty
         ? _commands.policy
         : defaultInstallPolicy();
@@ -69,9 +88,40 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
           : defaultDatabaseTargets,
     );
     _selectedAddressId = _commands.addressId;
-    _wasConnectedInitially = widget.agent.connected;
+    _awaitingConnection = !widget.agent.connected;
 
     Future<void>.microtask(_bootstrapAddressesAndPolicy);
+  }
+
+  /// Passa a valer este código, com os comandos dele e o prazo a partir de agora.
+  void _adoptEnrollment(AgentEnrollmentView enrollment) {
+    final validity = Duration(seconds: enrollment.expiresInSeconds);
+    _enrollment = enrollment;
+    _commands = enrollment.commands;
+    _expired = false;
+    _expiresAt = DateTime.now().add(validity);
+    _expiryTimer?.cancel();
+    _expiryTimer = Timer(validity, () {
+      if (mounted) setState(() => _expired = true);
+    });
+  }
+
+  Future<void> _renewCode() async {
+    setState(() => _renewing = true);
+    final notifier = ref.read(agentsProvider.notifier);
+    final next = await notifier.reissueEnrollment(widget.agent.id);
+    if (!mounted) return;
+    setState(() {
+      _renewing = false;
+      if (next == null) {
+        _commandsError = ref.read(agentsProvider).error;
+      } else {
+        _adoptEnrollment(next);
+      }
+    });
+    // Os comandos do código novo saem com a política salva; os da tela, com o
+    // endereço e as permissões que estão marcados.
+    if (next != null) await _regenerateCommands();
   }
 
   Future<void> _bootstrapAddressesAndPolicy() async {
@@ -99,28 +149,53 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
 
   @override
   void dispose() {
+    _targetsTimer?.cancel();
+    _expiryTimer?.cancel();
     _targetsController.dispose();
     super.dispose();
   }
 
+  void _onTargetsChanged(String _) {
+    // Um pedido em curso leva os destinos de antes: a resposta dele não vale.
+    _commandsRequest++;
+    setState(() => _commandsStale = true);
+    _targetsTimer?.cancel();
+    _targetsTimer = Timer(_targetsDebounce, _regenerateCommands);
+  }
+
   Future<void> _regenerateCommands() async {
-    setState(() => _reloading = true);
+    _targetsTimer?.cancel();
+    // Só a resposta do último pedido vale: marcar duas permissões seguidas não
+    // pode deixar na tela o comando da primeira.
+    final request = ++_commandsRequest;
+    final missing = missingDatabaseTargetsError(
+      _policy.allow,
+      _targetsController.text,
+    );
+    setState(() {
+      _commandsStale = true;
+      _commandsError = missing;
+    });
+    if (missing != null) return;
     final updatedPolicy = _policy.copyWith(
       databaseTargets: _targetsController.text.trim(),
     );
     final next = await ref
         .read(agentsProvider.notifier)
         .installCommands(
-          code: widget.initialEnrollment.code,
+          code: _enrollment.code,
           addressId: _selectedAddressId,
           policy: updatedPolicy,
         );
-    if (!mounted) return;
+    if (!mounted || request != _commandsRequest) return;
     setState(() {
-      _reloading = false;
-      if (next != null) {
+      if (next == null) {
+        _commandsError =
+            ref.read(agentsProvider).error ??
+            'Não foi possível gerar o comando.';
+      } else {
         _commands = next;
-        _policy = updatedPolicy;
+        _commandsStale = false;
       }
     });
   }
@@ -152,7 +227,8 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
     final agentsState = ref.watch(agentsProvider);
     final liveAgent = agentsState.byId(widget.agent.id) ?? widget.agent;
 
-    if (!_wasConnectedInitially && liveAgent.connected && !_connectedNow) {
+    if (!liveAgent.connected) _awaitingConnection = true;
+    if (_awaitingConnection && liveAgent.connected && !_connectedNow) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) setState(() => _connectedNow = true);
       });
@@ -174,12 +250,13 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
         parsedUri != null &&
         !isPrivateHost(parsedUri.host);
     final isVpnAddress = selectedAddr?.kind == 'vpn';
-    final expiresMin = (widget.initialEnrollment.expiresInSeconds / 60)
-        .round()
-        .clamp(1, 999);
-    final codePreview = widget.initialEnrollment.code.length > 12
-        ? '${widget.initialEnrollment.code.substring(0, 12)}…'
-        : widget.initialEnrollment.code;
+    final expiresMin = (_enrollment.expiresInSeconds / 60).round().clamp(
+      1,
+      999,
+    );
+    final codePreview = _enrollment.code.length > 12
+        ? '${_enrollment.code.substring(0, 12)}…'
+        : _enrollment.code;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -226,6 +303,26 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
             ),
           ),
           const SizedBox(height: 16),
+        ] else if (_expired) ...<Widget>[
+          NestedPanel(
+            tone: SemanticTone.warning,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Text(
+                  'O código venceu e a central vai recusar os comandos abaixo. '
+                  'Gere outro para continuar a instalação.',
+                ),
+                const SizedBox(height: 10),
+                FilledButton.icon(
+                  onPressed: _renewing ? null : _renewCode,
+                  icon: const Icon(Icons.key_outlined, size: 18),
+                  label: const Text('Gerar novo código'),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
         ] else ...<Widget>[
           NestedPanel(
             tone: SemanticTone.info,
@@ -240,7 +337,7 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    'Código único ($codePreview) válido por $expiresMin min. '
+                    'Código único ($codePreview) válido por $expiresMin min, até ${formatClockTime(_expiresAt)}. '
                     'Ele deixa de valer assim que o servidor conectar pela primeira vez.',
                     style: context.textTheme.bodySmall,
                   ),
@@ -253,6 +350,7 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
 
         if (addresses.isNotEmpty) ...<Widget>[
           AppDropdownFormField<String?>(
+            key: ValueKey<String?>(_selectedAddressId),
             initialValue: addresses.any((a) => a.id == _selectedAddressId)
                 ? _selectedAddressId
                 : null,
@@ -395,14 +493,19 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: _targetsController,
-                  decoration: const InputDecoration(
-                    labelText:
-                        'AGENT_DATABASE_TARGETS (faixas privadas permitidas)',
+                  decoration: InputDecoration(
+                    labelText: 'Destinos de banco (AGENT_DATABASE_TARGETS)',
                     hintText: defaultDatabaseTargets,
                     helperText:
-                        'Lista host/CIDR:porta alcançável pela ponte de banco (ADR 013).',
+                        'IP:porta ou faixa:porta, separados por vírgula. Só redes privadas.',
+                    helperMaxLines: 2,
+                    errorText: missingDatabaseTargetsError(
+                      _policy.allow,
+                      _targetsController.text,
+                    ),
+                    errorMaxLines: 3,
                   ),
-                  onSubmitted: (_) => _regenerateCommands(),
+                  onChanged: _onTargetsChanged,
                   onEditingComplete: _regenerateCommands,
                 ),
               ],
@@ -439,21 +542,39 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
         ),
         const SizedBox(height: 12),
 
-        if (_reloading)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 12),
-            child: LinearProgressIndicator(),
+        // Sem comando do que está marcado, o antigo não fica à mão: ele
+        // instalaria com outras permissões.
+        if (_commandsError case final error?)
+          InlineErrorPanel(message: error, onRetry: _regenerateCommands)
+        else ...<Widget>[
+          if (_commandsStale)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: LinearProgressIndicator(),
+            ),
+          IgnorePointer(
+            ignoring: _commandsStale || _expired,
+            child: Opacity(
+              opacity: _commandsStale || _expired ? 0.5 : 1,
+              child: CodeViewer(
+                title: _selectedCommandTab == 0
+                    ? 'Instalar como serviço systemd (recomendado)'
+                    : 'Executar como container Docker',
+                code: _selectedCommandTab == 0
+                    ? _commands.systemdCommand
+                    : _commands.dockerCommand,
+                maxHeight: 260,
+              ),
+            ),
           ),
-
-        CodeViewer(
-          title: _selectedCommandTab == 0
-              ? 'Instalar como serviço systemd (recomendado)'
-              : 'Executar como container Docker',
-          code: _selectedCommandTab == 0
-              ? _commands.systemdCommand
-              : _commands.dockerCommand,
-          maxHeight: 260,
-        ),
+          const SizedBox(height: 8),
+          Text(
+            _selectedCommandTab == 0
+                ? 'Rode no servidor, com sudo. Numa reinstalação, as variáveis acrescentadas à mão no agent.env são mantidas.'
+                : 'Rode no servidor. Um container netmonitor-agent já existente é substituído: repita no comando as variáveis que você tenha acrescentado à mão.',
+            style: context.textTheme.bodySmall,
+          ),
+        ],
       ],
     );
   }

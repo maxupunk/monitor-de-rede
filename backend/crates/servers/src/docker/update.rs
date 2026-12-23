@@ -40,7 +40,7 @@ use crate::views::docker::DockerActionResponse;
 
 use super::{
     call, client, helper_call, image_defaults,
-    lifecycle_guard::refuse_auto_remove,
+    lifecycle_guard::{refuse_auto_remove, ContainerTurn},
     maintenance::Progress,
     protection::{is_current_container, is_protected_inspect},
     source::{DockerEngine, LocalEngine},
@@ -561,6 +561,7 @@ pub async fn update_container(
         None => None,
     };
     let plan = recreate_plan(&inspect, old_image.as_ref())?;
+    let turn = ContainerTurn::acquire(&full_id, &plan.name)?;
     refuse_network_owner(
         &LocalEngine.list_containers_raw().await?,
         &full_id,
@@ -624,6 +625,7 @@ pub async fn update_container(
     let new_id = {
         let (full_id, plan, progress) = (full_id, plan.clone(), progress.clone());
         to_completion(async move {
+            let _turn = turn;
             replace_or_restore(&client, &full_id, &plan, retag_rollback.as_ref(), &progress).await
         })
         .await?

@@ -27,3 +27,43 @@ List<T> upsertSortedByName<T>(
   }
   return List<T>.unmodifiable(next);
 }
+
+/// Junta o log gravado ([saved]) com as linhas que já chegaram ao vivo
+/// ([live]). O gravado fica até dois segundos atrás do ao vivo e os dois se
+/// sobrepõem: o encontro é o maior trecho em comum entre o fim do gravado e o
+/// ao vivo, e dali em diante vale o ao vivo. Comparar linha a linha apagaria as
+/// repetidas de verdade ("Waiting…").
+List<String> mergeConsoleLines(
+  List<String> saved,
+  List<String> live,
+  int maxItems,
+) {
+  // Nada em comum com o começo do ao vivo: ele é todo mais novo.
+  final start = live.isEmpty ? -1 : saved.indexOf(live.first);
+  if (start < 0) return appendBounded<String>(saved, live, maxItems);
+
+  var bestLength = 0;
+  var newFrom = 0;
+  for (var end = 1; end <= live.length; end++) {
+    var length = 0;
+    while (length < end &&
+        length < saved.length &&
+        live[end - 1 - length] == saved[saved.length - 1 - length]) {
+      length++;
+    }
+    if (length > bestLength) {
+      bestLength = length;
+      newFrom = end;
+    }
+  }
+  // O fim do gravado não está no ao vivo (uma queda no meio, ou o gravado já
+  // passou dele): vale o que vem depois do começo em comum.
+  if (bestLength == 0) {
+    while (newFrom < live.length &&
+        start + newFrom < saved.length &&
+        live[newFrom] == saved[start + newFrom]) {
+      newFrom++;
+    }
+  }
+  return appendBounded<String>(saved, live.skip(newFrom), maxItems);
+}

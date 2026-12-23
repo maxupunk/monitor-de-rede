@@ -126,7 +126,11 @@ self.addEventListener('notificationclick', function (event) {
                   return (navigatedClient || client).focus();
                 },
                 function () {
-                  return client.focus();
+                  // Aba ainda não controlada: `navigate` é recusado, e só focar
+                  // perderia o alerta que a pessoa tocou.
+                  return self.clients.openWindow
+                    ? self.clients.openWindow(targetUrl)
+                    : client.focus();
                 }
               );
             }

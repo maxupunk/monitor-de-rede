@@ -105,6 +105,10 @@ async fn read_hello(
 /// Grava e publica a recusa por versão (ADR 031): a tela troca "offline"
 /// por "desatualizado" e diz qual lado atualizar.
 async fn record_refusal(ctx: &AppContext, probe: probes::Model, version: u16) {
+    // Outra conexão deste agente está de pé: a recusada não o tira do ar.
+    if AgentHub::from_context(ctx).is_ok_and(|hub| hub.get(probe.id).is_some()) {
+        return;
+    }
     let service = AgentService::new(&ctx.db);
     if let Err(error) = service.mark_refused(probe.id, version, Utc::now()).await {
         tracing::warn!(%error, probe_id = probe.id, "falha ao registrar a recusa do agente");
@@ -178,8 +182,26 @@ pub async fn serve(
         drop(envelopes);
         // Controle primeiro: um dump pela ponte não pode atrasar monitores e Docker.
         let writer = spawn_priority_writer(to_send, tunnel_frames, outgoing, loop_stop.clone());
+        if let Some(previous) = hub.get(probe_id) {
+            if previous.hello.hostname != hello.hostname {
+                tracing::warn!(
+                    probe_id,
+                    anterior = %previous.hello.hostname,
+                    novo = %hello.hostname,
+                    "dois servidores usam o mesmo token de agente e se derrubam; \
+                     instale um deles com um código de instalação próprio"
+                );
+            }
+        }
         hub.register(session.clone());
-        publish_status(&ctx, &probe).await;
+        // Uma revogação que chegou entre a gravação e o registro não achou
+        // sessão para derrubar: quem confere é esta conexão.
+        if service.credential_holds(&probe).await.unwrap_or(false) {
+            publish_status(&ctx, &probe).await;
+        } else {
+            tracing::warn!(probe_id, "acesso do agente revogado durante a conexão");
+            session.close();
+        }
         (probe, writer)
     };
     tracing::info!(probe_id = probe.id, name = %probe.name, "agente conectado");
@@ -225,6 +247,8 @@ pub async fn serve(
         }
     }
 
+    // O canal acabou: quem espera resposta sabe agora, e não depois do dreno.
+    session.close();
     drop(inbound_tx);
     if tokio::time::timeout(INBOUND_DRAIN_GRACE, &mut inbound_worker)
         .await
@@ -237,7 +261,10 @@ pub async fn serve(
         );
     }
 
-    if hub.unregister(&session) {
+    // Também quando quem tirou a sessão do hub foi a central (reinstalação,
+    // revogação): sem conexão nova no lugar, o agente está fora.
+    hub.unregister(&session);
+    {
         let _guard = transition.lock().await;
         if hub.get(probe_id).is_none() {
             disconnected(&ctx, probe_id).await;

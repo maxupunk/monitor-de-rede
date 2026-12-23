@@ -121,6 +121,7 @@ Future<ProviderContainer> pumpWithApi(
   Widget child, {
   Size size = const Size(1280, 900),
   UserRole role = UserRole.admin,
+  AuthNotifier Function()? auth,
   bool scroll = false,
   bool settle = true,
   List<Override> overrides = const <Override>[],
@@ -131,7 +132,7 @@ Future<ProviderContainer> pumpWithApi(
   final container = ProviderContainer(
     overrides: <Override>[
       api.apiOverride,
-      authProvider.overrideWith(() => FakeAuthNotifier(role)),
+      authProvider.overrideWith(auth ?? () => FakeAuthNotifier(role)),
       ...overrides,
     ],
   );

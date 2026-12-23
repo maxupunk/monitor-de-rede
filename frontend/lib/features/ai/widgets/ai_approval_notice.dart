@@ -4,6 +4,9 @@ import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/areas/area_contribution.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
+import 'package:netmonitor_app/features/ai/utils/ai_chat_logic.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_conversation_actions.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_device_access_warning.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -11,6 +14,35 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 /// exibindo itens de `myAiPendingApprovalsProvider` que não estão visíveis no chat aberto.
 class AiApprovalNoticeOverlay extends ConsumerWidget {
   const AiApprovalNoticeOverlay({super.key});
+
+  /// Com o cartão na conversa aberta, confirma por ele: o resultado e o
+  /// gráfico ficam na conversa. Fora dela, avisa aqui como terminou.
+  Future<void> _confirm(
+    BuildContext context,
+    WidgetRef ref,
+    String callId,
+    String? chatMessageId,
+  ) async {
+    if (chatMessageId != null) {
+      return ref
+          .read(aiChatProvider.notifier)
+          .confirmTool(chatMessageId, callId);
+    }
+    final (:result, :error) = await ref
+        .read(aiApprovalsProvider.notifier)
+        .confirm(callId);
+    if (!context.mounted) return;
+    final failure = error ?? result?['error'];
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          failure == null
+              ? 'Ação da IA executada.'
+              : 'A ação da IA falhou: $failure',
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -27,13 +59,17 @@ class AiApprovalNoticeOverlay extends ConsumerWidget {
     final approvalsState = ref.watch(aiApprovalsProvider);
 
     final visible = mine
-        .where((item) => !(chatVisible && chat.hasTool(item.callId)))
+        .where(
+          (item) =>
+              !(chatVisible && chat.openToolMessageId(item.callId) != null),
+        )
         .toList(growable: false);
     if (visible.isEmpty) return const SizedBox.shrink();
 
     final current = visible.first;
     final busy = approvalsState.resolving.contains(current.callId);
-    final inCurrentChat = chat.hasTool(current.callId);
+    final chatMessageId = chat.openToolMessageId(current.callId);
+    final deviceWrite = isDeviceWriteRequest(current.tool, current.summary);
 
     return Positioned(
       right: 16,
@@ -109,21 +145,41 @@ class AiApprovalNoticeOverlay extends ConsumerWidget {
                   ],
                 ),
                 const SizedBox(height: 8),
-                Text(
-                  current.summary.isNotEmpty ? current.summary : current.tool,
-                  style: context.textTheme.bodySmall?.copyWith(
-                    fontWeight: FontWeight.w600,
+                // Um comando longo rola aqui dentro, sem empurrar os botões
+                // para fora da tela.
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(context).height * 0.3,
                   ),
-                ),
-                if (current.reason != null &&
-                    current.reason!.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 4),
-                  Text(
-                    current.reason!,
-                    style: context.textTheme.bodySmall?.copyWith(
-                      color: context.colorScheme.onSurfaceVariant,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Text(
+                          current.summary.isNotEmpty
+                              ? current.summary
+                              : toolFriendlyLabel(current.tool),
+                          style: context.textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (current.reason != null &&
+                            current.reason!.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 4),
+                          Text(
+                            current.reason!,
+                            style: context.textTheme.bodySmall?.copyWith(
+                              color: context.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
+                ),
+                if (isDeviceAccessTool(current.tool)) ...<Widget>[
+                  const SizedBox(height: 10),
+                  AiDeviceAccessWarning(write: deviceWrite),
                 ],
                 const SizedBox(height: 12),
                 Wrap(
@@ -131,7 +187,7 @@ class AiApprovalNoticeOverlay extends ConsumerWidget {
                   runSpacing: 6,
                   alignment: WrapAlignment.end,
                   children: <Widget>[
-                    if (inCurrentChat)
+                    if (chatMessageId != null)
                       TextButton(
                         onPressed: () =>
                             ref.read(aiDrawerOpenProvider.notifier).state =
@@ -141,17 +197,25 @@ class AiApprovalNoticeOverlay extends ConsumerWidget {
                     OutlinedButton(
                       onPressed: busy
                           ? null
-                          : () => ref
-                                .read(aiApprovalsProvider.notifier)
-                                .dismiss(current.callId),
+                          : () async {
+                              final error = await ref
+                                  .read(aiApprovalsProvider.notifier)
+                                  .dismiss(current.callId);
+                              if (context.mounted) {
+                                showAiActionError(context, error);
+                              }
+                            },
                       child: const Text('Cancelar'),
                     ),
                     FilledButton(
                       onPressed: busy
                           ? null
-                          : () => ref
-                                .read(aiApprovalsProvider.notifier)
-                                .confirm(current.callId),
+                          : () => _confirm(
+                              context,
+                              ref,
+                              current.callId,
+                              chatMessageId,
+                            ),
                       child: busy
                           ? const SizedBox(
                               width: 14,

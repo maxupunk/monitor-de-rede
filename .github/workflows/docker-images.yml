@@ -142,7 +142,18 @@ jobs:
         run: |
           docker run --rm --entrypoint backend-cli netmonitor:smoke --help
           docker run --rm --entrypoint sh netmonitor:smoke -c \
-            'test -s /app/web/index.html && test -x /usr/local/bin/init-secrets.sh && ls /app/agent-dist/netmonitor-agent-*'
+            'test -s /app/web/index.html && ls /app/agent-dist/netmonitor-agent-*'
+          # Os segredos: sorteados no primeiro boot, mantidos no segundo, e o
+          # substituído pelo `.env` continua guardado.
+          docker run --rm --entrypoint sh netmonitor:smoke -ec '
+            init-secrets.sh
+            key=$(cat /secrets/encryption_key)
+            init-secrets.sh
+            test "$key" = "$(cat /secrets/encryption_key)"
+            ENCRYPTION_KEY=outra init-secrets.sh
+            test "$key" = "$(cat /secrets/encryption_key.anterior-*)"
+            test -s /secrets/pgpass
+          '
 
       - name: Push by digest
         id: push

@@ -172,7 +172,9 @@ struct Held {
 }
 
 impl HeldContainers {
-    /// As agendadas ficam de fora: elas releem a origem ao começar.
+    /// As agendadas ficam de fora: elas releem a origem ao começar. O destino
+    /// sai quando a origem é derrubada: ele já é a produção, o prazo da origem
+    /// guardada pode ser de meses, e desfazer o apaga pelo projeto.
     ///
     /// # Errors
     ///
@@ -199,14 +201,21 @@ impl HeldContainers {
                 project: (transfer.kind == TransferKind::Project.as_str())
                     .then_some(transfer.source_ref),
             });
-            held.push(Held {
-                transfer: transfer.id,
-                host_key: transfer.target_host_key,
-                names: Vec::new(),
-                project: Some(transfer.target_project),
-            });
+            if transfer.status != TransferStatus::SourceRetired.as_str() {
+                held.push(Held {
+                    transfer: transfer.id,
+                    host_key: transfer.target_host_key,
+                    names: Vec::new(),
+                    project: Some(transfer.target_project),
+                });
+            }
         }
         Ok(Self(held))
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// A migração que usa este container.
@@ -226,6 +235,21 @@ impl HeldContainers {
                     || (project.is_some() && held.project.as_deref() == project)
             })
             .map(|held| held.transfer)
+    }
+
+    /// Recusa recriar um container que uma migração usa.
+    ///
+    /// # Errors
+    ///
+    /// `409` com a migração.
+    pub fn refuse(&self, probe_id: i64, container: &str, project: Option<&str>) -> AppResult<()> {
+        self.transfer_of(probe_id, container, project)
+            .map_or(Ok(()), |transfer| {
+                Err(AppError::conflict(format!(
+                    "A migração #{transfer} usa o container '{container}': conclua-a antes de \
+                     atualizar"
+                )))
+            })
     }
 }
 
@@ -355,6 +379,23 @@ pub async fn save_log<C: ConnectionTrait>(db: &C, id: i64, text: &str) -> AppRes
         .col_expr(
             docker_transfers::Column::Log,
             Expr::value(Some(text.to_string())),
+        )
+        .filter(docker_transfers::Column::Id.eq(id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Grava só o que a migração faz, sem tocar no compose.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn save_spec<C: ConnectionTrait>(db: &C, id: i64, spec: &TransferSpec) -> AppResult<()> {
+    docker_transfers::Entity::update_many()
+        .col_expr(
+            docker_transfers::Column::Spec,
+            Expr::value(encode_spec(spec)?),
         )
         .filter(docker_transfers::Column::Id.eq(id))
         .exec(db)

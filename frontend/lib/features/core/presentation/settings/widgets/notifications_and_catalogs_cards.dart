@@ -344,7 +344,7 @@ class _NotificationsCardState extends ConsumerState<NotificationsCard> {
                 : null,
             title: const Text('Notificações visuais na aba aberta'),
             subtitle: const Text(
-              'Dispara avisos em tempo real via SSE para alert:triggered, monitor down, device offline e backup:failed.',
+              'Avisa na hora sobre alertas, monitores e equipamentos fora do ar e falhas de backup.',
             ),
           ),
           if (_feedbackText != null) ...<Widget>[
@@ -495,6 +495,35 @@ class CoreCatalogsCard extends ConsumerStatefulWidget {
 }
 
 class _CoreCatalogsCardState extends ConsumerState<CoreCatalogsCard> {
+  static const int _collapsedProfiles = 6;
+  bool _showAllProfiles = false;
+
+  Future<void> _deleteProfile(SnmpDeviceProfile profile) async {
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Excluir perfil SNMP?',
+      message:
+          'O perfil "${profile.name}" e os ${profile.sensors.length} '
+          'sensor(es) dele deixam de ser usados na leitura dos equipamentos.',
+      confirmLabel: 'Excluir',
+    );
+    if (!confirmed || !mounted) return;
+    final ok = await ref
+        .read(coreSettingsProvider.notifier)
+        .deleteSnmpProfile(profile.id);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? 'Perfil "${profile.name}" excluído.'
+              : ref.read(coreSettingsProvider).error ??
+                    'Não foi possível excluir o perfil.',
+        ),
+      ),
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -548,7 +577,10 @@ class _CoreCatalogsCardState extends ConsumerState<CoreCatalogsCard> {
                 ),
             ],
           ),
-          for (final p in settings.snmpProfiles.take(6))
+          for (final p
+              in _showAllProfiles
+                  ? settings.snmpProfiles
+                  : settings.snmpProfiles.take(_collapsedProfiles))
             ListTile(
               dense: true,
               contentPadding: EdgeInsets.zero,
@@ -561,19 +593,33 @@ class _CoreCatalogsCardState extends ConsumerState<CoreCatalogsCard> {
               subtitle: Text('${p.vendor} · ${p.sensors.length} sensor(es)'),
               trailing: !p.isBuiltin && auth.canWrite
                   ? IconButton(
+                      tooltip: 'Excluir perfil',
                       icon: Icon(
                         Icons.delete_outline,
                         color: context.colorScheme.error,
                       ),
-                      onPressed: () => ref
-                          .read(coreSettingsProvider.notifier)
-                          .deleteSnmpProfile(p.id),
+                      onPressed: () => _deleteProfile(p),
                     )
-                  : const SemanticChip(
-                      label: 'Nativo',
-                      tone: SemanticTone.secondary,
+                  : SemanticChip(
+                      label: p.isBuiltin ? 'Nativo' : 'Personalizado',
+                      tone: p.isBuiltin
+                          ? SemanticTone.secondary
+                          : SemanticTone.info,
                       compact: true,
                     ),
+            ),
+          if (settings.snmpProfiles.length > _collapsedProfiles)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: () =>
+                    setState(() => _showAllProfiles = !_showAllProfiles),
+                child: Text(
+                  _showAllProfiles
+                      ? 'Mostrar menos'
+                      : 'Mostrar todos (${settings.snmpProfiles.length})',
+                ),
+              ),
             ),
           const Divider(height: 20),
           Text(
@@ -626,6 +672,7 @@ class _CreateSnmpProfileSheetBodyState
   );
   final TextEditingController _sensorOidCtrl = TextEditingController();
   bool _saving = false;
+  String? _error;
 
   @override
   void dispose() {
@@ -642,9 +689,13 @@ class _CreateSnmpProfileSheetBodyState
 
   Future<void> _save() async {
     if (_idCtrl.text.trim().isEmpty || _nameCtrl.text.trim().isEmpty) {
+      setState(() => _error = 'Informe o ID único e o nome do perfil.');
       return;
     }
-    setState(() => _saving = true);
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
     final profile = SnmpDeviceProfile(
       id: _idCtrl.text.trim(),
       name: _nameCtrl.text.trim(),
@@ -670,7 +721,12 @@ class _CreateSnmpProfileSheetBodyState
     if (ok) {
       Navigator.of(context).pop();
     } else {
-      setState(() => _saving = false);
+      setState(() {
+        _saving = false;
+        _error =
+            ref.read(coreSettingsProvider).error ??
+            'Não foi possível salvar o perfil.';
+      });
     }
   }
 
@@ -724,10 +780,14 @@ class _CreateSnmpProfileSheetBodyState
           style: const TextStyle(fontFamily: 'monospace'),
           decoration: const InputDecoration(labelText: 'Sensor inicial — OID'),
         ),
+        if (_error != null) ...<Widget>[
+          const SizedBox(height: 10),
+          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+        ],
         const SizedBox(height: 14),
         FilledButton(
           onPressed: _saving ? null : _save,
-          child: const Text('Salvar perfil SNMP'),
+          child: Text(_saving ? 'Salvando...' : 'Salvar perfil SNMP'),
         ),
       ],
     );

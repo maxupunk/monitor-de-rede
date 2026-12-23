@@ -97,6 +97,8 @@ class ShellNavigationRail extends StatelessWidget {
     return NavigationRail(
       selectedIndex: _selectedIndex(),
       labelType: NavigationRailLabelType.all,
+      // Celular deitado cai nesta faixa de largura sem altura para os cinco.
+      scrollable: true,
       leading: IconButton(
         tooltip: 'Todas as seções',
         icon: const Icon(Icons.apps),
@@ -277,6 +279,7 @@ class ShellNavigationDrawer extends StatelessWidget {
                           title: item.title,
                           icon: item.icon,
                           selected: false,
+                          expanded: expandedGroups.contains(item.title),
                           trailing: Icon(
                             expandedGroups.contains(item.title)
                                 ? Icons.expand_less
@@ -342,6 +345,7 @@ class _DrawerNavTile extends StatelessWidget {
     required this.icon,
     required this.selected,
     required this.onTap,
+    this.expanded,
     this.trailing,
   });
 
@@ -349,6 +353,9 @@ class _DrawerNavTile extends StatelessWidget {
   final IconData icon;
   final bool selected;
   final VoidCallback onTap;
+
+  /// Aberto ou fechado, num grupo; `null` num item comum.
+  final bool? expanded;
   final Widget? trailing;
 
   @override
@@ -359,35 +366,42 @@ class _DrawerNavTile extends StatelessWidget {
       child: Material(
         color: selected ? scheme.primaryContainer : Colors.transparent,
         borderRadius: BorderRadius.circular(10),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            child: Row(
-              children: <Widget>[
-                Icon(
-                  icon,
-                  size: 20,
-                  color: selected
-                      ? scheme.onPrimaryContainer
-                      : scheme.onSurfaceVariant,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    title,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                      color: selected
-                          ? scheme.onPrimaryContainer
-                          : scheme.onSurface,
+        child: Semantics(
+          button: true,
+          selected: selected,
+          expanded: expanded,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                children: <Widget>[
+                  Icon(
+                    icon,
+                    size: 20,
+                    color: selected
+                        ? scheme.onPrimaryContainer
+                        : scheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: selected
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                        color: selected
+                            ? scheme.onPrimaryContainer
+                            : scheme.onSurface,
+                      ),
                     ),
                   ),
-                ),
-                ?trailing,
-              ],
+                  ?trailing,
+                ],
+              ),
             ),
           ),
         ),

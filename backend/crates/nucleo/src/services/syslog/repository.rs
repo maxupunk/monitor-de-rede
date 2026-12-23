@@ -198,7 +198,7 @@ fn window_condition(query: &LogQuery) -> Condition {
         condicao = condicao.add(device_logs::Column::DeviceId.eq(device_id));
     }
     if let Some(severity) = query.severity {
-        // Mesma semântica do live tail (`controllers::logs::passa_no_filtro`):
+        // Mesma semântica do live tail (`tail::TailFilter`):
         // linha sem severidade (`NULL`) não é escondida pelo filtro.
         condicao = condicao.add(
             Condition::any()

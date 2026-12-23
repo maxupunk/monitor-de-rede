@@ -9,7 +9,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Local};
 use loco_rs::prelude::AppContext;
-use netmonitor_core::areas::Area;
+use netmonitor_core::{areas::Area, roles::AreaAccess};
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde_json::{json, Value};
 
@@ -21,9 +21,10 @@ use crate::{
     models::{scheduled_task_runs, scheduled_tasks},
     services::{
         scheduled_tasks::{
+            access::Reader,
             model::{
-                ScheduledTaskInput, ScheduledTaskOrigin, ScheduledTaskPreview,
-                ScheduledTaskPreviewInput, ScheduledTaskTrigger,
+                ScheduledTask, ScheduledTaskInput, ScheduledTaskOrigin, ScheduledTaskPreview,
+                ScheduledTaskPreviewInput,
             },
             runner, schedule, service, view, Author,
         },
@@ -82,17 +83,35 @@ fn when(preview: &ScheduledTaskPreview) -> String {
     }
 }
 
+async fn reader(ctx: &AppContext, args: &ToolArgs) -> Reader {
+    let user_id = args.actor().user_id;
+    Reader {
+        user_id,
+        access: AreaAccess::load(&ctx.db, user_id).await,
+    }
+}
+
+/// A tarefa de `task_id`. Para só pará-la (`stopping`: pausar ou excluir),
+/// basta ser o dono; o resto pede acesso à área da ferramenta.
 async fn load_task(
     ctx: &AppContext,
     args: &ToolArgs,
+    stopping: bool,
 ) -> AppResult<Result<scheduled_tasks::Model, ToolOutput>> {
     let Some(id) = args.integer("task_id") else {
         return Ok(Err(ToolOutput::not_found(
             "Informe task_id (de list_scheduled_tasks)",
         )));
     };
-    match service::find(&ctx.db, id).await {
+    let reader = reader(ctx, args).await;
+    let found = if stopping {
+        service::find_stoppable(&ctx.db, id, &reader).await
+    } else {
+        service::find_readable(&ctx.db, id, &reader).await
+    };
+    match found {
         Ok(task) => Ok(Ok(task)),
+        Err(AppError::Forbidden(refusal)) => Ok(Err(ToolOutput::not_found(refusal))),
         Err(AppError::NotFound(_)) => Ok(Err(ToolOutput::not_found(format!(
             "Tarefa {id} não encontrada; use list_scheduled_tasks"
         )))),
@@ -142,7 +161,9 @@ impl AiToolHandler for ListScheduledTasks {
 
     async fn execute(&self, ctx: &AppContext, args: &ToolArgs) -> AppResult<ToolOutput> {
         let search = args.text("search").map(|text| text.to_lowercase());
-        let tasks: Vec<Value> = service::list(&ctx.db)
+        // Só as da área que o usuário vê: argumentos e mensagens são dados dela.
+        let reader = reader(ctx, args).await;
+        let listed: Vec<ScheduledTask> = service::list(&ctx.db, &reader)
             .await?
             .into_iter()
             .filter(|task| args.integer("task_id").is_none_or(|id| task.id == id))
@@ -151,6 +172,10 @@ impl AiToolHandler for ListScheduledTasks {
                     task.name.to_lowercase().contains(search) || task.tool.contains(search)
                 })
             })
+            .collect();
+        let readable = listed.iter().any(|task| task.can_read);
+        let tasks: Vec<Value> = listed
+            .into_iter()
             .map(|task| {
                 json!({
                     "id": task.id,
@@ -166,11 +191,12 @@ impl AiToolHandler for ListScheduledTasks {
                     "last_status": task.last_status,
                     "last_message": task.last_message,
                     "owner": task.owner_name,
+                    "access": task.access_reason,
                 })
             })
             .collect();
         let mut data = json!({ "total": tasks.len(), "tasks": tasks });
-        if let Some(id) = args.integer("task_id") {
+        if let Some(id) = args.integer("task_id").filter(|_| readable) {
             let runs: Vec<Value> = scheduled_task_runs::Entity::find()
                 .filter(scheduled_task_runs::Column::TaskId.eq(id))
                 .order_by_desc(scheduled_task_runs::Column::Id)
@@ -396,7 +422,7 @@ impl AiToolHandler for UpdateScheduledTask {
         if Self::pause_only(args) {
             return RiskAssessment::low("Só pausa a tarefa; nada roda");
         }
-        match load_task(ctx, args).await {
+        match load_task(ctx, args, Self::pause_only(args)).await {
             Ok(Ok(task)) => {
                 let input = Self::merged(&task, args);
                 unattended_risk(ctx, &input.tool, &input.arguments).await
@@ -406,7 +432,7 @@ impl AiToolHandler for UpdateScheduledTask {
     }
 
     async fn preview(&self, ctx: &AppContext, args: &ToolArgs) -> AppResult<String> {
-        let task = match load_task(ctx, args).await? {
+        let task = match load_task(ctx, args, Self::pause_only(args)).await? {
             Ok(task) => task,
             Err(output) => return Ok(preview_or_error(Err(output))),
         };
@@ -429,7 +455,7 @@ impl AiToolHandler for UpdateScheduledTask {
             Ok(author) => author,
             Err(output) => return Ok(output),
         };
-        let task = match load_task(ctx, args).await? {
+        let task = match load_task(ctx, args, Self::pause_only(args)).await? {
             Ok(task) => task,
             Err(output) => return Ok(output),
         };
@@ -488,7 +514,7 @@ impl AiToolHandler for RunScheduledTask {
     }
 
     async fn risk(&self, ctx: &AppContext, args: &ToolArgs) -> RiskAssessment {
-        let Ok(Ok(task)) = load_task(ctx, args).await else {
+        let Ok(Ok(task)) = load_task(ctx, args, false).await else {
             return RiskAssessment::for_kind(self.kind());
         };
         let tools = UnattendedTools::new();
@@ -503,7 +529,7 @@ impl AiToolHandler for RunScheduledTask {
     }
 
     async fn preview(&self, ctx: &AppContext, args: &ToolArgs) -> AppResult<String> {
-        let loaded = load_task(ctx, args).await?;
+        let loaded = load_task(ctx, args, false).await?;
         Ok(preview_or_error(loaded.map(|task| {
             format!("Rodar agora a tarefa agendada {}", task_label(&task))
         })))
@@ -514,17 +540,13 @@ impl AiToolHandler for RunScheduledTask {
             Ok(author) => author,
             Err(output) => return Ok(output),
         };
-        let task = match load_task(ctx, args).await? {
+        let task = match load_task(ctx, args, false).await? {
             Ok(task) => task,
             Err(output) => return Ok(output),
         };
-        let started = runner::start(
-            ctx,
-            task,
-            ScheduledTaskTrigger::Manual,
-            Some(author.user_id),
-        )
-        .await;
+        // A mesma porta da tela: exige administrador na ação que é só dele e
+        // roda em nome de quem pediu, não de quem agendou.
+        let started = runner::start_manual(ctx, task, &author).await;
         let (_, handle) = match as_output(started)? {
             Ok(started) => started,
             Err(output) => return Ok(output),
@@ -581,7 +603,7 @@ impl AiToolHandler for DeleteScheduledTask {
     }
 
     async fn preview(&self, ctx: &AppContext, args: &ToolArgs) -> AppResult<String> {
-        let task = match load_task(ctx, args).await? {
+        let task = match load_task(ctx, args, true).await? {
             Ok(task) => task,
             Err(output) => return Ok(preview_or_error(Err(output))),
         };
@@ -605,7 +627,7 @@ impl AiToolHandler for DeleteScheduledTask {
             Ok(author) => author,
             Err(output) => return Ok(output),
         };
-        let task = match load_task(ctx, args).await? {
+        let task = match load_task(ctx, args, true).await? {
             Ok(task) => task,
             Err(output) => return Ok(output),
         };

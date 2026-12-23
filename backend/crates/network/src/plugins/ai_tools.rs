@@ -493,6 +493,10 @@ impl AiToolHandler for FingerprintDevice {
         "fingerprint_device"
     }
 
+    fn external_text(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         "Reconhece o equipamento sem credencial e sem alterar nada: portas de gerência abertas, banner SSH, título e servidor da página web, plataforma deduzida e plugins que casam. Acessa o equipamento: pede aprovação."
     }
@@ -541,6 +545,10 @@ impl AiToolHandler for DeviceSshExec {
 
     fn name(&self) -> &'static str {
         "device_ssh_exec"
+    }
+
+    fn external_text(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &'static str {
@@ -616,6 +624,10 @@ impl AiToolHandler for DeviceHttpRequest {
 
     fn name(&self) -> &'static str {
         "device_http_request"
+    }
+
+    fn external_text(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &'static str {
@@ -817,6 +829,10 @@ impl AiToolHandler for RunPluginAction {
         "run_plugin_action"
     }
 
+    fn external_text(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         "Executa uma ação de um plugin no equipamento real e espera o resultado. No chat, plugin que não está ativo pede aprovação a cada acesso. Pelo servidor MCP, executa apenas plugins ativos (com plugins:read para leitura e plugins:write para escrita)."
     }
@@ -979,6 +995,10 @@ impl AiToolHandler for ValidatePlugin {
 
     fn name(&self) -> &'static str {
         "validate_plugin"
+    }
+
+    fn external_text(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &'static str {

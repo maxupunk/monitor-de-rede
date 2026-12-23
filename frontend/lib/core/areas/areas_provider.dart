@@ -125,3 +125,12 @@ final visibleAreasProvider = Provider<Set<ProductArea>>((ref) {
       if (areas.isEnabled(area) && auth.hasAccess(area)) area,
   };
 });
+
+/// Áreas em que o usuário pode alterar dados (ADR 019).
+final writableAreasProvider = Provider<Set<ProductArea>>((ref) {
+  final auth = ref.watch(authProvider);
+  return <ProductArea>{
+    for (final area in ProductArea.values)
+      if (auth.canWriteIn(area)) area,
+  };
+});

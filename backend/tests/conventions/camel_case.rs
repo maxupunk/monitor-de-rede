@@ -188,7 +188,11 @@ fn todo_dto_serializavel_declara_camel_case() {
 #[test]
 fn a_varredura_realmente_detecta_a_ausencia() {
     // Sem este teste, um bug no parser faria o anterior passar sempre.
-    let temp = std::env::temp_dir().join("netmonitor_convencao_camel_case.rs");
+    // Com o pid: duas suítes ao mesmo tempo não apagam o arquivo uma da outra.
+    let temp = std::env::temp_dir().join(format!(
+        "netmonitor_convencao_camel_case_{}.rs",
+        std::process::id()
+    ));
     std::fs::write(
         &temp,
         "#[derive(Serialize)]\npub struct Esquecido {\n    pub per_page: u64,\n}\n",

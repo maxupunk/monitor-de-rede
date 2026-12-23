@@ -125,6 +125,10 @@ impl AiToolHandler for LogsOverview {
         "get_logs_overview"
     }
 
+    fn external_text(&self) -> bool {
+        true
+    }
+
     fn group(&self) -> ToolGroup {
         ToolGroup::Logs
     }

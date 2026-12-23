@@ -899,6 +899,9 @@ async fn release_descreve_protocolo_e_binarios_publicados() {
 #[tokio::test]
 #[serial]
 async fn atualizacao_sob_demanda_exige_admin_recusa_offline_e_evita_lote_duplicado() {
+    let dist = tempfile::tempdir().unwrap();
+    std::fs::write(dist.path().join("netmonitor-agent-x86_64"), b"abc").unwrap();
+    std::env::set_var("AGENT_DIST_DIR", dist.path());
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let (probe, _) = enrolled_agent(&ctx, "srv-remoto").await;
 
@@ -967,6 +970,247 @@ async fn atualizacao_sob_demanda_exige_admin_recusa_offline_e_evita_lote_duplica
         let cancelled = request.post("/api/agents/update/cancel").await;
         assert_eq!(cancelled.status_code(), 200, "{}", cancelled.text());
         assert_eq!(json_of(&cancelled.text())["cancelRequested"], true);
+    })
+    .await;
+    std::env::remove_var("AGENT_DIST_DIR");
+}
+
+/// Liga só a ponta da central e manda o `Hello`; quem chama decide quando.
+type Channel = (
+    mpsc::Sender<WireFrame>,
+    mpsc::Receiver<WireFrame>,
+    tokio::task::JoinHandle<()>,
+);
+
+fn dial(ctx: &AppContext, probe: probes::Model) -> Channel {
+    let (to_server, incoming) = mpsc::channel(8);
+    let (outgoing, from_server) = mpsc::channel(8);
+    let ctx = ctx.clone();
+    let serving = tokio::spawn(async move {
+        let _ = connection::serve(ctx, probe, incoming, outgoing).await;
+    });
+    (to_server, from_server, serving)
+}
+
+fn hello_frame() -> WireFrame {
+    WireFrame::Text(Envelope::new(Body::Hello(hello())).encode().unwrap())
+}
+
+async fn status_of(ctx: &AppContext, id: i64) -> String {
+    probes::Entity::find_by_id(id)
+        .one(&ctx.db)
+        .await
+        .unwrap()
+        .expect("agente")
+        .status
+}
+
+/// O token foi aceito, mas o `Hello` ainda não chegou: a revogação que cai
+/// nesse meio não encontra sessão para derrubar — e não pode ser desfeita.
+#[tokio::test]
+#[serial]
+async fn revogar_durante_a_conexao_nao_ressuscita_o_agente() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let (probe, token) = enrolled_agent(&ctx, "srv-revogado").await;
+        let service = AgentService::new(&ctx.db);
+        let authenticated = service.authenticate(&token, None).await.expect("vale");
+        let (to_server, _from_server, serving) = dial(&ctx, authenticated);
+
+        service.revoke(probe.id).await.expect("revogado");
+        to_server.send(hello_frame()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), serving)
+            .await
+            .expect("a conexão termina")
+            .unwrap();
+
+        assert_eq!(status_of(&ctx, probe.id).await, probes::STATUS_REVOKED);
+        assert!(service.authenticate(&token, None).await.is_err());
+        assert!(AgentHub::from_context(&ctx)
+            .unwrap()
+            .get(probe.id)
+            .is_none());
+    })
+    .await;
+}
+
+/// Reinstalação: o código novo troca o token e derruba a conexão antiga. Até o
+/// agente voltar, o servidor está fora do ar — e a tela precisa dizer isso.
+#[tokio::test]
+#[serial]
+async fn reinstalacao_marca_o_servidor_offline_ate_ele_voltar() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |request, ctx| async move {
+        let (probe, _) = enrolled_agent(&ctx, "srv-reinstalado").await;
+        let _agent = connect_agent(&ctx, probe.clone()).await;
+        assert_eq!(status_of(&ctx, probe.id).await, "online");
+
+        let code = AgentService::new(&ctx.db)
+            .reissue_code(probe.id)
+            .await
+            .expect("código");
+        let enrolled = request
+            .post("/api/agents/enroll")
+            .json(&json!({ "code": code }))
+            .await;
+        assert_eq!(enrolled.status_code(), 200, "{}", enrolled.text());
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while status_of(&ctx, probe.id).await != "offline" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("sem conexão, o agente fica offline");
+    })
+    .await;
+}
+
+/// A central subiu de versão: o `online` que sobrou do banco não pode conviver
+/// com a recusa.
+#[tokio::test]
+#[serial]
+async fn recusa_por_versao_tira_o_online_que_sobrou() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let (probe, _) = enrolled_agent(&ctx, "srv-antigo").await;
+        let service = AgentService::new(&ctx.db);
+        let probe = service.mark_connected(probe, &hello()).await.unwrap();
+        assert_eq!(probe.status, "online");
+        let (to_server, _from_server, serving) = dial(&ctx, probe.clone());
+        let old = Hello {
+            protocol: PROTOCOL_VERSION - 1,
+            ..hello()
+        };
+        to_server
+            .send(WireFrame::Text(
+                Envelope::new(Body::Hello(old)).encode().unwrap(),
+            ))
+            .await
+            .unwrap();
+        serving.await.unwrap();
+        assert_eq!(status_of(&ctx, probe.id).await, "offline");
+    })
+    .await;
+}
+
+/// O agente é gerido só por `/api/agents`: pela rota das sondas, um operador
+/// revogaria (ou apagaria) o servidor sem ser administrador, e o token do
+/// agente trocaria a própria exigência do túnel.
+#[tokio::test]
+#[serial]
+async fn rotas_de_sonda_nao_alcancam_o_agente() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (probe, token) = enrolled_agent(&ctx, "srv-protegido").await;
+        for response in [
+            request
+                .post("/api/probes/heartbeat")
+                .add_header("x-probe-token", token.clone())
+                .json(&json!({ "configuration": { "role": "agent", "enforceTunnelIp": false } }))
+                .await,
+            request
+                .get("/api/probes/tasks")
+                .add_header("x-probe-token", token.clone())
+                .await,
+        ] {
+            assert_eq!(response.status_code(), 401, "{}", response.text());
+        }
+
+        session_with_role(&mut request, &ctx, Role::Operator).await;
+        let path = format!("/api/probes/{}", probe.id);
+        for response in [
+            request.post(&format!("{path}/revoke")).await,
+            request
+                .put(&path)
+                .json(&json!({ "status": "online" }))
+                .await,
+            request.delete(&path).await,
+        ] {
+            assert_eq!(response.status_code(), 400, "{}", response.text());
+            assert!(
+                response.text().contains("Servidores remotos"),
+                "{}",
+                response.text()
+            );
+        }
+        let saved = probes::Entity::find_by_id(probe.id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .expect("continua cadastrado");
+        assert_eq!(saved.configuration, probe.configuration);
+        assert_ne!(saved.status, probes::STATUS_REVOKED);
+    })
+    .await;
+}
+
+/// Host sem `monitor` no `AGENT_ALLOW`: a tarefa não fica presa na fila e o
+/// monitor diz o que liberar, em vez de congelar no último estado.
+#[tokio::test]
+#[serial]
+async fn agente_sem_permissao_de_monitor_explica_no_resultado() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let (probe, _) = enrolled_agent(&ctx, "srv-restrito").await;
+        let _agent = connect_agent_with(
+            &ctx,
+            probe.clone(),
+            Hello {
+                policy: vec![Permission::Read],
+                ..hello()
+            },
+            Arc::new(FakeExecutor),
+            Arc::new(LocalTunnelOpener::new(Policy::default(), Vec::new())),
+        )
+        .await;
+        let monitor = monitors::ActiveModel {
+            name: Set("ping da filial".into()),
+            r#type: Set("ping".into()),
+            probe_id: Set(Some(probe.id)),
+            status: Set("up".into()),
+            configuration: Set(json!({ "host": "10.0.0.1" })),
+            enabled: Set(true),
+            interval_seconds: Set(60),
+            timeout_seconds: Set(5),
+            retry_count: Set(0),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("monitor");
+        dispatcher::dispatch_task(
+            &ctx.db,
+            probe.id,
+            &dispatcher::ProbeTask {
+                id: dispatcher::task_id(monitor.id, Utc::now()),
+                monitor_id: monitor.id,
+                task_type: "ping".into(),
+                timeout_ms: 1_000,
+                payload: json!({ "host": "10.0.0.1" }),
+            },
+        )
+        .await
+        .expect("tarefa");
+
+        let session = AgentHub::from_context(&ctx)
+            .unwrap()
+            .get(probe.id)
+            .expect("conectado");
+        background::pump_session(&ctx, &session)
+            .await
+            .expect("pump");
+
+        let result = monitor_results::Entity::find()
+            .filter(monitor_results::Column::MonitorId.eq(monitor.id))
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .expect("resultado gravado");
+        assert_eq!(result.status, "unknown");
+        assert!(
+            result.message.unwrap_or_default().contains("AGENT_ALLOW"),
+            "o motivo diz o que liberar"
+        );
+        assert!(dispatcher::get_pending_tasks(&ctx.db, probe.id)
+            .await
+            .unwrap()
+            .is_empty());
     })
     .await;
 }

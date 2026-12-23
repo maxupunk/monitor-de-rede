@@ -157,6 +157,12 @@ class _AiToolChartState extends State<AiToolChart> {
     );
   }
 
+  /// Rótulo do eixo X de um ponto: a hora formatada, ou o texto pronto ("14h").
+  String _pointLabel(AiChartPoint point, int spanMs) {
+    final raw = point.label ?? point.time;
+    return parseDateOrNull(raw) != null ? formatAxisTime(raw, spanMs) : raw;
+  }
+
   Widget _buildLineChart(
     BuildContext context,
     List<AiChartSeries> seriesList,
@@ -250,14 +256,10 @@ class _AiToolChartState extends State<AiToolChart> {
                 if (idx < 0 || idx >= refPoints.length) {
                   return const SizedBox.shrink();
                 }
-                final raw = refPoints[idx].label ?? refPoints[idx].time;
-                final label = parseDateOrNull(raw) != null
-                    ? formatAxisTime(raw, spanMs)
-                    : raw;
                 return Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Text(
-                    label,
+                    _pointLabel(refPoints[idx], spanMs),
                     style: TextStyle(
                       fontSize: 10,
                       color: scheme.onSurfaceVariant,
@@ -275,8 +277,11 @@ class _AiToolChartState extends State<AiToolChart> {
               return spots
                   .map((spot) {
                     final s = seriesList[spot.barIndex];
+                    final when = identical(spot, spots.first)
+                        ? '${_pointLabel(s.points[spot.spotIndex], spanMs)}\n'
+                        : '';
                     return LineTooltipItem(
-                      '${s.label}: ${_formatChartValue(spot.y, widget.chart.unit)}',
+                      '$when${s.label}: ${_formatChartValue(spot.y, widget.chart.unit)}',
                       TextStyle(
                         color: scheme.onInverseSurface,
                         fontWeight: FontWeight.w700,
@@ -333,17 +338,42 @@ class _AiToolChartState extends State<AiToolChart> {
     int spanMs,
   ) {
     final scheme = context.colorScheme;
-    final primary = seriesList.first;
-    final barColor = _seriesColor(context, primary, 0);
-    final sampleCount = math.min(primary.points.length, 24);
-    final step = primary.points.length > sampleCount
-        ? (primary.points.length / sampleCount).ceil()
-        : 1;
-    final sampled = <AiChartPoint>[];
-    for (var i = 0; i < primary.points.length; i += step) {
-      sampled.add(primary.points[i]);
-    }
+    // Todas as séries, lado a lado: a legenda mostra as cores de todas.
+    final longest = seriesList
+        .map((series) => series.points.length)
+        .reduce(math.max);
+    final step = math.max(1, (longest / 24).ceil());
+    final sampled = <int>[for (var i = 0; i < longest; i += step) i];
+    final reference = seriesList.firstWhere(
+      (series) => series.points.length == longest,
+    );
 
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Num celular, barras de largura fixa se sobrepunham.
+        final slot =
+            (constraints.maxWidth - 56) / (sampled.length * seriesList.length);
+        final barWidth = (slot * 0.7).clamp(1.5, 10.0);
+        return _barChart(
+          scheme,
+          seriesList,
+          sampled,
+          reference,
+          spanMs,
+          barWidth,
+        );
+      },
+    );
+  }
+
+  Widget _barChart(
+    ColorScheme scheme,
+    List<AiChartSeries> seriesList,
+    List<int> sampled,
+    AiChartSeries reference,
+    int spanMs,
+    double barWidth,
+  ) {
     return BarChart(
       BarChartData(
         gridData: FlGridData(
@@ -395,12 +425,8 @@ class _AiToolChartState extends State<AiToolChart> {
                 if (idx < 0 || idx >= sampled.length || idx % 3 != 0) {
                   return const SizedBox.shrink();
                 }
-                final raw = sampled[idx].label ?? sampled[idx].time;
-                final label = parseDateOrNull(raw) != null
-                    ? formatAxisTime(raw, spanMs)
-                    : raw;
                 return Text(
-                  label,
+                  _pointLabel(reference.points[sampled[idx]], spanMs),
                   style: TextStyle(
                     fontSize: 10,
                     color: scheme.onSurfaceVariant,
@@ -410,19 +436,37 @@ class _AiToolChartState extends State<AiToolChart> {
             ),
           ),
         ),
+        barTouchData: BarTouchData(
+          touchTooltipData: BarTouchTooltipData(
+            getTooltipColor: (_) => scheme.inverseSurface,
+            getTooltipItem: (group, _, rod, rodIndex) => BarTooltipItem(
+              '${_pointLabel(reference.points[sampled[group.x]], spanMs)}\n'
+              '${seriesList[rodIndex].label}: ${_formatChartValue(rod.toY, widget.chart.unit)}',
+              TextStyle(
+                color: scheme.onInverseSurface,
+                fontWeight: FontWeight.w700,
+                fontSize: 11.5,
+              ),
+            ),
+          ),
+        ),
         barGroups: <BarChartGroupData>[
           for (var i = 0; i < sampled.length; i++)
             BarChartGroupData(
               x: i,
+              barsSpace: 1,
               barRods: <BarChartRodData>[
-                BarChartRodData(
-                  toY: sampled[i].value,
-                  color: barColor,
-                  width: 10,
-                  borderRadius: const BorderRadius.vertical(
-                    top: Radius.circular(4),
+                for (var j = 0; j < seriesList.length; j++)
+                  BarChartRodData(
+                    toY: sampled[i] < seriesList[j].points.length
+                        ? seriesList[j].points[sampled[i]].value
+                        : 0,
+                    color: _seriesColor(context, seriesList[j], j),
+                    width: barWidth,
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(4),
+                    ),
                   ),
-                ),
               ],
             ),
         ],

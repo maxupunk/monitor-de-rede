@@ -24,7 +24,10 @@ use self::{
     bundle::{Bundle, JsonLines},
     signals::{Outcome, Signals},
 };
-use crate::dtos::AiDataExportSummary;
+use crate::{
+    dtos::AiDataExportSummary,
+    redaction::{mask_credentials, mask_value},
+};
 use netmonitor_core::{
     models::{ai_conversations, plugin_runs},
     shared::errors::{AppError, AppResult},
@@ -205,8 +208,16 @@ struct Manifest {
     files: [&'static str; 6],
 }
 
-fn messages_of(row: &ai_conversations::Model) -> &[Value] {
-    row.messages.as_array().map_or(&[], Vec::as_slice)
+/// As mensagens sem as credenciais: a pessoa pode ter escrito uma senha na
+/// pergunta, e as conversas antigas guardam a saída crua dos equipamentos.
+fn masked_messages(row: &ai_conversations::Model) -> Vec<Value> {
+    row.messages
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(mask_value)
+        .collect()
 }
 
 /// Exemplos de treino separados pela classificação automática.
@@ -231,12 +242,13 @@ async fn write_conversations<C: ConnectionTrait>(
     loop {
         let rows = repository::conversation_page(db, period.since, after_id).await?;
         for row in &rows {
-            let messages = messages_of(row);
+            let messages = masked_messages(row);
+            let messages = messages.as_slice();
             let signals = signals::analyze(messages);
             totals.add(&signals);
             bundle.write_line(&ConversationRecord {
                 id: row.id,
-                title: &row.title,
+                title: &mask_credentials(&row.title).0,
                 user: Named::from(row.user_id, users),
                 created_at: row.created_at.to_rfc3339(),
                 updated_at: row.updated_at.to_rfc3339(),
@@ -291,6 +303,10 @@ async fn write_device_runs<C: ConnectionTrait>(
             devices.extend(repository::device_names(db, missing_devices).await?);
         }
         for run in &runs {
+            let output = run.output.clone().map(mask_value);
+            let params = run.params.clone().map(mask_value);
+            let transcript = mask_value(run.transcript.clone());
+            let error = run.error.as_deref().map(|error| mask_credentials(error).0);
             bundle.write_line(&DeviceRunRecord {
                 id: run.id,
                 created_at: run.created_at.to_rfc3339(),
@@ -300,10 +316,10 @@ async fn write_device_runs<C: ConnectionTrait>(
                 plugin_id: run.plugin_id,
                 action: &run.action,
                 status: &run.status,
-                params: run.params.as_ref(),
-                output: run.output.as_ref(),
-                transcript: &run.transcript,
-                error: run.error.as_deref(),
+                params: params.as_ref(),
+                output: output.as_ref(),
+                transcript: &transcript,
+                error: error.as_deref(),
             })?;
             count += 1;
         }

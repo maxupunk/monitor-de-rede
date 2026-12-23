@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
@@ -285,9 +287,7 @@ class AgentsNotifier extends Notifier<AgentsState> {
       final raw = await _api.post<Map<String, dynamic>>(
         '/agents/$agentId/update',
       );
-      final batch = AgentUpdateBatchView.fromJson(raw);
-      state = state.copyWith(updateBatch: batch, saving: false);
-      return batch;
+      return _adoptBatchResponse(AgentUpdateBatchView.fromJson(raw));
     } catch (err) {
       state = state.copyWith(
         saving: false,
@@ -304,9 +304,7 @@ class AgentsNotifier extends Notifier<AgentsState> {
     state = state.copyWith(saving: true, clearError: true);
     try {
       final raw = await _api.post<Map<String, dynamic>>('/agents/update-all');
-      final batch = AgentUpdateBatchView.fromJson(raw);
-      state = state.copyWith(updateBatch: batch, saving: false);
-      return batch;
+      return _adoptBatchResponse(AgentUpdateBatchView.fromJson(raw));
     } catch (err) {
       state = state.copyWith(
         saving: false,
@@ -325,7 +323,14 @@ class AgentsNotifier extends Notifier<AgentsState> {
       final raw = await _api.post<dynamic>('/agents/update/cancel');
       if (raw is Map && raw.isNotEmpty) {
         final batch = AgentUpdateBatchView.fromJson(asJsonMap(raw));
-        state = state.copyWith(updateBatch: batch, saving: false);
+        // O lote pode ter terminado pelo SSE antes desta resposta.
+        final current = state.updateBatch;
+        final finished =
+            current != null && current.id == batch.id && !current.running;
+        state = state.copyWith(
+          updateBatch: finished ? current : batch,
+          saving: false,
+        );
       } else {
         state = state.copyWith(saving: false);
       }
@@ -339,6 +344,24 @@ class AgentsNotifier extends Notifier<AgentsState> {
       );
       rethrow;
     }
+  }
+
+  /// A resposta do `POST` é o lote no instante em que nasceu. Se o SSE já
+  /// trouxe esse lote, o que está na tela é mais novo — uma falha imediata
+  /// voltaria a parecer "em andamento" para sempre.
+  AgentUpdateBatchView _adoptBatchResponse(AgentUpdateBatchView batch) {
+    final current = state.updateBatch;
+    final latest = current != null && current.id == batch.id ? current : batch;
+    state = state.copyWith(updateBatch: latest, saving: false);
+    return latest;
+  }
+
+  /// O stream voltou (ou perdeu eventos). O que mudou no meio não é reenviado:
+  /// relê a lista. O lote em andamento some da tela e volta logo em seguida
+  /// pelo snapshot — se não voltar, é porque acabou ou a central reiniciou.
+  Future<void> resyncAfterReconnect() {
+    if (state.updateBatch?.running ?? false) clearUpdateBatch();
+    return fetchAgents();
   }
 
   /// Aplica `agents:update` via SSE em memória sem chamar HTTP.
@@ -358,7 +381,14 @@ class AgentsNotifier extends Notifier<AgentsState> {
     final id = parseIntOrNull(data['id'] ?? data['probeId']);
     if (id == null) return;
     final idx = state.agents.indexWhere((a) => a.id == id);
-    if (idx == -1) return;
+    if (idx == -1) {
+      // Cadastrado em outra aba ou pela VPN. Só o evento de um agente traz
+      // `centralVersion`; o das sondas não interessa a esta lista.
+      if (state.loaded && data.containsKey('centralVersion')) {
+        unawaited(fetchAgents());
+      }
+      return;
+    }
 
     final current = state.agents[idx];
     final nextStatus = data['status'] is String

@@ -7,6 +7,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/vpn/models/vpn_models.dart';
 import 'package:netmonitor_app/features/vpn/pages/vpn_layout.dart';
 import 'package:netmonitor_app/features/vpn/providers/vpn_provider.dart';
+import 'package:netmonitor_app/features/vpn/widgets/vpn_peer_actions.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -31,10 +32,14 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await ref.read(vpnProvider.notifier).fetchServer(includeAuxiliary: true);
-      if (mounted) _hydrateFromState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _load();
     });
+  }
+
+  Future<void> _load() async {
+    await ref.read(vpnProvider.notifier).fetchServer(includeAuxiliary: true);
+    if (mounted) _hydrateFromState();
   }
 
   @override
@@ -93,17 +98,22 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
     final previousEndpoint = current?.server?.publicEndpoint?.trim() ?? '';
     final nextEndpoint = _endpointCtrl.text.trim();
     final peersTotal = current?.peersTotal ?? 0;
+    final previousPort = current?.server?.listenPort;
+    final nextPort = int.tryParse(_listenPortCtrl.text.trim()) ?? 51820;
 
-    // Confirmação obrigatória se mudar endpoint público com peers já ativos.
-    if (previousEndpoint.isNotEmpty &&
-        nextEndpoint != previousEndpoint &&
-        peersTotal > 0) {
+    // Endereço e porta estão gravados em cada dispositivo já configurado.
+    final endpointChanged =
+        previousEndpoint.isNotEmpty && nextEndpoint != previousEndpoint;
+    final portChanged = previousPort != null && nextPort != previousPort;
+    if ((endpointChanged || portChanged) && peersTotal > 0) {
       final confirmed = await showConfirmActionDialog(
         context: context,
-        title: 'Alterar endereço público?',
+        title: endpointChanged
+            ? 'Alterar endereço público?'
+            : 'Alterar a porta UDP?',
         message:
-            'Existem ${countNoun(peersTotal, 'dispositivo', 'dispositivos')} configurados com "$previousEndpoint". '
-            'Eles perderão o túnel até serem reconfigurados com o novo endereço.',
+            'Há ${countNoun(peersTotal, 'dispositivo configurado', 'dispositivos configurados')} com "$previousEndpoint:$previousPort". '
+            'O túnel só volta depois de atualizar o endereço em cada um.',
         confirmLabel: 'Salvar mesmo assim',
         tone: SemanticTone.warning,
         icon: Icons.public_off_outlined,
@@ -114,13 +124,11 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
     final ok = await ref
         .read(vpnProvider.notifier)
         .saveServer(
-          publicEndpoint: nextEndpoint.isEmpty ? null : nextEndpoint,
-          listenPort: int.tryParse(_listenPortCtrl.text.trim()) ?? 51820,
+          publicEndpoint: nextEndpoint,
+          listenPort: nextPort,
           cidr: _cidrCtrl.text.trim(),
           mtu: int.tryParse(_mtuCtrl.text.trim()) ?? 1420,
-          dnsServers: _dnsCtrl.text.trim().isEmpty
-              ? null
-              : _dnsCtrl.text.trim(),
+          dnsServers: _dnsCtrl.text.trim(),
           allowPeerToPeer: _allowPeerToPeer,
         );
     if (!mounted) return;
@@ -129,7 +137,36 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Configuração do servidor VPN salva.')),
       );
+    } else {
+      _showError();
     }
+  }
+
+  /// O erro também fica no topo da página, longe do botão em telas pequenas.
+  void _showError() {
+    final message = ref.read(vpnProvider).error;
+    if (message == null) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _setActive(bool active) async {
+    if (!active) {
+      final confirmed = await showConfirmActionDialog(
+        context: context,
+        title: 'Desativar o servidor VPN?',
+        message:
+            'Todos os túneis caem em segundos e ninguém conecta até você '
+            'reativar. Os cadastros e as chaves continuam guardados.',
+        confirmLabel: 'Desativar',
+        tone: SemanticTone.warning,
+        icon: Icons.power_settings_new,
+      );
+      if (!confirmed || !mounted) return;
+    }
+    final ok = await ref.read(vpnProvider.notifier).setServerActive(active);
+    if (mounted && !ok) _showError();
   }
 
   @override
@@ -150,11 +187,21 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
     final peersTotal = serverState?.peersTotal ?? 0;
     final peersConnected = serverState?.peersConnected ?? 0;
 
+    final disabled = serverState?.isDisabled ?? false;
+    final interfaceDown = serverState?.interfaceUp == false;
     final statusLabel = !configured
         ? 'NÃO CONFIGURADO'
+        : disabled
+        ? 'DESATIVADO'
+        : interfaceDown
+        ? 'FORA DO AR'
         : (peersConnected > 0 ? 'ATIVO' : 'AGUARDANDO CONEXÕES');
     final statusTone = !configured
         ? SemanticTone.secondary
+        : disabled
+        ? SemanticTone.warning
+        : interfaceDown
+        ? SemanticTone.error
         : (peersConnected > 0 ? SemanticTone.success : SemanticTone.warning);
 
     VpnServerAddressHint? publicOverride;
@@ -169,6 +216,10 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
         publicOverride.address.isNotEmpty &&
         _endpointCtrl.text.trim().isNotEmpty &&
         publicOverride.address.trim() != _endpointCtrl.text.trim();
+
+    final endpointHints = vpn.addresses
+        .where((addr) => addr.reachableFromOutside)
+        .toList(growable: false);
 
     final cidrValue = _cidrCtrl.text.trim();
     final overlappingCidr = cidrValue.isNotEmpty
@@ -187,7 +238,7 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
 
     final isCompact = MediaQuery.sizeOf(context).width < 560;
     final preflightBtn = FilledButton.tonalIcon(
-      onPressed: vpn.testing
+      onPressed: vpn.testing || !canWrite
           ? null
           : () => ref
                 .read(vpnProvider.notifier)
@@ -211,7 +262,12 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
     return VpnLayout(
       activeTab: 'server',
       slivers: <Widget>[
-        if (vpn.loading && serverState == null)
+        if (serverState == null && vpn.error != null)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: ErrorStateView(message: vpn.error!, onRetry: _load),
+          )
+        else if (serverState == null)
           const SliverFillRemaining(
             hasScrollBody: false,
             child: LoadingStateView(message: 'Carregando servidor VPN...'),
@@ -235,10 +291,11 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
                   ),
                   const SizedBox(height: 12),
                 ],
+                const VpnServerHealthNotice(),
                 // 1. Cartão de estado do serviço
                 SectionCard(
                   title: 'Estado do serviço WireGuard',
-                  subtitle: serverState?.server?.interfaceName ?? 'wg0',
+                  subtitle: serverState.server?.interfaceName ?? 'wg0',
                   icon: Icons.shield_outlined,
                   trailing: SemanticChip(
                     label: statusLabel,
@@ -265,33 +322,47 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
                           ),
                           KpiCard(
                             label: 'Tráfego RX',
-                            value: formatBytes(serverState?.bytesRx ?? 0),
+                            value: formatBytes(serverState.bytesRx),
                             icon: Icons.south_west,
                             tone: SemanticTone.success,
                           ),
                           KpiCard(
                             label: 'Tráfego TX',
-                            value: formatBytes(serverState?.bytesTx ?? 0),
+                            value: formatBytes(serverState.bytesTx),
                             icon: Icons.north_east,
                             tone: SemanticTone.info,
                           ),
                           KpiCard(
                             label: 'IP do servidor',
-                            value: serverState?.serverAddress ?? '—',
+                            value: serverState.serverAddress ?? '—',
                             icon: Icons.hub_outlined,
                             tone: SemanticTone.primary,
-                            subtitle: serverState?.cidr,
+                            subtitle: serverState.cidr,
                           ),
                         ],
                       ),
-                      if (serverState?.server?.publicKey.isNotEmpty ==
+                      if (serverState.server?.publicKey.isNotEmpty ==
                           true) ...<Widget>[
                         const SizedBox(height: 12),
                         KeyValueRow(
                           label: 'Chave pública do servidor',
-                          value: serverState!.server!.publicKey,
+                          value: serverState.server!.publicKey,
                           monospace: true,
                           copyable: true,
+                        ),
+                      ],
+                      if (configured) ...<Widget>[
+                        const SizedBox(height: 4),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Servidor ativo'),
+                          subtitle: const Text(
+                            'Desligado, nenhum dispositivo conecta e os cadastros continuam guardados.',
+                          ),
+                          value: !disabled,
+                          onChanged: canWrite && !vpn.saving
+                              ? _setActive
+                              : null,
                         ),
                       ],
                     ],
@@ -303,7 +374,7 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
                 SectionCard(
                   title: 'Acessibilidade externa',
                   subtitle:
-                      'Verifica se a porta UDP configurada responde pelo endereço público.',
+                      'Confere o DNS e o NAT do endereço público. A porta UDP só se confirma quando um dispositivo conecta.',
                   icon: Icons.travel_explore_outlined,
                   trailing: isCompact ? null : preflightBtn,
                   footer: isCompact
@@ -314,7 +385,7 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
                       : null,
                   child: vpn.preflight == null
                       ? Text(
-                          'Execute o teste para verificar NAT, CGNAT, resolução DNS e porta UDP.',
+                          'Execute o teste para saber se o endereço resolve, se há CGNAT e se falta redirecionar a porta no roteador.',
                           style: context.textTheme.bodySmall?.copyWith(
                             color: scheme.onSurfaceVariant,
                           ),
@@ -366,7 +437,7 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
                                     ),
                                   if (!vpn.preflight!.verified)
                                     const SemanticChip(
-                                      label: 'Verificação parcial',
+                                      label: 'Porta não testada de fora',
                                       tone: SemanticTone.warning,
                                       compact: true,
                                     ),
@@ -420,6 +491,8 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
                           enabled: canWrite,
                           decoration: InputDecoration(
                             labelText: 'Endpoint público (IP ou domínio)',
+                            helperText:
+                                'É por ele que os dispositivos chegam de fora.',
                             hintText: 'vpn.seudominio.com.br',
                             suffixIcon: IconButton(
                               tooltip: 'Detectar endereço público',
@@ -429,13 +502,14 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
                               icon: const Icon(Icons.my_location_outlined),
                             ),
                           ),
+                          validator: vpnEndpointError,
                         ),
-                        if (vpn.addresses.isNotEmpty) ...<Widget>[
+                        if (endpointHints.isNotEmpty) ...<Widget>[
                           const SizedBox(height: 8),
                           Wrap(
                             spacing: 6,
                             runSpacing: 6,
-                            children: vpn.addresses
+                            children: endpointHints
                                 .take(4)
                                 .map((addr) {
                                   return ActionChip(
@@ -484,7 +558,7 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
                                 labelText: 'Faixa CIDR da VPN *',
                                 hintText: '10.8.0.0/24',
                                 helperText: cidrLocked
-                                    ? 'Bloqueado enquanto houver peers ativos'
+                                    ? 'Fixa enquanto houver dispositivos na VPN'
                                     : null,
                               ),
                               validator: (v) {
@@ -557,6 +631,7 @@ class _VpnServerPageState extends ConsumerState<VpnServerPage> {
                             labelText: 'Servidores DNS (opcional)',
                             hintText: '1.1.1.1, 8.8.8.8',
                           ),
+                          validator: vpnDnsServersError,
                         ),
                         const SizedBox(height: 8),
                         SwitchListTile(

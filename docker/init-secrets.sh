@@ -17,6 +17,10 @@
 # ⚠ A `encryption_key` cifra senhas de equipamentos, chaves da VPN e destinos
 # de backup: o backup do banco sem ela é ilegível. Para vê-la:
 #   docker compose run --rm netmonitor-init show
+#
+# Um valor do `.env` diferente do que está no volume o substitui, e o anterior
+# fica ao lado em `<arquivo>.anterior-<data>`: chave de cifra trocada por
+# engano é dado perdido se a antiga não existir mais em lugar nenhum.
 # ---------------------------------------------------------------------------
 set -eu
 
@@ -31,6 +35,10 @@ mkdir -p "${DIR}"
 if [ "${1:-}" = "show" ]; then
   for name in postgres_password jwt_secret encryption_key; do
     printf '%s=%s\n' "${name}" "$(cat "${DIR}/${name}" 2>/dev/null || echo '(ainda não gerado)')"
+    for previous in "${DIR}/${name}".anterior-*; do
+      [ -f "${previous}" ] || continue
+      printf '%s=%s\n' "${previous##*/}" "$(cat "${previous}")"
+    done
   done
   exit 0
 fi
@@ -39,15 +47,28 @@ random_base64() { head -c "$1" /dev/urandom | base64 | tr -d '\n'; }
 # Só letras e números: a senha também vai no `pgpass`.
 random_hex() { head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
+# Troca atômica com os bytes já no disco: uma queda de energia logo depois do
+# primeiro boot deixaria o arquivo vazio, e o boot seguinte sortearia outra
+# chave.
+replace() {
+  sync "$1.tmp" 2>/dev/null || sync
+  mv "$1.tmp" "$1"
+}
+
 # put <arquivo> <valor do .env> <gerador> <dono>
 put() {
   file="${DIR}/$1"
   if [ -n "$2" ]; then
+    if [ -s "${file}" ] && [ "$(cat "${file}")" != "$2" ]; then
+      previous="${file}.anterior-$(date +%Y%m%d-%H%M%S)"
+      cp -p "${file}" "${previous}"
+      echo "[netmonitor-init] aviso: $1 trocado pelo valor do .env; o anterior ficou em ${previous##*/}"
+    fi
     printf '%s' "$2" > "${file}.tmp"
-    mv "${file}.tmp" "${file}"
+    replace "${file}"
   elif [ ! -s "${file}" ]; then
     "$3" > "${file}.tmp"
-    mv "${file}.tmp" "${file}"
+    replace "${file}"
     echo "[netmonitor-init] $1 gerado"
   fi
   chown "$4" "${file}"

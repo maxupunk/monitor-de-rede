@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::memory::IdKeyedMemory;
+
 /// Placeholder exibido quando a chave privada já foi entregue e descartada.
 pub const PRIVATE_KEY_UNAVAILABLE: &str = "<CHAVE-PRIVADA-INDISPONIVEL-ROTACIONE-AS-CHAVES>";
 
@@ -124,6 +126,35 @@ fn purge_expired(secrets: &mut HashMap<String, StoredSecret>, now: Instant) {
     secrets.retain(|_, secret| secret.expires_at > now);
 }
 
+/// Um cofre cujas entradas valem por um id do banco: restaurada a configuração,
+/// a senha do dispositivo 7 não pode ir para o que passou a ser o 7.
+pub struct IdKeyedSecrets {
+    name: &'static str,
+    store: fn() -> &'static EphemeralSecretStore,
+}
+
+impl IdKeyedSecrets {
+    /// Registra o cofre para um contexto novo, já vazio: ele é do processo, e o
+    /// que sobrou de outro contexto fala dos ids de outro banco. Só acontece na
+    /// suíte, que monta vários no mesmo processo.
+    #[must_use]
+    pub fn install(name: &'static str, store: fn() -> &'static EphemeralSecretStore) -> Self {
+        let secrets = Self { name, store };
+        secrets.reset();
+        secrets
+    }
+}
+
+impl IdKeyedMemory for IdKeyedSecrets {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn reset(&self) {
+        (self.store)().clear();
+    }
+}
+
 /// Instância compartilhada pelo processo da API.
 ///
 /// É `static` de propósito: a chave precisa sobreviver entre a resposta do
@@ -158,6 +189,21 @@ mod tests {
         // Matriz de paridade #33: a segunda leitura não devolve nada.
         assert_eq!(store.consume("vpn-peer:1"), None);
         assert!(!store.has("vpn-peer:1"));
+    }
+
+    #[test]
+    fn ids_invalidados_esvaziam_o_cofre() {
+        fn cofre() -> &'static EphemeralSecretStore {
+            static STORE: OnceLock<EphemeralSecretStore> = OnceLock::new();
+            STORE.get_or_init(EphemeralSecretStore::default)
+        }
+        cofre().put("7", "senha de outro banco");
+        let secrets = IdKeyedSecrets::install("teste", cofre);
+        assert!(!cofre().has("7"));
+
+        cofre().put("7", "senha do equipamento antigo");
+        secrets.reset();
+        assert!(!cofre().has("7"));
     }
 
     #[test]

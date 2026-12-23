@@ -32,10 +32,10 @@ use netmonitor_core::{
 
 use super::{placement, publish, publish_lines, reuse, secrets, BuildStage, BuildStatus};
 use crate::{
+    backoff,
     deploys::{
         access,
         applications::{self, repository_url},
-        backoff,
         console::{human_bytes, Console, ConsoleSink, PUBLISH_EVERY},
         images::{
             image_store, repository_for, tag_for, ImageOrigin, OriginKind, ScanStatus, StoredImage,
@@ -156,12 +156,23 @@ fn request_of(
     }
 }
 
+async fn read(ctx: &AppContext, id: i64) -> AppResult<deploy_builds::Model> {
+    backoff::retry("ler a compilação", id, backoff::PERSISTENT, || {
+        super::find(&ctx.db, id)
+    })
+    .await
+}
+
 /// A compilação inteira; o fim (sucesso, falha) é gravado aqui.
 async fn execute(ctx: AppContext, id: i64, token: CancellationToken) {
-    let Ok(build) = super::find(&ctx.db, id).await else {
+    // Desistir aqui deixaria a compilação na fila sem ninguém que a toque.
+    let Ok(build) = read(&ctx, id).await else {
         return;
     };
-    let Ok(application) = applications::find(&ctx.db, build.application_id).await else {
+    let application = backoff::retry("ler a aplicação", id, backoff::PERSISTENT, || {
+        applications::find(&ctx.db, build.application_id)
+    });
+    let Ok(application) = application.await else {
         return;
     };
     let reference = build.reference.as_deref().and_then(parse_ref);
@@ -187,7 +198,7 @@ async fn execute(ctx: AppContext, id: i64, token: CancellationToken) {
     let live = LiveExecutions::from_context(&ctx);
     let _turn = live.commit_turn(application.id, &build.commit_sha).await;
     let permit = live.builder_slot(probe_id).acquire_owned().await;
-    let Ok(current) = super::find(&ctx.db, id).await else {
+    let Ok(current) = read(&ctx, id).await else {
         return;
     };
     let started = Instant::now();

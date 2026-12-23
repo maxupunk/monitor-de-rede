@@ -41,7 +41,6 @@ use netmonitor_core::{
 use super::{
     access,
     applications::{self, compose_files_of, repository_url},
-    backoff,
     console::{human_bytes, Console, ConsoleSink, PUBLISH_EVERY},
     env_versions, events,
     notify::{self, Moment},
@@ -50,6 +49,7 @@ use super::{
     short_sha, DeployStage, RunStatus,
 };
 use crate::{
+    backoff,
     databases::backups,
     deploys::images::{image_store, repository_for, OriginKind, VulnerabilityPolicy},
     docker::{

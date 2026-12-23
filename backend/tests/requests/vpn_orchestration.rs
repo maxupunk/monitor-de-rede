@@ -10,7 +10,9 @@ use netmonitor_core::alerts::fields::vpn_status_transition::DISCONNECTED;
 use netmonitor_core::models::{_entities::alert_events, vpn_peers, vpn_servers};
 
 use loco_rs::testing::prelude::*;
-use netmonitor_vpn::{alerts::watcher, key_generator, secret_store};
+use netmonitor_vpn::{
+    alerts::watcher, config_writer::FileConfigSink, key_generator, secret_store, server_service,
+};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serial_test::serial;
 
@@ -423,7 +425,27 @@ async fn revogar_libera_o_ip_e_tira_o_peer_do_wg0_conf() {
         );
         assert_eq!(segundo["device"]["ipAddress"], "10.8.0.3");
 
+        // O túnel estava em alerta: as telas abertas precisam saber que fechou.
+        let alerta = alert_events::ActiveModel {
+            device_id: Set(criado["device"]["id"].as_i64()),
+            scope_key: Set(Some(format!("vpn_peer:{peer_id}"))),
+            status: Set("active".into()),
+            severity: Set("critical".into()),
+            started_at: Set(chrono::Utc::now().into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        let mut avisos = netmonitor_core::events::EventBus::from_context(&ctx)
+            .unwrap()
+            .subscribe();
+
         let revogado = request.delete(&format!("/api/vpn/peers/{peer_id}")).await;
+        let fechado = std::iter::from_fn(|| avisos.try_recv().ok())
+            .find(|aviso| aviso.event_type == "alert:resolved")
+            .expect("alert:resolved do alerta do túnel");
+        assert_eq!(fechado.payload["id"], alerta.id);
         assert_eq!(revogado.status_code(), 200);
         assert!(json_of(&revogado.text())["message"]
             .as_str()
@@ -1030,6 +1052,329 @@ async fn o_formulario_linux_com_agente_e_todas_as_permissoes_cria_o_peer() {
             .as_str()
             .unwrap()
             .contains(&format!("AGENT_DATABASE_TARGETS='{destinos}'")));
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// O que muda fora da área (dispositivo excluído pela tela de Dispositivos,
+/// IP apagado, todos os itens apagados) também precisa valer no `wg0.conf`:
+/// sem isso o excluído continuava entrando na VPN.
+#[tokio::test]
+#[serial]
+async fn o_wg0_conf_acompanha_o_que_muda_fora_da_area() {
+    let dir = isolar_volume_wireguard("reconciliacao");
+    let _ = std::fs::remove_dir_all(&dir);
+    let conf_path = dir.join("wg0.conf");
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let (header, value) = prepare_data::auth_header(&session.token);
+        request.add_header(header, value);
+        request
+            .put("/api/vpn/server")
+            .json(&serde_json::json!({ "publicEndpoint": "vpn.exemplo.com.br" }))
+            .await;
+        let mut device_ids = Vec::new();
+        for nome in ["Filial 01", "Filial 02", "Filial 03"] {
+            let criado = json_of(
+                &request
+                    .post("/api/vpn/peers")
+                    .json(&serde_json::json!({ "name": nome, "profile": "linux" }))
+                    .await
+                    .text(),
+            );
+            device_ids.push(criado["device"]["id"].as_i64().unwrap());
+        }
+        let sink = FileConfigSink::default();
+        let conf = || std::fs::read_to_string(&conf_path).expect("wg0.conf");
+
+        assert!(
+            !server_service::reconcile_configuration(&ctx.db, &sink)
+                .await
+                .unwrap(),
+            "sem divergência nada é regravado"
+        );
+
+        assert_eq!(
+            request
+                .delete(&format!("/api/devices/{}", device_ids[0]))
+                .await
+                .status_code(),
+            204
+        );
+        assert!(server_service::reconcile_configuration(&ctx.db, &sink)
+            .await
+            .unwrap());
+        assert!(!conf().contains("Filial 01"), "o excluído perde o acesso");
+        assert!(conf().contains("Filial 02"));
+
+        // IP fora da faixa: segue no arquivo e a lista aponta o que corrigir.
+        let com_ip = |ip: Option<&str>| netmonitor_core::models::devices::ActiveModel {
+            id: Set(device_ids[1]),
+            ip_address: Set(ip.map(ToOwned::to_owned)),
+            ..Default::default()
+        };
+        com_ip(Some("192.168.1.50")).update(&ctx.db).await.unwrap();
+        assert!(server_service::reconcile_configuration(&ctx.db, &sink)
+            .await
+            .unwrap());
+        assert!(conf().contains("AllowedIPs = 192.168.1.50/32"));
+        let lista = json_of(&request.get("/api/vpn/peers").await.text());
+        let apontados: Vec<bool> = lista
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|peer| peer["addressMisplaced"].as_bool().unwrap())
+            .collect();
+        assert_eq!(apontados, [true, false]);
+
+        // Dispositivo sem IP: some do arquivo, em vez de invalidá-lo.
+        com_ip(None).update(&ctx.db).await.unwrap();
+        assert!(server_service::reconcile_configuration(&ctx.db, &sink)
+            .await
+            .unwrap());
+        assert!(!conf().contains("AllowedIPs = /32"));
+        assert!(conf().contains("Filial 03"));
+
+        // Volume novo (backup restaurado noutra máquina): o arquivo renasce.
+        std::fs::remove_file(&conf_path).unwrap();
+        assert!(server_service::reconcile_configuration(&ctx.db, &sink)
+            .await
+            .unwrap());
+        assert!(conf().contains("Filial 03"));
+
+        // Todos os itens apagados: ninguém mais entra.
+        vpn_peers::Entity::delete_many()
+            .exec(&ctx.db)
+            .await
+            .unwrap();
+        vpn_servers::Entity::delete_many()
+            .exec(&ctx.db)
+            .await
+            .unwrap();
+        assert!(server_service::reconcile_configuration(&ctx.db, &sink)
+            .await
+            .unwrap());
+        assert!(!conf().contains("[Peer]"));
+        assert!(conf().contains("[Interface]"));
+        assert!(!server_service::reconcile_configuration(&ctx.db, &sink)
+            .await
+            .unwrap());
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// "Desative-o em VPN › Servidor" é o que a central pede antes de desligar a
+/// área: desativar precisa cortar o acesso, e reativar devolvê-lo.
+#[tokio::test]
+#[serial]
+async fn desativar_o_servidor_corta_os_tuneis_e_reativar_devolve() {
+    let dir = isolar_volume_wireguard("desativar");
+    let _ = std::fs::remove_dir_all(&dir);
+    let conf_path = dir.join("wg0.conf");
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let (header, value) = prepare_data::auth_header(&session.token);
+        request.add_header(header, value);
+        request
+            .put("/api/vpn/server")
+            .json(&serde_json::json!({ "publicEndpoint": "vpn.exemplo.com.br" }))
+            .await;
+        request
+            .post("/api/vpn/peers")
+            .json(&serde_json::json!({ "name": "Filial 01", "profile": "linux" }))
+            .await;
+
+        let desativado = request
+            .put("/api/vpn/server")
+            .json(&serde_json::json!({ "active": false }))
+            .await;
+        assert_eq!(desativado.status_code(), 200, "{}", desativado.text());
+        let conf = std::fs::read_to_string(&conf_path).unwrap();
+        assert!(!conf.contains("[Peer]"), "desativado não aceita ninguém");
+
+        let painel = json_of(&request.get("/api/vpn/server").await.text());
+        assert_eq!(painel["server"]["active"], false);
+        assert_eq!(painel["server"]["publicEndpoint"], "vpn.exemplo.com.br");
+        assert!(painel["interfaceUp"].is_null());
+        assert_eq!(painel["peersTotal"], 1, "o cadastro fica");
+
+        request
+            .put("/api/vpn/server")
+            .json(&serde_json::json!({ "active": true }))
+            .await;
+        let conf = std::fs::read_to_string(&conf_path).unwrap();
+        assert!(conf.contains("# Filial 01"));
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[serial]
+async fn o_put_do_servidor_apaga_campo_em_branco_e_protege_a_faixa_em_uso() {
+    let dir = isolar_volume_wireguard("campos");
+    let _ = std::fs::remove_dir_all(&dir);
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let (header, value) = prepare_data::auth_header(&session.token);
+        request.add_header(header, value);
+        request
+            .put("/api/vpn/server")
+            .json(&serde_json::json!({
+                "publicEndpoint": "vpn.exemplo.com.br", "dnsServers": "1.1.1.1"
+            }))
+            .await;
+
+        let limpo = json_of(
+            &request
+                .put("/api/vpn/server")
+                .json(&serde_json::json!({ "dnsServers": "" }))
+                .await
+                .text(),
+        );
+        assert!(limpo["server"]["dnsServers"].is_null());
+        assert_eq!(limpo["server"]["publicEndpoint"], "vpn.exemplo.com.br");
+
+        // Porta repetida no endereço geraria `host:51820:51820` nos clientes.
+        let com_porta = request
+            .put("/api/vpn/server")
+            .json(&serde_json::json!({ "publicEndpoint": "vpn.exemplo.com.br:51820" }))
+            .await;
+        assert_eq!(com_porta.status_code(), 422);
+        assert!(json_of(&com_porta.text())["message"]
+            .as_str()
+            .unwrap()
+            .contains("Porta UDP"));
+
+        request
+            .post("/api/vpn/peers")
+            .json(&serde_json::json!({ "name": "Filial 01", "profile": "linux" }))
+            .await;
+        let faixa = request
+            .put("/api/vpn/server")
+            .json(&serde_json::json!({ "cidr": "10.9.0.0/24" }))
+            .await;
+        assert_eq!(faixa.status_code(), 409, "{}", faixa.text());
+        // A tela reenvia a faixa atual a cada gravação: isso não é troca.
+        let mesma = request
+            .put("/api/vpn/server")
+            .json(&serde_json::json!({ "cidr": "10.8.0.0/24", "mtu": 1400 }))
+            .await;
+        assert_eq!(mesma.status_code(), 200, "{}", mesma.text());
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[serial]
+async fn rotacionar_zera_a_telemetria_da_chave_anterior() {
+    let dir = isolar_volume_wireguard("rotacao-telemetria");
+    let _ = std::fs::remove_dir_all(&dir);
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let (header, value) = prepare_data::auth_header(&session.token);
+        request.add_header(header, value);
+        request
+            .put("/api/vpn/server")
+            .json(&serde_json::json!({ "publicEndpoint": "vpn.exemplo.com.br" }))
+            .await;
+        let criado = json_of(
+            &request
+                .post("/api/vpn/peers")
+                .json(&serde_json::json!({ "name": "Filial 01", "profile": "linux" }))
+                .await
+                .text(),
+        );
+        let peer_id = criado["peer"]["id"].as_i64().unwrap();
+        let agora = chrono::Utc::now();
+        vpn_peers::ActiveModel {
+            id: Set(peer_id),
+            last_handshake_at: Set(Some(agora.into())),
+            last_seen_at: Set(Some(agora.into())),
+            bytes_rx: Set(1_000),
+            bytes_tx: Set(2_000),
+            ..Default::default()
+        }
+        .update(&ctx.db)
+        .await
+        .unwrap();
+
+        let rotacionado = json_of(
+            &request
+                .post(&format!("/api/vpn/peers/{peer_id}/rotate"))
+                .await
+                .text(),
+        );
+        // O túnel antigo morreu com a chave: "conectado" aqui seria mentira.
+        assert_eq!(rotacionado["peer"]["connectionStatus"], "awaiting");
+        assert_eq!(rotacionado["peer"]["bytesRx"], 0);
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tela de Dispositivos não pode tirar um peer do túnel sem querer: o IP
+/// cadastrado é o que o WireGuard aceita dele.
+#[tokio::test]
+#[serial]
+async fn editar_o_dispositivo_nao_tira_o_peer_da_faixa_da_vpn() {
+    let dir = isolar_volume_wireguard("ip-do-dispositivo");
+    let _ = std::fs::remove_dir_all(&dir);
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let (header, value) = prepare_data::auth_header(&session.token);
+        request.add_header(header, value);
+        request
+            .put("/api/vpn/server")
+            .json(&serde_json::json!({ "publicEndpoint": "vpn.exemplo.com.br" }))
+            .await;
+        let criado = json_of(
+            &request
+                .post("/api/vpn/peers")
+                .json(&serde_json::json!({ "name": "Filial 01", "profile": "linux" }))
+                .await
+                .text(),
+        );
+        let device_id = criado["device"]["id"].as_i64().unwrap();
+        let rota = format!("/api/devices/{device_id}");
+        // A tela decide por esta faixa se o IP do cadastro é o do túnel.
+        let detalhe = json_of(&request.get(&rota).await.text());
+        assert_eq!(
+            detalhe["vpnPeer"]["networkCidr"], "10.8.0.0/24",
+            "{detalhe}"
+        );
+
+        for ip in ["192.168.1.50", ""] {
+            let recusado = request
+                .put(&rota)
+                .json(&serde_json::json!({ "ipAddress": ip }))
+                .await;
+            assert_eq!(recusado.status_code(), 422, "{ip:?}: {}", recusado.text());
+            assert!(json_of(&recusado.text())["message"]
+                .as_str()
+                .unwrap()
+                .contains("está na VPN"));
+        }
+
+        // Quem já ficou com um IP de fora edita o resto e volta para dentro.
+        netmonitor_core::models::devices::ActiveModel {
+            id: Set(device_id),
+            ip_address: Set(Some("192.168.1.50".into())),
+            ..Default::default()
+        }
+        .update(&ctx.db)
+        .await
+        .unwrap();
+        for corpo in [
+            serde_json::json!({ "ipAddress": "192.168.1.50", "description": "Bancada" }),
+            serde_json::json!({ "ipAddress": "10.8.0.2" }),
+        ] {
+            let aceito = request.put(&rota).json(&corpo).await;
+            assert_eq!(aceito.status_code(), 200, "{corpo}: {}", aceito.text());
+        }
     })
     .await;
     let _ = std::fs::remove_dir_all(&dir);

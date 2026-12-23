@@ -10,6 +10,7 @@ class VpnState {
   const VpnState({
     this.serverState,
     this.peers = const <VpnPeer>[],
+    this.peersLoaded = false,
     this.preflight,
     this.lastArtifact,
     this.addresses = const <VpnServerAddressHint>[],
@@ -23,6 +24,10 @@ class VpnState {
 
   final VpnServerStateModel? serverState;
   final List<VpnPeer> peers;
+
+  /// A lista já veio da central ao menos uma vez: antes disso, vazia não quer
+  /// dizer "nenhum dispositivo".
+  final bool peersLoaded;
   final VpnPreflightResult? preflight;
 
   /// Cofre efêmero em memória: limpo imediatamente ao fechar o `VpnScriptViewer`.
@@ -49,6 +54,7 @@ class VpnState {
   VpnState copyWith({
     VpnServerStateModel? serverState,
     List<VpnPeer>? peers,
+    bool? peersLoaded,
     VpnPreflightResult? preflight,
     bool clearPreflight = false,
     VpnArtifact? lastArtifact,
@@ -65,6 +71,7 @@ class VpnState {
     return VpnState(
       serverState: serverState ?? this.serverState,
       peers: peers ?? this.peers,
+      peersLoaded: peersLoaded ?? this.peersLoaded,
       preflight: clearPreflight ? null : (preflight ?? this.preflight),
       lastArtifact: clearLastArtifact
           ? null
@@ -87,15 +94,25 @@ class VpnNotifier extends Notifier<VpnState> {
 
   VpnRepository get _repo => ref.read(vpnRepositoryProvider);
 
+  /// Relê o que alguma tela já carregou — depois de uma mudança de cadastro ou
+  /// de uma queda do SSE, quando o que aconteceu no meio não é reenviado.
+  Future<void> refreshIfLoaded() async {
+    if (state.serverState != null) await fetchServer();
+    if (state.peersLoaded) await fetchPeers();
+  }
+
   /// Aplica snapshot SSE `vpn:peers_updated` diretamente em memória (zero polling).
   void applyRealtimePeers(Map<String, dynamic> data) {
     final updates = asJsonMapList(data['peers']);
     if (updates.isEmpty) {
       // Eventos de CRUD de peer/servidor chegam com payload `{}` -> recarrega.
-      Future<void>.microtask(() async {
-        await fetchServer();
-        await fetchPeers();
-      });
+      Future<void>.microtask(refreshIfLoaded);
+      return;
+    }
+    // Nenhuma tela da VPN foi aberta: quem abrir carrega o próprio estado.
+    if (state.serverState == null &&
+        !state.peersLoaded &&
+        state.peers.isEmpty) {
       return;
     }
 
@@ -160,20 +177,12 @@ class VpnNotifier extends Notifier<VpnState> {
     if (!changed) return;
 
     final currentServer = state.serverState;
-    final nextServer = currentServer == null
-        ? null
-        : VpnServerStateModel(
-            configured: currentServer.configured,
-            server: currentServer.server,
-            cidr: currentServer.cidr,
-            serverAddress: currentServer.serverAddress,
-            peersTotal: nextPeers.length,
-            peersConnected: connectedCount,
-            bytesRx: totalRx,
-            bytesTx: totalTx,
-            persistentKeepalive: currentServer.persistentKeepalive,
-            profiles: currentServer.profiles,
-          );
+    final nextServer = currentServer?.withPeerTotals(
+      peersTotal: nextPeers.length,
+      peersConnected: connectedCount,
+      bytesRx: totalRx,
+      bytesTx: totalTx,
+    );
 
     state = state.copyWith(
       peers: List<VpnPeer>.unmodifiable(nextPeers),
@@ -234,8 +243,9 @@ class VpnNotifier extends Notifier<VpnState> {
         dnsServers: dnsServers,
         allowPeerToPeer: allowPeerToPeer,
       );
-      final refreshed = await _repo.fetchServer();
-      state = state.copyWith(serverState: refreshed, saving: false);
+      // O teste era do endereço anterior.
+      state = state.copyWith(saving: false, clearPreflight: true);
+      await fetchServer();
       return true;
     } catch (err) {
       state = state.copyWith(
@@ -243,6 +253,27 @@ class VpnNotifier extends Notifier<VpnState> {
         error: describeError(
           err,
           fallback: 'Erro ao salvar a configuração do servidor VPN.',
+        ),
+      );
+      return false;
+    }
+  }
+
+  Future<bool> setServerActive(bool active) async {
+    state = state.copyWith(saving: true, clearError: true);
+    try {
+      await _repo.setServerActive(active);
+      state = state.copyWith(saving: false);
+      await fetchServer();
+      return true;
+    } catch (err) {
+      state = state.copyWith(
+        saving: false,
+        error: describeError(
+          err,
+          fallback: active
+              ? 'Erro ao ativar o servidor VPN.'
+              : 'Erro ao desativar o servidor VPN.',
         ),
       );
       return false;
@@ -297,7 +328,7 @@ class VpnNotifier extends Notifier<VpnState> {
     state = state.copyWith(loading: true, clearError: true);
     try {
       final peers = await _repo.fetchPeers();
-      state = state.copyWith(peers: peers, loading: false);
+      state = state.copyWith(peers: peers, peersLoaded: true, loading: false);
     } catch (err) {
       state = state.copyWith(
         loading: false,
@@ -321,6 +352,7 @@ class VpnNotifier extends Notifier<VpnState> {
       _repo.fetchDeviceVpnMetrics(deviceId);
 
   Future<String?> suggestNextIp() async {
+    state = state.copyWith(clearError: true);
     try {
       return await _repo.suggestNextIp();
     } catch (err) {
@@ -334,17 +366,18 @@ class VpnNotifier extends Notifier<VpnState> {
     }
   }
 
+  /// Entrega a configuração que acabou de sair e relê a lista à parte: uma
+  /// falha na releitura não pode custar a chave privada, que só vem uma vez.
+  Future<VpnArtifact> _deliver(VpnArtifact artifact) async {
+    state = state.copyWith(lastArtifact: artifact, saving: false);
+    await fetchPeers();
+    return artifact;
+  }
+
   Future<VpnArtifact?> createPeer(CreateVpnPeerPayload payload) async {
     state = state.copyWith(saving: true, clearError: true);
     try {
-      final artifact = await _repo.createPeer(payload);
-      final peers = await _repo.fetchPeers();
-      state = state.copyWith(
-        lastArtifact: artifact,
-        peers: peers,
-        saving: false,
-      );
-      return artifact;
+      return await _deliver(await _repo.createPeer(payload));
     } catch (err) {
       state = state.copyWith(
         saving: false,
@@ -401,14 +434,9 @@ class VpnNotifier extends Notifier<VpnState> {
   }) async {
     state = state.copyWith(saving: true, clearError: true);
     try {
-      final artifact = await _repo.rotateKeys(peerId, agentPolicy: agentPolicy);
-      final peers = await _repo.fetchPeers();
-      state = state.copyWith(
-        lastArtifact: artifact,
-        peers: peers,
-        saving: false,
+      return await _deliver(
+        await _repo.rotateKeys(peerId, agentPolicy: agentPolicy),
       );
-      return artifact;
     } catch (err) {
       state = state.copyWith(
         saving: false,

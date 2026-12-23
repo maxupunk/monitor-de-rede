@@ -2,7 +2,7 @@
 //!
 //! Coordena a troca de mensagens com o provedor de IA e a execução iterativa de ferramentas.
 
-use netmonitor_core::areas::AreaSet;
+use netmonitor_core::areas::{Area, AreaSet};
 use netmonitor_core::roles::AreaAccess;
 use std::{
     collections::HashSet,
@@ -479,6 +479,8 @@ struct ToolSession {
     /// resposta: o modelo pequeno repete a proposta na rodada seguinte, e
     /// cada repetição seria mais um cartão igual na tela.
     awaiting: HashSet<String>,
+    /// Cartões de confirmação mostrados nesta resposta.
+    proposed: usize,
 }
 
 impl ToolSession {
@@ -688,7 +690,12 @@ async fn handle_tool_call(
     }
 
     if kind == ToolKind::Interactive {
-        arguments = sanitize_ask_user_arguments(ctx, conversation, &arguments).await;
+        let visible = AreaSet::of(
+            Area::ALL
+                .into_iter()
+                .filter(|area| registry.admits_area(*area)),
+        );
+        arguments = sanitize_ask_user_arguments(ctx, conversation, &arguments, visible).await;
         tool.arguments = arguments.to_string();
     }
 
@@ -804,6 +811,7 @@ async fn handle_tool_call(
             }
             session.await_user(ctx, &tool, arguments, &summary, &risk);
             session.awaiting.insert(proposal);
+            session.proposed += 1;
             flow = ToolFlow::SuppressInteractive;
             json!({
                 "status": "awaiting_user_confirmation",
@@ -976,6 +984,7 @@ pub async fn run_agent_loop(
             central: Central::from_context(&ctx).ok(),
             conversation_key: request.memory.conversation_key.clone(),
             warned: false,
+            proposed: 0,
             awaiting: awaiting_in_conversation(
                 &ctx,
                 request.actor.user_id,
@@ -1158,7 +1167,13 @@ pub async fn run_agent_loop(
         // ocorreu antes já cabe nas rodadas restantes.
         let mut retry_on_last = false;
         let mut retry_used = false;
-        let mut seen_call_ids = HashSet::new();
+        // Começa pelos ids que o usuário já tem no balcão: o cartão de uma
+        // pergunta anterior continua na tela com o dele.
+        let mut seen_call_ids = request.actor.user_id.map_or_else(HashSet::new, |user_id| {
+            approvals::ApprovalDesk::from_context(&ctx).known_ids(user_id)
+        });
+        // Algo já apareceu para o usuário nesta resposta (texto ou cartão)?
+        let mut answered = false;
         let mut seen_results = SeenResults::default();
         let mut cached_loaded = loaded.clone();
         let mut tools = if small_talk {
@@ -1199,7 +1214,7 @@ pub async fn run_agent_loop(
             metrics.transient = estimate_messages(&conversation[question_at + 1..]);
             metrics.tool_groups = loaded.ids();
             metrics.start_round();
-            let (assistant_text, mut pending_tools) = match run_round(
+            let (assistant_text, mut pending_tools, cut) = match run_round(
                 driver.as_ref(),
                 &sink,
                 &mut metrics,
@@ -1209,15 +1224,30 @@ pub async fn run_agent_loop(
             )
             .await
             {
-                RoundRead::Done { text, tools } => (text, tools),
+                RoundRead::Done { text, tools, cut } => (text, tools, cut),
                 RoundRead::Failed(message) => {
                     return sink.fail(message, &mut metrics, driver.as_ref()).await
                 }
                 RoundRead::Disconnected => return,
             };
             unique_call_ids(&mut pending_tools, &mut seen_call_ids);
+            answered |= !assistant_text.trim().is_empty();
 
             if pending_tools.is_empty() {
+                // Provedor que respondeu 200 sem escrever nada: a tela ficaria
+                // com uma resposta em branco, sem dizer o que houve.
+                if !answered && device_session.proposed == 0 {
+                    let message = if cut { CUT_BEFORE_TEXT } else { EMPTY_ANSWER };
+                    return sink
+                        .fail(message.to_string(), &mut metrics, driver.as_ref())
+                        .await;
+                }
+                if cut {
+                    let notice = HarnessEvent::notice(CUT_ANSWER_NOTICE, true);
+                    if !sink.send(notice).await {
+                        return;
+                    }
+                }
                 // Resposta que cita recurso que nada mostrou (`agente-west-01`
                 // sem consulta) ou desenha um gráfico em texto: avisa e dá uma
                 // rodada para a IA conferir com os dados. Se ela insistir, fica
@@ -1255,6 +1285,8 @@ pub async fn run_agent_loop(
                     return sink.finish(&mut metrics, driver.as_ref()).await;
                 }
                 answer_retried = true;
+                // O texto sai da tela: sem uma versão nova, não há resposta.
+                answered = false;
                 retry_on_last = round >= MAX_ITERATIONS;
                 let notice = HarnessEvent::answer_check(check.retry_notice());
                 if !sink.send(notice).await || !sink.send(HarnessEvent::Retract).await {
@@ -1354,7 +1386,13 @@ pub async fn run_agent_loop(
                 sink.fail(NO_ANSWER.to_string(), &mut metrics, driver.as_ref())
                     .await;
             }
-            RoundRead::Done { text, .. } => {
+            RoundRead::Done { text, cut, .. } => {
+                if cut {
+                    let notice = HarnessEvent::notice(CUT_ANSWER_NOTICE, true);
+                    if !sink.send(notice).await {
+                        return;
+                    }
+                }
                 if answer_retried {
                     let check = AnswerCheck::run(
                         &ctx.db,
@@ -1395,11 +1433,25 @@ só com o que as consultas acima trouxeram; diga o que ficou sem verificar.";
 const NO_ANSWER: &str =
     "A IA não chegou a uma resposta dentro do limite de consultas. Reformule a pergunta ou peça algo mais específico.";
 
+/// O provedor terminou sem escrever nem chamar ferramenta.
+const EMPTY_ANSWER: &str =
+    "O modelo terminou sem escrever uma resposta. Tente de novo; se repetir, escolha outro modelo nas Configurações de IA.";
+
+/// Todo o teto de saída foi gasto antes do primeiro texto (raciocínio).
+const CUT_BEFORE_TEXT: &str =
+    "O modelo gastou todo o limite de resposta antes de escrever. Desligue o raciocínio do modelo ou use o estilo de resposta Normal nas Configurações de IA.";
+
+/// A resposta parou no teto de saída, no meio.
+const CUT_ANSWER_NOTICE: &str =
+    "A resposta chegou ao limite de tamanho e foi cortada. Peça para continuar, ou use o estilo de resposta Normal nas Configurações de IA.";
+
 /// Como terminou a leitura de uma rodada com o provedor.
 enum RoundRead {
     Done {
         text: String,
         tools: Vec<AiToolCall>,
+        /// Parou no teto de saída (`finish_reason: length`), não no fim.
+        cut: bool,
     },
     Failed(String),
     Disconnected,
@@ -1435,6 +1487,7 @@ async fn read_round(
     let mut text = String::new();
     let mut tools = Vec::new();
     let mut first_output: Option<Instant> = None;
+    let mut cut = false;
     loop {
         let Some(next) = sink.unless_closed(stream.next()).await else {
             return RoundRead::Disconnected;
@@ -1468,12 +1521,13 @@ async fn read_round(
                 return RoundRead::Disconnected;
             }
         }
+        cut |= chunk.finish_reason.as_deref() == Some("length");
         tools.extend(chunk.tool_calls);
     }
     if let Some(first) = first_output {
         metrics.generation += first.elapsed();
     }
-    RoundRead::Done { text, tools }
+    RoundRead::Done { text, tools, cut }
 }
 
 /// Provedor que repete o id entre rodadas (`call_0` em toda resposta) faria o

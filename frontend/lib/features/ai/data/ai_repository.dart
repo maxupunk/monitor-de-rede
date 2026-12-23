@@ -71,41 +71,27 @@ class AiRepository {
     );
   }
 
-  Future<AiProviderModelsCatalog> fetchOpenRouterModels({
-    String? apiKey,
-  }) async {
-    final params = <String, dynamic>{};
-    if (apiKey != null && apiKey.isNotEmpty && apiKey != '********') {
-      params['api_key'] = apiKey;
-    }
-    final json = await _api.get<Map<String, dynamic>>(
-      '/ai/openrouter/models',
-      queryParameters: params.isEmpty ? null : params,
-    );
-    return AiProviderModelsCatalog(
-      models: asJsonList<AiProviderModelItem>(
-        json['models'],
-        AiProviderModelItem.fromRemote,
-      ),
-      isOnline: parseBool(json['isOnline']),
-      errorMessage: json['errorMessage'] as String?,
-    );
-  }
+  /// Os modelos do OpenRouter, com a chave gravada na central. A digitada e
+  /// ainda não salva não vai: numa URL ela ficaria nos registros de acesso.
+  Future<AiProviderModelsCatalog> fetchOpenRouterModels() =>
+      _fetchRemoteModels('/ai/openrouter/models');
 
-  Future<AiProviderModelsCatalog> fetchOpenCodeModels({
-    String? apiKey,
-    String? baseUrl,
+  /// Os modelos do OpenCode; a chave segue a regra de [fetchOpenRouterModels].
+  Future<AiProviderModelsCatalog> fetchOpenCodeModels({String? baseUrl}) =>
+      _fetchRemoteModels(
+        '/ai/opencode/models',
+        queryParameters: baseUrl != null && baseUrl.trim().isNotEmpty
+            ? <String, dynamic>{'base_url': baseUrl.trim()}
+            : null,
+      );
+
+  Future<AiProviderModelsCatalog> _fetchRemoteModels(
+    String path, {
+    Map<String, dynamic>? queryParameters,
   }) async {
-    final params = <String, dynamic>{};
-    if (apiKey != null && apiKey.isNotEmpty && apiKey != '********') {
-      params['api_key'] = apiKey;
-    }
-    if (baseUrl != null && baseUrl.trim().isNotEmpty) {
-      params['base_url'] = baseUrl.trim();
-    }
     final json = await _api.get<Map<String, dynamic>>(
-      '/ai/opencode/models',
-      queryParameters: params.isEmpty ? null : params,
+      path,
+      queryParameters: queryParameters,
     );
     return AiProviderModelsCatalog(
       models: asJsonList<AiProviderModelItem>(

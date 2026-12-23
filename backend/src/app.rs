@@ -2,9 +2,9 @@ use crate::migrator::Migrator;
 use async_trait::async_trait;
 use axum::Router as AxumRouter;
 use loco_rs::{
-    app::{AppContext, Hooks, Initializer},
+    app::{serve_router, AppContext, Hooks, Initializer},
     bgworker::Queue,
-    boot::{create_app, BootResult, StartMode},
+    boot::{create_app, BootResult, ServeParams, StartMode},
     config::Config,
     controller::AppRoutes,
     db,
@@ -14,7 +14,8 @@ use loco_rs::{
     Result,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-use std::path::Path;
+use std::{future::Future, path::Path, time::Duration};
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
@@ -24,6 +25,7 @@ use crate::{
     initializers::link_tests::LinkTestsInitializer,
     initializers::monitoring::MonitoringInitializer,
     initializers::process_deps,
+    initializers::secrets::SecretsInitializer,
     initializers::setup::SetupInitializer,
     initializers::syslog::SyslogInitializer,
     initializers::system_device::SystemDeviceInitializer,
@@ -48,6 +50,10 @@ const WORKSPACE_CRATES: &[&str] = &[
     "netmonitor_mcp",
     "agent_protocol",
 ];
+
+/// Quanto o encerramento espera as requisições em andamento. Abaixo dos 10 s
+/// que o `docker stop` dá antes do `SIGKILL`.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 pub struct App;
 #[async_trait]
@@ -155,6 +161,7 @@ impl Hooks for App {
     async fn initializers(_ctx: &AppContext) -> Result<Vec<Box<dyn Initializer>>> {
         Ok(vec![
             Box::new(SetupInitializer),
+            Box::new(SecretsInitializer),
             Box::new(AreasInitializer),
             Box::new(MonitoringInitializer),
             Box::new(SystemDeviceInitializer),
@@ -308,12 +315,47 @@ impl Hooks for App {
             .layer(axum::middleware::from_fn(
                 netmonitor_nucleo::services::shared::incident::track,
             ))
+            .layer(axum::middleware::from_fn(
+                netmonitor_core::shared::stream_token::hide,
+            ))
             // De onde veio cada requisição, resolvido uma vez com o
             // endereço real da conexão (só proxy confiável vale).
             .layer(axum::middleware::from_fn(
                 netmonitor_core::shared::client_addr::stamp,
             )))
     }
+    /// Serve até o sinal de encerramento e drena com prazo.
+    ///
+    /// O axum só devolve quando a **última** conexão fecha, e o SSE de uma aba
+    /// aberta e o canal de um agente não fecham sozinhos: sem prazo, toda
+    /// atualização terminava no `SIGKILL` do Docker, sem soltar a liderança,
+    /// apagar temporários nem encerrar as sessões do banco.
+    async fn serve(app: AxumRouter, ctx: &AppContext, serve_params: &ServeParams) -> Result<()> {
+        // Só no servidor: uma `task` não emite nem confere sessão.
+        if let Some(jwt) = ctx.config.auth.as_ref().and_then(|auth| auth.jwt.as_ref()) {
+            if !is_usable_jwt_secret(&jwt.secret) {
+                return Err(loco_rs::Error::string(
+                    "JWT_SECRET não é base64 válido: nenhum login funcionaria. Gere uma com \
+                     `openssl rand -base64 64 | tr -d '\\n'`",
+                ));
+            }
+        }
+        let stopping = CancellationToken::new();
+        let on_shutdown = {
+            let (ctx, stopping) = (ctx.clone(), stopping.clone());
+            Box::pin(async move {
+                Self::on_shutdown(&ctx).await;
+                stopping.cancel();
+            })
+        };
+        drain_until(
+            serve_router(app, serve_params, on_shutdown),
+            stopping.cancelled(),
+            DRAIN_GRACE,
+        )
+        .await
+    }
+
     /// Nenhum worker de fila registrado — o trabalho de background é o ciclo do
     /// `scheduler` e o agente do `probe`, ambos processos próprios.
     async fn connect_workers(_ctx: &AppContext, _queue: &Queue) -> Result<()> {
@@ -359,6 +401,24 @@ impl Hooks for App {
     }
 }
 
+/// Espera o servidor terminar; depois de `stopping`, no máximo `grace`.
+async fn drain_until(
+    server: impl Future<Output = Result<()>>,
+    stopping: impl Future<Output = ()>,
+    grace: Duration,
+) -> Result<()> {
+    tokio::select! {
+        outcome = server => outcome,
+        () = async {
+            stopping.await;
+            tokio::time::sleep(grace).await;
+        } => {
+            tracing::info!("encerrando com conexões ainda abertas (SSE, agentes)");
+            Ok(())
+        }
+    }
+}
+
 /// Falha o boot em produção se `JWT_SECRET` não estiver definida.
 ///
 /// O Loco assina JWT com HS512 a partir de uma chave base64 vinda do ambiente.
@@ -378,6 +438,15 @@ fn require_jwt_secret_in_production(environment: &Environment) {
         "JWT_SECRET é obrigatória em production: sem ela a assinatura de JWT usa um segredo que \
          está no código-fonte"
     );
+}
+
+/// O Loco decodifica o segredo a cada token emitido ou conferido: um valor fora
+/// do base64 sobe o servidor e devolve 500 em todo login.
+fn is_usable_jwt_secret(secret: &str) -> bool {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(secret)
+        .is_ok_and(|key| !key.is_empty())
 }
 
 /// Produção e desenvolvimento rodam em PostgreSQL; o SQLite é só o banco da
@@ -431,6 +500,29 @@ async fn enable_sqlite_wal(ctx: &AppContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jwt_secret_fora_do_base64_nao_serve() {
+        assert!(is_usable_jwt_secret("v06Wz0VIum5J6JzeKtFl"));
+        assert!(!is_usable_jwt_secret("minha senha!"));
+        assert!(!is_usable_jwt_secret("abc"));
+    }
+
+    #[tokio::test]
+    async fn conexao_que_nunca_fecha_nao_segura_o_encerramento() {
+        let grace = Duration::from_millis(20);
+        let stopping = CancellationToken::new();
+        let drained = drain_until(std::future::pending(), stopping.cancelled(), grace);
+        tokio::pin!(drained);
+
+        // Sem sinal, o prazo nem começa a contar.
+        assert!(tokio::time::timeout(grace * 5, &mut drained).await.is_err());
+        stopping.cancel();
+        tokio::time::timeout(Duration::from_secs(5), &mut drained)
+            .await
+            .expect("o encerramento ficou preso")
+            .expect("encerra sem erro");
+    }
 
     #[test]
     fn sqlite_so_nos_testes() {

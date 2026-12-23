@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use loco_rs::app::AppContext;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set, TransactionSession, TransactionTrait,
+    QueryOrder, QuerySelect, Set, TransactionSession, TransactionTrait,
 };
 
 use agent_protocol::docker::ci_runners::{
@@ -25,7 +25,7 @@ use netmonitor_core::{
     },
 };
 
-use super::{github, hosts, readiness, PoolStatus, RunnerStatus, SCOPE_REPOSITORY};
+use super::{github, hosts, readiness, store, PoolStatus, RunnerStatus, SCOPE_REPOSITORY};
 use crate::{
     deploys::{access, connections, github::split_repository},
     dtos::ci_runners::{RunnerPoolInput, RunnerPoolPatch},
@@ -250,6 +250,16 @@ pub async fn find<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<ci_runner_po
         .ok_or_else(|| AppError::not_found("Pool de runners não encontrado"))
 }
 
+/// Como [`find`], travando a linha até o fim da transação: a remoção pedida só
+/// existe na coluna de estado, e uma edição simultânea a apagaria.
+async fn lock<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<ci_runner_pools::Model> {
+    ci_runner_pools::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(db)
+        .await?
+        .ok_or_else(|| AppError::not_found("Pool de runners não encontrado"))
+}
+
 async fn ensure_unique_name<C: ConnectionTrait>(
     db: &C,
     name: &str,
@@ -362,19 +372,18 @@ pub async fn recover_pools_for_probe(
         if !needs_recovery {
             continue;
         }
-        let txn = begin_write(&ctx.db).await?;
-        if let Some(current) = ci_runner_pools::Entity::find_by_id(pool.id)
-            .one(&txn)
-            .await?
-        {
-            if current.enabled && current.status != PoolStatus::Removing.as_str() {
-                let mut active: ci_runner_pools::ActiveModel = current.into();
-                reset_recovery_fields(&mut active);
-                active.update(&txn).await?;
-                recovered_ids.push(pool.id);
+        let mut recovered = false;
+        store::modify_pool(ctx, pool.id, |current, active| {
+            recovered = current.enabled;
+            if recovered {
+                reset_recovery_fields(active);
             }
+            recovered
+        })
+        .await?;
+        if recovered {
+            recovered_ids.push(pool.id);
         }
-        txn.commit().await?;
     }
     for pool_id in &recovered_ids {
         super::events::publish_pool(ctx, *pool_id).await;
@@ -394,7 +403,7 @@ pub async fn update<C: ConnectionTrait + TransactionTrait>(
     patch: &RunnerPoolPatch,
 ) -> AppResult<ci_runner_pools::Model> {
     let txn = begin_write(db).await?;
-    let row = find(&txn, id).await?;
+    let row = lock(&txn, id).await?;
     if row.status == PoolStatus::Removing.as_str() {
         return Err(AppError::conflict("O pool está sendo removido"));
     }
@@ -473,7 +482,7 @@ pub async fn request_removal<C: ConnectionTrait + TransactionTrait>(
     id: i64,
 ) -> AppResult<ci_runner_pools::Model> {
     let txn = begin_write(db).await?;
-    let row = find(&txn, id).await?;
+    let row = lock(&txn, id).await?;
     let row = if row.status == PoolStatus::Removing.as_str() {
         row
     } else {
@@ -498,6 +507,7 @@ pub async fn request_stop<C: ConnectionTrait + TransactionTrait>(
     let txn = begin_write(db).await?;
     let runner = ci_runners::Entity::find_by_id(runner_id)
         .filter(ci_runners::Column::PoolId.eq(pool_id))
+        .lock_exclusive()
         .one(&txn)
         .await?
         .ok_or_else(|| AppError::not_found("Runner não encontrado neste pool"))?;

@@ -211,7 +211,10 @@ impl OpenTunnel {
             .inbound
             .take()
             .ok_or_else(|| io::Error::other("ponte já usada"))?;
-        let totals = pump_raw(self.id, stream, inbound, outbound, cancel.clone()).await?;
+        let totals = match pump_raw(self.id, stream, inbound, outbound, cancel.clone()).await {
+            Ok(totals) => totals,
+            Err(error) => return Err(self.agent_failure(&error).await.unwrap_or(error)),
+        };
         if !cancel.is_cancelled() {
             if let Some(done) = self.done.take() {
                 match tokio::time::timeout(DONE_GRACE, done).await {
@@ -240,6 +243,24 @@ impl OpenTunnel {
             "ponte encerrada"
         );
         Ok(totals)
+    }
+
+    /// O que o agente respondeu quando a ponte foi cortada do lado dele. "Fim
+    /// inesperado" não diz ao operador que foi o banco que caiu ou o disco que
+    /// encheu; a queda do canal continua com o erro da própria bomba.
+    async fn agent_failure(&mut self, error: &io::Error) -> Option<io::Error> {
+        if error.kind() != io::ErrorKind::UnexpectedEof {
+            return None;
+        }
+        let done = self.done.as_mut()?;
+        let Ok(finished) = tokio::time::timeout(DONE_GRACE, done).await else {
+            return None;
+        };
+        self.done = None;
+        match finished {
+            Ok(Err(remote)) if remote.code != ErrorCode::Disconnected => Some(remote_to_io(remote)),
+            _ => None,
+        }
     }
 }
 
@@ -636,6 +657,50 @@ mod tests {
             .await
             .expect_err("queda no meio deve retornar erro de E/S, não EOF limpo");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(buf, b"parte-1");
+        agent.await.unwrap();
+    }
+
+    /// O banco reiniciou (ou o tar falhou) no meio: a bomba do agente sai com
+    /// erro, sem `Eof`, e só o `Response` chega aqui.
+    #[tokio::test]
+    async fn falha_do_agente_no_meio_encerra_a_ponte_com_o_motivo() {
+        let (env_tx, mut env_rx) = mpsc::channel::<Envelope>(8);
+        let (tun_tx, _tun_rx) = mpsc::channel::<WireFrame>(8);
+        let session = Arc::new(
+            AgentSession::new(1, "srv", hello(vec![Permission::VolumeExport]), env_tx)
+                .with_tunnel_out(tun_tx),
+        );
+        let agent = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                let req = env_rx.recv().await.expect("pedido");
+                session.handle(Envelope::reply(
+                    req.id,
+                    Body::Chunk {
+                        data: json!({"opened": true}),
+                    },
+                ));
+                session.handle_tunnel_frame_owned(TunnelFrame::encode_raw(req.id, b"parte-1"));
+                session.handle(Envelope::reply(
+                    req.id,
+                    Body::Response {
+                        outcome: Outcome::Err {
+                            error: RemoteError::new(ErrorCode::Unavailable, "conexão resetada"),
+                        },
+                    },
+                ));
+                env_rx
+            })
+        };
+
+        let mut reader = download_volume(session, "dados").await.expect("abriu");
+        let mut buf = Vec::new();
+        let err = tokio::time::timeout(Duration::from_secs(3), reader.read_to_end(&mut buf))
+            .await
+            .expect("a ponte não pode ficar esperando dados que não vêm")
+            .expect_err("falha do agente não é EOF limpo");
+        assert!(err.to_string().contains("conexão resetada"), "{err}");
         assert_eq!(buf, b"parte-1");
         agent.await.unwrap();
     }

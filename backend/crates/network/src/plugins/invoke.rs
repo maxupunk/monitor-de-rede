@@ -43,6 +43,10 @@ pub struct ServiceRunRequest {
     pub progress: Option<UnboundedSender<ProgressSample>>,
     /// Cancelar este token cancela a execução (e a chamada em andamento).
     pub cancel: Option<CancellationToken>,
+    /// Cancelar este token só desiste da **espera** pela vez no equipamento;
+    /// começada, a execução vai até o fim. Para a ação que não pode parar no
+    /// meio, mas que ainda não mexeu em nada.
+    pub cancel_in_queue: Option<CancellationToken>,
 }
 
 /// Como a execução terminou.
@@ -128,6 +132,9 @@ pub async fn prepare(ctx: &AppContext, request: ServiceRunRequest) -> AppResult<
     }
     if let Some(cancel) = &request.cancel {
         prepared = prepared.cancelled_by(cancel);
+    }
+    if let Some(cancel) = request.cancel_in_queue {
+        prepared = prepared.leaving_queue_by(cancel);
     }
     Ok(prepared)
 }

@@ -85,7 +85,6 @@ TopologyLayoutOutput resolveTopologyLayoutState({
   required TopologyLayoutKind layoutMode,
   required Map<int, TopologyPosition> providerPositions,
   required Map<int, Offset> layoutOverridePositions,
-  required bool useEngineLayout,
 }) {
   if (visibleNodes.isEmpty) {
     return const TopologyLayoutOutput(
@@ -94,16 +93,19 @@ TopologyLayoutOutput resolveTopologyLayoutState({
     );
   }
 
-  final savedOffsets = layoutOverridePositions.isNotEmpty
-      ? layoutOverridePositions
-      : offsetsFromTopologyPositions(providerPositions);
+  // O arrasto feito com um filtro ativo só conhece os nós visíveis: os outros
+  // seguem onde foram salvos.
+  final savedOffsets = <int, Offset>{
+    ...offsetsFromTopologyPositions(providerPositions),
+    ...layoutOverridePositions,
+  };
 
   return computeTopologyLayoutOutput(
     nodes: visibleNodes,
     edges: visibleEdges,
     mode: layoutMode,
     savedPositions: savedOffsets,
-    respectSavedPositions: !useEngineLayout && savedOffsets.isNotEmpty,
+    respectSavedPositions: savedOffsets.isNotEmpty,
   );
 }
 

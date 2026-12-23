@@ -1,12 +1,13 @@
 //! Repetir uma escrita que não pode se perder.
 //!
-//! O fim de um deploy acontece uma vez só: se o banco piscar justo ali, a
-//! linha ficaria `running` com a versão já no ar. A espera dobra até um teto e
+//! O fim de um deploy, de uma migração ou de uma atualização acontece uma vez
+//! só: se o banco piscar justo ali, a linha ficaria em andamento com o trabalho
+//! já feito no servidor. A espera dobra até um teto e
 //! cobre alguns minutos de banco fora.
 
 use std::{future::Future, time::Duration};
 
-use netmonitor_core::shared::errors::AppResult;
+use netmonitor_core::shared::errors::{AppError, AppResult};
 
 const FIRST_DELAY: Duration = Duration::from_millis(200);
 const MAX_DELAY: Duration = Duration::from_secs(30);
@@ -21,7 +22,8 @@ fn delay_after(attempt: u32) -> Duration {
         .min(MAX_DELAY)
 }
 
-/// Tenta `operation` até `attempts` vezes, esperando cada vez mais.
+/// Tenta `operation` até `attempts` vezes, esperando cada vez mais. O que não
+/// existe não passa a existir: `NotFound` volta na hora.
 ///
 /// # Errors
 ///
@@ -35,6 +37,7 @@ where
     loop {
         match operation().await {
             Ok(value) => return Ok(value),
+            Err(error @ AppError::NotFound(_)) => return Err(error),
             Err(error) if attempt + 1 >= attempts => {
                 tracing::error!(id, what, %error, "todas as tentativas falharam");
                 return Err(error);
@@ -51,8 +54,6 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
-
-    use netmonitor_core::shared::errors::AppError;
 
     use super::*;
 
@@ -84,5 +85,14 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let calls = AtomicU32::new(0);
+        let result: AppResult<()> = retry("teste", 1, 2, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(AppError::not_found("sumiu"))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

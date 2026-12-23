@@ -86,3 +86,14 @@ rede, ou cuida da rede e não deve ver os túneis da VPN.
   o contexto de execução das ferramentas carrega o `AreaAccess`.
 - Rotina sem usuário (scheduler, alertas) não é filtrada por papel; só a
   entrega da notificação é.
+
+## Adendo (2026-12-23) — tarefas agendadas e eventos do Núcleo
+
+- Tarefa agendada vale pela **área da ferramenta** que ela roda: agendar,
+  executar, listar e ler o histórico exigem papel nela, e a execução confere de
+  novo o acesso do dono (`scheduled_tasks::access`).
+- Evento do Núcleo que trata de outra área leva `area` no payload; o
+  `EventAudience` exige acesso às duas. Pedido de aprovação da IA
+  (`ai:approval_*`) só chega ao dono da conversa.
+- `tests/requests/route_access.rs` lê as rotas da aplicação: rota nova sem
+  sessão, escrita aberta ao visualizador ou recurso sem área declarada falha.

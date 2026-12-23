@@ -18,7 +18,7 @@ O ADR 031 resolveu a atualização automática quando o protocolo muda (`Close` 
 - `netmonitor_core::build::app_version()` formata `{BUILD_VERSION ou CARGO_PKG_VERSION} ({BUILD_SHA curto de 7 ou dev})`, injetado no `Dockerfile` (`ARG BUILD_VERSION` / `ARG BUILD_SHA` em `rust-base`, compartilhado pelos estágios `builder` e `agent-builder`) e preenchido no `docker-images.yml` com `RELEASE_TAG` e `github.sha`.
 - O agente passa a enviar `netmonitor_core::build::app_version()` em `Hello.agent_version` (mesmo campo de texto, sem alteração de protocolo).
 - `GET /api/agents/release` ganha o campo aditivo `build` (`Option<String>`) com `app_version()`.
-- `AgentView` e o evento `probe:status` passam a incluir `centralVersion` e `updateAvailable` (`connected && version != centralVersion`).
+- `AgentView` e o evento `probe:status` passam a incluir `centralVersion` e `updateAvailable` (`connected` e versão diferente da central; o agente mais novo que ela não é oferecido, porque a atualização nunca rebaixa).
 
 ### 2. Sinal `Close` 4427 (camada WebSocket, fora do envelope)
 

@@ -5,8 +5,8 @@ import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/areas/areas_provider.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/form_validators.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
-import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/core/utils/theme_preference.dart';
 import 'package:netmonitor_app/features/core/models/dashboard_models.dart';
 import 'package:netmonitor_app/features/core/models/settings_models.dart';
@@ -25,17 +25,32 @@ class PreferencesCard extends ConsumerStatefulWidget {
 }
 
 class _PreferencesCardState extends ConsumerState<PreferencesCard> {
-  final TextEditingController _pingCtrl = TextEditingController(text: '60');
+  static final FormFieldValidator<String> _pingValidator =
+      FormValidators.compose(<FormFieldValidator<String>>[
+        FormValidators.required('Informe o intervalo em segundos.'),
+        FormValidators.integerRange(
+          10,
+          86400,
+          message: 'Use um número inteiro entre 10 e 86400 segundos.',
+        ),
+      ]);
+
+  final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
+  final TextEditingController _pingCtrl = TextEditingController();
 
   bool _autoDiscovery = true;
-  bool _hydrated = false;
+
+  /// Há edição sem salvar: a leitura do servidor não passa por cima dela.
+  bool _dirty = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) ref.read(coreSettingsProvider.notifier).fetchPreferences();
+      if (mounted) _reload();
     });
+    final settings = ref.read(coreSettingsProvider);
+    if (settings.preferencesLoaded) _fill(settings.preferences);
   }
 
   @override
@@ -44,12 +59,101 @@ class _PreferencesCardState extends ConsumerState<PreferencesCard> {
     super.dispose();
   }
 
-  void _syncFromState(SystemPreferences prefs) {
-    if (_hydrated) return;
-    _pingCtrl.text = '${prefs.defaultPingIntervalSeconds}';
+  /// Relê ao abrir a tela: gravar manda o documento inteiro, e um valor
+  /// guardado de antes desfaria o que outra aba mudou.
+  void _reload() =>
+      ref.read(coreSettingsProvider.notifier).fetchPreferences(force: true);
 
+  void _fill(SystemPreferences prefs) {
+    _pingCtrl.text = '${prefs.defaultPingIntervalSeconds}';
     _autoDiscovery = prefs.autoDiscoveryEnabled;
-    _hydrated = true;
+    _dirty = false;
+  }
+
+  Future<void> _save() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    final ok = await ref
+        .read(coreSettingsProvider.notifier)
+        .savePreferences(
+          SystemPreferences(
+            defaultPingIntervalSeconds: int.parse(_pingCtrl.text.trim()),
+            autoDiscoveryEnabled: _autoDiscovery,
+          ),
+        );
+    if (!mounted) return;
+    final settings = ref.read(coreSettingsProvider);
+    if (ok) setState(() => _fill(settings.preferences));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? 'Preferências salvas.'
+              : settings.preferencesError ?? 'Erro ao salvar preferências.',
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _buildSystemPreferences(
+    CoreSettingsState settings,
+    bool canWrite,
+  ) {
+    // Sem o que está gravado, os campos mostrariam os padrões — e salvar os
+    // gravaria por cima do que o operador tinha escolhido.
+    if (!settings.preferencesLoaded) {
+      return <Widget>[
+        if (settings.preferencesError != null)
+          ErrorStateView(
+            message: settings.preferencesError!,
+            onRetry: settings.preferencesLoading ? null : _reload,
+          )
+        else
+          const LoadingStateView(message: 'Carregando preferências...'),
+      ];
+    }
+    return <Widget>[
+      Form(
+        key: _formKey,
+        child: TextFormField(
+          controller: _pingCtrl,
+          enabled: canWrite,
+          keyboardType: TextInputType.number,
+          autovalidateMode: AutovalidateMode.onUserInteraction,
+          validator: _pingValidator,
+          onChanged: (_) => _dirty = true,
+          decoration: const InputDecoration(
+            labelText: 'Intervalo padrão de Ping (segundos)',
+            helperText: 'De 10 a 86400. Vale para monitores novos.',
+          ),
+        ),
+      ),
+      const SizedBox(height: 8),
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        value: _autoDiscovery,
+        onChanged: canWrite
+            ? (v) => setState(() {
+                _autoDiscovery = v;
+                _dirty = true;
+              })
+            : null,
+        title: const Text('Descoberta periódica automática'),
+        subtitle: const Text(
+          'Desligada, nenhuma rede é varrida sozinha; a configuração de cada '
+          'uma é mantida.',
+        ),
+      ),
+      if (canWrite) ...<Widget>[
+        const SizedBox(height: 10),
+        FilledButton.icon(
+          onPressed: settings.preferencesSaving ? null : _save,
+          icon: const Icon(Icons.save_outlined, size: 18),
+          label: Text(
+            settings.preferencesSaving ? 'Salvando...' : 'Salvar preferências',
+          ),
+        ),
+      ],
+    ];
   }
 
   @override
@@ -57,10 +161,14 @@ class _PreferencesCardState extends ConsumerState<PreferencesCard> {
     final settings = ref.watch(coreSettingsProvider);
     final auth = ref.watch(authProvider);
     final themeMode = ref.watch(themePreferenceProvider);
-
-    if (settings.preferencesLoaded) {
-      _syncFromState(settings.preferences);
-    }
+    ref.listen<SystemPreferences?>(
+      coreSettingsProvider.select(
+        (s) => s.preferencesLoaded ? s.preferences : null,
+      ),
+      (_, prefs) {
+        if (prefs != null && !_dirty) setState(() => _fill(prefs));
+      },
+    );
 
     return SectionCard(
       title: 'Preferências e Aparência',
@@ -111,60 +219,7 @@ class _PreferencesCardState extends ConsumerState<PreferencesCard> {
             ),
           ),
           const Divider(height: 24),
-          TextField(
-            controller: _pingCtrl,
-            enabled: auth.canWrite,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-              labelText: 'Intervalo padrão de Ping (segundos)',
-              helperText: 'Mínimo 10s, máximo 86400s.',
-            ),
-          ),
-          const SizedBox(height: 8),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            value: _autoDiscovery,
-            onChanged: auth.canWrite
-                ? (v) => setState(() => _autoDiscovery = v)
-                : null,
-            title: const Text('Descoberta periódica automática'),
-          ),
-          if (auth.canWrite) ...<Widget>[
-            const SizedBox(height: 10),
-            FilledButton.icon(
-              onPressed: settings.preferencesSaving
-                  ? null
-                  : () async {
-                      final interval = (parseIntOrNull(_pingCtrl.text) ?? 60)
-                          .clamp(10, 86400);
-                      final ok = await ref
-                          .read(coreSettingsProvider.notifier)
-                          .savePreferences(
-                            SystemPreferences(
-                              defaultPingIntervalSeconds: interval,
-
-                              autoDiscoveryEnabled: _autoDiscovery,
-                            ),
-                          );
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            ok
-                                ? 'Preferências salvas.'
-                                : 'Erro ao salvar preferências.',
-                          ),
-                        ),
-                      );
-                    },
-              icon: const Icon(Icons.save_outlined, size: 18),
-              label: Text(
-                settings.preferencesSaving
-                    ? 'Salvando...'
-                    : 'Salvar preferências',
-              ),
-            ),
-          ],
+          ..._buildSystemPreferences(settings, auth.canWrite),
         ],
       ),
     );
@@ -235,13 +290,22 @@ class DashboardSyncCard extends ConsumerWidget {
                 onPressed: dash.loadingServer
                     ? null
                     : () async {
-                        await ref
+                        final layout = await ref
                             .read(dashboardProvider.notifier)
                             .fetchServerLayout();
                         if (!context.mounted) return;
+                        final current = ref.read(dashboardProvider);
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('Layout do servidor consultado.'),
+                          SnackBar(
+                            content: Text(
+                              layout == null
+                                  ? current.syncError ??
+                                        'Ainda não há layout salvo no servidor.'
+                                  : current.syncMode == DashboardSyncMode.server
+                                  ? 'Layout do servidor aplicado.'
+                                  : 'Layout do servidor lido. Escolha '
+                                        '"Servidor" acima para usá-lo aqui.',
+                            ),
                           ),
                         );
                       },
@@ -339,6 +403,8 @@ class AreasCard extends ConsumerWidget {
       icon: Icons.apps,
       child: Column(
         children: <Widget>[
+          if (areasState.states.isEmpty)
+            const Text('Aguardando o estado das áreas...'),
           for (final item in areasState.states) ...<Widget>[
             ListTile(
               contentPadding: EdgeInsets.zero,
@@ -411,7 +477,23 @@ class _OnboardingCardState extends ConsumerState<OnboardingCard> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           if (st == null)
-            const Text('Carregando estado da configuração inicial...')
+            onboarding.loading
+                ? const Text('Carregando estado da configuração inicial...')
+                : Wrap(
+                    spacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: <Widget>[
+                      const Text(
+                        'Não foi possível ler o estado da configuração '
+                        'inicial.',
+                      ),
+                      TextButton(
+                        onPressed: () =>
+                            ref.read(onboardingProvider.notifier).fetchStatus(),
+                        child: const Text('Tentar novamente'),
+                      ),
+                    ],
+                  )
           else
             Wrap(
               spacing: 8,
@@ -446,14 +528,16 @@ class _OnboardingCardState extends ConsumerState<OnboardingCard> {
             Align(
               alignment: Alignment.centerLeft,
               child: FilledButton.tonalIcon(
-                onPressed: () {
-                  final trigger = ref.read(onboardingTriggerProvider);
-                  if (trigger != null) {
-                    trigger(context);
-                  } else {
-                    ref.read(onboardingProvider.notifier).openWizard();
-                  }
-                },
+                onPressed: onboarding.loading
+                    ? null
+                    : () {
+                        final trigger = ref.read(onboardingTriggerProvider);
+                        if (trigger != null) {
+                          trigger(context);
+                        } else {
+                          ref.read(onboardingProvider.notifier).openWizard();
+                        }
+                      },
                 icon: const Icon(Icons.play_arrow, size: 18),
                 label: const Text('Abrir assistente'),
               ),

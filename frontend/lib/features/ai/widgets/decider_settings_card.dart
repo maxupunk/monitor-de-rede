@@ -1,11 +1,14 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
 import 'package:netmonitor_app/features/ai/utils/ai_chat_logic.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_model_pull_panel.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_secret_key_field.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_settings_read_only.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -21,7 +24,7 @@ class DeciderSettingsCard extends ConsumerStatefulWidget {
 class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
   AiDeciderSettings _form = const AiDeciderSettings();
   bool _hydrated = false;
-  bool _showKey = false;
+  bool _keyStored = false;
 
   final _baseUrlCtrl = TextEditingController();
   final _apiKeyCtrl = TextEditingController();
@@ -36,8 +39,10 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // `loadAll` só volta depois de consultar o provedor: hidratar de novo
+      // apagaria o que já foi editado nesse meio-tempo.
       await ref.read(aiDeciderProvider.notifier).loadAll();
-      if (mounted) _hydrate();
+      if (mounted && !_hydrated) _hydrate();
     });
   }
 
@@ -57,7 +62,8 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
     if (saved == null) return;
     _form = saved;
     _baseUrlCtrl.text = saved.baseUrl;
-    _apiKeyCtrl.text = saved.apiKey ?? '';
+    _apiKeyCtrl.clear();
+    _keyStored = saved.apiKey?.isNotEmpty ?? false;
     _accountIdCtrl.text = saved.accountId ?? '';
     _modelCtrl.text = saved.model;
     _timeoutCtrl.text = saved.timeoutMs.toString();
@@ -65,10 +71,11 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
   }
 
   AiDeciderSettings _currentForm() {
+    final key = secretToSend(_apiKeyCtrl.text, stored: _keyStored);
     return _form.copyWith(
       baseUrl: _baseUrlCtrl.text.trim(),
-      apiKey: _apiKeyCtrl.text.trim().isEmpty ? null : _apiKeyCtrl.text.trim(),
-      clearApiKey: _apiKeyCtrl.text.trim().isEmpty,
+      apiKey: key,
+      clearApiKey: key.isEmpty,
       accountId: _accountIdCtrl.text.trim().isEmpty
           ? null
           : _accountIdCtrl.text.trim(),
@@ -128,6 +135,7 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
       _baseUrlCtrl.text = provider.defaultBaseUrl;
       _modelCtrl.text = provider.defaultModel;
       _apiKeyCtrl.clear();
+      _keyStored = false;
       _accountIdCtrl.clear();
       _timeoutCtrl.text = nextTimeout.toString();
     });
@@ -137,14 +145,47 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
   Future<void> _save() async {
     final err = await ref.read(aiDeciderProvider.notifier).save(_currentForm());
     if (!mounted) return;
+    if (err == null) _hydrate();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(err ?? 'Configurações do Decisor salvas.')),
+    );
+  }
+
+  Widget _buildReadOnly(AiDeciderState state) {
+    final saved = state.saved;
+    return SectionCard(
+      title: 'Decisor Rápido (Ollaya / Roteador)',
+      subtitle:
+          'Seleciona ferramentas, classifica logs e faz triagem de alertas com baixa latência',
+      icon: Icons.bolt_outlined,
+      iconTone: SemanticTone.ai,
+      child: saved == null
+          ? (state.error == null
+                ? const LoadingStateView(message: 'Carregando Decisor...')
+                : ErrorStateView(
+                    message: state.error!,
+                    onRetry: () =>
+                        ref.read(aiDeciderProvider.notifier).loadAll(),
+                  ))
+          : AiSettingsReadOnly(
+              rows: <(String, String)>[
+                ('Situação', saved.enabled ? 'Ativo' : 'Desligado'),
+                (
+                  'Provedor',
+                  state.providerById(saved.provider)?.label ?? saved.provider,
+                ),
+                ('Modelo', saved.model),
+                ('Confiança mínima', '${saved.minConfidence}%'),
+              ],
+            ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(aiDeciderProvider);
+    final auth = ref.watch(authProvider);
+    if (auth.user != null && !auth.isAdmin) return _buildReadOnly(state);
     if (!_hydrated && state.saved != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && !_hydrated) _hydrate();
@@ -158,6 +199,16 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
     final installed = !isOllaya || state.isInstalled(current.model);
     final inMemory = isOllaya && state.isInMemory(current.model);
     final online = state.models?.online ?? false;
+    final modelState = state.modelState?.model == current.model
+        ? state.modelState
+        : null;
+    final modelLoading = modelState?.state == 'loading';
+    // Sem a configuração gravada, salvar trocaria tudo pelos padrões.
+    final unavailable =
+        !_hydrated && state.saved == null && state.error != null;
+    final enabledLabel = _form.enabled == (state.saved?.enabled ?? false)
+        ? (_form.enabled ? 'Ativo' : 'Pronto, desligado')
+        : (_form.enabled ? 'Salve para ativar' : 'Salve para desligar');
 
     final statusLabel = state.loadingModels
         ? 'Verificando...'
@@ -166,7 +217,7 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
                   ? 'Ollaya fora do ar'
                   : (isOllaya && !installed
                         ? 'Modelo não baixado'
-                        : (_form.enabled ? 'Ativo' : 'Pronto, desligado')));
+                        : enabledLabel));
     final statusTone = state.loadingModels
         ? SemanticTone.info
         : (gap != null || (isOllaya && (!online || !installed))
@@ -196,12 +247,19 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
           statusChip,
           Switch(
             value: _form.enabled,
-            onChanged: (_form.enabled || canEnable) ? _toggleEnabled : null,
+            onChanged: _hydrated && (_form.enabled || canEnable)
+                ? _toggleEnabled
+                : null,
           ),
         ],
       ),
       child: state.loading && !_hydrated
           ? const LoadingStateView(message: 'Carregando Decisor...')
+          : unavailable
+          ? ErrorStateView(
+              message: state.error!,
+              onRetry: () => ref.read(aiDeciderProvider.notifier).loadAll(),
+            )
           : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
@@ -306,19 +364,12 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
                   const SizedBox(height: 12),
                 ],
                 if (provider?.requiresKey == true) ...<Widget>[
-                  TextField(
+                  AiSecretKeyField(
                     controller: _apiKeyCtrl,
-                    obscureText: !_showKey,
+                    label: 'Chave de API',
+                    stored: _keyStored,
+                    onRemove: () => setState(() => _keyStored = false),
                     onChanged: (_) => setState(() {}),
-                    decoration: InputDecoration(
-                      labelText: 'Chave de API',
-                      suffixIcon: IconButton(
-                        icon: Icon(
-                          _showKey ? Icons.visibility_off : Icons.visibility,
-                        ),
-                        onPressed: () => setState(() => _showKey = !_showKey),
-                      ),
-                    ),
                   ),
                   const SizedBox(height: 12),
                 ],
@@ -391,7 +442,7 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
                       ),
                     if (isOllaya && installed)
                       FilledButton.tonalIcon(
-                        onPressed: state.modelState?.state == 'loading'
+                        onPressed: modelLoading
                             ? null
                             : () => ref
                                   .read(aiDeciderProvider.notifier)
@@ -403,13 +454,33 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
                           size: 18,
                         ),
                         label: Text(
-                          state.modelState?.state == 'loading'
+                          modelLoading
                               ? 'Carregando na memória...'
                               : (inMemory ? 'Na memória' : 'Carregar agora'),
                         ),
                       ),
                   ],
                 ),
+                if (!online &&
+                    !state.loadingModels &&
+                    (state.models?.errorMessage?.isNotEmpty ??
+                        false)) ...<Widget>[
+                  const SizedBox(height: 8),
+                  NestedPanel(
+                    tone: SemanticTone.warning,
+                    child: Text(state.models!.errorMessage!),
+                  ),
+                ],
+                if (modelState?.state == 'failed') ...<Widget>[
+                  const SizedBox(height: 8),
+                  NestedPanel(
+                    tone: SemanticTone.error,
+                    child: Text(
+                      modelState!.message ??
+                          'O modelo não carregou na memória. Tente de novo.',
+                    ),
+                  ),
+                ],
                 if (state.pullProgress != null) ...<Widget>[
                   const SizedBox(height: 8),
                   AiModelPullProgressBar(progress: state.pullProgress!),

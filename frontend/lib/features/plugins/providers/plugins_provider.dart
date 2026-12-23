@@ -92,7 +92,11 @@ class PluginsNotifier extends Notifier<PluginsState> {
   final Map<int, PluginRunView> _recentFinished = <int, PluginRunView>{};
 
   @override
-  PluginsState build() => const PluginsState();
+  PluginsState build() {
+    _finishWaiters.clear();
+    _recentFinished.clear();
+    return const PluginsState();
+  }
 
   PluginsRepository get _repo => ref.read(pluginsRepositoryProvider);
 

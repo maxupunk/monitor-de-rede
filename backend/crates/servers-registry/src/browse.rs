@@ -394,6 +394,7 @@ pub async fn remove_reference(
     }
     // As tags e o manifest saem juntos.
     let txn = begin_write(db).await?;
+    catalog::lock_repository(&txn, repo.id).await?;
     let removed = catalog::delete_manifest(&txn, repo.id, &row.digest).await?;
     txn.commit().await?;
     Ok(removed)

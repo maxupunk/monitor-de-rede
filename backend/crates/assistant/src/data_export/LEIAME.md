@@ -63,6 +63,7 @@ Leve `treino/sem-falhas.jsonl` (exemplos a manter) e `treino/com-falhas.jsonl`
 O pacote contém perguntas, nomes de usuários e de equipamentos, endereços e
 saídas de comandos da sua rede. A senha de acesso aos equipamentos não é
 gravada (os comandos guardam `{{password}}`, e campos secretos de plugin saem
-como `********`), mas a **saída** de um comando pode trazer outros segredos —
-uma chave de Wi-Fi lida da configuração, por exemplo. Revise antes de enviar a
-um serviço externo.
+como `********`). O que tem cara de credencial em qualquer texto (`senha=...`,
+chave de Wi-Fi lida da configuração, token, bloco PEM) sai como
+`[credencial omitida]`. O reconhecimento é por formato e pode deixar passar um
+segredo escrito de outro jeito: revise antes de enviar a um serviço externo.

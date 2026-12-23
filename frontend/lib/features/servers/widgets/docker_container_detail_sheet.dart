@@ -429,7 +429,10 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
                 label: Text(a.label),
               ),
             ),
-            if (canMove && !gone && !liveSummary.isProtected)
+            if (canMove &&
+                !gone &&
+                !liveSummary.isProtected &&
+                (docker.selectedHost?.online ?? false))
               FilledButton.tonalIcon(
                 onPressed: () => showDockerTransferWizard(
                   context,
@@ -478,7 +481,11 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
               _buildUsageTab(metric),
               _buildOverviewTab(liveSummary),
               _buildMountsTab(),
-              _buildNetworksTab(canLifecycle, docker.current.networks),
+              _buildNetworksTab(
+                canLifecycle,
+                docker.actionLoading,
+                docker.current.networks,
+              ),
               _buildLogsTab(
                 isAdmin && !gone,
                 canLifecycle,
@@ -637,7 +644,10 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
 
   Widget _buildMountsTab() {
     if (_loadingDetail) {
-      return const LoadingStateView(message: 'Carregando mounts...');
+      return const LoadingStateView(message: 'Carregando volumes...');
+    }
+    if (_detailError != null) {
+      return ErrorStateView(message: _detailError!, onRetry: _loadDetail);
     }
     final mounts = _detail?.mounts ?? const <DockerMount>[];
     if (mounts.isEmpty) {
@@ -692,10 +702,14 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
 
   Widget _buildNetworksTab(
     bool canLifecycle,
+    bool busy,
     List<DockerNetworkSummary> allNetworks,
   ) {
     if (_loadingDetail) {
       return const LoadingStateView(message: 'Carregando redes...');
+    }
+    if (_detailError != null) {
+      return ErrorStateView(message: _detailError!, onRetry: _loadDetail);
     }
     final connected = _detail?.networks ?? const <DockerNetworkEndpoint>[];
     final connectedNames = connected.map((e) => e.networkName).toSet();
@@ -729,7 +743,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
               onChanged: (v) => setState(() => _selectedConnectNetworkId = v),
             ),
             action: FilledButton(
-              onPressed: _selectedConnectNetworkId == null
+              onPressed: _selectedConnectNetworkId == null || busy
                   ? null
                   : _connectNetwork,
               child: const Text('Adicionar'),
@@ -774,7 +788,7 @@ class _ContainerDetailBodyState extends ConsumerState<_ContainerDetailBody>
                             : 'Desconectar desta rede',
                         child: IconButton(
                           icon: const Icon(Icons.link_off),
-                          onPressed: connected.length <= 1
+                          onPressed: connected.length <= 1 || busy
                               ? null
                               : () => _disconnectNetwork(ep),
                         ),

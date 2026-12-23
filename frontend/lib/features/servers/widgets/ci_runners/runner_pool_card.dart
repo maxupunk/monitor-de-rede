@@ -109,6 +109,19 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
 
   Future<void> _stopRunner(RunnerView runner) async {
     if (_stoppingRunners.contains(runner.id)) return;
+    if (runner.status == 'busy') {
+      final job = runner.jobName?.trim() ?? '';
+      final confirmed = await showConfirmActionDialog(
+        context: context,
+        title: 'Parar ${runner.name}?',
+        message:
+            'Ele está executando ${job.isEmpty ? 'um job' : 'o job "$job"'}: '
+            'parar agora interrompe o job, que aparece como falho no GitHub.',
+        confirmLabel: 'Parar runner',
+        tone: SemanticTone.error,
+      );
+      if (!confirmed || !mounted) return;
+    }
     setState(() => _stoppingRunners.add(runner.id));
     try {
       await ref
@@ -906,7 +919,7 @@ class _RunnerHistoryBodyState extends ConsumerState<_RunnerHistoryBody> {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: <Widget>[
             Text(
-              'Total: $total registros',
+              'Total: ${countNoun(total, 'registro')}',
               style: context.textTheme.bodySmall?.copyWith(
                 color: context.colorScheme.onSurfaceVariant,
               ),

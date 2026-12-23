@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/form_validators.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
@@ -21,6 +22,25 @@ const List<(String, String)> _cronPresets = <(String, String)>[
   ('0 4 * * 0', 'Domingos às 04:00'),
 ];
 
+/// O desfecho de uma execução, igual no cartão da tarefa e no histórico.
+class _RunStatusChip extends StatelessWidget {
+  const _RunStatusChip(this.status);
+
+  final String status;
+
+  @override
+  Widget build(BuildContext context) {
+    final (label, tone) = switch (status) {
+      'success' || 'succeeded' || 'ok' => ('Concluída', SemanticTone.success),
+      'failed' || 'error' => ('Falhou', SemanticTone.error),
+      'skipped' => ('Não rodou', SemanticTone.warning),
+      'running' => ('Executando...', SemanticTone.info),
+      _ => (status, SemanticTone.info),
+    };
+    return SemanticChip(label: label, tone: tone, compact: true);
+  }
+}
+
 /// Tela de Tarefas Agendadas (paridade 100% com `ScheduledTasksPage.vue`).
 class ScheduledTasksPage extends ConsumerStatefulWidget {
   const ScheduledTasksPage({super.key});
@@ -31,10 +51,21 @@ class ScheduledTasksPage extends ConsumerStatefulWidget {
 
 class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
   final TextEditingController _searchCtrl = TextEditingController();
+  VoidCallback? _unsubscribe;
 
   @override
   void initState() {
     super.initState();
+    // O que mudou com o stream fora do ar não é reenviado; e ligar ou desligar
+    // uma área muda o que cada tarefa pode rodar.
+    final bus = ref.read(sseServiceProvider.notifier);
+    _unsubscribe = bus.onEvent(
+      <String>['stream:connected', 'stream:resync', 'areas:updated'],
+      (_, _) => bus.scheduleRefresh('scheduled_tasks', () async {
+        if (!mounted || !ref.read(scheduledTasksProvider).loaded) return;
+        await ref.read(scheduledTasksProvider.notifier).fetchTasks(quiet: true);
+      }),
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       ref.read(scheduledTasksProvider.notifier).fetchTasks();
@@ -44,6 +75,7 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
 
   @override
   void dispose() {
+    _unsubscribe?.call();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -54,16 +86,27 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
     String? presetTool,
     String? presetCron,
   }) async {
-    await ref.read(scheduledTasksProvider.notifier).fetchCatalog();
+    await ref.read(scheduledTasksProvider.notifier).fetchCatalog(force: true);
     if (!mounted) return;
+    final loaded = ref.read(scheduledTasksProvider);
+    if (loaded.catalog.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            loaded.catalogError ??
+                'Nenhuma ação disponível para agendar com as áreas ligadas.',
+          ),
+        ),
+      );
+      return;
+    }
 
     await showAdaptiveFormSheet<void>(
       context: context,
       title: existing == null
           ? 'Nova tarefa agendada'
           : 'Editar tarefa agendada',
-      subtitle:
-          'Configure a ferramenta, parâmetros JSON Schema e agendamento Cron.',
+      subtitle: 'Escolha o que fazer, com quais parâmetros e quando rodar.',
       maxWidth: 660,
       builder: (_) => _ScheduledTaskFormSheetBody(
         existing: existing,
@@ -220,6 +263,17 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                   onRetry: () =>
                       ref.read(scheduledTasksProvider.notifier).fetchTasks(),
                 )
+              else if (filtered.isEmpty && state.tasks.isNotEmpty)
+                EmptyStateView(
+                  title: 'Nenhuma tarefa encontrada',
+                  description:
+                      'Nada corresponde a "${_searchCtrl.text.trim()}".',
+                  icon: Icons.search_off,
+                  action: OutlinedButton(
+                    onPressed: () => setState(_searchCtrl.clear),
+                    child: const Text('Limpar busca'),
+                  ),
+                )
               else if (filtered.isEmpty)
                 EmptyStateView(
                   title: 'Nenhuma tarefa agendada',
@@ -247,7 +301,10 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                         : (task.enabled
                               ? SemanticTone.primary
                               : SemanticTone.secondary),
-                    trailing: auth.canWrite
+                    // Quem só pode parar a tarefa pausa, mas não retoma.
+                    trailing:
+                        auth.canWrite &&
+                            (task.canRun || (task.canStop && task.enabled))
                         ? Switch(
                             value: task.enabled,
                             onChanged: (v) async {
@@ -300,33 +357,23 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                                 ),
                               ),
                             if (task.running)
-                              const SemanticChip(
-                                label: 'Executando...',
-                                tone: SemanticTone.warning,
-                                compact: true,
-                              )
+                              const _RunStatusChip('running')
                             else if (task.lastStatus != null)
-                              SemanticChip(
-                                label: switch (task.lastStatus) {
-                                  'success' ||
-                                  'succeeded' ||
-                                  'ok' => 'Concluída',
-                                  'failed' || 'error' => 'Falhou',
-                                  'skipped' => 'Não rodou',
-                                  'running' => 'Executando',
-                                  _ => task.lastStatus!,
-                                },
-                                tone: switch (task.lastStatus) {
-                                  'success' ||
-                                  'succeeded' ||
-                                  'ok' => SemanticTone.success,
-                                  'failed' || 'error' => SemanticTone.error,
-                                  'skipped' => SemanticTone.warning,
-                                  _ => SemanticTone.info,
-                                },
-                                compact: true,
-                              ),
-                            if (task.ownerName != null)
+                              _RunStatusChip(task.lastStatus!),
+                            if (task.ownerId == null)
+                              const Tooltip(
+                                message:
+                                    'O usuário que assinava foi excluído, e a '
+                                    'tarefa vai falhar. Edite e salve para '
+                                    'assumi-la.',
+                                child: SemanticChip(
+                                  label: 'Sem responsável',
+                                  tone: SemanticTone.warning,
+                                  icon: Icons.person_off_outlined,
+                                  compact: true,
+                                ),
+                              )
+                            else if (task.ownerName != null)
                               SemanticChip(
                                 label: 'Por ${task.ownerName!}',
                                 tone: SemanticTone.secondary,
@@ -336,7 +383,11 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                         ),
                         const SizedBox(height: 8),
                         Text(
-                          'Próxima: ${task.isBlocked ? 'bloqueada' : (task.nextRunAt != null ? formatShortDateTime(task.nextRunAt) : '—')} · '
+                          'Próxima: ${task.isBlocked
+                              ? 'bloqueada'
+                              : !task.enabled
+                              ? 'pausada'
+                              : formatShortDateTime(task.nextRunAt, fallback: '—')} · '
                           'Última: ${formatRelativeTime(task.lastRunAt)}',
                           style: context.textTheme.bodySmall?.copyWith(
                             color: context.colorScheme.onSurfaceVariant,
@@ -350,12 +401,19 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                             style: context.textTheme.bodySmall,
                           ),
                         ],
+                        if (auth.canWrite && !task.canRun) ...<Widget>[
+                          const SizedBox(height: 8),
+                          NestedPanel(
+                            tone: SemanticTone.warning,
+                            child: Text(task.accessReason!),
+                          ),
+                        ],
                         const SizedBox(height: 10),
                         SymmetricalActionBar(
                           spacing: 8,
                           runSpacing: 8,
                           children: <Widget>[
-                            if (auth.canWrite)
+                            if (auth.canWrite && task.canRun)
                               FilledButton.tonalIcon(
                                 onPressed: task.running || task.isBlocked
                                     ? null
@@ -372,7 +430,7 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                                           ).showSnackBar(
                                             const SnackBar(
                                               content: Text(
-                                                'Execução disparada. Aguarde o retorno via SSE.',
+                                                'Execução iniciada. O resultado aparece aqui quando terminar.',
                                               ),
                                             ),
                                           );
@@ -390,24 +448,26 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                                 icon: const Icon(Icons.play_arrow, size: 18),
                                 label: const Text('Rodar agora'),
                               ),
-                            OutlinedButton.icon(
-                              onPressed: () => _openRunsSheet(task),
-                              icon: const Icon(Icons.history, size: 18),
-                              label: const Text('Histórico'),
-                            ),
-                            if (auth.canWrite) ...<Widget>[
+                            if (task.canRead)
+                              OutlinedButton.icon(
+                                onPressed: () => _openRunsSheet(task),
+                                icon: const Icon(Icons.history, size: 18),
+                                label: const Text('Histórico'),
+                              ),
+                            if (auth.canWrite && task.canRun)
                               OutlinedButton.icon(
                                 onPressed: () => _openTaskForm(existing: task),
                                 icon: const Icon(Icons.edit_outlined, size: 18),
                                 label: const Text('Editar'),
                               ),
+                            if (auth.canWrite && task.canStop)
                               OutlinedButton.icon(
                                 onPressed: () async {
                                   final ok = await showConfirmActionDialog(
                                     context: context,
                                     title: 'Excluir tarefa?',
                                     message:
-                                        'A tarefa "${task.name}" será removida permanentemente.',
+                                        'A tarefa "${task.name}" e o histórico de execuções dela serão removidos de vez.',
                                     confirmLabel: 'Excluir',
                                   );
                                   if (ok) {
@@ -439,7 +499,6 @@ class _ScheduledTasksPageState extends ConsumerState<ScheduledTasksPage> {
                                   ),
                                 ),
                               ),
-                            ],
                           ],
                         ),
                       ],
@@ -603,16 +662,13 @@ class _ScheduledTaskFormSheetBodyState
       orElse: () => null,
     );
     final props = asJsonMap(toolObj?.parameters['properties']);
+    final required = asStringList(toolObj?.parameters['required']);
 
     return Form(
       key: _formKey,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          if (_error != null) ...<Widget>[
-            NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
-            const SizedBox(height: 10),
-          ],
           TextFormField(
             controller: _nameCtrl,
             decoration: const InputDecoration(labelText: 'Nome da tarefa'),
@@ -628,11 +684,19 @@ class _ScheduledTaskFormSheetBodyState
           const SizedBox(height: 12),
           if (allTools.isNotEmpty)
             AppDropdownFormField<String>(
-              initialValue: allTools.any((t) => t.name == _selectedTool)
-                  ? _selectedTool
-                  : allTools.first.name,
+              initialValue: _selectedTool,
               decoration: const InputDecoration(labelText: 'Ferramenta / Ação'),
               items: <DropdownMenuItem<String>>[
+                // A da própria tarefa, quando a área dela está desligada:
+                // mostrar outra no lugar esconderia o que será salvo.
+                if (toolObj == null)
+                  DropdownMenuItem<String>(
+                    value: _selectedTool,
+                    child: Text(
+                      '$_selectedTool (indisponível)',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 for (final t in allTools)
                   DropdownMenuItem<String>(
                     value: t.name,
@@ -679,9 +743,11 @@ class _ScheduledTaskFormSheetBodyState
                       key: ValueKey<String>('$_selectedTool:${entry.key}'),
                       fieldName: entry.key,
                       schema: asJsonMap(entry.value),
+                      isRequired: required.contains(entry.key),
                       value: _args[entry.key],
                       onChanged: (val) {
                         setState(() {
+                          _preview = null;
                           if (val == null || (val is String && val.isEmpty)) {
                             _args.remove(entry.key);
                           } else {
@@ -698,7 +764,7 @@ class _ScheduledTaskFormSheetBodyState
           ],
           const SizedBox(height: 12),
           Text(
-            'Agenda (Cron de 5 campos)',
+            'Quando rodar',
             style: context.textTheme.labelLarge?.copyWith(
               fontWeight: FontWeight.w700,
             ),
@@ -727,9 +793,14 @@ class _ScheduledTaskFormSheetBodyState
               final cronField = TextFormField(
                 controller: _cronCtrl,
                 style: const TextStyle(fontFamily: 'monospace'),
+                onChanged: (_) => setState(() => _preview = null),
                 decoration: const InputDecoration(
                   labelText: 'Expressão Cron',
                   hintText: '0 3 * * *',
+                  helperText:
+                      'Minuto, hora, dia, mês e dia da semana, no horário do '
+                      'servidor.',
+                  helperMaxLines: 3,
                 ),
                 validator: FormValidators.required('Informe a expressão Cron.'),
               );
@@ -755,6 +826,7 @@ class _ScheduledTaskFormSheetBodyState
                 );
               }
               return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   Expanded(child: cronField),
                   const SizedBox(width: 8),
@@ -796,7 +868,7 @@ class _ScheduledTaskFormSheetBodyState
                   if (_preview!.nextRuns.isNotEmpty) ...<Widget>[
                     const SizedBox(height: 6),
                     Text(
-                      'Próximas execuções: ${_preview!.nextRuns.take(3).map(formatShortDateTime).join(' · ')}',
+                      'Próximas execuções, no horário deste aparelho: ${_preview!.nextRuns.take(3).map(formatShortDateTime).join(' · ')}',
                       style: context.textTheme.bodySmall,
                     ),
                   ],
@@ -811,6 +883,11 @@ class _ScheduledTaskFormSheetBodyState
             onChanged: (v) => setState(() => _enabled = v),
             title: const Text('Tarefa ativa'),
           ),
+          // Junto do botão: no celular, o topo do formulário já rolou.
+          if (_error != null) ...<Widget>[
+            const SizedBox(height: 8),
+            NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+          ],
           const SizedBox(height: 14),
           FilledButton.icon(
             onPressed: _saving ? null : _save,
@@ -836,17 +913,48 @@ class _SchemaFieldInput extends StatelessWidget {
     super.key,
     required this.fieldName,
     required this.schema,
+    required this.isRequired,
     required this.value,
     required this.onChanged,
   });
 
   final String fieldName;
   final Map<String, dynamic> schema;
+  final bool isRequired;
   final Object? value;
   final ValueChanged<Object?> onChanged;
 
+  static const Set<String> _scalarTypes = <String>{
+    'string',
+    'integer',
+    'number',
+  };
+
+  /// O texto digitado no tipo que o esquema pede. O que não converte segue
+  /// como texto: a central recusa dizendo qual campo está errado, em vez de a
+  /// tela descartar o valor e a tarefa rodar sem ele.
+  static Object? _parse(String type, String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) return null;
+    return switch (type) {
+      'integer' => int.tryParse(text) ?? text,
+      'number' => double.tryParse(text.replaceAll(',', '.')) ?? text,
+      'string' => raw,
+      _ => _tryDecode(text),
+    };
+  }
+
+  static Object? _tryDecode(String text) {
+    try {
+      return jsonDecode(text);
+    } on FormatException {
+      return text;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final label = isRequired ? '$fieldName *' : fieldName;
     final type = (schema['type'] ?? 'string').toString();
     final desc = schema['description']?.toString();
     final enumValues = schema['enum'] is List ? schema['enum'] as List : null;
@@ -857,7 +965,7 @@ class _SchemaFieldInput extends StatelessWidget {
         dense: true,
         value: value == true,
         onChanged: onChanged,
-        title: Text(fieldName),
+        title: Text(label),
         subtitle: desc != null ? Text(desc) : null,
       );
     }
@@ -866,11 +974,14 @@ class _SchemaFieldInput extends StatelessWidget {
       return AppDropdownFormField<Object?>(
         initialValue: enumValues.contains(value) ? value : null,
         decoration: InputDecoration(
-          labelText: fieldName,
+          labelText: label,
           helperText: desc,
+          helperMaxLines: 4,
           isDense: true,
         ),
         items: <DropdownMenuItem<Object?>>[
+          if (!isRequired)
+            const DropdownMenuItem<Object?>(child: Text('Padrão')),
           for (final item in enumValues)
             DropdownMenuItem<Object?>(
               value: item,
@@ -881,24 +992,43 @@ class _SchemaFieldInput extends StatelessWidget {
       );
     }
 
+    final itemType = asJsonMap(schema['items'])['type']?.toString();
+    final isSimpleList = type == 'array' && _scalarTypes.contains(itemType);
+    final isJson = !isSimpleList && !_scalarTypes.contains(type);
+    final current = value;
+    final hint = isSimpleList
+        ? 'Separe por vírgula.'
+        : isJson
+        ? 'Em JSON.'
+        : null;
     return TextFormField(
-      initialValue: value?.toString() ?? '',
-      keyboardType: (type == 'integer' || type == 'number')
+      initialValue: isSimpleList && current is List
+          ? current.join(', ')
+          : isJson && current != null && current is! String
+          ? jsonEncode(current)
+          : current?.toString() ?? '',
+      keyboardType: isJson
+          ? TextInputType.multiline
+          : (type == 'integer' || type == 'number')
           ? TextInputType.number
           : TextInputType.text,
+      minLines: isJson ? 3 : 1,
+      maxLines: isJson ? 8 : 1,
       decoration: InputDecoration(
-        labelText: fieldName,
-        helperText: desc,
+        labelText: label,
+        helperText: <String>[?desc, ?hint].join(' '),
+        helperMaxLines: 4,
         isDense: true,
       ),
       onChanged: (raw) {
-        if (type == 'integer') {
-          onChanged(int.tryParse(raw.trim()));
-        } else if (type == 'number') {
-          onChanged(double.tryParse(raw.trim()));
-        } else {
-          onChanged(raw);
+        if (!isSimpleList) {
+          onChanged(_parse(type, raw));
+          return;
         }
+        final items = <Object>[
+          for (final part in raw.split(',')) ?_parse(itemType!, part.trim()),
+        ];
+        onChanged(items.isEmpty ? null : items);
       },
     );
   }
@@ -917,27 +1047,49 @@ class _TaskRunsBodyState extends ConsumerState<_TaskRunsBody> {
   List<ScheduledTaskRun> _runs = const <ScheduledTaskRun>[];
   PaginationMeta? _meta;
   bool _loading = true;
+  String? _error;
 
   @override
   void initState() {
     super.initState();
-    _load(page: 1);
+    _load();
   }
 
-  Future<void> _load({int page = 1, bool append = false}) async {
-    setState(() => _loading = true);
+  /// Junta uma página à lista, sem repetir: uma execução nova empurra as
+  /// páginas, e a atualização ao vivo não recolhe o que já foi carregado. Uma
+  /// resposta atrasada não devolve ao "Executando" o que já terminou.
+  List<ScheduledTaskRun> _merge(List<ScheduledTaskRun> page) {
+    final byId = <int, ScheduledTaskRun>{for (final run in _runs) run.id: run};
+    for (final run in page) {
+      final isStale =
+          run.finishedAt == null && byId[run.id]?.finishedAt != null;
+      if (!isStale) byId[run.id] = run;
+    }
+    return byId.values.toList(growable: false)
+      ..sort((a, b) => b.id.compareTo(a.id));
+  }
+
+  Future<void> _load({int page = 1}) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       final res = await ref
           .read(scheduledTasksProvider.notifier)
           .fetchRuns(widget.task.id, page: page);
       if (!mounted) return;
       setState(() {
-        _runs = append ? <ScheduledTaskRun>[..._runs, ...res.runs] : res.runs;
-        _meta = res.meta;
+        _runs = _merge(res.runs);
+        if (_meta == null || page >= _meta!.currentPage) _meta = res.meta;
         _loading = false;
       });
-    } catch (_) {
-      if (mounted) setState(() => _loading = false);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = describeError(err);
+      });
     }
   }
 
@@ -946,12 +1098,15 @@ class _TaskRunsBodyState extends ConsumerState<_TaskRunsBody> {
     ref.listen<ScheduledTasksState>(scheduledTasksProvider, (prev, next) {
       if (prev?.lastEventSeq != next.lastEventSeq &&
           next.lastEventTaskId == widget.task.id) {
-        _load(page: 1);
+        _load();
       }
     });
 
     if (_loading && _runs.isEmpty) {
       return const LoadingStateView(message: 'Carregando execuções...');
+    }
+    if (_error != null && _runs.isEmpty) {
+      return ErrorStateView(message: _error!, onRetry: _load);
     }
     if (_runs.isEmpty) {
       return const EmptyStateView(
@@ -965,16 +1120,33 @@ class _TaskRunsBodyState extends ConsumerState<_TaskRunsBody> {
       children: <Widget>[
         for (final run in _runs) ...<Widget>[
           ExpansionTile(
+            key: ValueKey<int>(run.id),
             tilePadding: EdgeInsets.zero,
-            leading: StatusIndicator.fromStatus(run.status, compact: true),
-            title: Text(formatDateTime(run.startedAt)),
+            title: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                Text(formatDateTime(run.startedAt)),
+                _RunStatusChip(run.status),
+              ],
+            ),
             subtitle: Text(
-              '${run.trigger} · ${formatElapsedMs(run.durationMs)}'
+              '${run.trigger == 'manual' ? 'Rodada à mão' : 'Agendada'}'
+              '${run.durationMs != null ? ' · ${formatElapsedMs(run.durationMs)}' : ''}'
               '${run.message != null ? ' · ${run.message}' : ''}',
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),
             children: <Widget>[
+              if (run.message != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: SelectableText(run.message!),
+                  ),
+                ),
               if (run.result != null)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
@@ -990,12 +1162,16 @@ class _TaskRunsBodyState extends ConsumerState<_TaskRunsBody> {
           ),
           const Divider(height: 1),
         ],
+        if (_error != null) ...<Widget>[
+          const SizedBox(height: 10),
+          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+        ],
         if (_meta?.hasNext == true) ...<Widget>[
           const SizedBox(height: 10),
           OutlinedButton(
             onPressed: _loading
                 ? null
-                : () => _load(page: _meta!.currentPage + 1, append: true),
+                : () => _load(page: _meta!.currentPage + 1),
             child: const Text('Carregar mais'),
           ),
         ],

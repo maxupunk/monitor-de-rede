@@ -41,6 +41,17 @@ pub async fn find_enabled_for_scope<C: ConnectionTrait>(
         .await?)
 }
 
+/// A regra ainda vigia este alvo? O mesmo critério de
+/// [`find_enabled_for_scope`], para a regra que já está carregada.
+#[must_use]
+pub fn covers(rule: &alert_rules::Model, scope: AlertEvaluationScope) -> bool {
+    let dimension = |wanted: Option<i64>, target: Option<i64>| wanted.is_none() || wanted == target;
+    rule.enabled
+        && dimension(rule.site_id, scope.site_id)
+        && dimension(rule.device_id, scope.device_id)
+        && dimension(rule.monitor_id, scope.monitor_id)
+}
+
 /// Todas as regras, na ordem de id — a mesma de `GET /api/alert-rules`.
 ///
 /// # Errors

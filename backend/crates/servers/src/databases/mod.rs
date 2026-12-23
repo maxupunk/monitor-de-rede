@@ -28,6 +28,7 @@
 //! | [`restore`] | o laço que lê o arquivo e executa comando a comando |
 //! | [`service`] | o cadastro das conexões, com a senha cifrada |
 //! | [`backups`] | uma execução: dump de cada banco, envio, histórico, retenção |
+//! | [`safety`] | a marca da substituição que parou no meio, no MySQL/MariaDB |
 //! | [`import`] | a cópia baixada antes que volta ao histórico para ser restaurada |
 //! | [`jobs`] | o andamento ao vivo, pelo SSE |
 //! | [`schedule`] | o ciclo que dispara os backups automáticos |
@@ -45,6 +46,7 @@ pub mod notify;
 pub mod postgres;
 pub mod reach;
 pub mod restore;
+pub mod safety;
 pub mod schedule;
 pub mod service;
 pub mod sql;
@@ -309,6 +311,9 @@ pub enum DatabaseError {
     Io(String),
     #[error("O arquivo do backup está corrompido: a soma de verificação não confere")]
     Checksum,
+    /// Falhou antes de o banco que seria substituído mudar.
+    #[error("{0}")]
+    Untouched(Box<DatabaseError>),
 }
 
 impl DatabaseError {
@@ -322,8 +327,12 @@ impl DatabaseError {
     /// Falha de caminho, não de conteúdo: repetir pode dar certo. Senha
     /// errada, SQL recusado ou disco cheio falhariam igual de novo.
     #[must_use]
-    pub const fn is_transient(&self) -> bool {
-        matches!(self, Self::Unreachable(_) | Self::Dropped(_))
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Unreachable(_) | Self::Dropped(_) => true,
+            Self::Untouched(cause) => cause.is_transient(),
+            _ => false,
+        }
     }
 
     /// A restauração parou antes de mexer no banco: não conectou, o nome não
@@ -332,8 +341,16 @@ impl DatabaseError {
     pub const fn before_changes(&self) -> bool {
         matches!(
             self,
-            Self::Unreachable(_) | Self::Connection(_) | Self::Conflict(_) | Self::InvalidName(_)
+            Self::Unreachable(_)
+                | Self::Connection(_)
+                | Self::Conflict(_)
+                | Self::InvalidName(_)
+                | Self::Untouched(_)
         )
+    }
+
+    pub(crate) fn untouched(self) -> Self {
+        Self::Untouched(Box::new(self))
     }
 
     pub(crate) fn io(error: impl std::fmt::Display) -> Self {

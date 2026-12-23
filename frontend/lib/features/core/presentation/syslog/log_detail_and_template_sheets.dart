@@ -13,10 +13,11 @@ Future<void> showLogDetailSheet(
   required WidgetRef ref,
   required LogEntry entry,
   LogTemplateInfo? template,
+  String? sourceLabel,
 }) async {
   await showAdaptiveFormSheet<void>(
     context: context,
-    title: entry.deviceName ?? entry.hostname ?? entry.sourceIp,
+    title: sourceLabel ?? entry.deviceName ?? entry.hostname ?? entry.sourceIp,
     subtitle: formatDateTime(entry.receivedAt),
     maxWidth: 640,
     builder: (sheetCtx) => Column(
@@ -27,8 +28,7 @@ Future<void> showLogDetailSheet(
           runSpacing: 6,
           children: <Widget>[
             SemanticChip(
-              label: (entry.severityLabel ?? 'SEV ${entry.severity ?? '-'}')
-                  .toUpperCase(),
+              label: entry.severityText.toUpperCase(),
               tone: entry.severityTone,
               compact: true,
             ),
@@ -108,6 +108,8 @@ Future<void> showLogTemplateSheet(
     title: 'Classificação do padrão de log',
     subtitle: info.confirmed
         ? 'Confirmada pelo operador'
+        : info.category == null
+        ? 'Ainda sem categoria: escolha a que descreve este padrão'
         : 'Sugestão automática do Decisor',
     builder: (_) =>
         _LogTemplateSheetBody(entry: entry, info: info, parentContext: context),
@@ -131,13 +133,39 @@ class _LogTemplateSheetBody extends ConsumerStatefulWidget {
 }
 
 class _LogTemplateSheetBodyState extends ConsumerState<_LogTemplateSheetBody> {
-  late String _selectedCategory;
+  String? _selectedCategory;
   bool _saving = false;
+  String? _error;
 
   @override
   void initState() {
     super.initState();
-    _selectedCategory = widget.info.category ?? 'system';
+    final current = widget.info.category;
+    if (kLogCategories.any((c) => c.$1 == current)) _selectedCategory = current;
+  }
+
+  Future<void> _confirm(String category) async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final err = await ref
+        .read(logsProvider.notifier)
+        .confirmTemplate(widget.info.templateHash, category);
+    if (!mounted) return;
+    if (err != null) {
+      setState(() {
+        _saving = false;
+        _error = err;
+      });
+      return;
+    }
+    Navigator.of(context).pop();
+    if (widget.parentContext.mounted) {
+      ScaffoldMessenger.of(
+        widget.parentContext,
+      ).showSnackBar(const SnackBar(content: Text('Categoria confirmada.')));
+    }
   }
 
   @override
@@ -151,9 +179,7 @@ class _LogTemplateSheetBodyState extends ConsumerState<_LogTemplateSheetBody> {
         CodeViewer(title: 'Padrão', code: info.template),
         const SizedBox(height: 12),
         AppDropdownFormField<String>(
-          initialValue: kLogCategories.any((c) => c.$1 == _selectedCategory)
-              ? _selectedCategory
-              : 'system',
+          initialValue: _selectedCategory,
           decoration: const InputDecoration(labelText: 'Categoria'),
           items: <DropdownMenuItem<String>>[
             for (final (k, label) in kLogCategories)
@@ -170,6 +196,10 @@ class _LogTemplateSheetBodyState extends ConsumerState<_LogTemplateSheetBody> {
                 }
               : null,
         ),
+        if (_error != null) ...<Widget>[
+          const SizedBox(height: 12),
+          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+        ],
         const SizedBox(height: 14),
         Wrap(
           spacing: 8,
@@ -177,32 +207,15 @@ class _LogTemplateSheetBodyState extends ConsumerState<_LogTemplateSheetBody> {
           children: <Widget>[
             if (auth.canWrite)
               FilledButton.icon(
-                onPressed: _saving
+                onPressed: _saving || _selectedCategory == null
                     ? null
-                    : () async {
-                        setState(() => _saving = true);
-                        final err = await ref
-                            .read(logsProvider.notifier)
-                            .confirmTemplate(
-                              info.templateHash,
-                              _selectedCategory,
-                            );
-                        if (!context.mounted) return;
-                        Navigator.of(context).pop();
-                        if (widget.parentContext.mounted) {
-                          ScaffoldMessenger.of(
-                            widget.parentContext,
-                          ).showSnackBar(
-                            SnackBar(
-                              content: Text(err ?? 'Categoria confirmada.'),
-                            ),
-                          );
-                        }
-                      },
+                    : () => _confirm(_selectedCategory!),
                 icon: const Icon(Icons.check, size: 18),
                 label: const Text('Confirmar categoria'),
               ),
-            if (info.alertTemplate != null && info.alertTemplate!.isNotEmpty)
+            if (auth.canWrite &&
+                info.alertTemplate != null &&
+                info.alertTemplate!.isNotEmpty)
               OutlinedButton.icon(
                 onPressed: () {
                   Navigator.of(context).pop();

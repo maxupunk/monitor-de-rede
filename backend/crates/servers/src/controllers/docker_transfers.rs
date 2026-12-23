@@ -177,12 +177,19 @@ async fn repoint(
 ) -> AppResult<Response> {
     let transfer = repository::find(&ctx.db, id).await?;
     let status = repository::status_of(&transfer)?;
-    if matches!(
+    if !matches!(
         status,
-        TransferStatus::Running | TransferStatus::Failed | TransferStatus::Undone
+        TransferStatus::AwaitingDecision
+            | TransferStatus::SourceRetired
+            | TransferStatus::Completed
     ) {
         return Err(AppError::conflict(
             "Só depois do destino no ar os monitores e o deploy vão para ele",
+        ));
+    }
+    if runner::running_here(id) {
+        return Err(AppError::conflict(
+            "Esta migração está executando uma ação: espere ela terminar",
         ));
     }
     let moved = followers::repoint(&ctx.db, &transfer).await?;

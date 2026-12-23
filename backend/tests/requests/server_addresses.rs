@@ -149,6 +149,25 @@ async fn o_personalizado_ganha_id_do_servidor_e_exige_nome() {
             "{}",
             dados[4]
         );
+
+        // Marcado como padrão e depois removido: o padrão volta ao automático.
+        let id = dados[4]["id"].clone();
+        let marcado = request
+            .put("/api/server-addresses")
+            .json(&serde_json::json!({
+                "overrides": {},
+                "custom": [{ "id": id, "label": "Filial Norte", "value": "172.20.0.5" }],
+                "preferredId": id
+            }))
+            .await;
+        let corpo: serde_json::Value = serde_json::from_str(&marcado.text()).unwrap();
+        assert_eq!(corpo["preferredId"], id);
+        let removido = request
+            .put("/api/server-addresses")
+            .json(&serde_json::json!({ "overrides": {}, "custom": [], "preferredId": id }))
+            .await;
+        let corpo: serde_json::Value = serde_json::from_str(&removido.text()).unwrap();
+        assert!(corpo["preferredId"].is_null(), "{corpo}");
     })
     .await;
 }

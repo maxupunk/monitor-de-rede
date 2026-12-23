@@ -73,6 +73,9 @@ class ScheduledTask {
     this.ownerName,
     this.running = false,
     this.blockedReason,
+    this.accessReason,
+    this.canRead = true,
+    this.canStop = true,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -97,8 +100,20 @@ class ScheduledTask {
   /// Por que não roda agora (área desligada), decidido no backend. Com ele, a
   /// tela não oferece "Executar agora" nem anuncia a próxima execução.
   final String? blockedReason;
+
+  /// Por que este usuário não pode rodar, retomar nem editar (papel na área da
+  /// ferramenta), com o que fazer.
+  final String? accessReason;
+
+  /// Vê mensagem e histórico, que são dados da área da ferramenta.
+  final bool canRead;
+
+  /// Pode pausar e excluir; quem assina a tarefa sempre pode.
+  final bool canStop;
   final String createdAt;
   final String updatedAt;
+
+  bool get canRun => accessReason == null;
 
   bool get isBlocked => blockedReason != null && blockedReason!.isNotEmpty;
 
@@ -121,6 +136,9 @@ class ScheduledTask {
       ownerName: json['ownerName'] as String?,
       running: json['running'] == true,
       blockedReason: json['blockedReason'] as String?,
+      accessReason: json['accessReason'] as String?,
+      canRead: json['canRead'] != false,
+      canStop: json['canStop'] != false,
       createdAt: (json['createdAt'] ?? '').toString(),
       updatedAt: (json['updatedAt'] ?? '').toString(),
     );

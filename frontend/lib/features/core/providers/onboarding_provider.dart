@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/notifications/notifications_service.dart';
+import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/core/models/settings_models.dart';
 import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
@@ -75,10 +76,18 @@ class OnboardingNotifier extends Notifier<OnboardingState> {
     }
   }
 
-  /// Persiste todas as escolhas do assistente inicial de forma transacional por domínio.
-  /// Retorna o token do primeiro agente remoto criado (se solicitado).
-  Future<String?> commitInitialSetup({
-    required SystemPreferences preferences,
+  /// Grava as escolhas do assistente.
+  ///
+  /// As configurações (preferências, SNMP, VPN, endereço) vêm primeiro e a
+  /// falha de uma interrompe com o motivo: gravá-las de novo não duplica nada,
+  /// então dá para corrigir e tentar outra vez. Os cadastros (site, rede, DNS,
+  /// serviços, agente) vêm depois; o que não entrar volta em `failures`, para a
+  /// última etapa dizer o que ficou faltando em vez de "tudo pronto".
+  ///
+  /// `preferences` nula mantém as gravadas; campo de texto em branco também
+  /// não muda nem cria nada.
+  Future<({String? agentCommand, List<String> failures})> commitInitialSetup({
+    required SystemPreferences? preferences,
     String? defaultSnmpCommunity,
     String? lanAddressOverride,
     String? vpnPublicEndpoint,
@@ -96,7 +105,10 @@ class OnboardingNotifier extends Notifier<OnboardingState> {
     final api = ref.read(apiClientProvider);
     final settingsNotifier = ref.read(coreSettingsProvider.notifier);
 
-    await settingsNotifier.savePreferences(preferences);
+    if (preferences != null &&
+        !await settingsNotifier.savePreferences(preferences)) {
+      throw Exception(ref.read(coreSettingsProvider).preferencesError);
+    }
 
     // A comunidade SNMP padrão vira a credencial padrão (`snmp_profiles`).
     final community = (defaultSnmpCommunity ?? '').trim();
@@ -116,11 +128,25 @@ class OnboardingNotifier extends Notifier<OnboardingState> {
       );
     }
 
-    final lan = (lanAddressOverride ?? '').trim();
+    var lan = (lanAddressOverride ?? '').trim();
     if (lan.isNotEmpty) {
-      if (ref.read(coreSettingsProvider).addresses.isEmpty) {
-        await settingsNotifier.fetchServerAddresses();
+      await settingsNotifier.fetchServerAddresses(force: true);
+      final existing = ref.read(coreSettingsProvider);
+      // Sem a lista de verdade, gravar apagaria as correções e os endereços
+      // personalizados que já existem.
+      if (existing.addressesError != null) {
+        throw Exception(existing.addressesError);
       }
+      final current = existing.addresses
+          .where((entry) => entry.id == 'lan')
+          .firstOrNull;
+      // Igual ao que já vale: gravar congelaria o detectado, e a lista
+      // continuaria mostrando este IP depois de o servidor mudar de endereço.
+      if (current?.value == lan) {
+        lan = '';
+      }
+    }
+    if (lan.isNotEmpty) {
       final existing = ref.read(coreSettingsProvider);
       final existingOverrides = <String, String>{
         for (final entry in existing.addresses)
@@ -142,86 +168,119 @@ class OnboardingNotifier extends Notifier<OnboardingState> {
             },
       ];
       existingOverrides['lan'] = lan;
-      await settingsNotifier.saveServerAddresses(
+      final saved = await settingsNotifier.saveServerAddresses(
         overrides: existingOverrides,
         custom: existingCustom,
         preferredId: existing.preferredAddressId ?? 'lan',
         domainHttps: existing.domainHttps,
       );
+      if (!saved) {
+        throw Exception(ref.read(coreSettingsProvider).addressesError);
+      }
+    }
+
+    final failures = <String>[];
+    Future<void> attempt(String what, Future<void> Function() action) async {
+      try {
+        await action();
+      } catch (err) {
+        failures.add('$what: ${describeError(err)}');
+      }
     }
 
     if (enableNetwork) {
       int? createdSiteId;
       final cleanSite = (siteName ?? '').trim();
       if (cleanSite.isNotEmpty) {
-        final siteRes = await api
-            .post<Map<String, dynamic>>(
-              '/sites',
-              data: <String, dynamic>{'name': cleanSite},
-            )
-            .catchError((_) => <String, dynamic>{});
-        createdSiteId = parseIntOrNull(siteRes['id']);
+        await attempt('Site "$cleanSite"', () async {
+          // Outra aba, ou uma rodada anterior, pode já ter criado o mesmo.
+          final existing = asJsonMapList(await api.get<dynamic>('/sites'))
+              .where(
+                (site) =>
+                    site['name']?.toString().trim().toLowerCase() ==
+                    cleanSite.toLowerCase(),
+              )
+              .firstOrNull;
+          final site =
+              existing ??
+              await api.post<Map<String, dynamic>>(
+                '/sites',
+                data: <String, dynamic>{'name': cleanSite},
+              );
+          createdSiteId = parseIntOrNull(site['id']);
+        });
       }
       final cleanNet = (networkName ?? '').trim();
       final cleanCidr = (networkCidr ?? '').trim();
-      if (cleanNet.isNotEmpty && cleanCidr.isNotEmpty) {
-        await api
-            .post<dynamic>(
-              '/networks',
-              data: <String, dynamic>{
-                'name': cleanNet,
-                'cidr': cleanCidr,
-                'siteId': ?createdSiteId,
-              },
-            )
-            .catchError((_) => null);
+      if (cleanCidr.isNotEmpty) {
+        await attempt('Rede $cleanCidr', () async {
+          final exists = asJsonMapList(
+            await api.get<dynamic>('/networks'),
+          ).any((network) => network['cidr'] == cleanCidr);
+          if (exists) return;
+          await api.post<dynamic>(
+            '/networks',
+            data: <String, dynamic>{
+              'name': cleanNet.isEmpty ? cleanCidr : cleanNet,
+              'cidr': cleanCidr,
+              'siteId': ?createdSiteId,
+            },
+          );
+        });
       }
       final cleanDnsIp = (dnsIp ?? '').trim();
       final cleanDnsName = (dnsName ?? '').trim();
       if (cleanDnsIp.isNotEmpty) {
-        await api
-            .post<dynamic>(
-              '/dns/servers',
-              data: <String, dynamic>{
-                'name': cleanDnsName.isEmpty ? cleanDnsIp : cleanDnsName,
-                'address': cleanDnsIp,
-              },
-            )
-            .catchError((_) => null);
+        await attempt('DNS $cleanDnsIp', () async {
+          final exists = asJsonMapList(
+            await api.get<dynamic>('/dns/servers'),
+          ).any((server) => server['address'] == cleanDnsIp);
+          if (exists) return;
+          await api.post<dynamic>(
+            '/dns/servers',
+            data: <String, dynamic>{
+              'name': cleanDnsName.isEmpty ? cleanDnsIp : cleanDnsName,
+              'address': cleanDnsIp,
+            },
+          );
+        });
       }
       if (selectedSaas.isNotEmpty) {
-        await ref
-            .read(monitorsProvider.notifier)
-            .provisionSaasPresets(selectedSaas)
-            .catchError((_) => <String, dynamic>{});
+        await attempt(
+          'Serviços externos',
+          () => ref
+              .read(monitorsProvider.notifier)
+              .provisionSaasPresets(selectedSaas),
+        );
       }
     }
 
-    String? createdAgentToken;
+    String? agentCommand;
     final cleanAgent = (agentName ?? '').trim();
     if (enableServers && cleanAgent.isNotEmpty) {
-      final agentRes = await api
-          .post<Map<String, dynamic>>(
-            '/agents',
-            data: <String, dynamic>{'name': cleanAgent},
-          )
-          .catchError((_) => <String, dynamic>{});
-      final enrollment = agentRes['enrollment'] is Map
-          ? asJsonMap(agentRes['enrollment'])
-          : const <String, dynamic>{};
-      final commands = enrollment['commands'] is Map
-          ? asJsonMap(enrollment['commands'])
-          : const <String, dynamic>{};
-      createdAgentToken =
-          (commands['docker'] ?? enrollment['code'] ?? agentRes['token'])
-              as String?;
+      await attempt('Agente "$cleanAgent"', () async {
+        final agentRes = await api.post<Map<String, dynamic>>(
+          '/agents',
+          data: <String, dynamic>{'name': cleanAgent},
+        );
+        final enrollment = asJsonMap(agentRes['enrollment']);
+        final commands = asJsonMap(enrollment['commands']);
+        agentCommand =
+            (commands['docker'] ?? enrollment['code'] ?? agentRes['token'])
+                as String?;
+      });
     }
 
     await ref
         .read(notificationsProvider.notifier)
         .setLocalNotificationsEnabled(enableLocalNotifications);
-    await completeOnboarding();
-    return createdAgentToken;
+    if (!await completeOnboarding()) {
+      failures.add(
+        'A conclusão não foi registrada no servidor: o assistente pode abrir '
+        'de novo no próximo acesso.',
+      );
+    }
+    return (agentCommand: agentCommand, failures: failures);
   }
 
   Future<bool> checkAndOpenIfNeeded() async {
@@ -238,9 +297,11 @@ class OnboardingNotifier extends Notifier<OnboardingState> {
     return false;
   }
 
-  void openWizard() {
+  /// Abre com o estado do servidor já lido: é ele que diz ao assistente o que
+  /// já existe e não pode ser refeito com os valores de exemplo.
+  Future<void> openWizard() async {
+    await fetchStatus();
     state = state.copyWith(showWizard: true);
-    fetchStatus();
   }
 
   void dismissWizard({bool persistOnServer = false}) {
@@ -261,12 +322,18 @@ class OnboardingNotifier extends Notifier<OnboardingState> {
   Future<bool> completeOnboarding() async {
     state = state.copyWith(saving: true);
     try {
-      await ref
-          .read(apiClientProvider)
-          .post<dynamic>('/settings/onboarding/complete');
+      final saved = asJsonMap(
+        await ref
+            .read(apiClientProvider)
+            .post<dynamic>('/settings/onboarding/complete'),
+      );
       state = state.copyWith(
         saving: false,
-        status: state.status?.copyWith(completed: true, needsOnboarding: false),
+        status: state.status?.copyWith(
+          completed: true,
+          completedAt: saved['completedAt']?.toString(),
+          needsOnboarding: false,
+        ),
       );
       return true;
     } catch (_) {

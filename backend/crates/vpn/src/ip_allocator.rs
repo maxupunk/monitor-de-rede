@@ -151,6 +151,15 @@ pub fn validate_manual_ip(cidr: &str, ip_address: Ipv4Addr) -> AppResult<()> {
     Ok(())
 }
 
+/// O IP do cadastro não serve para o túnel: ausente, fora da faixa ou
+/// reservado. É o que a lista de peers avisa.
+#[must_use]
+pub fn is_misplaced(cidr: &str, ip_address: Option<&str>) -> bool {
+    ip_address
+        .and_then(|raw| raw.trim().parse::<Ipv4Addr>().ok())
+        .is_none_or(|ip| validate_manual_ip(cidr, ip).is_err())
+}
+
 /// Valida um IP informado manualmente: precisa pertencer ao CIDR, ser um host
 /// utilizável e estar livre.
 ///
@@ -184,6 +193,14 @@ pub async fn assert_available<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ip_do_cadastro_fora_da_faixa_ou_ausente_e_apontado() {
+        assert!(!is_misplaced("10.8.0.0/24", Some("10.8.0.5")));
+        for errado in [None, Some(""), Some("192.168.1.50"), Some("10.8.0.1")] {
+            assert!(is_misplaced("10.8.0.0/24", errado), "{errado:?}");
+        }
+    }
 
     #[test]
     fn ip_manual_rejeita_rede_broadcast_e_servidor() {

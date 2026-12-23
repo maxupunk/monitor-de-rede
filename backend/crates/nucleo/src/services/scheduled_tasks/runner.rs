@@ -15,10 +15,10 @@
 //! - Ferramenta de uma área desligada (ADR 017): o horário vira `skipped`,
 //!   com o motivo, e a tarefa volta a rodar quando a área volta.
 //! - A tarefa roda em nome de quem a salvou por último, com o papel que essa
-//!   pessoa tem **agora**: perdeu a escrita, a tarefa falha com o motivo.
+//!   pessoa tem **agora**: perdeu a escrita, ou o acesso à área da ferramenta
+//!   (ADR 019), a tarefa falha com o motivo.
 
 use std::{
-    str::FromStr,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -48,12 +48,15 @@ use crate::{
             run_guard::RunGuard,
             transaction::begin_write,
         },
-        users::Role,
     },
 };
-use netmonitor_core::ai::{
-    args::ToolArgs,
-    tools::{ToolOutput, UnattendedTools},
+use netmonitor_core::{
+    ai::{
+        args::ToolArgs,
+        tools::{ToolOutput, UnattendedTools},
+    },
+    areas::Area,
+    roles::{AreaAccess, Role},
 };
 
 /// Escopo do [`RunGuard`] das tarefas.
@@ -256,21 +259,15 @@ async fn owner(ctx: &AppContext, task: &scheduled_tasks::Model) -> Result<AuditA
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(orphan)?;
-    let role = Role::from_str(&user.role).map_err(|error| error.to_string())?;
-    if !user.active || !role.can_write() {
+    let access = AreaAccess::of_user(&user).map_err(|error| error.to_string())?;
+    if !access.role_in(Area::Core).is_some_and(Role::can_write) {
         return Err(format!(
             "{} não pode mais rodar ações (usuário inativo ou só de leitura): edite e salve a tarefa para assumi-la",
             user.name
         ));
     }
-    let admin_only = UnattendedTools::new()
-        .contract(&task.tool)
-        .is_ok_and(|contract| contract.admin_only);
-    if admin_only && role != Role::Admin {
-        return Err(format!(
-            "Só o administrador roda esta ação, e {} não é mais administrador",
-            user.name
-        ));
+    if let Some(refusal) = super::access::refusal_of_tool(&access, &task.tool) {
+        return Err(refusal.for_owner(&user.name));
     }
     Ok(AuditActor {
         user_id: Some(user.id),
@@ -336,12 +333,12 @@ async fn finish(
     if outcome.status == ScheduledTaskStatus::Failed {
         tracing::warn!(task_id = task.id, tool = %task.tool, message = ?run.message, "tarefa agendada falhou");
     }
-    events::publish(ctx, task.id, &task.name, Some(outcome.status)).await;
+    events::publish(ctx, task, Some(outcome.status)).await;
     Ok(view::run(run))
 }
 
-/// Execução manual disparada pelo usuário: exige papel de administrador para
-/// ferramentas `admin_only`, recusa se a área estiver desligada e propaga o
+/// Execução manual disparada pelo usuário: exige que ele alcance a ferramenta
+/// ([`super::access`]), recusa se a área estiver desligada e propaga o
 /// ator de quem disparou para a auditoria da ferramenta.
 ///
 /// # Errors
@@ -413,7 +410,7 @@ async fn start_inner(
     active.last_message = Set(None);
     active.update(&txn).await?;
     txn.commit().await?;
-    events::publish(ctx, task.id, &task.name, Some(ScheduledTaskStatus::Running)).await;
+    events::publish(ctx, &task, Some(ScheduledTaskStatus::Running)).await;
 
     let run_id = run.id;
     let ctx = ctx.clone();
@@ -524,7 +521,7 @@ pub async fn run_due(
                 true,
             )
             .await?;
-            events::publish(ctx, task.id, &task.name, Some(ScheduledTaskStatus::Skipped)).await;
+            events::publish(ctx, &task, Some(ScheduledTaskStatus::Skipped)).await;
             continue;
         }
         if let Some(area) = super::areas::disabled_area(&enabled, &task.tool) {
@@ -539,7 +536,7 @@ pub async fn run_due(
                 true,
             )
             .await?;
-            events::publish(ctx, task.id, &task.name, Some(ScheduledTaskStatus::Skipped)).await;
+            events::publish(ctx, &task, Some(ScheduledTaskStatus::Skipped)).await;
             continue;
         }
         match start(ctx, task.clone(), ScheduledTaskTrigger::Schedule, None).await {
@@ -555,7 +552,7 @@ pub async fn run_due(
                     false,
                 )
                 .await?;
-                events::publish(ctx, task.id, &task.name, None).await;
+                events::publish(ctx, &task, None).await;
             }
             Err(error) => {
                 tracing::warn!(%error, task_id = task.id, "falha ao disparar tarefa agendada");

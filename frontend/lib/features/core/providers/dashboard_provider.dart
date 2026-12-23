@@ -137,6 +137,12 @@ class DashboardNotifier extends Notifier<DashboardState> {
 
   @override
   DashboardState build() {
+    // O Riverpod reaproveita esta instância na troca de sessão: sem zerar, o
+    // painel esperaria para sempre o catálogo da conta anterior.
+    _catalogFuture = null;
+    _saving = null;
+    _hasLocalLayout = false;
+    _serverUnread = false;
     final rng = math.Random();
     final id = 'client-${rng.nextInt(1 << 30).toRadixString(36)}';
     return DashboardState(clientIdSession: id);

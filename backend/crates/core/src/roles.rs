@@ -71,6 +71,11 @@ impl FromStr for Role {
 /// areaRoles }`). Eventos `user:*` só chegam à conexão do próprio usuário.
 pub const ACCESS_UPDATED_EVENT: &str = "user:access_updated";
 
+/// O `role` do [`ACCESS_UPDATED_EVENT`] quando a sessão acabou (conta
+/// desativada, excluída ou senha trocada): a conexão SSE aberta deixa de
+/// receber qualquer evento e a tela volta para o login.
+pub const REVOKED_ROLE: &str = "revoked";
+
 /// Prefixo dos eventos que pertencem a um usuário só.
 pub const USER_EVENT_PREFIX: &str = "user:";
 
@@ -84,21 +89,40 @@ pub const USER_EVENT_PREFIX: &str = "user:";
 pub struct AreaAccess {
     global: Role,
     areas: std::collections::BTreeMap<Area, Role>,
+    /// Conta desativada, excluída ou com a sessão encerrada: sem acesso a
+    /// nada, nem ao Núcleo. Os papéis gravados continuam legíveis.
+    revoked: bool,
 }
 
 impl AreaAccess {
     #[must_use]
     pub fn new(global: Role, areas: std::collections::BTreeMap<Area, Role>) -> Self {
-        Self { global, areas }
+        Self {
+            global,
+            areas,
+            revoked: false,
+        }
     }
 
-    /// O acesso gravado no usuário (`role` + `area_roles`).
+    /// Sem acesso a nada.
+    #[must_use]
+    pub fn revoked() -> Self {
+        Self {
+            revoked: true,
+            ..Self::new(Role::Viewer, std::collections::BTreeMap::new())
+        }
+    }
+
+    /// O acesso gravado no usuário (`role` + `area_roles`); desativado, nenhum.
     ///
     /// # Errors
     ///
     /// Papel global inválido. Papel de área inválido é descartado (sem acesso).
     pub fn of_user(user: &crate::models::users::Model) -> AppResult<Self> {
-        Self::from_stored(&user.role, user.area_roles.as_ref())
+        Ok(Self {
+            revoked: !user.active,
+            ..Self::from_stored(&user.role, user.area_roles.as_ref())?
+        })
     }
 
     /// O acesso a partir do que fica gravado (ou viaja no evento
@@ -108,6 +132,9 @@ impl AreaAccess {
     ///
     /// Papel global inválido. Papel de área inválido é descartado (sem acesso).
     pub fn from_stored(role: &str, area_roles: Option<&serde_json::Value>) -> AppResult<Self> {
+        if role == REVOKED_ROLE {
+            return Ok(Self::revoked());
+        }
         let global = Role::from_str(role)?;
         let areas = area_roles
             .and_then(serde_json::Value::as_object)
@@ -124,20 +151,26 @@ impl AreaAccess {
         Ok(Self::new(global, areas))
     }
 
-    /// O acesso de um usuário pelo id. Sem usuário (ou sem achar), só o
-    /// Núcleo e só leitura — nunca mais do que se sabe.
+    /// O acesso de um usuário pelo id. Sem usuário identificado (ou sem
+    /// conseguir ler), só o Núcleo e só leitura — nunca mais do que se sabe;
+    /// usuário que não existe mais, nada.
     pub async fn load<C: sea_orm::ConnectionTrait>(db: &C, user_id: Option<i64>) -> Self {
         use sea_orm::EntityTrait;
         let user = match user_id {
-            Some(id) => crate::models::users::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten(),
+            Some(id) => match crate::models::users::Entity::find_by_id(id).one(db).await {
+                Ok(None) => return Self::revoked(),
+                found => found.ok().flatten(),
+            },
             None => None,
         };
         user.and_then(|user| Self::of_user(&user).ok())
             .unwrap_or_else(|| Self::new(Role::Viewer, std::collections::BTreeMap::new()))
+    }
+
+    /// A sessão acabou (ou a conta não vale mais)?
+    #[must_use]
+    pub const fn is_revoked(&self) -> bool {
+        self.revoked
     }
 
     #[must_use]
@@ -148,6 +181,9 @@ impl AreaAccess {
     /// O papel na área; `None` é sem acesso.
     #[must_use]
     pub fn role_in(&self, area: Area) -> Option<Role> {
+        if self.revoked {
+            return None;
+        }
         match (self.global, area) {
             (Role::Admin, _) => Some(Role::Admin),
             (global, Area::Core) => Some(global),
@@ -251,6 +287,19 @@ mod area_access_tests {
         assert!(!operador_docker.visible().contains(Area::Network));
         assert!(operador_docker.writable().contains(Area::Servers));
         assert!(!operador_docker.writable().contains(Area::Vpn));
+    }
+
+    #[test]
+    fn sessao_encerrada_nao_ve_nem_o_nucleo() {
+        let mut access = AreaAccess::from_stored(REVOKED_ROLE, None).unwrap();
+        assert!(Area::ALL.iter().all(|area| access.role_in(*area).is_none()));
+        // Nem o administrador desativado, com o papel ainda gravado.
+        access = AreaAccess {
+            revoked: true,
+            ..acesso(Role::Admin, &[])
+        };
+        assert!(Area::ALL.iter().all(|area| access.role_in(*area).is_none()));
+        assert!(!access.writable().contains(Area::Servers));
     }
 
     #[test]

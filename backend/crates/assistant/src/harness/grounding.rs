@@ -17,7 +17,9 @@ use serde_json::{json, Value};
 
 use crate::drivers::traits::AiMessage;
 use netmonitor_core::{
+    ai::tools::area_of_tool,
     alerts::contracts::AlertStatus,
+    areas::{Area, AreaSet},
     models::{_entities::alert_events, alert_rules, devices, monitors, scheduled_tasks},
     shared::errors::AppResult,
 };
@@ -462,6 +464,7 @@ async fn candidates_for_kind(
     ctx: &AppContext,
     conversation: &[AiMessage],
     kind: ResourceKind,
+    visible: AreaSet,
 ) -> Vec<String> {
     let mut out = Vec::new();
     match kind {
@@ -469,7 +472,8 @@ async fn candidates_for_kind(
             for name in containers_from_conversation(conversation) {
                 push_unique(&mut out, name);
             }
-            if let Ok(central) = crate::central::Central::from_context(ctx) {
+            let central = crate::central::Central::from_context(ctx).ok();
+            if let Some(central) = central.filter(|_| visible.contains(Area::Servers)) {
                 for name in central.container_names(ctx).await {
                     push_unique(&mut out, name);
                 }
@@ -545,7 +549,9 @@ async fn candidates_for_kind(
                 .await
             {
                 for row in rows {
-                    push_unique(&mut out, row.name);
+                    if visible.contains(area_of_tool(&row.tool).unwrap_or(Area::Core)) {
+                        push_unique(&mut out, row.name);
+                    }
                 }
             }
         }
@@ -567,11 +573,13 @@ fn option_matches_candidate(option: &str, candidates: &[String]) -> bool {
 /// Filtra opções inventadas de `ask_user` (ex.: containers/dispositivos do
 /// dataset de treino que não existem na sessão) e, quando a pergunta pede para
 /// escolher um recurso (container, dispositivo, alerta, regra), completa com
-/// todos os recursos reais disponíveis no ambiente.
+/// todos os recursos reais disponíveis no ambiente. `visible` são as áreas que
+/// quem conversa enxerga: nome de container ou de tarefa das outras não sai.
 pub async fn sanitize_ask_user_arguments(
     ctx: &AppContext,
     conversation: &[AiMessage],
     arguments: &Value,
+    visible: AreaSet,
 ) -> Value {
     let Some(question) = arguments.get("question").and_then(Value::as_str) else {
         return arguments.clone();
@@ -592,7 +600,7 @@ pub async fn sanitize_ask_user_arguments(
 
     let kind = asking_which_resource(question);
     let candidates = match kind {
-        Some(k) => candidates_for_kind(ctx, conversation, k).await,
+        Some(k) => candidates_for_kind(ctx, conversation, k, visible).await,
         None => Vec::new(),
     };
 

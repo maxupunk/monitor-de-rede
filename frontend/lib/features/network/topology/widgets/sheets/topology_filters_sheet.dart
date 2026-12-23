@@ -12,7 +12,7 @@ Future<void> showTopologyFiltersSheet({
   required List<SiteModel> sites,
   required ValueChanged<TopologyFilterSpec> onSpecChanged,
   required ValueChanged<int?> onSiteChanged,
-  required ValueChanged<TopologyLayoutKind> onLayoutSelected,
+  required Future<bool> Function(TopologyLayoutKind kind) onLayoutSelected,
 }) {
   return showAdaptiveFormSheet<void>(
     context: context,
@@ -42,7 +42,9 @@ class _TopologyFiltersSheetBody extends StatefulWidget {
   final List<SiteModel> sites;
   final ValueChanged<TopologyFilterSpec> onSpecChanged;
   final ValueChanged<int?> onSiteChanged;
-  final ValueChanged<TopologyLayoutKind> onLayoutSelected;
+
+  /// `false` quando o operador preferiu manter o desenho atual.
+  final Future<bool> Function(TopologyLayoutKind kind) onLayoutSelected;
 
   @override
   State<_TopologyFiltersSheetBody> createState() =>
@@ -89,10 +91,10 @@ class _TopologyFiltersSheetBodyState extends State<_TopologyFiltersSheetBody> {
             subtitle: kind.subtitle,
             icon: kind.icon,
             selected: _spec.layoutMode == kind,
-            onTap: () {
-              final next = _spec.copyWith(layoutMode: kind);
-              setState(() => _spec = next);
-              widget.onLayoutSelected(kind);
+            onTap: () async {
+              final applied = await widget.onLayoutSelected(kind);
+              if (!applied || !mounted) return;
+              setState(() => _spec = _spec.copyWith(layoutMode: kind));
             },
           ),
           const SizedBox(height: 8),

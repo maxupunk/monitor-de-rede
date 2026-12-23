@@ -13,7 +13,10 @@ use loco_rs::{app::AppContext, controller::extractor::auth};
 use netmonitor_core::{areas::AreaPolicies, roles::AreaAccess};
 use std::{collections::BTreeMap, str::FromStr};
 
-use crate::services::users::{request_is_allowed, Role};
+use crate::services::{
+    auth::session,
+    users::{request_is_allowed, Role},
+};
 
 pub use netmonitor_core::audit::AUTHENTICATED_USER_HEADER;
 
@@ -35,42 +38,13 @@ pub async fn require_jwt(
         }
     };
 
-    // Banco fora do ar **não** é sessão inválida. Enquanto os dois casos
-    // compartilhavam o 401, um "Connection pool timed out" — rotineiro quando o
-    // pool tinha uma conexão só — derrubava a sessão de quem estava logado: o
-    // `apiService` limpa o token e redireciona no 401, então o operador era
-    // deslogado por uma indisponibilidade de segundos. O 503 mantém a sessão e
-    // deixa o cliente tentar de novo.
-    let user = match crate::models::users::Model::find_by_pid(&ctx.db, &claims.claims.pid).await {
+    let user = match session::user_of(&ctx.db, &claims.claims).await {
         Ok(user) => user,
-        Err(loco_rs::model::ModelError::EntityNotFound) => {
-            tracing::warn!(pid = %claims.claims.pid, path = %parts.uri.path(), "usuário do JWT não existe no banco");
-            return (
-                StatusCode::UNAUTHORIZED,
-                axum::Json(serde_json::json!({ "message": "Não autenticado" })),
-            )
-                .into_response();
-        }
         Err(error) => {
-            tracing::error!(%error, pid = %claims.claims.pid, path = %parts.uri.path(), "falha ao consultar o usuário do JWT");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(
-                    serde_json::json!({ "message": "Serviço temporariamente indisponível. Tente novamente." }),
-                ),
-            )
-                .into_response();
+            tracing::warn!(%error, pid = %claims.claims.pid, path = %parts.uri.path(), "requisição de negócio recusada: a sessão não vale");
+            return error.into_response();
         }
     };
-
-    if !user.active {
-        tracing::info!(user_pid = %user.pid, path = %parts.uri.path(), "requisição de negócio recusada: usuário desativado");
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({ "message": "Este usuário está desativado. Procure um administrador." })),
-        )
-            .into_response();
-    }
 
     let Ok(role) = Role::from_str(&user.role) else {
         tracing::warn!(user_pid = %user.pid, role = %user.role, "requisição recusada: perfil inválido");

@@ -991,6 +991,13 @@ async fn restaurar_guarda_a_configuracao_anterior_no_destino() {
         arquivo["tables"]["sites"][0]["name"] = json!("Trocado");
         let restaurado = request.post("/api/backup/restore").json(&arquivo).await;
         assert_eq!(restaurado.status_code(), 200, "{}", restaurado.text());
+        // Quem leu o plano no meio da restauração o viu "em andamento".
+        let avisos_do_plano = event_outbox::Entity::find()
+            .filter(event_outbox::Column::Type.eq("backup_plan:updated"))
+            .count(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(avisos_do_plano, 1, "a troca do plano saiu com o histórico");
         let copia = corpo(&restaurado.text())["counts"]["safetyCopy"]
             .as_str()
             .expect("cópia de segurança")
@@ -1029,6 +1036,62 @@ async fn restaurar_guarda_a_configuracao_anterior_no_destino() {
             }))
             .await;
         assert_eq!(recusado.status_code(), 422, "{}", recusado.text());
+    })
+    .await;
+    std::env::remove_var("STORAGE_LOCAL_ROOT");
+}
+
+/// A retenção protege as cópias de uma central recém-refeita e vazia, mas vale
+/// na que só tem a área Servidores: ali não há site nem equipamento.
+#[tokio::test]
+#[serial]
+async fn retencao_espera_o_primeiro_cadastro_de_qualquer_area() {
+    let raiz = tempfile::tempdir().expect("temporário");
+    std::env::set_var("STORAGE_LOCAL_ROOT", raiz.path());
+    let pasta = raiz.path().join("copias/netmonitor-backups");
+    std::fs::create_dir_all(&pasta).unwrap();
+    let antiga = pasta.join("netmonitor-backup-20200101-000000.json");
+    std::fs::write(&antiga, "{}").unwrap();
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        entrar(&mut request, &ctx).await;
+        let criado = request
+            .post("/api/storages")
+            .json(&json!({
+                "name": "Disco", "provider": "local",
+                "config": { "type": "local", "basePath": "copias" }
+            }))
+            .await;
+        assert_eq!(criado.status_code(), 201, "{}", criado.text());
+        let destino = corpo(&criado.text())["id"].as_i64().unwrap();
+        let plano = request
+            .put("/api/backup/system")
+            .json(&json!({
+                "storageDestinationId": destino, "backupEnabled": false,
+                "backupIntervalHours": 24, "backupRetention": 1
+            }))
+            .await;
+        assert_eq!(plano.status_code(), 200, "{}", plano.text());
+
+        let vazia = request.post("/api/backup/system/run").await;
+        assert_eq!(vazia.status_code(), 201, "{}", vazia.text());
+        assert_eq!(corpo(&vazia.text())["pruned"], json!(0));
+        assert!(antiga.exists(), "a central vazia apagou a cópia antiga");
+
+        let banco = request
+            .post("/api/databases")
+            .json(&json!({
+                "name": "ERP", "engine": "postgres", "host": "127.0.0.1", "port": 5432,
+                "username": "u", "password": "x", "sslMode": "disable", "databases": [],
+                "storageDestinationId": null, "backupEnabled": false,
+                "backupIntervalHours": 24, "backupRetention": 7
+            }))
+            .await;
+        assert_eq!(banco.status_code(), 201, "{}", banco.text());
+        // O nome da cópia tem precisão de segundo.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let cheia = request.post("/api/backup/system/run").await;
+        assert_eq!(cheia.status_code(), 201, "{}", cheia.text());
+        assert!(!antiga.exists(), "sem retenção na central só de Servidores");
     })
     .await;
     std::env::remove_var("STORAGE_LOCAL_ROOT");

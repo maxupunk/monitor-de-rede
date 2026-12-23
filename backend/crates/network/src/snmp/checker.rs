@@ -8,7 +8,7 @@ use crate::snmp::{
     collectors::{
         collect_cpu, collect_memory, interface_monitor_status, status_label, OID_SYS_UPTIME,
     },
-    profiles::format_sensor_value,
+    profiles::{format_sensor_value, NO_READING},
 };
 use agent_protocol::monitoring::{CheckMetric, CheckResult, MonitorStatus};
 use netmonitor_core::{
@@ -289,7 +289,7 @@ async fn sensor_metric(
             .into_iter()
             .collect(),
         data: serde_json::json!({
-            "reading": formatted.unwrap_or_else(|| "Sem leitura".into()),
+            "reading": formatted.unwrap_or_else(|| NO_READING.into()),
             "unit": unit,
             "dataType": config.data_type.as_deref().unwrap_or("float"),
             "value": val,
@@ -416,6 +416,7 @@ async fn resolve_interface_index(
             .values()
             .flatten()
             .map(|value| value.text())
+            .filter(|text| !text.trim().is_empty())
             .peekable();
         if known.peek().is_none() || known.any(|text| text.trim().eq_ignore_ascii_case(target_name))
         {
@@ -565,6 +566,26 @@ mod tests {
         .await;
         assert_eq!(result.status, MonitorStatus::Down);
         assert!(result.metrics.is_empty());
+    }
+
+    /// Agente que devolve o nome vazio não desmente o índice gravado: a
+    /// descoberta deu à porta um rótulo que não existe no equipamento.
+    #[tokio::test]
+    async fn nome_vazio_no_agente_nao_derruba_o_monitor() {
+        let agent = TestAgent::start(&[
+            ("1.3.6.1.2.1.2.2.1.2.7", text("")),
+            ("1.3.6.1.2.1.2.2.1.7.7", Value::Integer(1)),
+            ("1.3.6.1.2.1.2.2.1.8.7", Value::Integer(1)),
+        ])
+        .await;
+        let result = executa(
+            &agent,
+            serde_json::json!({
+                "metric": "interface_status", "ifIndex": 7, "ifName": "eth7"
+            }),
+        )
+        .await;
+        assert_eq!(result.status, MonitorStatus::Up, "{:?}", result.message);
     }
 
     /// Depois de um reboot o índice gravado pode ser de outra porta.

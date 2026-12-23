@@ -4,6 +4,11 @@ import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
+import 'package:netmonitor_app/core/realtime/stream_resync.dart';
+
+/// Conferir, criar e diagnosticar falam com o GitHub várias vezes (até 15 s
+/// cada) e com o agente, antes de responder.
+const Duration _githubTimeout = Duration(seconds: 90);
 
 /// Estado em memória dos pools e limites por servidor de runners (ADR 029).
 ///
@@ -64,7 +69,13 @@ class CiRunnersState {
 /// `deploys:runner-host`).
 class CiRunnersNotifier extends Notifier<CiRunnersState> {
   @override
-  CiRunnersState build() => const CiRunnersState();
+  CiRunnersState build() {
+    // A remoção de um pool que passou com o SSE caído não é reenviada.
+    onSseReconnected(ref, () {
+      if (state.loaded) fetchPools();
+    });
+    return const CiRunnersState();
+  }
 
   ApiClient get _api => ref.read(apiClientProvider);
 
@@ -186,6 +197,7 @@ class CiRunnersNotifier extends Notifier<CiRunnersState> {
     final raw = await _api.post<Map<String, dynamic>>(
       '/deploys/runners/github/readiness',
       data: input.toJson(),
+      timeout: _githubTimeout,
     );
     return RunnerReadinessView.fromJson(raw);
   }
@@ -195,6 +207,7 @@ class CiRunnersNotifier extends Notifier<CiRunnersState> {
     final raw = await _api.post<Map<String, dynamic>>(
       '/deploys/runners/github/pools',
       data: input.toJson(),
+      timeout: _githubTimeout,
     );
     final created = RunnerPoolView.fromJson(raw);
     state = state.copyWith(
@@ -253,6 +266,7 @@ class CiRunnersNotifier extends Notifier<CiRunnersState> {
         'connectionId': connectionId,
         'repository': repository,
       },
+      timeout: _githubTimeout,
     );
   }
 
@@ -274,6 +288,7 @@ class CiRunnersNotifier extends Notifier<CiRunnersState> {
   Future<RunnerPoolDiagnostics> fetchDiagnostics(int poolId) async {
     final raw = await _api.get<Map<String, dynamic>>(
       '/deploys/runners/pools/$poolId/diagnostics',
+      timeout: _githubTimeout,
     );
     return RunnerPoolDiagnostics.fromJson(raw);
   }

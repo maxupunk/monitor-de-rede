@@ -266,9 +266,9 @@ class _SitesPageState extends ConsumerState<SitesPage> {
               ],
               if (state.loading && state.items.isEmpty)
                 const LoadingStateView(message: 'Carregando sites...')
-              else if (state.error != null && state.items.isEmpty)
+              else if (state.loadError != null && state.items.isEmpty)
                 ErrorStateView(
-                  message: state.error!,
+                  message: state.loadError!,
                   onRetry: () => ref.read(sitesProvider.notifier).fetchSites(),
                 )
               else if (filtered.isEmpty && query.isNotEmpty)

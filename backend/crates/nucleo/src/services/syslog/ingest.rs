@@ -101,7 +101,7 @@ impl Ingestor {
         };
 
         let recebido_em = Utc::now();
-        let texto = String::from_utf8_lossy(bruto);
+        let texto = parser::decode(bruto);
         let parsed = parser::parse(texto.trim(), recebido_em);
 
         if masked {

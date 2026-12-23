@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
     ai::platform::{mib, rfc3339, PlatformSection},
+    areas::Area,
     shared::errors::AppResult,
 };
 use serde_json::{json, Value};
@@ -20,6 +21,10 @@ pub struct VpnStatus;
 impl PlatformSection for VpnStatus {
     fn key(&self) -> &'static str {
         "vpn"
+    }
+
+    fn area(&self) -> Area {
+        Area::Vpn
     }
 
     async fn report(

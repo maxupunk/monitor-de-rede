@@ -209,6 +209,40 @@ void main() {
     expect(config.containsKey('expectedStatus'), isFalse);
   });
 
+  testWidgets('HTTP: salvar sem mexer mantém o código esperado', (
+    tester,
+  ) async {
+    final api = _api();
+    await _open(
+      tester,
+      api,
+      existing: _monitor('http', <String, dynamic>{
+        'url': 'http://127.0.0.1/',
+        'expectedStatus': 401,
+      }, target: 'http://127.0.0.1/'),
+    );
+    await tester.tap(find.text('Salvar alterações'));
+    await tester.pumpAndSettle();
+    final config = _config(api.to('PUT /monitors/5').single.body! as Map);
+    expect(config['acceptedStatusCodes'], <int>[401]);
+  });
+
+  testWidgets('tentativas acima do teto da central voltam para ele', (
+    tester,
+  ) async {
+    final api = _api();
+    await _open(
+      tester,
+      api,
+      existing: _monitor('ping', <String, dynamic>{
+        'host': '127.0.0.2',
+      }, retryCount: 9),
+    );
+    await tester.tap(find.text('Salvar alterações'));
+    await tester.pumpAndSettle();
+    expect((api.to('PUT /monitors/5').single.body! as Map)['retryCount'], 5);
+  });
+
   testWidgets('trocar o tipo não carrega o alvo do tipo antigo', (
     tester,
   ) async {
@@ -285,12 +319,13 @@ void main() {
     });
   });
 
-  testWidgets('editar não oferece desvincular: a central ignoraria', (
+  testWidgets('editar pode desvincular o dispositivo e voltar à central', (
     tester,
   ) async {
+    final api = _api();
     await _open(
       tester,
-      _api(),
+      api,
       existing: _monitor(
         'ping',
         <String, dynamic>{'host': '127.0.0.2'},
@@ -298,9 +333,16 @@ void main() {
         probeId: 7,
       ),
     );
-    await tester.tap(find.textContaining('Roteador').last);
+    await _pick(tester, 'Roteador (127.0.0.2)', 'Sem vínculo');
+    await _pick(tester, 'Agente A', 'Central (execução local)');
+    await tester.tap(find.text('Salvar alterações'));
     await tester.pumpAndSettle();
-    expect(find.text('Sem vínculo'), findsNothing);
+    final body = api.to('PUT /monitors/5').single.body! as Map;
+    // O nulo explícito é o que desvincula na central.
+    expect(body.containsKey('deviceId'), isTrue);
+    expect(body['deviceId'], isNull);
+    expect(body.containsKey('probeId'), isTrue);
+    expect(body['probeId'], isNull);
   });
 
   testWidgets('cabe em 360 px com os campos de SNMP', (tester) async {

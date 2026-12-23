@@ -13,7 +13,9 @@ use crate::{
     controllers::{areas, auth_guard::require_admin},
     dtos::areas::OnboardingIntentInput,
     services::{
-        audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
+        audit::{
+            record_setting, AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType,
+        },
         onboarding,
         preferences::{self, Preferences},
         server_addresses,
@@ -35,9 +37,21 @@ async fn show(State(ctx): State<AppContext>) -> AppResult<Response> {
 /// valer — não o que foi digitado.
 async fn update(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Json(entrada): Json<Preferences>,
 ) -> AppResult<Response> {
-    Ok(format::json(preferences::save(&ctx.db, entrada).await?)?)
+    let antes = preferences::load(&ctx.db).await?;
+    let depois = preferences::save(&ctx.db, entrada).await?;
+    record_setting(
+        &ctx.db,
+        &headers,
+        "Preferências do sistema",
+        "Preferências do sistema alteradas",
+        &antes,
+        &depois,
+    )
+    .await;
+    Ok(format::json(depois)?)
 }
 
 /// `GET /api/settings/onboarding` — status do assistente inicial e dados detectados.
@@ -48,7 +62,18 @@ async fn onboarding_status(State(ctx): State<AppContext>) -> AppResult<Response>
 }
 
 /// `POST /api/settings/onboarding/complete` — marca o onboarding como concluído.
-async fn complete_onboarding(State(ctx): State<AppContext>) -> AppResult<Response> {
+/// Só admin, como o resto do assistente: concluído por outro papel, ele nunca
+/// abriria para quem de fato configura a central.
+async fn complete_onboarding(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    require_admin(
+        &ctx,
+        &headers,
+        "Apenas administradores concluem a configuração inicial.",
+    )
+    .await?;
     Ok(format::json(onboarding::mark_completed(&ctx.db).await?)?)
 }
 

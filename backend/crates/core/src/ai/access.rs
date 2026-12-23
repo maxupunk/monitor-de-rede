@@ -7,11 +7,48 @@ use sea_orm::EntityTrait;
 
 use super::args::ToolArgs;
 use crate::{
-    areas::Area,
+    areas::{self, Area, AreaSet},
     models::users,
     roles::{AreaAccess, Role},
     shared::errors::{AppError, AppResult},
 };
+
+/// As áreas que esta chamada alcança: as ligadas e, com usuário identificado,
+/// só as que ele enxerga (ADR 019). Rotina sem usuário vê todas as ligadas.
+///
+/// # Errors
+///
+/// Erro do banco.
+pub async fn visible_areas(ctx: &AppContext, args: &ToolArgs) -> AppResult<AreaSet> {
+    let enabled = AreaSet::from_enabled(&areas::load(&ctx.db).await?);
+    Ok(match args.actor().user_id {
+        Some(user_id) => {
+            enabled.intersect(AreaAccess::load(&ctx.db, Some(user_id)).await.visible())
+        }
+        None => enabled,
+    })
+}
+
+/// Por que esta chamada não pode ler dado de `area`; `None` quando pode. Para
+/// a ferramenta do Núcleo que também entrega dado de uma área (a fonte
+/// `docker` do `grep`, a seção `vpn` do estado da plataforma).
+///
+/// # Errors
+///
+/// Erro do banco.
+pub async fn area_refusal(
+    ctx: &AppContext,
+    args: &ToolArgs,
+    area: Area,
+) -> AppResult<Option<String>> {
+    if area == Area::Core || visible_areas(ctx, args).await?.contains(area) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "A área {} está desligada ou você não tem acesso a ela.",
+        area.title()
+    )))
+}
 
 /// O id do usuário da conversa, se o papel dele passa em `allowed`; senão a
 /// recusa com `refusal`, que a IA repassa ao usuário.

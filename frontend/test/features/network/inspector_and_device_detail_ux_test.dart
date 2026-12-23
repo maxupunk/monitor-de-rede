@@ -177,6 +177,7 @@ void main() {
             await tester.pumpWidget(
               ProviderScope(
                 overrides: <Override>[
+                  authProvider.overrideWith(_AdminAuthNotifier.new),
                   topologyProvider.overrideWith(_StubTopologyNotifier.new),
                   devicesProvider.overrideWith(_StubDevicesNotifier.new),
                   topologyNodeInterfacesProvider.overrideWith(
@@ -286,6 +287,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: <Override>[
+              authProvider.overrideWith(_AdminAuthNotifier.new),
               topologyProvider.overrideWith(_StubTopologyNotifier.new),
               devicesProvider.overrideWith(_StubDevicesNotifier.new),
               aiDrawerBuilderProvider.overrideWith(
@@ -383,14 +385,17 @@ void main() {
     );
 
     testWidgets(
-      'Respects canWrite=false, hasIp=false, isSystem=true, and pingLoading=true cleanly',
+      'Respects viewer role, hasIp=false, isSystem=true and denied diagnostics cleanly',
       (tester) async {
         _setViewport(tester, const Size(420, 820));
 
-        // 1) Read-only (canWrite=false) sem IA -> sem menu redundante, Até a raiz e Testar enlace diretos
+        // 1) Quem só consulta, sem IA -> sem menu redundante nem diagnóstico que o servidor recusa, Até a raiz e Testar enlace diretos
         await tester.pumpWidget(
           ProviderScope(
+            // Sem a chave, o escopo anterior seria reaproveitado com o papel dele.
+            key: const ValueKey<String>('cenario-1'),
             overrides: <Override>[
+              authProvider.overrideWith(_ViewerAuthNotifier.new),
               topologyProvider.overrideWith(_StubTopologyNotifier.new),
               devicesProvider.overrideWith(_StubDevicesNotifier.new),
               topologyNodeInterfacesProvider.overrideWith(
@@ -408,8 +413,8 @@ void main() {
                     allNodes: const <TopologyNodeModel>[_sampleRouterNode],
                     allEdges: const <TopologyEdgeModel>[],
                     pluginActions: const <TopologyPluginActionModel>[],
+                    pingLoading: false,
                     canWrite: false,
-                    pingLoading: true,
                     onClose: () {},
                     onQuickPing: () {},
                     onDismissPing: () {},
@@ -434,8 +439,8 @@ void main() {
 
         expect(tester.takeException(), isNull);
         expect(find.text('Detalhes'), findsOneWidget);
-        expect(find.text('Ping rápido'), findsOneWidget);
-        expect(find.text('Traceroute'), findsOneWidget);
+        expect(find.text('Ping rápido'), findsNothing);
+        expect(find.text('Traceroute'), findsNothing);
         expect(find.text('Traçar caminho'), findsOneWidget);
         expect(find.text('Até a raiz'), findsOneWidget);
         expect(find.text('Testar enlace'), findsOneWidget);
@@ -444,18 +449,12 @@ void main() {
         expect(find.text('Novo link'), findsNothing);
         expect(find.text('Conectar no mapa'), findsNothing);
 
-        final pingBtn = tester.widget<FilledButton>(
-          find.ancestor(
-            of: find.text('Ping rápido'),
-            matching: find.byType(FilledButton),
-          ),
-        );
-        expect(pingBtn.onPressed, isNull);
-
         // 2) Switch não gerenciado sem IP -> oculta Ping rápido e Traceroute
         await tester.pumpWidget(
           ProviderScope(
+            key: const ValueKey<String>('cenario-2'),
             overrides: <Override>[
+              authProvider.overrideWith(_AdminAuthNotifier.new),
               topologyProvider.overrideWith(_StubTopologyNotifier.new),
               devicesProvider.overrideWith(_StubDevicesNotifier.new),
               topologyNodeInterfacesProvider.overrideWith(
@@ -509,7 +508,9 @@ void main() {
         // 3) Nó de sistema (isSystem=true) com IP -> oculta Ping rápido e Editar, mantém Traceroute
         await tester.pumpWidget(
           ProviderScope(
+            key: const ValueKey<String>('cenario-3'),
             overrides: <Override>[
+              authProvider.overrideWith(_AdminAuthNotifier.new),
               topologyProvider.overrideWith(_StubTopologyNotifier.new),
               devicesProvider.overrideWith(_StubDevicesNotifier.new),
               topologyNodeInterfacesProvider.overrideWith(
@@ -604,6 +605,7 @@ void main() {
           await tester.pumpWidget(
             ProviderScope(
               overrides: <Override>[
+                authProvider.overrideWith(_AdminAuthNotifier.new),
                 topologyProvider.overrideWith(_StubTopologyNotifier.new),
               ],
               child: MaterialApp(
@@ -648,6 +650,7 @@ void main() {
           await tester.pumpWidget(
             ProviderScope(
               overrides: <Override>[
+                authProvider.overrideWith(_AdminAuthNotifier.new),
                 topologyProvider.overrideWith(_StubTopologyNotifier.new),
               ],
               child: MaterialApp(
@@ -696,6 +699,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: <Override>[
+              authProvider.overrideWith(_AdminAuthNotifier.new),
               topologyProvider.overrideWith(_StubTopologyNotifier.new),
             ],
             child: MaterialApp(
@@ -964,6 +968,7 @@ void main() {
                   child: DeviceDetailActionsBar(
                     device: _sampleDevice(),
                     canWrite: true,
+                    canWriteNetwork: true,
                     networkEnabled: true,
                     pollingSnmp: false,
                     isCompact: true,
@@ -1001,7 +1006,7 @@ void main() {
         _setViewport(tester, const Size(1100, 700));
         final fired = <String>[];
 
-        // 1) Read-only: oculta ações de escrita/exclusão e promove Traceroute a CTA primário
+        // 1) Read-only: oculta escrita, exclusão e o diagnóstico, que o servidor recusa
         await tester.pumpWidget(
           ProviderScope(
             overrides: <Override>[
@@ -1033,13 +1038,8 @@ void main() {
         expect(find.text('Editar'), findsNothing);
         expect(find.text('Excluir'), findsNothing);
         expect(find.text('Poll SNMP'), findsNothing);
-        expect(
-          find.ancestor(
-            of: find.text('Traceroute'),
-            matching: find.byType(FilledButton),
-          ),
-          findsOneWidget,
-        );
+        expect(find.text('Traceroute'), findsNothing);
+        expect(find.text('Playbook'), findsNothing);
 
         // 2) Callbacks + pollingSnmp=true desabilita Poll SNMP
         await tester.pumpWidget(
@@ -1051,6 +1051,7 @@ void main() {
                 child: DeviceDetailActionsBar(
                   device: _sampleDevice(),
                   canWrite: true,
+                  canWriteNetwork: true,
                   networkEnabled: true,
                   pollingSnmp: true,
                   isCompact: false,
@@ -1094,5 +1095,62 @@ void main() {
         }
       },
     );
+  });
+
+  testWidgets('ping em andamento desabilita o botão do inspetor', (
+    tester,
+  ) async {
+    _setViewport(tester, const Size(420, 820));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          authProvider.overrideWith(_AdminAuthNotifier.new),
+          topologyProvider.overrideWith(_StubTopologyNotifier.new),
+          devicesProvider.overrideWith(_StubDevicesNotifier.new),
+          topologyNodeInterfacesProvider.overrideWith(
+            (ref, deviceId) async => const <DeviceInterfaceModel>[],
+          ),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          home: Scaffold(
+            body: SizedBox(
+              width: 360,
+              height: 780,
+              child: TopologyNodeInspectorCard(
+                node: _sampleRouterNode,
+                allNodes: const <TopologyNodeModel>[_sampleRouterNode],
+                allEdges: const <TopologyEdgeModel>[],
+                pluginActions: const <TopologyPluginActionModel>[],
+                canWrite: true,
+                pingLoading: true,
+                onClose: () {},
+                onQuickPing: () {},
+                onDismissPing: () {},
+                onOpenDetails: () {},
+                onTracePathFromNode: () {},
+                onTraceUpstream: () {},
+                onTraceroute: () {},
+                onStartLinkTest: () {},
+                onNewLinkFromNode: () {},
+                onConnectOnMapFromNode: () {},
+                onEditDevice: () {},
+                onOpenPluginsTab: () {},
+                onFocusNeighbor: (_) {},
+                onInspectEdge: (_) {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final pingBtn = tester.widget<FilledButton>(
+      find.ancestor(
+        of: find.text('Ping rápido'),
+        matching: find.byType(FilledButton),
+      ),
+    );
+    expect(pingBtn.onPressed, isNull);
   });
 }

@@ -23,6 +23,7 @@ use std::{
     time::Duration,
 };
 
+use agent_protocol::device_io::TransportKind;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use tokio::{net::TcpStream, time::timeout};
 
@@ -66,6 +67,8 @@ pub struct ProvisionHints {
     /// Falso dentro de um container em rede bridge — e é o que inviabiliza o
     /// MAC-Telnet ali.
     pub layer2_reachable: bool,
+    /// Acessos do equipamento prontos para uso, sem pedir senha.
+    pub saved_credentials: Vec<TransportKind>,
 }
 
 /// Junta tudo que se sabe sobre um dispositivo antes de abrir a tela.
@@ -150,7 +153,27 @@ pub async fn collect(
         mac_address,
         // A difusão do MAC-Telnet não atravessa a ponte do Docker.
         layer2_reachable: !nat.bridged_container(),
+        saved_credentials: acessos_prontos(db, access, dispositivo.id).await,
     })
+}
+
+/// Por quais meios a ativação entra com o login já guardado (o acesso dedicado
+/// ou a senha de sessão ainda válida). HTTP fica de fora: não abre shell.
+async fn acessos_prontos(
+    db: &DatabaseConnection,
+    access: Option<&dyn DeviceAccess>,
+    device_id: i64,
+) -> Vec<TransportKind> {
+    let Some(access) = access else {
+        return Vec::new();
+    };
+    let mut prontos = Vec::new();
+    for kind in [TransportKind::Ssh, TransportKind::Telnet] {
+        if access.stored_login(db, device_id, kind).await.is_ok() {
+            prontos.push(kind);
+        }
+    }
+    prontos
 }
 
 /// O MAC do equipamento, que o MAC-Telnet endereça.

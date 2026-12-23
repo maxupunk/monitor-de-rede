@@ -40,13 +40,15 @@ pub mod retention;
 pub mod search;
 pub mod snippets;
 pub mod sources;
+pub mod tail;
 pub mod template;
 pub mod templates;
 pub mod writer;
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use loco_rs::app::AppContext;
+use loco_rs::app::{AppContext, SharedStore};
+use netmonitor_core::memory::IdKeyedMemory;
 
 pub use bus::LogBus;
 pub use config::SyslogConfig;
@@ -76,6 +78,40 @@ impl SyslogService {
     #[must_use]
     pub fn from_context(ctx: &AppContext) -> Option<Self> {
         ctx.shared_store.get::<Self>()
+    }
+}
+
+/// A memória do syslog chaveada por id do banco: o vínculo origem →
+/// dispositivo, as origens vistas e as janelas das regras de log.
+///
+/// Guarda onde achar o serviço, e não o serviço, porque o registro das
+/// memórias é montado antes do pipeline de log (`after_context`). A referência
+/// é fraca: esta memória mora no próprio `shared_store`, e uma forte fecharia
+/// um ciclo que nunca solta o contexto nem as conexões do banco.
+pub struct SyslogMemory(Weak<SharedStore>);
+
+impl SyslogMemory {
+    #[must_use]
+    pub fn new(ctx: &AppContext) -> Self {
+        Self(Arc::downgrade(&ctx.shared_store))
+    }
+}
+
+impl IdKeyedMemory for SyslogMemory {
+    fn name(&self) -> &'static str {
+        "origens e janelas de syslog"
+    }
+
+    fn reset(&self) {
+        let servico = self
+            .0
+            .upgrade()
+            .and_then(|store| store.get::<SyslogService>());
+        if let Some(servico) = servico {
+            servico.ingestor.resolver().invalidate();
+            servico.sources.reset();
+            servico.matcher.reset();
+        }
     }
 }
 

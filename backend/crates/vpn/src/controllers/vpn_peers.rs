@@ -189,6 +189,7 @@ async fn index(State(ctx): State<AppContext>) -> AppResult<Response> {
         payload.push(VpnPeerListItem {
             peer: VpnPeerResponse::from(&item.peer),
             hints: item.hints,
+            address_misplaced: item.address_misplaced,
             device,
         });
     }
@@ -470,6 +471,11 @@ async fn destroy(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
+    // Antes da revogação: ela apaga o dispositivo e os alertas dele.
+    let device_id = peer_service::device_id_of(&ctx.db, id).await?;
+    Central::from_context(&ctx)?
+        .close_device_alerts(&ctx, device_id, "Peer VPN revogado")
+        .await?;
     let old = peer_service::revoke(&ctx.db, id).await?;
     let old_response = VpnPeerResponse::from(&old);
     let old_label = format!("Peer VPN #{}", old.id);

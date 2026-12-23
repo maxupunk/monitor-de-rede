@@ -13,7 +13,7 @@ use super::{
     backups::{self, Trigger, STATUS_FAILED},
     jobs::{DatabaseJobKind, Job},
     notify::{self, FailureKind},
-    service,
+    safety, service,
 };
 use netmonitor_core::{
     events::EventBus,
@@ -54,6 +54,13 @@ pub async fn run(ctx: AppContext) {
             "falha ao reconciliar backups de banco presos em 'running'"
         ),
     }
+    match safety::report_interrupted(&ctx).await {
+        Ok(0) => {}
+        Ok(count) => tracing::warn!(count, "substituições de banco interrompidas no meio"),
+        Err(error) => {
+            tracing::warn!(%error, "falha ao procurar substituições de banco interrompidas");
+        }
+    }
     let removed = backups::sweep_temp_files(&std::env::temp_dir(), std::time::SystemTime::now());
     if removed > 0 {
         tracing::info!(
@@ -70,6 +77,46 @@ pub async fn run(ctx: AppContext) {
     }
 }
 
+/// O que fica na conexão com backup automático cujo destino foi excluído.
+const DESTINATION_REMOVED: &str = "O destino das cópias foi excluído: nenhuma cópia deste banco \
+                                   está sendo feita. Escolha outro destino.";
+
+/// O automático está ligado, mas o destino foi excluído (a FK o anula)?
+///
+/// A API não deixa ligar sem destino; para a agenda, a conexão parecia
+/// desligada, e as cópias paravam em silêncio.
+fn lost_destination(row: &database_connections::Model) -> bool {
+    row.backup_enabled && row.storage_destination_id.is_none()
+}
+
+/// Grava na conexão a falha de um backup que nem começou, e avisa.
+async fn record_failure(
+    ctx: &AppContext,
+    row: database_connections::Model,
+    now: DateTime<Utc>,
+    message: &str,
+) {
+    let (id, name) = (row.id, row.name.clone());
+    let mut active: database_connections::ActiveModel = row.into();
+    active.last_backup_at = Set(Some(now.into()));
+    active.last_backup_status = Set(Some(STATUS_FAILED.to_string()));
+    active.last_backup_error = Set(Some(message.to_string()));
+    if let Err(error) = active.update(&ctx.db).await {
+        tracing::warn!(connection = id, %error, "falha do backup de banco não gravada");
+    }
+    service::publish_updated(ctx).await;
+    notify::send_failure(
+        ctx,
+        FailureKind::Backup,
+        &name,
+        id,
+        None,
+        Some("scheduled"),
+        message,
+    )
+    .await;
+}
+
 /// Faz o backup de cada conexão vencida, uma de cada vez.
 ///
 /// Conexão com backup manual em andamento fica para o próximo ciclo.
@@ -82,11 +129,16 @@ pub async fn run_due(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> {
         .filter(database_connections::Column::BackupEnabled.eq(true))
         .all(&ctx.db)
         .await?;
+    // Uma vez só por conexão: a falha gravada é o que diz que já se avisou.
+    for row in rows.iter().filter(|row| {
+        lost_destination(row) && row.last_backup_error.as_deref() != Some(DESTINATION_REMOVED)
+    }) {
+        record_failure(ctx, row.clone(), now, DESTINATION_REMOVED).await;
+    }
     let started = std::time::Instant::now();
     let mut ran = 0;
     for row in rows.into_iter().filter(|row| policy(row).is_due(now)) {
         let id = row.id;
-        let name = row.name.clone();
         let Ok(_guard) = backups::acquire_exclusive(DatabaseJobKind::Backup, id) else {
             continue;
         };
@@ -118,24 +170,8 @@ pub async fn run_due(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> {
                 backups::run_backup(ctx, &connection, &destination, &job, Trigger::Scheduled).await;
             }
             Err(error) => {
-                let message = error.to_string();
                 tracing::warn!(connection = id, %error, "backup automático de banco não começou");
-                let mut active: database_connections::ActiveModel = row_for_error.into();
-                active.last_backup_at = Set(Some(now.into()));
-                active.last_backup_status = Set(Some(STATUS_FAILED.to_string()));
-                active.last_backup_error = Set(Some(message.clone()));
-                let _ = active.update(&ctx.db).await;
-                service::publish_updated(ctx).await;
-                notify::send_failure(
-                    ctx,
-                    FailureKind::Backup,
-                    &name,
-                    id,
-                    None,
-                    Some("scheduled"),
-                    &message,
-                )
-                .await;
+                record_failure(ctx, row_for_error, now, &error.to_string()).await;
             }
         }
         ran += 1;

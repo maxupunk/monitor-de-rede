@@ -1,8 +1,12 @@
 //! Rotas de topologia: grafo, enlaces manuais, layout do mapa e menor caminho.
 
-use axum::{http::StatusCode, response::IntoResponse};
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+};
 use loco_rs::prelude::*;
-use std::collections::BTreeMap;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{
     dtos::topology::{
@@ -11,7 +15,9 @@ use crate::{
     topology::{layout, service},
 };
 use netmonitor_core::{
+    audit::{record, AuditAction, ResourceType},
     events::EventBus,
+    models::{device_links, devices},
     shared::errors::{AppError, AppResult},
 };
 
@@ -45,8 +51,48 @@ async fn index(
     )?)
 }
 
+/// As duas pontas de uma ligação, pelo nome, para a trilha de auditoria.
+async fn link_label(ctx: &AppContext, link: &device_links::Model) -> String {
+    let ends = [link.source_device_id, link.target_device_id];
+    let names: HashMap<i64, String> = devices::Entity::find()
+        .filter(devices::Column::Id.is_in(ends))
+        .all(&ctx.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|device| (device.id, device.name))
+        .collect();
+    ends.map(|id| {
+        names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("dispositivo {id}"))
+    })
+    .join(" ↔ ")
+}
+
+async fn audit_link(
+    ctx: &AppContext,
+    headers: &HeaderMap,
+    action: AuditAction,
+    id: i64,
+    label: &str,
+    change: &str,
+) {
+    record(
+        &ctx.db,
+        headers,
+        action,
+        ResourceType::TopologyLink,
+        (id, label),
+        format!("Ligação {label} {change}"),
+    )
+    .await;
+}
+
 async fn store_link(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Json(input): Json<TopologyLinkInput>,
 ) -> AppResult<Response> {
     let link = service::create_manual_link(
@@ -58,12 +104,23 @@ async fn store_link(
         input.link_type,
     )
     .await?;
+    let label = link_label(&ctx, &link).await;
+    audit_link(
+        &ctx,
+        &headers,
+        AuditAction::Create,
+        link.id,
+        &label,
+        "criada",
+    )
+    .await;
     emit_topology_updated(&ctx).await;
     Ok((StatusCode::CREATED, axum::Json(link)).into_response())
 }
 
 async fn update_link(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(input): Json<TopologyLinkUpdateInput>,
 ) -> AppResult<Response> {
@@ -75,23 +132,55 @@ async fn update_link(
         input.link_type,
     )
     .await?;
+    let label = link_label(&ctx, &link).await;
+    audit_link(
+        &ctx,
+        &headers,
+        AuditAction::Update,
+        link.id,
+        &label,
+        "alterada",
+    )
+    .await;
     emit_topology_updated(&ctx).await;
     Ok(format::json(link)?)
 }
 
 async fn store_unmanaged_switch(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Json(input): Json<UnmanagedSwitchInput>,
 ) -> AppResult<Response> {
     let device = service::create_unmanaged_switch(&ctx.db, input).await?;
+    record(
+        &ctx.db,
+        &headers,
+        AuditAction::Create,
+        ResourceType::Device,
+        (device.id, &device.name),
+        format!("Switch não gerenciável {} criado pelo mapa", device.name),
+    )
+    .await;
     emit_topology_updated(&ctx).await;
     Ok((StatusCode::CREATED, axum::Json(device)).into_response())
 }
 
-async fn destroy_link(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
+async fn destroy_link(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    // Lido antes de apagar. A ligação de hierarquia (id negativo) não tem
+    // linha própria: é o pai do dispositivo.
+    let link = device_links::Entity::find_by_id(id).one(&ctx.db).await?;
+    let label = match &link {
+        Some(link) => link_label(&ctx, link).await,
+        None => "de hierarquia".to_owned(),
+    };
     if !service::delete_link(&ctx.db, id).await? {
         return Err(AppError::not_found("Ligação não encontrada"));
     }
+    audit_link(&ctx, &headers, AuditAction::Delete, id, &label, "removida").await;
     emit_topology_updated(&ctx).await;
     Ok(format::json(
         serde_json::json!({ "message": "Ligação removida com sucesso" }),

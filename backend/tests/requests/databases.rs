@@ -743,6 +743,108 @@ async fn backup_interrompido_marca_a_conexao_e_nao_recomeca_na_hora() {
     std::env::remove_var("STORAGE_LOCAL_ROOT");
 }
 
+/// Excluir o destino anula o vínculo da conexão: o automático parava em
+/// silêncio. A falha fica gravada e o aviso sai uma vez.
+#[tokio::test]
+#[serial]
+async fn banco_que_perdeu_o_destino_avisa_uma_vez() {
+    use netmonitor_core::models::_entities::event_outbox;
+    use netmonitor_servers::databases::schedule;
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+    let root = tempfile::tempdir().unwrap();
+    std::env::set_var("STORAGE_LOCAL_ROOT", root.path());
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let storage = local_storage(&request).await;
+        let created = request
+            .post("/api/databases")
+            .json(&connection("ERP", 5432, "x", Some(storage)))
+            .await;
+        let id = body(&created.text())["id"].as_i64().unwrap();
+        let removed = request.delete(&format!("/api/storages/{storage}")).await;
+        assert_eq!(removed.status_code(), 204, "{}", removed.text());
+
+        for _ in 0..2 {
+            assert_eq!(
+                schedule::run_due(&ctx, chrono::Utc::now()).await.unwrap(),
+                0
+            );
+        }
+        let row = body(&request.get(&format!("/api/databases/{id}")).await.text());
+        assert_eq!(row["lastBackupStatus"], json!("failed"), "{row}");
+        let error = row["lastBackupError"].as_str().unwrap();
+        assert!(error.contains("destino das cópias foi excluído"), "{error}");
+        let sent = event_outbox::Entity::find()
+            .filter(event_outbox::Column::Type.eq("backup:failed"))
+            .count(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(sent, 1);
+    })
+    .await;
+    std::env::remove_var("STORAGE_LOCAL_ROOT");
+}
+
+/// A central caiu entre apagar um banco MySQL e devolvê-lo. Ao voltar, avisa
+/// uma vez e o histórico diz por qual cópia se volta.
+#[tokio::test]
+#[serial]
+async fn substituicao_interrompida_pela_queda_da_central_e_avisada() {
+    use netmonitor_core::models::{_entities::event_outbox, database_backups};
+    use netmonitor_servers::databases::safety;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let created = request
+            .post("/api/databases")
+            .json(&connection("Loja", 3306, "x", None))
+            .await;
+        let id = body(&created.text())["id"].as_i64().unwrap();
+        let copy = database_backups::ActiveModel {
+            connection_id: Set(id),
+            database_name: Set("loja".into()),
+            status: Set("success".into()),
+            warnings: Set(json!([])),
+            trigger: Set("pre_restore".into()),
+            started_at: Set(chrono::Utc::now().into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap()
+        .id;
+        safety::begin(&ctx.db, copy).await.unwrap();
+
+        assert_eq!(safety::report_interrupted(&ctx).await.unwrap(), 1);
+        assert_eq!(safety::report_interrupted(&ctx).await.unwrap(), 0);
+        let events = event_outbox::Entity::find()
+            .filter(event_outbox::Column::Type.eq("backup:failed"))
+            .all(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        let message = events[0].payload["data"]["message"].as_str().unwrap();
+        assert!(message.contains(&format!("#{copy}")), "{message}");
+        let history = body(
+            &request
+                .get(&format!("/api/databases/{id}/backups"))
+                .await
+                .text(),
+        );
+        let note = history[0]["error"].as_str().unwrap();
+        assert!(note.contains("Restaure esta cópia"), "{note}");
+
+        safety::settle(&ctx.db, id, "loja").await;
+        let row = database_backups::Entity::find_by_id(copy)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.error, None);
+    })
+    .await;
+}
+
 /// No MySQL o `DROP DATABASE` não volta atrás: a restauração que falha no meio
 /// devolve o conteúdo anterior, e a cópia dele fica no histórico. Precisa de
 /// `NETMONITOR_TEST_MYSQL`.

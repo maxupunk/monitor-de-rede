@@ -86,9 +86,22 @@ class DatabasesNotifier extends Notifier<DatabasesState> {
     ref.onDispose(
       ref.read(sseServiceProvider.notifier).onEvent(<String>[
         'stream:connected',
-      ], (_, _) => _dropRunningJobs()),
+      ], (_, _) => _catchUp()),
+    );
+    // Eventos perdidos com a conexão de pé, ou o NetMonitor restaurado.
+    ref.onDispose(
+      ref.read(sseServiceProvider.notifier).onEvent(<String>[
+        'stream:resync',
+      ], (_, _) => refreshIfLoaded()),
     );
     return const DatabasesState();
+  }
+
+  /// O que mudou com a conexão fora do ar não é reenviado: além dos jobs, as
+  /// conexões que já estão na tela são lidas de novo, uma vez.
+  void _catchUp() {
+    _dropRunningJobs();
+    refreshIfLoaded();
   }
 
   void _dropRunningJobs() {
@@ -101,7 +114,6 @@ class DatabasesNotifier extends Notifier<DatabasesState> {
         },
       ),
     );
-    refreshIfLoaded();
   }
 
   ApiClient get _api => ref.read(apiClientProvider);

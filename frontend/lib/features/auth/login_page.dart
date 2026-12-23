@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/config/server_config.dart';
 import 'package:netmonitor_app/core/utils/form_validators.dart';
+import 'package:netmonitor_app/shared/widgets/code_viewer.dart';
 import 'package:netmonitor_app/shared/widgets/nested_panel.dart';
 import 'package:netmonitor_app/shared/widgets/section_card.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -49,6 +50,47 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     } catch (_) {
       return false;
     }
+  }
+
+  /// A central não manda e-mail: quem troca a senha é um administrador, e o
+  /// único administrador cria outro pelo terminal do servidor.
+  Future<void> _showPasswordHelp(BuildContext context) {
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Esqueci minha senha'),
+        content: const SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(
+                'Peça a um administrador que abra Usuários, edite o seu cadastro '
+                'e defina uma senha nova.',
+              ),
+              SizedBox(height: 12),
+              Text(
+                'Você é o único administrador? No servidor, crie outra conta de '
+                'administrador e troque a senha da antiga por ela:',
+              ),
+              SizedBox(height: 8),
+              CodeViewer(
+                title: 'Criar outro administrador',
+                code:
+                    'docker compose exec netmonitor backend-cli task user:create '
+                    'email:voce@empresa.com name:"Seu nome" password:"SenhaNova1"',
+              ),
+            ],
+          ),
+        ),
+        actions: <Widget>[
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Entendi'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _submit() async {
@@ -106,6 +148,31 @@ class _LoginPageState extends ConsumerState<LoginPage> {
                                   'Backup completo restaurado. As contas de usuário '
                                   'foram substituídas pelas do backup — entre novamente '
                                   'com uma conta válida daquela cópia.',
+                                  style: context.textTheme.bodySmall?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                      ],
+                      if (auth.notice != null) ...<Widget>[
+                        NestedPanel(
+                          tone: SemanticTone.warning,
+                          child: Row(
+                            children: <Widget>[
+                              Icon(
+                                Icons.lock_clock_outlined,
+                                color: context.semanticColors
+                                    .resolve(SemanticTone.warning, scheme)
+                                    .onContainer,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  auth.notice!,
                                   style: context.textTheme.bodySmall?.copyWith(
                                     fontWeight: FontWeight.w600,
                                   ),
@@ -206,6 +273,11 @@ class _LoginPageState extends ConsumerState<LoginPage> {
                               )
                             : const Icon(Icons.login),
                         label: const Text('Entrar'),
+                      ),
+                      const SizedBox(height: 6),
+                      TextButton(
+                        onPressed: () => _showPasswordHelp(context),
+                        child: const Text('Esqueci minha senha'),
                       ),
                       if (!kIsWeb) ...<Widget>[
                         const SizedBox(height: 14),

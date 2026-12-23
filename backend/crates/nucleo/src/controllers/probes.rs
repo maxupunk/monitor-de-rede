@@ -22,7 +22,8 @@ use crate::{
     dtos::{optional_body, resources::ProbeInput},
     models::probes,
     services::{
-        agents::service::publish_deleted,
+        agents::service::{is_agent, publish_deleted},
+        alerts::recovery::{close_for_removal, Removal},
         audit::{
             AuditAction, AuditActor, AuditChanges, AuditEntryInput, AuditService, ResourceType,
         },
@@ -165,11 +166,33 @@ async fn authenticate(
         })
         .ok_or_else(|| AppError::unauthorized("Probe não encontrado ou token inválido"))?;
 
+    // O agente remoto (ADR 011) só fala pelo canal dele, que confere a origem
+    // pelo túnel. Aceito aqui, um token vazado leria tarefas de fora da VPN e
+    // trocaria a própria configuração, inclusive a exigência do túnel.
     probes::Entity::find_by_token(&raw_token)
         .order_by_asc(probes::Column::Id)
+        .all(&ctx.db)
+        .await?
+        .into_iter()
+        .find(|probe| !is_agent(probe))
+        .ok_or_else(|| AppError::unauthorized("Probe não encontrado ou token inválido"))
+}
+
+/// O probe `id`, para ser alterado por aqui. Um agente remoto é recusado: em
+/// `/api/agents` quem muda é o administrador, a conexão cai junto com o acesso
+/// e o agente local é protegido — nada disso vale nesta rota.
+async fn find_managed(ctx: &AppContext, id: i64) -> AppResult<probes::Model> {
+    let probe = probes::Entity::find_by_id(id)
         .one(&ctx.db)
         .await?
-        .ok_or_else(|| AppError::unauthorized("Probe não encontrado ou token inválido"))
+        .ok_or_else(|| AppError::not_found("Probe não encontrado"))?;
+    if is_agent(&probe) {
+        return Err(AppError::business_rule(format!(
+            "'{}' é um servidor remoto: gerencie-o em Servidores remotos",
+            probe.name
+        )));
+    }
+    Ok(probe)
 }
 
 // --- Administração (JWT) ----------------------------------------------------
@@ -251,10 +274,7 @@ async fn update(
     Path(id): Path<i64>,
     Json(input): Json<ProbeInput>,
 ) -> AppResult<Response> {
-    let old = probes::Entity::find_by_id(id)
-        .one(&ctx.db)
-        .await?
-        .ok_or_else(|| AppError::not_found("Probe não encontrado"))?;
+    let old = find_managed(&ctx, id).await?;
     let old_for_audit = old.clone();
     let previous_status = old.status.clone();
     let row = probes::ActiveModel {
@@ -302,10 +322,8 @@ async fn destroy(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
-    let old = probes::Entity::find_by_id(id)
-        .one(&ctx.db)
-        .await?
-        .ok_or_else(|| AppError::not_found("Probe não encontrado"))?;
+    let old = find_managed(&ctx, id).await?;
+    close_for_removal(&ctx, Removal::Probe(id), "Sonda removida").await?;
     ResourceCleanupService::delete_probe(&ctx.db, id).await?;
     publish_deleted(&ctx, id).await;
 
@@ -335,10 +353,7 @@ async fn revoke(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
-    let old = probes::Entity::find_by_id(id)
-        .one(&ctx.db)
-        .await?
-        .ok_or_else(|| AppError::not_found("Probe não encontrado"))?;
+    let old = find_managed(&ctx, id).await?;
     let previous_status = old.status.clone();
     let mut active: probes::ActiveModel = old.clone().into();
     active.status = Set(probes::STATUS_REVOKED.into());

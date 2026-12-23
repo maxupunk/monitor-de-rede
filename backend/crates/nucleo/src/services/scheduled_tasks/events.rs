@@ -5,15 +5,20 @@
 //! comando e testes — o relay entrega de qualquer origem.
 
 use loco_rs::prelude::AppContext;
+use netmonitor_core::{ai::tools::area_of_tool, areas::Area};
 use serde_json::json;
 
 use super::model::{ScheduledTaskEvent, ScheduledTaskStatus};
-use crate::services::events::EventBus;
+use crate::{models::_entities::scheduled_tasks, services::events::EventBus};
 
 pub const UPDATED: &str = "scheduled_task:updated";
 
 /// Avisa as telas que a tarefa mudou (ou rodou). Falha vira só log.
-pub async fn publish(ctx: &AppContext, id: i64, name: &str, status: Option<ScheduledTaskStatus>) {
+pub async fn publish(
+    ctx: &AppContext,
+    task: &scheduled_tasks::Model,
+    status: Option<ScheduledTaskStatus>,
+) {
     let Ok(bus) = EventBus::from_context(ctx) else {
         return;
     };
@@ -22,13 +27,14 @@ pub async fn publish(ctx: &AppContext, id: i64, name: &str, status: Option<Sched
             &ctx.db,
             UPDATED,
             json!(ScheduledTaskEvent {
-                id,
-                name: name.to_string(),
-                status
+                id: task.id,
+                name: task.name.clone(),
+                status,
+                area: area_of_tool(&task.tool).unwrap_or(Area::Core),
             }),
         )
         .await
     {
-        tracing::warn!(%error, task_id = id, "falha ao publicar {UPDATED}");
+        tracing::warn!(%error, task_id = task.id, "falha ao publicar {UPDATED}");
     }
 }

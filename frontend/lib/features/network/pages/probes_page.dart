@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
@@ -80,7 +81,10 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(probesProvider);
-    final canWrite = ref.watch(authProvider).canWrite;
+    final auth = ref.watch(authProvider);
+    // `/api/probes` é do Núcleo, mesmo com a tela no menu Rede.
+    final canWrite = auth.canWriteIn(ProductArea.core);
+    final canOpenServers = auth.canRead(ProductArea.servers);
     final query = _searchCtrl.text.trim().toLowerCase();
 
     final filtered = state.items
@@ -337,7 +341,20 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
                                             ),
                                       label: const Text('Testar'),
                                     ),
-                                    if (probe.status != 'revoked')
+                                    // O agente é do servidor: a API recusa
+                                    // revogá-lo ou excluí-lo por aqui.
+                                    if (probe.isAgent && canOpenServers)
+                                      OutlinedButton.icon(
+                                        onPressed: () =>
+                                            context.go('/remote-servers'),
+                                        icon: const Icon(
+                                          Icons.dns_outlined,
+                                          size: 16,
+                                        ),
+                                        label: const Text('Servidores remotos'),
+                                      ),
+                                    if (!probe.isAgent &&
+                                        probe.status != 'revoked')
                                       OutlinedButton.icon(
                                         onPressed: () => _revokeProbe(probe),
                                         style: OutlinedButton.styleFrom(

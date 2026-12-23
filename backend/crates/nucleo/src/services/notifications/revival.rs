@@ -1,8 +1,9 @@
 //! O problema que continuou depois de o motivo do silêncio acabar.
 //!
-//! A manutenção, o cooldown e a inibição engolem o 🚨 de quem caiu **naquela
-//! hora**. Se o alvo segue caído quando a janela fecha, o cooldown vence ou o
-//! pai volta, a queda passa a ser notícia — e ninguém mais a pediria: o alerta
+//! A manutenção, o cooldown, a inibição e o silêncio pedido antes de o aviso
+//! sair engolem o 🚨 de quem caiu **naquela hora**. Se o alvo segue caído quando
+//! a janela fecha, o cooldown vence, o pai volta ou o silêncio acaba, a queda
+//! passa a ser notícia — e ninguém mais a pediria: o alerta
 //! já está aberto, e continuação não notifica. Aqui a própria linha engolida
 //! volta para a fila ([`revive`]).
 //!
@@ -28,7 +29,7 @@ use super::{
 use crate::{
     models::{_entities::alert_events, alert_rules, notification_outbox},
     services::{
-        alerts::{contracts::AlertStatus, inhibition, silence, state_machine},
+        alerts::{actions, contracts::AlertStatus, inhibition, silence, state_machine},
         maintenance_windows,
         shared::errors::AppResult,
     },
@@ -38,9 +39,10 @@ use crate::{
 /// a fila e o que a tinha engolido. Sai antes da entrega.
 pub const REVIVAL: &str = "revival";
 
-/// Os silêncios que acabam sozinhos. O pedido pelo operador (`silenced`) e o ✅
-/// órfão (`unannounced`) são definitivos.
-const TEMPORARY: [SuppressReason; 3] = [
+/// Os silêncios que acabam sozinhos. O ✅ órfão (`unannounced`) e o do alerta
+/// encerrado (`withdrawn`) são definitivos.
+const TEMPORARY: [SuppressReason; 4] = [
+    SuppressReason::Silenced,
     SuppressReason::Maintenance,
     SuppressReason::Cooldown,
     SuppressReason::Inhibited,
@@ -225,6 +227,46 @@ pub fn event_id_of(row: &notification_outbox::Model) -> Option<i64> {
     row.metadata.get("alertEventId").and_then(Value::as_i64)
 }
 
+/// Desde quando a linha pode sair: a volta para a fila, ou a criação. É daqui
+/// que conta o prazo de repetição — uma manutenção de dois dias não pode gastar
+/// o prazo do aviso que ela segurou.
+#[must_use]
+pub fn waiting_since(row: &notification_outbox::Model) -> DateTime<Utc> {
+    revived_at(row).unwrap_or_else(|| row.created_at.with_timezone(&Utc))
+}
+
+fn revived_at(row: &notification_outbox::Model) -> Option<DateTime<Utc>> {
+    let raw = row.metadata.get(REVIVAL)?.get("at")?.as_str()?;
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
+/// Por que o aviso de problema na fila não deve mais sair, se for o caso: o
+/// operador silenciou ou encerrou o alerta, ou o alerta foi apagado, antes de a
+/// mensagem ser entregue. `event` é o alerta de que a linha fala.
+#[must_use]
+pub fn withdrawal_of(
+    row: &notification_outbox::Model,
+    event: Option<&alert_events::Model>,
+    now: DateTime<Utc>,
+) -> Option<SuppressReason> {
+    event_id_of(row)?;
+    let Some(event) = event else {
+        return Some(SuppressReason::Withdrawn);
+    };
+    let closed_by_hand = event.status == AlertStatus::Resolved.as_str()
+        && event
+            .data
+            .as_ref()
+            .is_some_and(|data| data.get(actions::CLOSED_MANUALLY_AT).is_some());
+    if closed_by_hand {
+        Some(SuppressReason::Withdrawn)
+    } else {
+        silence::window_open(event, now).then_some(SuppressReason::Silenced)
+    }
+}
+
 fn pair_of(row: &notification_outbox::Model) -> Option<Pair> {
     Some((row.alert_rule_id?, row.scope_key.clone()?))
 }
@@ -329,11 +371,6 @@ pub fn standing_of(
         .and_then(Value::as_str)
         .and_then(|raw| TEMPORARY.into_iter().find(|reason| reason.as_str() == raw))
         .unwrap_or(SuppressReason::Cooldown);
-    let revived_at = mark
-        .get("at")
-        .and_then(Value::as_str)
-        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-        .map(|at| at.with_timezone(&Utc));
     let in_problem = event.filter(|event| {
         event
             .status
@@ -341,7 +378,7 @@ pub fn standing_of(
             .is_ok_and(|status| IN_PROBLEM.contains(&status))
             && !silence::window_open(event, now)
     });
-    let (Some(event), Some(revived_at)) = (in_problem, revived_at) else {
+    let (Some(event), Some(revived_at)) = (in_problem, revived_at(row)) else {
         return Some(Standing::Over(reason));
     };
     // Sem monitor (túnel, interface) não há leitura repetida a esperar: a volta
@@ -358,7 +395,7 @@ pub fn standing_of(
     })
 }
 
-/// Os alertas das linhas que voltaram para a fila, por id.
+/// Os alertas de que as linhas de problema falam, por id.
 ///
 /// # Errors
 ///
@@ -369,7 +406,11 @@ pub async fn events_of<C: ConnectionTrait>(
 ) -> AppResult<HashMap<i64, alert_events::Model>> {
     let ids: Vec<i64> = rows
         .iter()
-        .filter(|row| row.metadata.get(REVIVAL).is_some())
+        .filter(|row| {
+            row.kind
+                .parse()
+                .is_ok_and(NotificationKind::announces_problem)
+        })
         .filter_map(event_id_of)
         .collect();
     if ids.is_empty() {

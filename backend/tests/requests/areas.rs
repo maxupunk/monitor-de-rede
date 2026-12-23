@@ -300,6 +300,9 @@ async fn onboarding_exige_rede_ou_servidores_e_admin() {
             .json(&json!({ "network": true, "servers": true, "vpn": true }))
             .await;
         assert_eq!(operador.status_code(), 403, "{}", operador.text());
+        // Concluído por um operador, o assistente nunca abriria para o admin.
+        let concluir = request.post("/api/settings/onboarding/complete").await;
+        assert_eq!(concluir.status_code(), 403, "{}", concluir.text());
     })
     .await;
 }

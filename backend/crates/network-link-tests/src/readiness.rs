@@ -156,6 +156,7 @@ pub async fn check(
         )),
         progress: None,
         cancel: Some(cancel.clone()),
+        cancel_in_queue: None,
     };
     let run = invoker.execute(request, None);
     tokio::pin!(run);

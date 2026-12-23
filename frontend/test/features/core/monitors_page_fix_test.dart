@@ -114,6 +114,26 @@ void main() {
       expect(find.textContaining('Verificação concluída'), findsOneWidget);
     });
 
+    testWidgets('testar num agente não anuncia o resultado antigo', (
+      tester,
+    ) async {
+      final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+        'GET /monitors': (_) => <Object>[_monitor(5)],
+        'POST /monitors/5/run': (_) => <String, dynamic>{
+          'message': 'enviada',
+          'result': <String, dynamic>{
+            'status': 'unknown',
+            'data': <String, dynamic>{'reason': 'dispatched_to_probe'},
+          },
+        },
+      });
+      await pumpCore(tester, coreContainer(api), const MonitorsPage());
+      await tester.tap(find.byTooltip('Testar agora'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('enviada ao agente'), findsOneWidget);
+      expect(find.textContaining('Verificação concluída'), findsNothing);
+    });
+
     testWidgets('excluir com falha avisa e mantém o monitor', (tester) async {
       final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
         'GET /monitors': (_) => <Object>[_monitor(1)],

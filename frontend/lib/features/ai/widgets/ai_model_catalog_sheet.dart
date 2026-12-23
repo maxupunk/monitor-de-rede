@@ -18,6 +18,9 @@ Future<String?> showAiModelCatalogSheet({
   );
 }
 
+/// Modelos desenhados por vez; o OpenRouter lista centenas.
+const int _maxShown = 40;
+
 class _AiModelCatalogSheet extends StatefulWidget {
   const _AiModelCatalogSheet({required this.items});
 
@@ -40,7 +43,7 @@ class _AiModelCatalogSheetState extends State<_AiModelCatalogSheet> {
   @override
   Widget build(BuildContext context) {
     final q = _searchCtrl.text.trim().toLowerCase();
-    final filtered = widget.items
+    final matches = widget.items
         .where((m) {
           if (_filter == 'free' && !m.isFree) return false;
           if (_filter == 'tools' && !m.supportsTools) return false;
@@ -53,8 +56,8 @@ class _AiModelCatalogSheetState extends State<_AiModelCatalogSheet> {
           }
           return true;
         })
-        .take(40)
         .toList(growable: false);
+    final filtered = matches.take(_maxShown).toList(growable: false);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -151,6 +154,13 @@ class _AiModelCatalogSheetState extends State<_AiModelCatalogSheet> {
               },
             ),
           ),
+        if (matches.length > filtered.length) ...<Widget>[
+          const SizedBox(height: 8),
+          Text(
+            'Mostrando ${filtered.length} de ${matches.length}. Refine a busca para ver os demais.',
+            style: context.textTheme.bodySmall,
+          ),
+        ],
       ],
     );
   }

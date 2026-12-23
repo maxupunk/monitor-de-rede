@@ -55,6 +55,7 @@ class _VpnScriptViewerBodyState extends ConsumerState<_VpnScriptViewerBody> {
   late TextEditingController _dbTargetsCtrl;
   bool _updatingPolicy = false;
   bool _rotating = false;
+  String? _error;
 
   @override
   void initState() {
@@ -121,11 +122,17 @@ class _VpnScriptViewerBodyState extends ConsumerState<_VpnScriptViewerBody> {
   String? get _databaseTargetsError =>
       missingDatabaseTargetsError(_agentAllow, _dbTargetsCtrl.text);
 
+  /// A falha aparece aqui dentro: a tela que abriu este painel está coberta.
+  void _showProviderError() => _error = ref.read(vpnProvider).error;
+
   Future<void> _applyPolicyUpdate() async {
     final effectivePeerId = widget.peerId ?? _artifact.peerId;
     final agentInstall = _artifact.agentInstall;
     if (effectivePeerId == null || agentInstall == null) return;
-    setState(() => _updatingPolicy = true);
+    setState(() {
+      _updatingPolicy = true;
+      _error = null;
+    });
     try {
       final policy = VpnInstallPolicy(
         allow: List<String>.unmodifiable(_agentAllow),
@@ -150,6 +157,8 @@ class _VpnScriptViewerBodyState extends ConsumerState<_VpnScriptViewerBody> {
             content: Text('Script atualizado com as novas permissões.'),
           ),
         );
+      } else {
+        setState(_showProviderError);
       }
     } finally {
       if (mounted) setState(() => _updatingPolicy = false);
@@ -169,7 +178,10 @@ class _VpnScriptViewerBodyState extends ConsumerState<_VpnScriptViewerBody> {
       icon: Icons.key_outlined,
     );
     if (!confirmed || !mounted) return;
-    setState(() => _rotating = true);
+    setState(() {
+      _rotating = true;
+      _error = null;
+    });
     try {
       final rotated = await ref
           .read(vpnProvider.notifier)
@@ -182,9 +194,19 @@ class _VpnScriptViewerBodyState extends ConsumerState<_VpnScriptViewerBody> {
                   )
                 : null,
           );
-      if (rotated != null && mounted) {
+      if (!mounted) return;
+      if (rotated == null) {
+        setState(_showProviderError);
+      } else {
         setState(() {
           _artifact = rotated;
+          // A configuração sem chave não trazia a política; a nova traz a que
+          // está gravada, e "Atualizar script" não pode apagá-la.
+          final policy = rotated.agentInstall?.policy;
+          if (policy != null) {
+            _agentAllow = List<String>.from(policy.allow);
+            _dbTargetsCtrl.text = policy.databaseTargets;
+          }
           _selectedDocId = _defaultDocId(rotated);
           _showSummary = !rotated.supportsQrCode;
         });
@@ -223,6 +245,20 @@ class _VpnScriptViewerBodyState extends ConsumerState<_VpnScriptViewerBody> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
+        if (_error != null) ...<Widget>[
+          NestedPanel(
+            tone: SemanticTone.error,
+            child: Text(
+              _error!,
+              style: context.textTheme.bodySmall?.copyWith(
+                color: context.semanticColors
+                    .resolve(SemanticTone.error, scheme)
+                    .onContainer,
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         if (hasKey)
           NestedPanel(
             tone: SemanticTone.warning,
@@ -350,7 +386,7 @@ class _VpnScriptViewerBodyState extends ConsumerState<_VpnScriptViewerBody> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Ajuste o que o agente remoto poderá executar. Reestampa o script sem consumir a chave privada.',
+                  'Ajuste o que o agente remoto poderá executar e toque em "Atualizar script" antes de copiar. A chave privada continua a mesma.',
                   style: context.textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),

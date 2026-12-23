@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -105,12 +106,19 @@ class _DeployBuildStartBodyState extends ConsumerState<_DeployBuildStartBody> {
           NestedPanel(
             tone: _builderStatus!.builderReady
                 ? SemanticTone.success
-                : SemanticTone.warning,
+                : _builderStatus!.buildxVersion == null
+                ? SemanticTone.warning
+                : SemanticTone.info,
             child: Text(
               _builderStatus!.builderReady
                   ? 'Builder pronto · Buildx ${_builderStatus!.buildxVersion ?? ''} · '
                         '${formatBytes(_builderStatus!.freeBytes)} livres · ${_builderStatus!.cpus} vCPUs'
-                  : 'Builder ainda não está pronto neste agente.',
+                  : _builderStatus!.buildxVersion == null
+                  ? 'O docker buildx não está instalado neste agente: sem ele '
+                        'não dá para compilar aqui. Use a imagem do agente '
+                        'NetMonitor ou instale o docker-buildx-plugin.'
+                  : 'O builder dedicado é criado na primeira compilação: ela '
+                        'demora um pouco mais.',
               style: context.textTheme.bodySmall,
             ),
           ),
@@ -242,10 +250,10 @@ class _DeployBuildBodyState extends ConsumerState<_DeployBuildBody> {
       await ref.read(deploysProvider.notifier).cancelBuild(_buildId);
     } catch (err) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Erro ao cancelar compilação: ${describeError(err)}'),
-          ),
+        setState(() => _acting = false);
+        await showDockerActionError(
+          context,
+          'Não foi possível cancelar a compilação: ${describeActionError(err)}',
         );
       }
     } finally {
@@ -267,8 +275,9 @@ class _DeployBuildBodyState extends ConsumerState<_DeployBuildBody> {
     } catch (err) {
       if (!mounted) return;
       setState(() => _acting = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Erro ao recompilar: ${describeError(err)}')),
+      await showDockerActionError(
+        context,
+        'Não foi possível recompilar: ${describeActionError(err)}',
       );
     }
   }

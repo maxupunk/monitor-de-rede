@@ -62,6 +62,11 @@ class _VpnPeerWizardBodyState extends ConsumerState<_VpnPeerWizardBody> {
 
   bool get _isPreset => widget.preset != null;
 
+  /// Windows e celular recebem só o túnel; os demais scripts também ligam o
+  /// SNMP (`profiles/` no backend).
+  static bool _scriptConfiguresSnmp(String profile) =>
+      profile != 'windows' && profile != 'mobile';
+
   @override
   void initState() {
     super.initState();
@@ -127,37 +132,38 @@ class _VpnPeerWizardBodyState extends ConsumerState<_VpnPeerWizardBody> {
     if (_selectedProfile == null) return;
     if (!(_formKey.currentState?.validate() ?? false)) return;
 
+    final notifier = ref.read(vpnProvider.notifier);
     setState(() => _submitting = true);
     try {
       final installAgent = _selectedProfile == 'linux' && _installAgent;
-      final artifact = await ref
-          .read(vpnProvider.notifier)
-          .createPeer(
-            CreateVpnPeerPayload(
-              name: _nameCtrl.text.trim(),
-              profile: _selectedProfile!,
-              ipAddress: _ipCtrl.text.trim().isEmpty
-                  ? null
-                  : _ipCtrl.text.trim(),
-              siteId: _siteId,
-              snmpEnabled: _snmpEnabled,
-              snmpProfileId: _snmpEnabled ? _snmpProfileId : null,
-              description: _descriptionCtrl.text.trim().isEmpty
-                  ? null
-                  : _descriptionCtrl.text.trim(),
-              installAgent: installAgent,
-              agentId: widget.preset?.agentId,
-              agentPolicy: installAgent
-                  ? VpnInstallPolicy(
-                      allow: List<String>.unmodifiable(_agentAllow),
-                      databaseTargets: _dbTargetsCtrl.text.trim(),
-                    )
-                  : null,
-            ),
-          );
-      if (artifact != null && mounted) {
-        Navigator.of(context).pop(artifact);
+      final artifact = await notifier.createPeer(
+        CreateVpnPeerPayload(
+          name: _nameCtrl.text.trim(),
+          profile: _selectedProfile!,
+          ipAddress: _ipCtrl.text.trim().isEmpty ? null : _ipCtrl.text.trim(),
+          siteId: _siteId,
+          snmpEnabled: _snmpEnabled,
+          snmpProfileId: _snmpEnabled ? _snmpProfileId : null,
+          description: _descriptionCtrl.text.trim().isEmpty
+              ? null
+              : _descriptionCtrl.text.trim(),
+          installAgent: installAgent,
+          agentId: widget.preset?.agentId,
+          agentPolicy: installAgent
+              ? VpnInstallPolicy(
+                  allow: List<String>.unmodifiable(_agentAllow),
+                  databaseTargets: _dbTargetsCtrl.text.trim(),
+                )
+              : null,
+        ),
+      );
+      if (artifact == null) return;
+      if (!mounted) {
+        // Fecharam o assistente no meio: ninguém vai mostrar esta chave.
+        notifier.clearLastArtifact();
+        return;
       }
+      Navigator.of(context).pop(artifact);
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
@@ -291,6 +297,7 @@ class _VpnPeerWizardBodyState extends ConsumerState<_VpnPeerWizardBody> {
             decoration: InputDecoration(
               labelText: 'IP fixo na VPN',
               hintText: '10.8.0.2',
+              helperText: 'Em branco, a central escolhe o próximo livre.',
               suffixIcon: IconButton(
                 tooltip: 'Sugerir próximo IP livre',
                 onPressed: _loadingIp ? null : _refreshNextIp,
@@ -339,9 +346,10 @@ class _VpnPeerWizardBodyState extends ConsumerState<_VpnPeerWizardBody> {
             SnmpCredentialDropdown(
               value: _snmpProfileId,
               onChanged: (id) => setState(() => _snmpProfileId = id),
-              helperText:
-                  'O script grava a comunidade (v1/v2c) no equipamento; '
-                  'usuário v3 é configurado à mão.',
+              helperText: _scriptConfiguresSnmp(activeProfile)
+                  ? 'O script já grava esta credencial no equipamento.'
+                  : 'Ligue o SNMP no equipamento com esta credencial: a '
+                        'configuração da VPN não faz isso neste sistema.',
             ),
           ],
           if (activeProfile == 'linux') ...<Widget>[

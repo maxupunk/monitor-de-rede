@@ -12,6 +12,7 @@ import 'package:netmonitor_app/features/network/providers/devices_provider.dart'
 import 'package:netmonitor_app/features/network/providers/link_tests_provider.dart';
 import 'package:netmonitor_app/features/network/providers/sites_networks_provider.dart';
 import 'package:netmonitor_app/features/network/providers/wifi_provider.dart';
+import 'package:netmonitor_app/core/realtime/stream_resync.dart';
 import 'package:netmonitor_app/features/network/widgets/device_access_host.dart';
 import 'package:netmonitor_app/features/network/widgets/device_delete_dialog.dart';
 import 'package:netmonitor_app/features/network/widgets/device_detail/device_detail_actions_bar.dart';
@@ -53,7 +54,8 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
           .read(deviceDetailProvider.notifier)
           .loadDeviceDetails(widget.deviceId);
       // O dispositivo só traz o id da rede; o nome vem da lista de redes.
-      if (ref.read(networksProvider).items.isEmpty) {
+      if (ref.read(authProvider).canRead(ProductArea.network) &&
+          ref.read(networksProvider).items.isEmpty) {
         ref.read(networksProvider.notifier).fetchNetworks();
       }
     });
@@ -99,8 +101,18 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
 
   @override
   Widget build(BuildContext context) {
+    listenStreamReconnect(
+      ref,
+      () => ref
+          .read(deviceDetailProvider.notifier)
+          .loadDeviceDetails(widget.deviceId),
+    );
     final detail = ref.watch(deviceDetailProvider);
     final auth = ref.watch(authProvider);
+    // As portas e as credenciais são rotas da área Rede: sem ela, o servidor
+    // recusa a leitura.
+    final canReadNetwork = auth.canRead(ProductArea.network);
+    final canWriteNetwork = auth.canWriteIn(ProductArea.network);
     final visibleAreas = ref.watch(visibleAreasProvider);
     final networkEnabled = visibleAreas.contains(ProductArea.network);
     // A store é uma só: enquanto o novo carrega, o anterior não aparece.
@@ -136,29 +148,32 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         isPlugin: false,
         builder: (_) => DeviceOverviewTab(detail: detail),
       ),
-      _ResolvedTab(
-        id: 'interfaces',
-        title: 'Interfaces (${detail.interfaces.length})',
-        icon: Icons.settings_ethernet,
-        isPlugin: false,
-        builder: (_) => DeviceInterfacesTab(
-          device: device,
-          detail: detail,
-          canWrite: auth.canWrite,
+      if (canReadNetwork)
+        _ResolvedTab(
+          id: 'interfaces',
+          title: 'Interfaces (${detail.interfaces.length})',
+          icon: Icons.settings_ethernet,
+          isPlugin: false,
+          builder: (_) => DeviceInterfacesTab(
+            device: device,
+            detail: detail,
+            canWrite: canWriteNetwork,
+          ),
         ),
-      ),
-      _ResolvedTab(
-        id: 'credentials',
-        title: 'Credenciais',
-        icon: Icons.vpn_key_outlined,
-        isPlugin: false,
-        builder: (_) => SectionCard(
-          title: 'Credenciais e Acesso Dedicado',
-          subtitle: 'Transporte SSH/HTTP/Telnet e chave dedicada (ADR 012/016)',
-          icon: Icons.lock_outline,
-          child: DeviceAccessPanel(deviceId: device.id),
+      if (canReadNetwork)
+        _ResolvedTab(
+          id: 'credentials',
+          title: 'Credenciais',
+          icon: Icons.vpn_key_outlined,
+          isPlugin: false,
+          builder: (_) => SectionCard(
+            title: 'Credenciais e Acesso Dedicado',
+            subtitle:
+                'Transporte SSH/HTTP/Telnet e chave dedicada (ADR 012/016)',
+            icon: Icons.lock_outline,
+            child: DeviceAccessPanel(deviceId: device.id),
+          ),
         ),
-      ),
       _ResolvedTab(
         id: 'events',
         title: 'Eventos (${detail.events.length})',
@@ -359,7 +374,8 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                           const SizedBox(height: 10),
                           DeviceDetailActionsBar(
                             device: device,
-                            canWrite: auth.canWrite,
+                            canWrite: auth.canWriteIn(ProductArea.core),
+                            canWriteNetwork: canWriteNetwork,
                             networkEnabled: networkEnabled,
                             pollingSnmp: detail.pollingSnmp,
                             isCompact: isCompact,
@@ -435,13 +451,14 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                               ? SemanticTone.warning
                               : SemanticTone.info,
                         ),
-                        KpiCard(
-                          label: 'Interfaces',
-                          value: '$upIfaces / ${detail.interfaces.length}',
-                          subtitle: 'Ativas',
-                          icon: Icons.settings_ethernet,
-                          tone: SemanticTone.success,
-                        ),
+                        if (canReadNetwork)
+                          KpiCard(
+                            label: 'Interfaces',
+                            value: '$upIfaces / ${detail.interfaces.length}',
+                            subtitle: 'Ativas',
+                            icon: Icons.settings_ethernet,
+                            tone: SemanticTone.success,
+                          ),
                         KpiCard(
                           label: 'Monitores',
                           value: '$upMonitors / ${detail.monitors.length}',

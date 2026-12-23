@@ -33,7 +33,10 @@ use netmonitor_core::{
 };
 
 use crate::services::{
-    agents::{local, service::AgentService},
+    agents::{
+        install, local,
+        service::{is_newer_than, is_outdated, AgentService},
+    },
     audit::AuditService,
 };
 
@@ -94,8 +97,8 @@ pub struct Candidate {
 /// # Errors
 ///
 /// * `404` se um `agent_id` explicitamente pedido não existir.
-/// * `422` se um agente pedido estiver offline ou se nenhum servidor precisar
-///   de atualização no lote geral.
+/// * `422` se um agente pedido estiver offline ou já for mais novo que a
+///   central, ou se nenhum servidor precisar de atualização no lote geral.
 pub fn select_targets(
     candidates: &[Candidate],
     requested_ids: Option<&[i64]>,
@@ -120,6 +123,12 @@ pub fn select_targets(
                         candidate.name
                     )));
                 }
+                if is_newer_than(candidate.version.as_deref(), target_version) {
+                    return Err(AppError::validation(format!(
+                        "O agente de '{}' já é mais novo que esta central: atualize a central.",
+                        candidate.name
+                    )));
+                }
                 if !chosen.iter().any(|existing| existing.agent_id == id) {
                     chosen.push(candidate);
                 }
@@ -127,7 +136,7 @@ pub fn select_targets(
         }
         None => {
             for candidate in candidates {
-                if candidate.online && candidate.version.as_deref() != Some(target_version) {
+                if candidate.online && is_outdated(candidate.version.as_deref(), target_version) {
                     chosen.push(candidate);
                 }
             }
@@ -243,12 +252,24 @@ impl AgentUpdater for HubAgentUpdater {
         let Some(previous) = hub.get(agent_id) else {
             return Err("O servidor desconectou antes de receber o pedido de atualização.".into());
         };
+        // Sem binário para ele, o pedido só derrubaria a conexão.
+        let arch = previous.hello.arch.as_str();
+        if !install::binary_path(arch).is_some_and(|path| path.is_file()) {
+            return Err(format!(
+                "Esta central não tem o binário do agente para {arch} (AGENT_DIST_DIR): \
+                 atualize o agente no próprio servidor."
+            ));
+        }
         previous.request_update();
         let Some(replacement) = hub
             .wait_for_replacement(agent_id, &previous, self.timeout)
             .await
         else {
-            return Err("O agente não voltou em 3 min.".into());
+            return Err(
+                "O agente não voltou em 3 min. Numa conexão lenta ele pode ainda estar baixando; \
+                 se continuar fora, veja o log do agente no servidor."
+                    .into(),
+            );
         };
         let reported_version = probes::Entity::find_by_id(agent_id)
             .one(&self.ctx.db)
@@ -260,7 +281,12 @@ impl AgentUpdater for HubAgentUpdater {
         if reported_version == expected_version {
             Ok(())
         } else {
-            Err("O agente voltou na versão antiga: ele ainda não entende a atualização sob demanda — reinstale-o uma vez pelo Código de instalação.".into())
+            Err(format!(
+                "O agente voltou na versão {reported_version}. O log dele diz o motivo: \
+                 AGENT_AUTO_UPDATE=false, disco cheio ou download interrompido. Se o log não \
+                 fala da atualização, a instalação é anterior a ela: reinstale uma vez pelo \
+                 Código de instalação."
+            ))
         }
     }
 }
@@ -466,13 +492,14 @@ pub async fn start(
 #[must_use]
 pub fn cancel(ctx: &AppContext) -> Option<UpdateBatch> {
     let manager = AgentUpdateManager::from_context(ctx);
-    let updated = manager.mutate(|batch| {
+    // Publicado ainda com a trava: depois do estado final do lote, este
+    // snapshot "em andamento" ficaria guardado para sempre.
+    manager.mutate(|batch| {
         if batch.running {
             batch.cancel_requested = true;
+            publish_snapshot(ctx, batch, false);
         }
-    })?;
-    publish_snapshot(ctx, &updated, !updated.running);
-    Some(updated)
+    })
 }
 
 #[cfg(test)]
@@ -510,6 +537,19 @@ mod tests {
         let list = vec![candidate(5, "srv-off", false, false, "0.1.0")];
         let err = select_targets(&list, Some(&[5]), "v1.0.17 (abc1234)").unwrap_err();
         assert!(err.to_string().contains("offline"), "{err}");
+    }
+
+    #[test]
+    fn agente_mais_novo_que_a_central_nao_entra_no_lote() {
+        let list = vec![
+            candidate(2, "srv-novo", false, true, "v1.0.18 (1111111)"),
+            candidate(3, "srv-a", false, true, "v1.0.16 (0000000)"),
+        ];
+        let items = select_targets(&list, None, "v1.0.17 (abc1234)").expect("alvos");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].agent_id, 3);
+        let err = select_targets(&list, Some(&[2]), "v1.0.17 (abc1234)").unwrap_err();
+        assert!(err.to_string().contains("atualize a central"), "{err}");
     }
 
     struct FakeUpdater {

@@ -4,7 +4,7 @@ pub mod model;
 pub mod store;
 
 pub use catalog::builtin_profiles;
-pub use collect::{collect_profile_sensors, format_sensor_value};
+pub use collect::{collect_profile_sensors, format_sensor_value, NO_READING};
 pub use model::{
     DiscoveredSensor, SensorStateSpec, SnmpDeviceProfile, SnmpProfileSensor, SnmpProfileSummary,
 };

@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -356,19 +357,27 @@ class _DockerLayoutScaffoldState extends ConsumerState<DockerLayoutScaffold> {
               if (ops.isNotEmpty) ...<Widget>[
                 _DockerOperationsPanel(
                   operations: ops,
+                  containers: current.containers,
                   onDismiss: (id) =>
                       ref.read(dockerProvider.notifier).dismissOperation(id),
                 ),
                 const SizedBox(height: 12),
               ],
               if (docker.error != null) ...<Widget>[
-                NestedPanel(
-                  tone: SemanticTone.error,
-                  child: Text(docker.error!),
+                InlineErrorPanel(
+                  message: docker.error!,
+                  onRetry: docker.hosts.isEmpty
+                      ? _syncHosts
+                      : ref.read(dockerProvider.notifier).refreshAll,
                 ),
                 const SizedBox(height: 12),
               ],
-              if (docker.hostsLoaded && docker.hosts.isEmpty)
+              if (!docker.hostsLoaded)
+                const LoadingStateView(message: 'Carregando os servidores...')
+              else if (docker.hosts.isEmpty && docker.error != null)
+                // Sem a lista não dá para dizer que não há servidor.
+                const SizedBox.shrink()
+              else if (docker.hosts.isEmpty)
                 const EmptyStateView(
                   title: 'Nenhum host Docker disponível',
                   description:
@@ -433,16 +442,20 @@ class _DockerLayoutScaffoldState extends ConsumerState<DockerLayoutScaffold> {
 class _DockerOperationsPanel extends StatelessWidget {
   const _DockerOperationsPanel({
     required this.operations,
+    required this.containers,
     required this.onDismiss,
   });
 
   final List<DockerOperationState> operations;
+  final List<DockerContainerSummary> containers;
   final ValueChanged<String> onDismiss;
 
   @override
   Widget build(BuildContext context) {
     return SectionCard(
-      title: 'Operações em andamento',
+      title: operations.any((op) => op.isRunning)
+          ? 'Operações em andamento'
+          : 'Operações recentes',
       icon: Icons.sync,
       iconTone: SemanticTone.info,
       child: Column(
@@ -451,6 +464,7 @@ class _DockerOperationsPanel extends StatelessWidget {
               final tone = switch (op.state) {
                 'succeeded' => SemanticTone.success,
                 'failed' => SemanticTone.error,
+                dockerOperationUnknown => SemanticTone.warning,
                 _ => SemanticTone.info,
               };
               final lastLine =
@@ -469,19 +483,18 @@ class _DockerOperationsPanel extends StatelessWidget {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       else
-                        Icon(
-                          op.state == 'succeeded'
-                              ? Icons.check_circle
-                              : Icons.error_outline,
-                          size: 20,
-                        ),
+                        Icon(switch (op.state) {
+                          'succeeded' => Icons.check_circle,
+                          dockerOperationUnknown => Icons.help_outline,
+                          _ => Icons.error_outline,
+                        }, size: 20),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
                             Text(
-                              '${op.kind} · ${op.target}',
+                              dockerOperationTitle(op, containers),
                               style: context.textTheme.labelLarge?.copyWith(
                                 fontWeight: FontWeight.w700,
                               ),
@@ -491,10 +504,10 @@ class _DockerOperationsPanel extends StatelessWidget {
                               lastLine,
                               // O motivo de uma recusa vai inteiro: é ele que
                               // diz o próximo passo.
-                              maxLines: op.state == 'failed' ? null : 2,
-                              overflow: op.state == 'failed'
-                                  ? null
-                                  : TextOverflow.ellipsis,
+                              maxLines: op.isRunning ? 2 : null,
+                              overflow: op.isRunning
+                                  ? TextOverflow.ellipsis
+                                  : null,
                               style: context.textTheme.bodySmall,
                             ),
                           ],

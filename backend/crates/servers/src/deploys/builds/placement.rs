@@ -14,7 +14,8 @@ use crate::deploys::{
 };
 
 /// O agente escolhido na aplicação ou o do primeiro alvo ativo que `follows`
-/// aceita (sem nenhum, o do primeiro alvo).
+/// aceita (sem nenhum, o do primeiro alvo). Alvo cujo agente foi removido não
+/// conta.
 fn pick(
     chosen: Option<i64>,
     targets: &[deploy_targets::Model],
@@ -23,9 +24,9 @@ fn pick(
     chosen.or_else(|| {
         targets
             .iter()
-            .find(|target| target.enabled && follows(target))
-            .or_else(|| targets.first())
-            .and_then(|target| target.probe_id)
+            .filter(|target| target.enabled && follows(target))
+            .chain(targets)
+            .find_map(|target| target.probe_id)
     })
 }
 
@@ -116,5 +117,10 @@ mod tests {
         assert_eq!(pick(None, &targets, main), Some(30));
         assert_eq!(pick(None, &targets, |_| false), Some(10));
         assert_eq!(pick(None, &[], main), None);
+
+        let mut orphan = targets.clone();
+        orphan[0].enabled = true;
+        orphan[0].probe_id = None;
+        assert_eq!(pick(None, &orphan, main), Some(30));
     }
 }

@@ -7,7 +7,9 @@ class FormValidators {
   static const int minPasswordLength = 8;
   static const int minNameLength = 2;
 
-  static final RegExp _emailRegex = RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$');
+  /// Domínio sem ponto vale (`admin@localhost`), como na API: recusar aqui
+  /// deixaria a conta sem conseguir entrar pela tela.
+  static final RegExp _emailRegex = RegExp(r'^[^\s@]+@[^\s@]+$');
   static final RegExp _upperCaseRegex = RegExp(r'[A-Z]');
   static final RegExp _lowerCaseRegex = RegExp(r'[a-z]');
   static final RegExp _digitRegex = RegExp(r'\d');

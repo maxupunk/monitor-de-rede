@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     sync::{Arc, OnceLock},
     time::Instant,
 };
@@ -22,7 +21,10 @@ use crate::{
     },
     dtos::TestConnectionResponse,
 };
-use netmonitor_core::shared::errors::{AppError, AppResult};
+use netmonitor_core::shared::{
+    errors::{AppError, AppResult},
+    text::{collapse_whitespace, truncate_chars},
+};
 
 pub struct OpenAiCompatibleDriver {
     pub driver_id: &'static str,
@@ -137,6 +139,14 @@ impl OpenAiCompatibleDriver {
         }
     }
 
+    fn provider_info(&self) -> ProviderInfo {
+        ProviderInfo {
+            driver_id: self.driver_id,
+            display_name: self.display_name,
+            model: self.model.clone(),
+        }
+    }
+
     /// O pedido não chegou a ter resposta: prazo esgotado ou provedor fora.
     fn send_error(&self, err: &reqwest::Error) -> AppError {
         AppError::service_unavailable(if err.is_timeout() {
@@ -175,50 +185,103 @@ impl OpenAiCompatibleDriver {
     }
 }
 
-fn clean_provider_error_message(
-    status: reqwest::StatusCode,
-    body: &str,
-    model: &str,
-    display_name: &str,
-) -> String {
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(err_obj) = val.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("");
-            let raw_meta = err_obj
-                .get("metadata")
-                .and_then(|m| m.get("raw"))
-                .and_then(|r| r.as_str())
-                .unwrap_or("");
+/// Quem respondeu, para o erro dizer o que fazer naquele provedor.
+#[derive(Clone)]
+struct ProviderInfo {
+    driver_id: &'static str,
+    display_name: &'static str,
+    model: String,
+}
 
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || raw_meta.contains("rate-limited upstream")
+/// Maior trecho do corpo de erro que vai à tela: um proxy devolve a página
+/// HTML inteira.
+const MAX_ERROR_CHARS: usize = 300;
+
+/// A mensagem dentro do corpo de erro: `{"error": {"message"}}`,
+/// `{"error": "..."}` ou o próprio corpo, curto.
+fn error_detail(body: &str) -> String {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    let error = parsed.as_ref().and_then(|value| value.get("error"));
+    let text = error
+        .and_then(|error| {
+            error["metadata"]["raw"]
+                .as_str()
+                .filter(|raw| !raw.trim().is_empty())
+                .or_else(|| error["message"].as_str())
+                .or_else(|| error.as_str())
+        })
+        .unwrap_or(body);
+    truncate_chars(&collapse_whitespace(text), MAX_ERROR_CHARS)
+}
+
+impl ProviderInfo {
+    /// O erro do provedor explicado, com o que fazer.
+    fn explain(&self, status: reqwest::StatusCode, body: &str) -> String {
+        use reqwest::StatusCode;
+
+        let Self {
+            driver_id,
+            display_name,
+            model,
+        } = self;
+        let openrouter = *driver_id == "openrouter";
+        let detail = error_detail(body);
+        match status {
+            StatusCode::UNAUTHORIZED => format!(
+                "Chave de API inválida ou expirada no {display_name} (HTTP 401). Verifique a chave nas Configurações de IA."
+            ),
+            // Moderação, plano, região: só o provedor sabe o motivo.
+            StatusCode::FORBIDDEN if detail.is_empty() => format!(
+                "O {display_name} recusou o pedido ao modelo '{model}' (HTTP 403) sem dizer o motivo. Confira se a chave e o plano dão acesso a ele."
+            ),
+            StatusCode::FORBIDDEN => format!(
+                "O {display_name} recusou o pedido ao modelo '{model}' (HTTP 403): {detail}"
+            ),
+            StatusCode::PAYMENT_REQUIRED => format!(
+                "A conta do {display_name} está sem crédito para o modelo '{model}' (HTTP 402). Recarregue a conta ou escolha um modelo gratuito nas Configurações de IA."
+            ),
+            _ if status == StatusCode::TOO_MANY_REQUESTS
+                || body.contains("rate-limited upstream") =>
             {
-                return format!(
-                    "O modelo '{model}' atingiu temporariamente o limite de taxa no {display_name} (HTTP 429). Dica: use o modelo 'openrouter/free' (roteador automático gratuito) que balanceia a carga."
-                );
+                let tip = if openrouter {
+                    "Dica: use o modelo 'openrouter/free' (roteador automático gratuito) que balanceia a carga."
+                } else {
+                    "Espere um pouco e tente de novo, ou escolha outro modelo nas Configurações de IA."
+                };
+                format!("O modelo '{model}' atingiu temporariamente o limite de taxa no {display_name} (HTTP 429). {tip}")
             }
-            if status == reqwest::StatusCode::NOT_FOUND || msg.contains("unavailable for free") {
-                return format!(
-                    "O modelo '{model}' não está mais disponível gratuitamente no {display_name} (HTTP 404). Use o modelo 'openrouter/free' ou selecione outro no catálogo."
-                );
+            StatusCode::NOT_FOUND if *driver_id == "ollama" => format!(
+                "O Ollama não encontrou o modelo '{model}' (HTTP 404). Baixe-o ou escolha um já instalado nas Configurações de IA."
+            ),
+            _ if openrouter
+                && (status == StatusCode::NOT_FOUND || body.contains("unavailable for free")) =>
+            {
+                format!("O modelo '{model}' não está mais disponível gratuitamente no {display_name} (HTTP 404). Use o modelo 'openrouter/free' ou selecione outro no catálogo.")
             }
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                return format!(
-                    "Chave de API inválida ou expirada no {display_name} (HTTP 401). Verifique a chave nas Configurações de IA."
-                );
-            }
-            if !raw_meta.is_empty() {
-                return format!("Provedor {display_name} (HTTP {status}): {raw_meta}");
-            }
-            if !msg.is_empty() {
-                return format!("Provedor {display_name} (HTTP {status}): {msg}");
-            }
+            StatusCode::NOT_FOUND => format!(
+                "O {display_name} não encontrou o modelo '{model}' (HTTP 404). Confira a URL e escolha outro modelo nas Configurações de IA."
+            ),
+            _ if detail.is_empty() => format!("Provedor {display_name} retornou HTTP {status}."),
+            _ => format!("Provedor {display_name} (HTTP {status}): {detail}"),
         }
     }
-    format!("Provedor {display_name} retornou HTTP {status}: {body}")
+
+    /// O erro que o provedor mandou depois do `200`, dentro do stream.
+    fn explain_stream_error(&self, event: &serde_json::Value) -> String {
+        let status = event["error"]["code"]
+            .as_u64()
+            .and_then(|code| u16::try_from(code).ok())
+            .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+            .filter(|status| status.is_client_error());
+        if let Some(status) = status {
+            return self.explain(status, &event.to_string());
+        }
+        format!(
+            "O provedor {} interrompeu a resposta: {}",
+            self.display_name,
+            error_detail(&event.to_string())
+        )
+    }
 }
 
 /// Lê o stream SSE do provedor numa task e devolve os pedaços já interpretados.
@@ -255,13 +318,52 @@ fn with_cache_breakpoints(messages: &mut serde_json::Value) {
     }
 }
 
+/// Chamada de ferramenta chegando em pedaços.
+#[derive(Default)]
+struct PartialCall {
+    index: usize,
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl PartialCall {
+    /// O pedaço continua a última chamada daquele `index` ou começa outra?
+    /// Há provedor que não manda `index` (ou manda sempre 0) em chamadas
+    /// paralelas: id diferente com nome é chamada nova, não continuação.
+    fn slot<'a>(calls: &'a mut Vec<Self>, index: usize, id: &str, name: &str) -> &'a mut Self {
+        let current = calls.iter().rposition(|call| call.index == index);
+        let position = match current {
+            Some(at)
+                if id.is_empty()
+                    || name.is_empty()
+                    || calls[at].id.is_empty()
+                    || calls[at].id == id =>
+            {
+                at
+            }
+            _ => {
+                calls.push(Self {
+                    index,
+                    ..Self::default()
+                });
+                calls.len() - 1
+            }
+        };
+        &mut calls[position]
+    }
+}
+
 /// Buffer de bytes O(N) para decodificar linhas SSE sem corromper caracteres
 /// UTF-8 divididos entre pacotes de rede nem copiar o restante a cada linha.
 #[derive(Default)]
 struct SseParser {
     buffer: Vec<u8>,
     offset: usize,
-    accumulated_tools: BTreeMap<usize, (String, String, String)>,
+    accumulated_tools: Vec<PartialCall>,
+    /// O evento de erro que o provedor mandou no meio do stream: encerra a
+    /// leitura. Sem ele, a queda viraria uma resposta vazia ou pela metade.
+    error: Option<serde_json::Value>,
     // O id do modelo se repete em todo pedaço; basta repassar uma vez.
     model_reported: bool,
     done: bool,
@@ -288,6 +390,7 @@ impl SseParser {
                 &mut self.accumulated_tools,
                 &mut self.model_reported,
                 &mut self.done,
+                &mut self.error,
                 line.trim(),
                 &mut out,
             );
@@ -316,6 +419,7 @@ impl SseParser {
                 &mut self.accumulated_tools,
                 &mut self.model_reported,
                 &mut self.done,
+                &mut self.error,
                 line.trim(),
                 &mut out,
             );
@@ -336,17 +440,21 @@ impl SseParser {
     }
 
     fn parse_line(
-        accumulated_tools: &mut BTreeMap<usize, (String, String, String)>,
+        accumulated_tools: &mut Vec<PartialCall>,
         model_reported: &mut bool,
         done: &mut bool,
+        error: &mut Option<serde_json::Value>,
         line: &str,
         out: &mut Vec<AiChatChunk>,
     ) {
         if line.is_empty() || line.starts_with(':') {
             return;
         }
-        let Some(data_str) = line.strip_prefix("data:").map(str::trim) else {
-            return;
+        // Erro sem o prefixo do SSE: o corpo JSON de um `200` que falhou.
+        let data_str = match line.strip_prefix("data:") {
+            Some(data) => data.trim(),
+            None if line.starts_with("{\"error\"") => line,
+            None => return,
         };
         if data_str == "[DONE]" {
             *done = true;
@@ -371,6 +479,13 @@ impl SseParser {
         let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data_str) else {
             return;
         };
+
+        if parsed.get("error").is_some_and(|error| !error.is_null()) {
+            accumulated_tools.clear();
+            *error = Some(parsed);
+            *done = true;
+            return;
+        }
 
         if !*model_reported {
             if let Some(model) = parsed
@@ -426,18 +541,12 @@ impl SseParser {
                     .and_then(|a| a.as_str())
                     .unwrap_or("");
 
-                let entry = accumulated_tools
-                    .entry(index)
-                    .or_insert_with(|| (String::new(), String::new(), String::new()));
+                let call = PartialCall::slot(accumulated_tools, index, id, name);
                 if !id.is_empty() {
-                    entry.0 = id.to_string();
+                    call.id = id.to_string();
                 }
-                if !name.is_empty() {
-                    entry.1.push_str(name);
-                }
-                if !args.is_empty() {
-                    entry.2.push_str(args);
-                }
+                call.name.push_str(name);
+                call.arguments.push_str(args);
             }
         }
 
@@ -457,7 +566,11 @@ impl SseParser {
     }
 }
 
-fn spawn_sse_reader(res: reqwest::Response, notice: Option<String>) -> AiChunkStream {
+fn spawn_sse_reader(
+    res: reqwest::Response,
+    notice: Option<String>,
+    provider: ProviderInfo,
+) -> AiChunkStream {
     let (sender, receiver) = mpsc::channel(64);
 
     tokio::spawn(async move {
@@ -508,6 +621,10 @@ fn spawn_sse_reader(res: reqwest::Response, notice: Option<String>) -> AiChunkSt
                     return;
                 }
             }
+            if let Some(event) = parser.error.take() {
+                let _ = sender.send(Err(stream_error(&provider, &event))).await;
+                return;
+            }
             if parser.done {
                 return;
             }
@@ -518,9 +635,16 @@ fn spawn_sse_reader(res: reqwest::Response, notice: Option<String>) -> AiChunkSt
                 return;
             }
         }
+        if let Some(event) = parser.error.take() {
+            let _ = sender.send(Err(stream_error(&provider, &event))).await;
+        }
     });
 
     Box::pin(ReceiverStream::new(receiver))
+}
+
+fn stream_error(provider: &ProviderInfo, event: &serde_json::Value) -> AppError {
+    AppError::service_unavailable(provider.explain_stream_error(event))
 }
 
 #[async_trait]
@@ -646,7 +770,7 @@ impl AiDriver for OpenAiCompatibleDriver {
                     .map_err(|err| self.send_error(&err))?;
                 status = retry.status();
                 if status.is_success() {
-                    return Ok(spawn_sse_reader(retry, None));
+                    return Ok(spawn_sse_reader(retry, None, self.provider_info()));
                 }
                 err_text = retry
                     .text()
@@ -654,12 +778,11 @@ impl AiDriver for OpenAiCompatibleDriver {
                     .unwrap_or_else(|_| "Erro desconhecido".into());
             }
 
-            let friendly =
-                clean_provider_error_message(status, &err_text, &self.model, self.display_name);
+            let friendly = self.provider_info().explain(status, &err_text);
             return Err(AppError::service_unavailable(friendly));
         }
 
-        Ok(spawn_sse_reader(res, fallback_notice))
+        Ok(spawn_sse_reader(res, fallback_notice, self.provider_info()))
     }
 
     async fn test_connection(&self) -> AppResult<TestConnectionResponse> {
@@ -711,8 +834,7 @@ impl AiDriver for OpenAiCompatibleDriver {
                 .text()
                 .await
                 .unwrap_or_else(|_| "Erro desconhecido".into());
-            let friendly =
-                clean_provider_error_message(status, &err_body, &self.model, self.display_name);
+            let friendly = self.provider_info().explain(status, &err_body);
             Ok(TestConnectionResponse {
                 success: false,
                 latency_ms,
@@ -725,18 +847,27 @@ impl AiDriver for OpenAiCompatibleDriver {
 
 /// Esvazia as chamadas acumuladas na ordem do `index` do provedor — a ordem
 /// em que o modelo as pediu, e a que a tela mostra. Id vazio ganha um único.
-fn drain_calls(accumulated: &mut BTreeMap<usize, (String, String, String)>) -> Vec<AiToolCall> {
-    std::mem::take(accumulated)
-        .into_values()
-        .map(|(id, name, arguments)| AiToolCall {
-            id: if id.is_empty() {
-                format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
-            } else {
-                id
+fn drain_calls(accumulated: &mut Vec<PartialCall>) -> Vec<AiToolCall> {
+    let mut calls = std::mem::take(accumulated);
+    calls.sort_by_key(|call| call.index);
+    calls
+        .into_iter()
+        .map(
+            |PartialCall {
+                 id,
+                 name,
+                 arguments,
+                 ..
+             }| AiToolCall {
+                id: if id.is_empty() {
+                    format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+                } else {
+                    id
+                },
+                name,
+                arguments,
             },
-            name,
-            arguments,
-        })
+        )
         .collect()
 }
 
@@ -778,6 +909,99 @@ mod tests {
         assert_eq!(
             mensagens[4]["content"], "{}",
             "resultado de ferramenta fica como texto"
+        );
+    }
+
+    fn provedor(driver_id: &'static str) -> ProviderInfo {
+        ProviderInfo {
+            driver_id,
+            display_name: "Provedor X",
+            model: "m1".into(),
+        }
+    }
+
+    #[test]
+    fn erro_do_provedor_diz_o_que_fazer_naquele_provedor() {
+        use reqwest::StatusCode;
+
+        let ollama = provedor("ollama").explain(
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"message":"model \"m1\" not found, try pulling it first"}}"#,
+        );
+        assert!(ollama.contains("Baixe-o"), "{ollama}");
+        for driver in ["ollama", "opencode"] {
+            for status in [StatusCode::NOT_FOUND, StatusCode::TOO_MANY_REQUESTS] {
+                let message = provedor(driver).explain(status, "{\"error\":{}}");
+                assert!(!message.contains("openrouter/free"), "{message}");
+            }
+        }
+        assert!(provedor("openrouter")
+            .explain(StatusCode::TOO_MANY_REQUESTS, "")
+            .contains("openrouter/free"));
+        assert!(provedor("opencode")
+            .explain(StatusCode::UNAUTHORIZED, "nope")
+            .contains("Verifique a chave"));
+        let recusado = provedor("openrouter").explain(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"code":403,"message":"Input was flagged by moderation"}}"#,
+        );
+        assert!(recusado.contains("flagged by moderation"), "{recusado}");
+        assert!(!recusado.contains("Chave de API"), "{recusado}");
+
+        let pagina = format!("<html>{}</html>", "x".repeat(5_000));
+        let curto = provedor("opencode").explain(StatusCode::BAD_GATEWAY, &pagina);
+        assert!(curto.chars().count() < 400, "página de proxy é cortada");
+        assert!(provedor("ollama")
+            .explain(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":"sem memória"}"#
+            )
+            .ends_with("sem memória"));
+    }
+
+    #[test]
+    fn erro_no_meio_do_stream_encerra_a_leitura() {
+        let mut parser = SseParser::default();
+        let chunks = parser.push(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"come\"}}]}\n\
+              data: {\"error\":{\"code\":502,\"message\":\"Provider disconnected\"},\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n",
+        );
+        assert_eq!(chunks.len(), 1, "o que já tinha chegado fica");
+        assert!(parser.done);
+        let event = parser.error.take().expect("erro lido");
+        let message = provedor("openrouter").explain_stream_error(&event);
+        assert!(message.contains("Provider disconnected"), "{message}");
+
+        // Corpo JSON sem o prefixo do SSE, e sem quebra de linha no fim.
+        let mut parser = SseParser::default();
+        parser.push(b"{\"error\":{\"code\":429,\"message\":\"slow down\"}}");
+        assert!(parser.finish().is_empty());
+        let event = parser.error.take().expect("erro lido");
+        assert!(provedor("opencode")
+            .explain_stream_error(&event)
+            .contains("limite de taxa"));
+    }
+
+    #[test]
+    fn chamadas_paralelas_sem_index_nao_se_misturam() {
+        let mut parser = SseParser::default();
+        parser.push(
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"ping_host\",\"arguments\":\"{}\"}}]}}]}\n\
+              data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"b\",\"function\":{\"name\":\"get_alerts\",\"arguments\":\"{\"}}]}}]}\n\
+              data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"}\"}}]}}]}\n",
+        );
+        let calls: Vec<_> = parser
+            .finish()
+            .into_iter()
+            .flat_map(|chunk| chunk.tool_calls)
+            .map(|call| (call.id, call.name, call.arguments))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("a".into(), "ping_host".into(), "{}".into()),
+                ("b".into(), "get_alerts".into(), "{}".into()),
+            ]
         );
     }
 

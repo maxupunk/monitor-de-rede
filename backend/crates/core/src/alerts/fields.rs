@@ -236,6 +236,24 @@ pub const ALERT_FIELDS: [&str; 62] = [
     "type",
 ];
 
+/// `true` para o fato que o motor vê **uma vez só**, no ciclo da mudança: a
+/// transição em si, e tudo do túnel VPN, que só é avaliado quando troca de
+/// estado. Não há segunda leitura para confirmar uma tolerância, e exigi-la
+/// deixaria a regra muda.
+#[must_use]
+pub fn observed_once(field: &str) -> bool {
+    [
+        INTERFACE_STATUS_TRANSITION,
+        INTERFACE_SPEED_TRANSITION,
+        INTERFACE_SPEED_DROP_PERCENT,
+        VPN_PEER_NAME,
+        VPN_PEER_STATUS,
+        VPN_STATUS_TRANSITION,
+        VPN_SECONDS_SINCE_ACTIVITY,
+    ]
+    .contains(&field)
+}
+
 /// Valores de [`INTERFACE_STATUS_TRANSITION`].
 pub mod interface_status_transition {
     pub const WENT_DOWN: &str = "up_to_down";

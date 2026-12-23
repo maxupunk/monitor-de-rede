@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use sea_orm::EntityTrait;
 
-use crate::{models::_entities::networks, shared::errors::AppResult};
+use crate::{areas::Area, models::_entities::networks, shared::errors::AppResult};
 
 const MIB: f64 = 1024.0 * 1024.0;
 
@@ -38,6 +38,9 @@ where
 pub trait PlatformSection: Send + Sync {
     /// O valor de `area` que pede esta seção (`vpn`, `discovery`).
     fn key(&self) -> &'static str;
+
+    /// A área dona da seção: quem não a enxerga não a lê.
+    fn area(&self) -> Area;
 
     /// O estado da seção. `since` é o começo da janela de `hours`; `limit`, o
     /// tamanho das listas.

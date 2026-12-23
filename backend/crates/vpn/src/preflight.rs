@@ -133,12 +133,23 @@ pub async fn run(endpoint_host: Option<&str>, port: i32) -> PreflightResult {
         },
         local_addresses(),
     );
-    let resolved_ip = if host_to_resolve.is_some() {
+    diagnose(host_to_resolve, resolved_host, public_ip, &locals, port)
+}
+
+/// O diagnóstico a partir do que já foi observado — sem rede, para cada
+/// situação ser testada.
+fn diagnose(
+    host: Option<&str>,
+    resolved_host: Option<Ipv4Addr>,
+    public_ip: Option<Ipv4Addr>,
+    locals: &[Ipv4Addr],
+    port: i32,
+) -> PreflightResult {
+    let resolved_ip = if host.is_some() {
         resolved_host
     } else {
         public_ip
     };
-    let candidate = resolved_ip.or(public_ip);
 
     let base =
         |status, level, message: String, recommendation: String, is_cgnat, behind_nat, verified| {
@@ -156,7 +167,20 @@ pub async fn run(endpoint_host: Option<&str>, port: i32) -> PreflightResult {
             }
         };
 
-    let Some(candidate) = candidate else {
+    if let (Some(host), None) = (host, resolved_ip) {
+        return base(
+            PreflightStatus::Unknown,
+            PreflightLevel::Error,
+            format!("O endereço {host} não resolve para um IPv4 a partir desta central."),
+            "Confira se o nome está certo e se o registro DNS (tipo A) ou o DDNS está ativo."
+                .to_string(),
+            false,
+            false,
+            false,
+        );
+    }
+
+    let Some(candidate) = resolved_ip else {
         return base(
             PreflightStatus::Unknown,
             PreflightLevel::Warning,
@@ -180,6 +204,38 @@ pub async fn run(endpoint_host: Option<&str>, port: i32) -> PreflightResult {
             true,
             // Este é o único `true`: a faixa 100.64/10 é prova por si só.
             true,
+        );
+    }
+
+    if is_private_address(candidate) {
+        return base(
+            PreflightStatus::Unknown,
+            PreflightLevel::Warning,
+            format!(
+                "{candidate} é um endereço de rede interna. Quem está fora desta rede não conecta."
+            ),
+            "Para dispositivos em outros locais, informe o IP público ou o domínio desta central."
+                .to_string(),
+            false,
+            true,
+            false,
+        );
+    }
+
+    if let Some(public_ip) = public_ip.filter(|ip| *ip != candidate && !locals.contains(&candidate))
+    {
+        return base(
+            PreflightStatus::Unknown,
+            PreflightLevel::Warning,
+            format!(
+                "O endereço configurado aponta para {candidate}, mas este servidor sai para a internet por {public_ip}."
+            ),
+            format!(
+                "Atualize o DNS ou o DDNS. Se o domínio passa por um proxy (ex.: Cloudflare), use um nome sem proxy: o WireGuard é UDP. Se {candidate} é outro link desta rede, redirecione nele a porta UDP {port}."
+            ),
+            false,
+            true,
+            false,
         );
     }
 
@@ -274,6 +330,55 @@ mod tests {
         }
         // CGNAT não é faixa privada: é justamente o que confunde o diagnóstico.
         assert!(!is_private_address(ip("100.64.0.1")));
+    }
+
+    fn diagnostico(host: Option<&str>, resolvido: Option<&str>) -> PreflightResult {
+        diagnose(
+            host,
+            resolvido.map(ip),
+            Some(ip("203.0.113.7")),
+            &[ip("172.18.0.2")],
+            51_820,
+        )
+    }
+
+    #[test]
+    fn nome_que_nao_resolve_nao_vira_diagnostico_do_ip_publico() {
+        let result = diagnostico(Some("vpn.errado.com.br"), None);
+        assert_eq!(result.level, PreflightLevel::Error);
+        assert!(result.message.contains("vpn.errado.com.br"));
+        assert!(result.message.contains("não resolve"));
+    }
+
+    #[test]
+    fn dns_apontando_para_outro_ip_e_endereco_interno_sao_avisados() {
+        let outro = diagnostico(Some("vpn.exemplo.com.br"), Some("198.51.100.9"));
+        assert_eq!(outro.level, PreflightLevel::Warning);
+        assert!(outro.message.contains("198.51.100.9") && outro.message.contains("203.0.113.7"));
+
+        let interno = diagnostico(Some("192.168.0.10"), Some("192.168.0.10"));
+        assert!(interno.message.contains("rede interna"));
+    }
+
+    #[test]
+    fn endereco_certo_continua_pedindo_o_redirecionamento_ou_ok() {
+        let nat = diagnostico(Some("vpn.exemplo.com.br"), Some("203.0.113.7"));
+        assert_eq!(nat.status, PreflightStatus::PortForwardRequired);
+        assert_eq!(
+            diagnostico(None, None).status,
+            PreflightStatus::PortForwardRequired,
+            "sem endereço configurado vale o IP público detectado"
+        );
+        let direto = diagnose(
+            None,
+            None,
+            Some(ip("203.0.113.7")),
+            &[ip("203.0.113.7")],
+            51_820,
+        );
+        assert_eq!(direto.status, PreflightStatus::Reachable);
+        let cgnat = diagnostico(Some("100.70.0.1"), Some("100.70.0.1"));
+        assert!(cgnat.is_cgnat && cgnat.verified);
     }
 
     #[tokio::test]

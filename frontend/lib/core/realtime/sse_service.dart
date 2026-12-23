@@ -10,6 +10,10 @@ const int _feedLimit = 50;
 const Duration _refreshDebounce = Duration(milliseconds: 800);
 const Duration _interestDebounce = Duration(milliseconds: 300);
 
+/// Tempo em segundo plano depois do qual, no Android, a conexão não é mais de
+/// confiança: o sistema congela o app e a rede pode ter mudado sem avisar.
+const Duration _staleAfterBackground = Duration(seconds: 30);
+
 /// Barramento auxiliar recebido pelos handlers de domínio SSE.
 abstract class SseBus {
   /// Agrupa recargas disparadas em rajada numa chamada só por recurso.
@@ -61,11 +65,21 @@ class RealtimeState {
     this.connectionState = SseConnectionState.disconnected,
     this.recentEvents = const <SseEvent>[],
     this.lastEventAt,
+    this.interrupted = false,
+    this.losses = 0,
   });
 
   final SseConnectionState connectionState;
   final List<SseEvent> recentEvents;
   final String? lastEventAt;
+
+  /// O stream caiu e ainda não voltou. Reabri-lo de propósito (trocar os
+  /// interesses ao mudar de tela) não é queda.
+  final bool interrupted;
+
+  /// Quantas vezes eventos se perderam: cada volta de uma queda e cada lote que
+  /// a central descartou (`stream:resync`).
+  final int losses;
 
   bool get isConnected => connectionState == SseConnectionState.connected;
 
@@ -73,11 +87,21 @@ class RealtimeState {
     SseConnectionState? connectionState,
     List<SseEvent>? recentEvents,
     String? lastEventAt,
+    bool? interrupted,
+    int? losses,
   }) {
+    final wasInterrupted = interrupted ?? this.interrupted;
+    final recovered =
+        wasInterrupted && connectionState == SseConnectionState.connected;
     return RealtimeState(
       connectionState: connectionState ?? this.connectionState,
       recentEvents: recentEvents ?? this.recentEvents,
       lastEventAt: lastEventAt ?? this.lastEventAt,
+      interrupted:
+          !recovered &&
+          (wasInterrupted ||
+              connectionState == SseConnectionState.reconnecting),
+      losses: (losses ?? this.losses) + (recovered ? 1 : 0),
     );
   }
 }
@@ -100,6 +124,7 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
   final Map<String, int> _interests = <String, int>{};
   final Set<SseClient> _customClients = <SseClient>{};
 
+  DateTime? _backgroundedAt;
   String _connectedInterests = '';
   Timer? _interestTimer;
 
@@ -110,6 +135,7 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
         ref.read(sessionTokenProvider.notifier).state = null;
         ref.read(sessionExpiredSignalProvider.notifier).state++;
       },
+      onOutageProlonged: _checkSession,
     );
     _stateSub = _client.connectionStates.listen((connectionState) {
       state = state.copyWith(connectionState: connectionState);
@@ -258,6 +284,34 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
     );
   }
 
+  /// Numa queda longa: se a sessão venceu, o 401 leva ao login em vez de deixar o painel reconectando para sempre com dado velho.
+  Future<void> _checkSession() async {
+    try {
+      await ref.read(apiClientProvider).get<dynamic>('/auth/me');
+    } catch (_) {
+      // O 401 já encerra a sessão no `ApiClient`; o resto é a própria queda.
+    }
+  }
+
+  /// O app saiu da frente (Android).
+  void onAppBackgrounded(DateTime now) => _backgroundedAt ??= now;
+
+  /// O app voltou: não espera o próximo prazo do backoff para reconectar e, no
+  /// Android, troca a conexão que ficou parada em segundo plano.
+  void onAppResumed(DateTime now, {bool isWeb = kIsWeb}) {
+    final since = _backgroundedAt;
+    _backgroundedAt = null;
+    final frozen =
+        !isWeb &&
+        since != null &&
+        now.difference(since) >= _staleAfterBackground;
+    // Congelado, o que chegou nesse meio se perdeu: conta como queda.
+    if (frozen && _client.isConnected) {
+      state = state.copyWith(interrupted: true);
+    }
+    if (frozen || !_client.isConnected) _client.reconnectNow();
+  }
+
   void disconnect({bool clearFeed = false}) {
     _closeConnections();
     if (clearFeed && state.recentEvents.isNotEmpty) {
@@ -337,6 +391,7 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
     state = state.copyWith(
       recentEvents: updatedFeed,
       lastEventAt: event.timestamp,
+      losses: event.type == 'stream:resync' ? state.losses + 1 : null,
     );
 
     for (final entry in matched) {

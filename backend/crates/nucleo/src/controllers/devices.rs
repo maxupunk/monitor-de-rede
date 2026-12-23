@@ -34,6 +34,7 @@ use crate::{
         devices, monitors, networks, sites,
     },
     services::{
+        alerts::recovery::{close_for_removal, Removal},
         audit::{
             AuditAction, AuditActor, AuditChanges, AuditEntryInput, AuditService, ResourceType,
         },
@@ -41,11 +42,12 @@ use crate::{
             access::{AccessContext, AccessMode},
             capabilities, identify as identify_service,
             system_device::{self, ProposedIdentity},
-            systems,
+            systems, tunnel_address,
         },
         events::EventBus,
         maintenance::resource_cleanup::ResourceCleanupService,
         monitoring::{
+            ip_reconciliation,
             presenter::{present_monitors, RECENT_RESULTS_LIMIT},
             reachability,
         },
@@ -146,6 +148,11 @@ pub(crate) async fn present_many(
             .map(|row| (row.device_id, row))
             .collect()
     };
+    let tunnel_ranges = if peers.is_empty() {
+        HashMap::new()
+    } else {
+        tunnel_address::server_ranges(db).await?
+    };
     let network_ids: HashSet<i64> = rows.iter().filter_map(|row| row.network_id).collect();
     let network_names: HashMap<i64, String> = if network_ids.is_empty() {
         HashMap::new()
@@ -186,8 +193,14 @@ pub(crate) async fn present_many(
                 let peer_val = peers
                     .get(&device.id)
                     .map_or(serde_json::Value::Null, |row| {
-                        serde_json::to_value(VpnPeerResponse::from(row))
-                            .unwrap_or(serde_json::Value::Null)
+                        let mut peer = serde_json::to_value(VpnPeerResponse::from(row))
+                            .unwrap_or(serde_json::Value::Null);
+                        if let (Some(fields), Some(range)) =
+                            (peer.as_object_mut(), tunnel_ranges.get(&row.vpn_server_id))
+                        {
+                            fields.insert("networkCidr".into(), serde_json::json!(range));
+                        }
+                        peer
                     });
                 item.vpn_peer = Some(peer_val);
             }
@@ -352,39 +365,6 @@ fn require_name_type(input: &DeviceInput) -> AppResult<(&str, &str)> {
     Ok((name, kind))
 }
 
-/// Troca o endereço antigo pelo novo nos monitores que apontavam para ele. O
-/// resto da configuração (porta, pacotes, tempos) e o alvo que é outro ficam.
-async fn retarget_monitors(
-    db: &sea_orm::DatabaseConnection,
-    device_id: i64,
-    old_ip: &str,
-    new_ip: &str,
-) -> AppResult<()> {
-    let rows = monitors::Entity::find()
-        .filter(monitors::Column::DeviceId.eq(device_id))
-        .all(db)
-        .await?;
-    for row in rows {
-        let mut configuration = row.configuration.clone();
-        let Some(fields) = configuration.as_object_mut() else {
-            continue;
-        };
-        let mut changed = false;
-        for value in fields.values_mut() {
-            if value.as_str() == Some(old_ip) {
-                *value = serde_json::json!(new_ip);
-                changed = true;
-            }
-        }
-        if changed {
-            let mut active: monitors::ActiveModel = row.into();
-            active.configuration = Set(configuration);
-            active.update(db).await?;
-        }
-    }
-    Ok(())
-}
-
 /// Mantém o ping do dispositivo coerente com o cadastro.
 ///
 /// Na edição (`previous`), só o que **mudou** é levado ao monitor: ligar ou
@@ -401,7 +381,7 @@ async fn sync_device_monitor(
         previous.and_then(|old| old.ip_address.as_deref()),
         device.ip_address.as_deref(),
     ) {
-        retarget_monitors(db, device.id, old_ip, new_ip).await?;
+        ip_reconciliation::retarget_monitors(db, device.id, old_ip, new_ip).await?;
     }
     let existing = monitors::Entity::find()
         .filter(monitors::Column::DeviceId.eq(device.id))
@@ -416,8 +396,11 @@ async fn sync_device_monitor(
     let host = reachability::auto_target(device)
         .filter(|_| reachability::ensure_allowed_for_device(device, "ping").is_ok());
 
+    let toggled = previous.is_none_or(|old| old.is_monitored != device.is_monitored);
     let Some(row) = existing else {
-        if let Some(host) = host.filter(|_| device.is_monitored) {
+        // Na edição, só ligar o monitoramento ou mudar o endereço cria o ping:
+        // o que o operador excluiu não volta por salvar uma descrição.
+        if let Some(host) = host.filter(|_| device.is_monitored && (toggled || address_changed)) {
             monitors::ActiveModel {
                 device_id: Set(Some(device.id)),
                 r#type: Set("ping".into()),
@@ -436,19 +419,29 @@ async fn sync_device_monitor(
         return Ok(());
     };
 
-    let toggled = previous.is_none_or(|old| old.is_monitored != device.is_monitored);
     // Ganhou um endereço que não tinha: o ping parado por falta de alvo volta.
-    let gained_address =
-        address_changed && host.is_some() && previous.and_then(reachability::auto_target).is_none();
+    // O que está ligado mede um alvo que o operador escolheu, e fica com ele.
+    let gained_address = address_changed
+        && !row.enabled
+        && host.is_some()
+        && previous.and_then(reachability::auto_target).is_none();
     let mut configuration = row.configuration.clone();
     if let (true, Some(host), Some(fields)) = (gained_address, &host, configuration.as_object_mut())
     {
         fields.insert("host".into(), serde_json::json!(host));
     }
-    let enabled = if host.is_none() {
-        // Sem alvo válido, para de checar em vez de seguir marcando o
-        // equipamento como offline por um alvo inventado.
+    let blocked = reachability::ensure_allowed_for_device(device, "ping").is_err();
+    // Perdeu o endereço que o ping media. Um ping de alvo próprio (o nome de um
+    // site, num dispositivo que nunca teve IP) continua valendo.
+    let lost_target = address_changed
+        && host.is_none()
+        && row.configuration.get("host").and_then(|host| host.as_str())
+            == previous.and_then(|old| old.ip_address.as_deref());
+    let enabled = if blocked || lost_target {
         false
+    } else if host.is_none() {
+        // Sem endereço não há alvo automático a ligar; desligar vale sempre.
+        row.enabled && (device.is_monitored || !toggled)
     } else if toggled || (gained_address && device.is_monitored) {
         device.is_monitored
     } else {
@@ -892,6 +885,9 @@ async fn update(
     )?;
     let mac_address = declared_mac(input.mac_address.as_deref())?;
     let shown_mac = old_presented.mac_address.clone();
+    if ip_address != current.ip_address {
+        tunnel_address::ensure_new_address_fits(&ctx.db, id, ip_address.as_deref()).await?;
+    }
     if ip_address != current.ip_address || network_id != current.network_id {
         ensure_ip_is_free(&ctx.db, network_id, ip_address.as_deref(), Some(id)).await?;
     }
@@ -1031,6 +1027,7 @@ async fn destroy(
     let old_name = row.name.clone();
     let old_type = row.r#type.clone();
     system_device::ensure_deletable(&row)?;
+    close_for_removal(&ctx, Removal::Device(id), "Dispositivo removido").await?;
     ResourceCleanupService::delete_device(&ctx.db, id).await?;
     netmonitor_core::routines::cadence::DeviceCadence::from_context(&ctx).forget(id);
     emit_topology_updated(&ctx).await;

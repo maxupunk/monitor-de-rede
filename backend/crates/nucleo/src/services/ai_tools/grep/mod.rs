@@ -31,6 +31,7 @@ use self::{
     sources::{source_for, GrepFilter, GrepSource, SOURCE_NAMES},
 };
 use super::{
+    access,
     log_digest::parse_severity,
     logs::MAX_HOURS,
     lookup::{device_not_found, find_device},
@@ -102,6 +103,10 @@ impl AiToolHandler for Grep {
         "grep"
     }
 
+    fn external_text(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &'static str {
         "Busca texto sem trazer os dados inteiros. source: logs (syslog e aplicação, padrão), alerts, checks (falhas) ou docker (exige container). output: count (totais por origem e hora) e sources (quem) para medir primeiro; patterns (mensagens distintas); lines (mais recentes); auto."
     }
@@ -134,6 +139,9 @@ impl AiToolHandler for Grep {
                 SOURCE_NAMES.join(", ")
             )));
         };
+        if let Some(refusal) = access::area_refusal(ctx, args, source.area()).await? {
+            return Ok(ToolOutput::not_found(refusal));
+        }
         let regex = args.flag("regex");
         let pattern = args.text("pattern");
         let matcher = match Matcher::new(pattern.as_deref(), args.text("exclude").as_deref(), regex)

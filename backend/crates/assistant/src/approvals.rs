@@ -17,7 +17,7 @@
 //! card da conversa continua confirmável, só sem lembrete.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -255,6 +255,46 @@ impl ApprovalDesk {
         self.lock().settle(user_id, call_id)
     }
 
+    /// Os ids que este usuário já tem no balcão, esperando ou decididos. Um
+    /// provedor que recomeça a numeração a cada resposta (`call_0`) não pode
+    /// dar a um pedido novo o id de um cartão que já está na tela: confirmar o
+    /// antigo executaria o novo.
+    #[must_use]
+    pub fn known_ids(&self, user_id: i64) -> HashSet<String> {
+        let state = self.lock();
+        state
+            .pending
+            .keys()
+            .chain(state.settled.iter())
+            .filter(|(owner, _)| *owner == user_id)
+            .map(|(_, call_id)| call_id.clone())
+            .collect()
+    }
+
+    /// O cartão pede outra coisa que não a proposta pendente deste id?
+    fn contradicts(&self, user_id: i64, call_id: &str, tool: &str, arguments: &Value) -> bool {
+        self.lock()
+            .pending
+            .get(&(user_id, call_id.to_string()))
+            .is_some_and(|entry| {
+                entry.proposal.approval.tool != tool
+                    || !same_json(&entry.proposal.arguments, arguments)
+            })
+    }
+
+    /// Reserva uma proposta que o balcão não conhece (o processo reiniciou, ou
+    /// venceu) para rodar uma vez só: `false` quando ela já rodou. A chave leva
+    /// a chamada inteira, não só o id, que o provedor pode repetir.
+    fn claim_unknown(&self, user_id: i64, call: String) -> bool {
+        let key = (user_id, call);
+        let mut state = self.lock();
+        if state.settled.contains(&key) {
+            return false;
+        }
+        state.remember(key);
+        true
+    }
+
     /// As propostas (ferramenta e argumentos) que ainda esperam a decisão do
     /// usuário nesta conversa: o cartão delas continua na tela.
     #[must_use]
@@ -269,6 +309,23 @@ impl ApprovalDesk {
             })
             .map(|proposal| (proposal.approval.tool.clone(), proposal.arguments.clone()))
             .collect()
+    }
+}
+
+/// O mesmo JSON, com número comparado pelo valor: o navegador devolve `1`
+/// onde a IA escreveu `1.0`.
+fn same_json(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => a == b || a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_json(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, a)| b.get(key).is_some_and(|b| same_json(a, b)))
+        }
+        _ => a == b,
     }
 }
 
@@ -413,6 +470,50 @@ pub fn ensure_undecided(settled: &Settled) -> AppResult<()> {
     Ok(())
 }
 
+/// Recusa o cartão que mostra uma ação diferente da que está pendente com o
+/// mesmo id (provedor que repete `call_0`): rodaria o que a pessoa não leu. A
+/// pendência fica, para ser confirmada pelo cartão dela.
+///
+/// # Errors
+///
+/// Ferramenta ou argumentos diferentes dos da proposta pendente.
+pub fn ensure_matches(
+    ctx: &AppContext,
+    user_id: i64,
+    call_id: &str,
+    tool: &str,
+    arguments: &Value,
+) -> AppResult<()> {
+    if ApprovalDesk::from_context(ctx).contradicts(user_id, call_id, tool, arguments) {
+        return Err(AppError::conflict(
+            "Este cartão não corresponde mais ao pedido pendente. Peça a ação de novo à IA.",
+        ));
+    }
+    Ok(())
+}
+
+/// Recusa a segunda confirmação de um cartão que o balcão não conhece: sem
+/// isto, depois de um reinício, duas abas rodariam a mesma ação duas vezes.
+///
+/// # Errors
+///
+/// A mesma chamada já foi confirmada.
+pub fn claim_unknown(
+    ctx: &AppContext,
+    user_id: i64,
+    call_id: &str,
+    tool: &str,
+    arguments: &Value,
+) -> AppResult<()> {
+    if ApprovalDesk::from_context(ctx)
+        .claim_unknown(user_id, format!("{call_id}|{tool}|{arguments}"))
+    {
+        Ok(())
+    } else {
+        Err(already_decided())
+    }
+}
+
 /// A proposta já foi decidida em outra tela (ou outro clique).
 #[must_use]
 pub fn already_decided() -> AppError {
@@ -497,6 +598,42 @@ mod tests {
         assert!(!desk.is_pending(7, "call_0"));
         assert!(desk.is_pending(8, "call_0"));
         assert!(matches!(desk.settle(8, "call_0"), Settled::Pending(_)));
+    }
+
+    #[test]
+    fn cartao_desconhecido_roda_uma_vez_e_o_de_mesmo_id_com_outra_acao_tambem() {
+        let desk = ApprovalDesk::default();
+        assert!(desk.claim_unknown(7, "call_0|a|{}".into()));
+        assert!(!desk.claim_unknown(7, "call_0|a|{}".into()), "segunda aba");
+        assert!(desk.claim_unknown(7, "call_0|b|{}".into()), "outra ação");
+        assert!(desk.claim_unknown(8, "call_0|a|{}".into()), "outra pessoa");
+    }
+
+    #[test]
+    fn numero_igual_escrito_de_outro_jeito_e_o_mesmo_argumento() {
+        let ia = json!({ "minutes": 60.0, "ports": [80, 443] });
+        assert!(same_json(
+            &ia,
+            &json!({ "ports": [80, 443], "minutes": 60 })
+        ));
+        assert!(!same_json(
+            &ia,
+            &json!({ "minutes": 61, "ports": [80, 443] })
+        ));
+        assert!(!same_json(&ia, &json!({ "minutes": 60 })));
+    }
+
+    #[test]
+    fn ids_conhecidos_incluem_os_decididos_e_so_os_do_usuario() {
+        let desk = ApprovalDesk::default();
+        desk.insert(proposal("espera", 7));
+        desk.insert(proposal("decidida", 7));
+        desk.insert(proposal("alheia", 8));
+        let _ = desk.settle(7, "decidida");
+        assert_eq!(
+            desk.known_ids(7),
+            HashSet::from(["espera".to_string(), "decidida".to_string()])
+        );
     }
 
     #[test]

@@ -2,10 +2,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
-import 'package:netmonitor_app/core/network/sse_client.dart';
-import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/diagnostics_models.dart';
 import 'package:netmonitor_app/features/network/models/link_test_models.dart';
 import 'package:netmonitor_app/features/network/models/topology_models.dart';
@@ -18,9 +18,11 @@ import 'package:netmonitor_app/features/network/providers/wifi_provider.dart';
 import 'package:netmonitor_app/features/network/topology/canvas/topology_canvas.dart';
 import 'package:netmonitor_app/features/network/topology/engine/topology_engine.dart';
 import 'package:netmonitor_app/features/network/topology/widgets/topology_widgets.dart';
+import 'package:netmonitor_app/core/realtime/stream_resync.dart';
 import 'package:netmonitor_app/features/network/widgets/device_form_sheet.dart';
 import 'package:netmonitor_app/features/network/widgets/diagnostics_dialogs.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
+import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// Página orquestradora da Topologia de Rede (Material Design 3, mobile-first + desktop).
 /// Toda a atualização ao vivo chega exclusivamente pelo barramento SSE (`topologyProvider`).
@@ -63,7 +65,6 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
   TopologyPathResult? _activePath;
 
   bool _editLayoutEnabled = false;
-  bool _forceEngineLayout = false;
 
   /// O desenho inteiro foi recalculado: salvar só os nós movidos deixaria o
   /// resto no desenho antigo.
@@ -75,9 +76,15 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
   QuickPingReport? _pingReport;
   String? _pingError;
 
+  // Capturados antes do descarte, quando `ref` e `context` já não servem.
+  late final TopologyNotifier _topologyNotifier;
+  ScaffoldMessengerState? _messenger;
+  GoRouter? _router;
+
   @override
   void initState() {
     super.initState();
+    _topologyNotifier = ref.read(topologyProvider.notifier);
     Future<void>.microtask(_bootstrap);
   }
 
@@ -90,19 +97,126 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
     _acknowledgedRemoteRevision = ref
         .read(topologyProvider)
         .remoteLayoutRevision;
+    setState(() => _restoreDraft(_filterSpec.siteId));
     await Future.wait<void>(<Future<void>>[
       ref.read(sitesProvider.notifier).fetchSites(),
-      ref
-          .read(topologyProvider.notifier)
-          .fetchTopology(siteId: _filterSpec.siteId, updateSiteFilter: true),
+      _loadSite(_filterSpec.siteId),
     ]);
+  }
+
+  Future<void> _loadSite(int? siteId) async {
+    await _topologyNotifier.fetchTopology(
+      siteId: siteId,
+      updateSiteFilter: true,
+    );
+    if (!mounted) return;
+    final topo = ref.read(topologyProvider);
+    if (!topo.loaded || topo.error != null || _draggedNodeIds.isEmpty) return;
+    // O rascunho pode citar um equipamento excluído nesse meio-tempo.
+    final known = topo.nodes.map((n) => n.id).toSet();
+    if (known.containsAll(_draggedNodeIds)) return;
+    setState(() {
+      _draggedNodeIds.retainAll(known);
+      if (_draggedNodeIds.isEmpty && !_layoutReplaced) {
+        _customPositions = const <int, Offset>{};
+        _preDragSnapshot = null;
+      }
+    });
+  }
+
+  /// Guarda o que foi movido e não salvo; `false` se não havia nada.
+  bool _keepDraft(int? siteId) {
+    if (_draggedNodeIds.isEmpty) return false;
+    _topologyNotifier.keepLayoutDraft(
+      siteId,
+      TopologyLayoutDraft(
+        positions: _customPositions,
+        base: _preDragSnapshot ?? _customPositions,
+        movedNodeIds: Set<int>.of(_draggedNodeIds),
+        layoutReplaced: _layoutReplaced,
+      ),
+    );
+    return true;
+  }
+
+  void _restoreDraft(int? siteId) {
+    if (!ref.read(authProvider).canWriteIn(ProductArea.network)) return;
+    final draft = _topologyNotifier.takeLayoutDraft(siteId);
+    if (draft == null) return;
+    _customPositions = draft.positions;
+    _preDragSnapshot = draft.base;
+    _draggedNodeIds.addAll(draft.movedNodeIds);
+    _layoutReplaced = draft.layoutReplaced;
+    _editLayoutEnabled = true;
+  }
+
+  /// Pergunta antes de jogar fora o que foi movido e não salvo.
+  Future<bool> _confirmDropMoves() async {
+    final moved = _draggedNodeIds.length;
+    if (moved == 0) return true;
+    return showConfirmActionDialog(
+      context: context,
+      title: 'Descartar o que foi movido?',
+      message:
+          '${countNoun(moved, 'equipamento movido', 'equipamentos movidos')} '
+          'ainda não ${moved == 1 ? 'foi salvo' : 'foram salvos'}. Se '
+          'continuar, ${moved == 1 ? 'a nova posição se perde' : 'as novas posições se perdem'}.',
+      confirmLabel: 'Descartar',
+      cancelLabel: 'Manter',
+      tone: SemanticTone.warning,
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _messenger = ScaffoldMessenger.maybeOf(context);
+    _router = GoRouter.maybeOf(context);
   }
 
   @override
   void dispose() {
+    if (_keepDraft(_filterSpec.siteId)) {
+      _warnDraftKept(_topologyNotifier, _messenger, _router);
+    }
     _pageFocusNode.dispose();
     _canvasCtrl.dispose();
     super.dispose();
+  }
+
+  /// Saiu do mapa sem salvar: diz que o trabalho ficou guardado e como voltar.
+  static void _warnDraftKept(
+    TopologyNotifier notifier,
+    ScaffoldMessengerState? messenger,
+    GoRouter? router,
+  ) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (messenger == null || !messenger.mounted) return;
+      final auth = ProviderScope.containerOf(
+        messenger.context,
+        listen: false,
+      ).read(authProvider);
+      // Encerrou a sessão: o rascunho não passa para o próximo usuário.
+      if (!auth.isAuthenticated) {
+        notifier.dropLayoutDrafts();
+        return;
+      }
+      messenger.showSnackBar(
+        SnackBar(
+          persist: false,
+          duration: const Duration(seconds: 8),
+          content: const Text(
+            'As posições movidas no mapa ainda não foram salvas.',
+          ),
+          action: router == null
+              ? null
+              : SnackBarAction(
+                  label: 'Voltar ao mapa',
+                  onPressed: () => router.go('/topology'),
+                ),
+        ),
+      );
+    });
   }
 
   void _updateFilterSpec(TopologyFilterSpec next) {
@@ -111,6 +225,16 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
   }
 
   void _applySiteFilter(int? siteId) {
+    if (_keepDraft(ref.read(topologyProvider).siteId)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'O que você moveu ficou guardado. Volte ao site anterior para '
+            'salvar.',
+          ),
+        ),
+      );
+    }
     _updateFilterSpec(
       _filterSpec.copyWith(siteId: siteId, clearSiteId: siteId == null),
     );
@@ -122,12 +246,39 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
       _layoutReplaced = false;
       _selectedNodeId = null;
       _selectedEdgeId = null;
+      _restoreDraft(siteId);
     });
     _clearPath();
     _cancelLinkPicking();
-    ref
-        .read(topologyProvider.notifier)
-        .fetchTopology(siteId: siteId, updateSiteFilter: true);
+    _loadSite(siteId);
+  }
+
+  /// `false` quando o operador preferiu manter o que tinha movido.
+  Future<bool> _changeLayoutMode(TopologyLayoutKind kind) async {
+    if (_draggedNodeIds.isNotEmpty &&
+        (!await _confirmDropMoves() || !mounted)) {
+      return false;
+    }
+    _applyLayoutMode(kind);
+    return true;
+  }
+
+  Future<void> _reloadMap() async {
+    if (_draggedNodeIds.isNotEmpty &&
+        (!await _confirmDropMoves() || !mounted)) {
+      return;
+    }
+    setState(() {
+      _customPositions = const <int, Offset>{};
+      _draggedNodeIds.clear();
+      _undoStack.clear();
+      _preDragSnapshot = null;
+      _layoutReplaced = false;
+      _acknowledgedRemoteRevision = ref
+          .read(topologyProvider)
+          .remoteLayoutRevision;
+    });
+    await _topologyNotifier.fetchTopology();
   }
 
   void _applyLayoutMode(TopologyLayoutKind kind) {
@@ -141,7 +292,6 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
     _updateFilterSpec(_filterSpec.copyWith(layoutMode: kind));
     setState(() {
       _customPositions = computed.positions;
-      _forceEngineLayout = false;
       _layoutReplaced = true;
       _draggedNodeIds.clear();
       _undoStack.clear();
@@ -637,13 +787,7 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
       case TopologyHudAction.saveLayout:
         _saveLayout();
       case TopologyHudAction.resetLayout:
-        setState(() {
-          _draggedNodeIds.clear();
-          _undoStack.clear();
-          _preDragSnapshot = null;
-          _forceEngineLayout = true;
-        });
-        _applyLayoutMode(_filterSpec.layoutMode);
+        _changeLayoutMode(_filterSpec.layoutMode);
       case TopologyHudAction.recalculate:
         ref.read(topologyProvider.notifier).recalculateTopology().then((ok) {
           if (!mounted) return;
@@ -689,15 +833,7 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
       case TopologyHudAction.legend:
         showTopologyLegendSheet(context);
       case TopologyHudAction.refresh:
-        setState(() {
-          _customPositions = const <int, Offset>{};
-          _draggedNodeIds.clear();
-          _undoStack.clear();
-          _preDragSnapshot = null;
-          _layoutReplaced = false;
-          _acknowledgedRemoteRevision = topo.remoteLayoutRevision;
-        });
-        ref.read(topologyProvider.notifier).fetchTopology();
+        _reloadMap();
     }
   }
 
@@ -775,15 +911,7 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
 
   @override
   Widget build(BuildContext context) {
-    // Reconectou: o que mudou durante a queda não é reenviado.
-    ref.listen(sseServiceProvider.select((s) => s.connectionState), (
-      previous,
-      next,
-    ) {
-      if (next == SseConnectionState.connected && previous != next) {
-        ref.read(topologyProvider.notifier).refreshIfLoaded();
-      }
-    });
+    listenStreamReconnect(ref, _topologyNotifier.refreshIfLoaded);
     final topo = ref.watch(topologyProvider);
     final sites = ref.watch(sitesProvider).items;
     final devices = ref.watch(devicesProvider).items;
@@ -808,7 +936,6 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
       layoutMode: effectiveSpec.layoutMode,
       providerPositions: topo.positions,
       layoutOverridePositions: _customPositions,
-      useEngineLayout: _forceEngineLayout,
     );
     _lastResolvedPositions = layoutOutput.positions;
     final activePath =
@@ -986,10 +1113,10 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
                 sites: sites,
                 onSpecChanged: _updateFilterSpec,
                 onSiteChanged: _applySiteFilter,
-                onLayoutSelected: _applyLayoutMode,
+                onLayoutSelected: _changeLayoutMode,
               ),
               onSiteChanged: _applySiteFilter,
-              onLayoutChanged: _applyLayoutMode,
+              onLayoutChanged: _changeLayoutMode,
               onOverlayChanged: (m) =>
                   _updateFilterSpec(_filterSpec.copyWith(overlayMode: m)),
               onToggleEditLayout: () =>

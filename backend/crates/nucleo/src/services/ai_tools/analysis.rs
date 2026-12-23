@@ -503,6 +503,10 @@ impl AiToolHandler for IncidentTimeline {
         "get_incident_timeline"
     }
 
+    fn external_text(&self) -> bool {
+        true
+    }
+
     fn group(&self) -> ToolGroup {
         ToolGroup::Analysis
     }

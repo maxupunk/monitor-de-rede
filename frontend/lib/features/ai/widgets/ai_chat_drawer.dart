@@ -2,9 +2,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/areas/area_contribution.dart';
+import 'package:netmonitor_app/areas/area_registry.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_chat_thread.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_conversation_actions.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_log_analysis_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -35,8 +38,36 @@ class _AiAndAppsShellBootstrapOverlayState
     });
   }
 
+  /// A rota que o chat já conhece.
+  String? _location;
+
+  /// Conta ao chat em que tela a pessoa está (chip "Tela" e contexto da
+  /// pergunta), pelo que a área dona da rota declara em `AreaRouteMeta`.
+  void _syncScreen(Uri uri) {
+    final location = uri.path;
+    if (location == _location) return;
+    _location = location;
+    final screen = resolveRouteMeta(location)?.aiScreen;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _location != location) return;
+      ref
+          .read(aiScreenProvider.notifier)
+          .setRouteScreen(
+            screen == null
+                ? null
+                : AskedScreen(id: screen.id, label: screen.title),
+            entityId: int.tryParse(uri.pathSegments.lastOrNull ?? ''),
+          );
+    });
+  }
+
   @override
-  Widget build(BuildContext context) => const SizedBox.shrink();
+  Widget build(BuildContext context) {
+    if (GoRouter.maybeOf(context) != null) {
+      _syncScreen(GoRouterState.of(context).uri);
+    }
+    return const SizedBox.shrink();
+  }
 }
 
 /// Drawer global do Assistente IA (`AiChatDrawer.vue`), alternando entre Chat e Histórico.
@@ -152,6 +183,15 @@ class _AiChatDrawerState extends ConsumerState<AiChatDrawer> {
                       ? const LoadingStateView(
                           message: 'Carregando histórico...',
                         )
+                      : convs.loadError != null && convs.summaries.isEmpty
+                      ? SingleChildScrollView(
+                          child: ErrorStateView(
+                            message: convs.loadError!,
+                            onRetry: ref
+                                .read(aiConversationsProvider.notifier)
+                                .fetchAll,
+                          ),
+                        )
                       : convs.summaries.isEmpty
                       ? const EmptyStateView(
                           title: 'Sem conversas salvas',
@@ -181,10 +221,12 @@ class _AiChatDrawerState extends ConsumerState<AiChatDrawer> {
                                 ),
                               ),
                               onTap: () async {
-                                await ref
-                                    .read(aiChatProvider.notifier)
-                                    .openConversation(item.id);
-                                if (mounted) {
+                                final opened = await openAiConversation(
+                                  context,
+                                  ref,
+                                  item.id,
+                                );
+                                if (opened && mounted) {
                                   setState(() => _showHistory = false);
                                 }
                               },
@@ -195,21 +237,11 @@ class _AiChatDrawerState extends ConsumerState<AiChatDrawer> {
                                   size: 18,
                                   color: scheme.error,
                                 ),
-                                onPressed: () async {
-                                  final isActive =
-                                      ref
-                                          .read(aiConversationsProvider)
-                                          .activeId ==
-                                      item.id;
-                                  await ref
-                                      .read(aiConversationsProvider.notifier)
-                                      .remove(item.id);
-                                  if (isActive && mounted) {
-                                    ref
-                                        .read(aiChatProvider.notifier)
-                                        .newConversation();
-                                  }
-                                },
+                                onPressed: () => confirmDeleteAiConversation(
+                                  context,
+                                  ref,
+                                  item,
+                                ),
                               ),
                             );
                           },

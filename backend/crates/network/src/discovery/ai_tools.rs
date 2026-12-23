@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use super::service::ScanSessionService;
 use netmonitor_core::{
     ai::platform::network_names,
+    areas::Area,
     models::_entities::{discovery_results, discovery_runs},
     shared::errors::AppResult,
 };
@@ -24,6 +25,10 @@ pub struct DiscoveryStatus;
 impl PlatformSection for DiscoveryStatus {
     fn key(&self) -> &'static str {
         "discovery"
+    }
+
+    fn area(&self) -> Area {
+        Area::Network
     }
 
     async fn report(

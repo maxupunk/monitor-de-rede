@@ -405,6 +405,12 @@ class _SystemBackupTabState extends ConsumerState<_SystemBackupTab> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                Text(
+                  'Guarde junto a ENCRYPTION_KEY desta central: sem ela, as '
+                  'senhas e chaves do arquivo não abrem em outra instalação.',
+                  style: context.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 10),
                 if (state.exportError != null) ...<Widget>[
                   NestedPanel(
                     tone: SemanticTone.error,

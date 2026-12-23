@@ -2,6 +2,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 
+/// O que a central devolve no lugar de uma chave gravada; reenviada, a mantém.
+const String aiSecretMask = '********';
+
 /// Modos de automação da IA (`AiAutomationMode`).
 enum AiAutomationMode {
   off('off', 'Desligado'),

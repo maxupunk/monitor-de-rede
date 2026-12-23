@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 
 use netmonitor_core::shared::{
     cidr::{self, Ipv4Cidr},
-    errors::AppResult,
+    errors::{AppError, AppResult},
 };
 
 pub type CidrRange = Ipv4Cidr;
@@ -18,6 +18,22 @@ pub type CidrRange = Ipv4Cidr;
 /// Falha quando o endereço ou o prefixo não são IPv4/CIDR válidos.
 pub fn parse_cidr(cidr: &str) -> AppResult<CidrRange> {
     cidr::parse_vpn_cidr(cidr)
+}
+
+/// Como [`parse_cidr`], para a faixa que o operador escolhe: precisa caber o
+/// servidor e ao menos um dispositivo, e não engolir metade da internet.
+///
+/// # Errors
+///
+/// CIDR malformado ou prefixo fora de `/8`–`/30`.
+pub fn parse_server_cidr(cidr: &str) -> AppResult<CidrRange> {
+    let range = parse_cidr(cidr)?;
+    if !(8..=30).contains(&range.prefix_length) {
+        return Err(AppError::validation(
+            "A faixa da VPN precisa ter prefixo entre /8 e /30 (ex.: 10.8.0.0/24).",
+        ));
+    }
+    Ok(range)
 }
 
 /// Primeiro endereço utilizável da faixa — por convenção, o servidor da VPN.
@@ -87,6 +103,16 @@ mod tests {
             "999.1.1.1/24",
         ] {
             assert!(parse_cidr(candidato).is_err(), "aceitou {candidato:?}");
+        }
+    }
+
+    #[test]
+    fn a_faixa_do_servidor_precisa_caber_dispositivos() {
+        for aceita in ["10.8.0.0/24", "10.0.0.0/8", "10.8.0.0/30"] {
+            assert!(parse_server_cidr(aceita).is_ok(), "{aceita}");
+        }
+        for recusada in ["10.8.0.0/31", "10.8.0.1/32", "0.0.0.0/0", "10.8.0.0"] {
+            assert!(parse_server_cidr(recusada).is_err(), "{recusada}");
         }
     }
 

@@ -274,6 +274,7 @@ async fn check_host_inner(
     // 3. Classifica e persiste `image_update_checks`, removendo containers que sumiram.
     let current_names: HashSet<String> = prepared.iter().map(|p| p.name.clone()).collect();
     let txn = begin_write(&ctx.db).await?;
+    runs::lock_checks(&txn, &[probe_id]).await?;
 
     for (old_name, old_row) in &existing_checks {
         if !current_names.contains(old_name) {

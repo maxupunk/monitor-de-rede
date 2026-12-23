@@ -100,7 +100,9 @@ class MetricLineChart extends StatelessWidget {
         maxY ??
         (computedMaxY == effectiveMinY
             ? computedMaxY + 1
-            : computedMaxY * 1.12);
+            // Folga sobre a faixa, e não sobre o valor: com tudo negativo
+            // (sinal em dBm), `max * 1.12` ficava abaixo do próprio máximo.
+            : computedMaxY + (computedMaxY - effectiveMinY) * 0.12);
     final effectiveMaxY = rawMaxY <= effectiveMinY
         ? effectiveMinY + 1
         : rawMaxY;

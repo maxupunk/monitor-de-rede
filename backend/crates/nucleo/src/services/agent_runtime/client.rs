@@ -124,6 +124,14 @@ async fn write_token_file(path: std::path::PathBuf, token: String) -> Result<(),
         .map_err(|error| format!("não foi possível salvar o token: {error}"))
 }
 
+/// O arquivo do token pode ser gravado? Escreve um de teste ao lado dele.
+async fn ensure_writable(path: std::path::PathBuf) -> Result<(), String> {
+    let test = path.with_extension("teste");
+    write_token_file(test.clone(), "x".repeat(64)).await?;
+    let _ = tokio::fs::remove_file(test).await;
+    Ok(())
+}
+
 /// Obtém o token: ambiente, arquivo ou troca do código de enrollment.
 ///
 /// Chamada a cada tentativa de conexão: o agente local lê um arquivo que a
@@ -149,7 +157,11 @@ pub async fn obtain_token(config: &AgentConfig) -> Result<String, String> {
 
 /// Troca o código de enrollment por um token e só então o grava, por cima do
 /// anterior: uma recusa (código já usado ou vencido) não toca no token salvo.
+///
+/// O código vale uma vez: antes de gastá-lo, confere que o token vai caber no
+/// disco. Senão a central trocaria o token e ninguém ficaria com ele.
 async fn enroll(config: &AgentConfig, code: &str) -> Result<String, String> {
+    ensure_writable(config.token_path()).await?;
     let response = http_client()?
         .post(format!("{}/api/agents/enroll", config.server_url))
         .json(&serde_json::json!({ "code": code, "hostname": std::env::var("HOSTNAME").ok() }))
@@ -229,6 +241,13 @@ pub async fn run_until_shutdown(
         None
     };
 
+    let confirm = {
+        let state_dir = config.state_dir.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(STABLE_AFTER).await;
+            update::confirm_staged(&state_dir);
+        })
+    };
     let mut backoff = BACKOFF_MIN;
     let mut retried_reenroll = false;
     let mut last_update_try: Option<tokio::time::Instant> = None;
@@ -350,6 +369,7 @@ pub async fn run_until_shutdown(
         backoff = next_backoff(backoff);
     }
 
+    confirm.abort();
     if let Some(handle) = sampler_handle {
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, handle).await;
     }
@@ -375,6 +395,9 @@ async fn connect_once(
     docker: &dyn HostDocker,
     shutdown: &CancellationToken,
 ) -> Result<(), ConnectError> {
+    // Antes de discar: a central espera o `Hello` por poucos segundos, e a
+    // Engine pode demorar a responder.
+    let hello = identity::hello(&config.policy, docker).await;
     let mut request = config
         .websocket_url()
         .into_client_request()
@@ -491,7 +514,6 @@ async fn connect_once(
         })
     };
 
-    let hello = identity::hello(&config.policy, docker).await;
     let result = session::run_with_shutdown(
         deps,
         hello,
@@ -524,6 +546,56 @@ async fn connect_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codigo_nao_e_gasto_quando_o_token_nao_pode_ser_gravado() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{routing::post, Json, Router};
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        let app = Router::new().route(
+            "/api/agents/enroll",
+            post(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Json(serde_json::json!({ "probeId": 1, "name": "srv", "token": "novo" })) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let dir = tempfile::tempdir().expect("tmp");
+        // A "pasta" de estado é um arquivo: nada pode ser gravado dentro dela.
+        let blocked = dir.path().join("estado");
+        std::fs::write(&blocked, b"").expect("arquivo");
+        let mut config = AgentConfig {
+            server_url: format!("http://{addr}"),
+            enroll_code: Some("nma_x".into()),
+            token: None,
+            token_file: None,
+            state_dir: blocked,
+            policy: crate::services::agents::policy::Policy::default(),
+            outbox_max: 10,
+            database_targets: Vec::new(),
+        };
+        let error = obtain_token(&config).await.expect_err("sem onde gravar");
+        assert!(error.contains("salvar o token"), "{error}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "o código continua valendo");
+
+        config.state_dir = dir.path().join("ok");
+        assert_eq!(obtain_token(&config).await.as_deref(), Ok("novo"));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let left: Vec<_> = std::fs::read_dir(&config.state_dir)
+            .expect("estado")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("token")]);
+    }
 
     #[test]
     fn backoff_dobra_ate_o_teto() {

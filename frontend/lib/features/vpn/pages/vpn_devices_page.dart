@@ -7,7 +7,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/vpn/models/vpn_models.dart';
 import 'package:netmonitor_app/features/vpn/pages/vpn_layout.dart';
 import 'package:netmonitor_app/features/vpn/providers/vpn_provider.dart';
-import 'package:netmonitor_app/features/vpn/widgets/vpn_firewall_hints_dialog.dart';
+import 'package:netmonitor_app/features/vpn/widgets/vpn_peer_actions.dart';
 import 'package:netmonitor_app/features/vpn/widgets/vpn_peer_wizard.dart';
 import 'package:netmonitor_app/features/vpn/widgets/vpn_script_viewer.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -21,7 +21,8 @@ class VpnDevicesPage extends ConsumerStatefulWidget {
   ConsumerState<VpnDevicesPage> createState() => _VpnDevicesPageState();
 }
 
-class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
+class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage>
+    with VpnPeerActions<VpnDevicesPage> {
   final _searchCtrl = TextEditingController();
   String _query = '';
   VpnConnectionStatus? _statusFilter;
@@ -29,14 +30,19 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted) return;
-      final notifier = ref.read(vpnProvider.notifier);
-      await Future.wait<void>(<Future<void>>[
-        notifier.fetchServer(),
-        notifier.fetchPeers(),
-      ]);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _load();
     });
+  }
+
+  Future<void> _load() async {
+    final notifier = ref.read(vpnProvider.notifier);
+    // Um depois do outro: o começo de uma leitura limpa o erro da outra.
+    await notifier.fetchServer();
+    if (!mounted) return;
+    if (ref.read(vpnProvider).error == null) await notifier.fetchPeers();
+    // Com a lista de antes na tela, só este aviso diz que ela não é a atual.
+    if (mounted && ref.read(vpnProvider).peersLoaded) showVpnError();
   }
 
   @override
@@ -70,79 +76,14 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
     final ok = await ref
         .read(vpnProvider.notifier)
         .renamePeer(peer.id, newName);
-    if (ok && mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Dispositivo renomeado.')));
+    if (!mounted) return;
+    if (!ok) {
+      showVpnError();
+      return;
     }
-  }
-
-  Future<void> _openConfig(VpnPeer peer) async {
-    final artifact = await ref.read(vpnProvider.notifier).fetchConfig(peer.id);
-    if (artifact != null && mounted) {
-      await showVpnScriptViewer(
-        context: context,
-        ref: ref,
-        artifact: artifact,
-        peerId: peer.id,
-        deviceName: peer.displayName,
-      );
-    }
-  }
-
-  Future<void> _rotatePeer(VpnPeer peer) async {
-    final confirmed = await showConfirmActionDialog(
-      context: context,
-      title: 'Rotacionar chaves de ${peer.displayName}?',
-      message:
-          'A chave anterior será revogada imediatamente e um novo script/QR será gerado.',
-      confirmLabel: 'Rotacionar',
-      tone: SemanticTone.warning,
-      icon: Icons.key_outlined,
-    );
-    if (!confirmed || !mounted) return;
-    final artifact = await ref.read(vpnProvider.notifier).rotateKeys(peer.id);
-    if (artifact != null && mounted) {
-      await showVpnScriptViewer(
-        context: context,
-        ref: ref,
-        artifact: artifact,
-        peerId: peer.id,
-        deviceName: peer.displayName,
-      );
-    }
-  }
-
-  Future<void> _revokePeer(VpnPeer peer) async {
-    final confirmed = await showConfirmActionDialog(
-      context: context,
-      title: 'Revogar ${peer.displayName}?',
-      message:
-          'O túnel será encerrado imediatamente e o IP ${peer.ipAddress} voltará para a faixa disponível.',
-      confirmLabel: 'Revogar acesso',
-      tone: SemanticTone.error,
-      icon: Icons.delete_outline,
-    );
-    if (!confirmed || !mounted) return;
-    final ok = await ref.read(vpnProvider.notifier).revokePeer(peer.id);
-    if (ok && mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Acesso VPN revogado.')));
-    }
-  }
-
-  Future<void> _openFirewallHints(VpnPeer peer) async {
-    final rules = await ref
-        .read(vpnProvider.notifier)
-        .fetchFirewallHints(peer.id);
-    if (rules != null && mounted) {
-      await showVpnFirewallHintsDialog(
-        context: context,
-        deviceName: peer.displayName,
-        rulesContent: rules,
-      );
-    }
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Dispositivo renomeado.')));
   }
 
   @override
@@ -176,7 +117,8 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              if (!vpn.isConfigured && !vpn.loading) ...<Widget>[
+              const VpnServerHealthNotice(),
+              if (vpn.serverState != null && !vpn.isConfigured) ...<Widget>[
                 NestedPanel(
                   tone: SemanticTone.info,
                   child: Wrap(
@@ -238,7 +180,12 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
             ],
           ),
         ),
-        if (vpn.loading && vpn.peers.isEmpty)
+        if (!vpn.peersLoaded && vpn.peers.isEmpty && vpn.error != null)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: ErrorStateView(message: vpn.error!, onRetry: _load),
+          )
+        else if (!vpn.peersLoaded && vpn.peers.isEmpty)
           const SliverFillRemaining(
             hasScrollBody: false,
             child: LoadingStateView(message: 'Carregando dispositivos VPN...'),
@@ -269,6 +216,7 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
             separatorBuilder: (_, _) => const SizedBox(height: 10),
             itemBuilder: (context, index) {
               final peer = filtered[index];
+              final busy = busyPeerId != null;
               final supportsQr = vpnProfileSupportsQrCode(
                 peer.deviceProfile,
                 vpn.profiles,
@@ -374,6 +322,7 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
                         ),
                       ],
                     ),
+                    VpnPeerAddressNotice(peer: peer),
                     if (peer.needsFirewallHint) ...<Widget>[
                       const SizedBox(height: 10),
                       NestedPanel(
@@ -391,10 +340,13 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
                             const Text(
                               'Túnel conectado, mas não responde a ping',
                             ),
-                            TextButton(
-                              onPressed: () => _openFirewallHints(peer),
-                              child: const Text('Copiar regras de firewall'),
-                            ),
+                            if (canWrite)
+                              TextButton(
+                                onPressed: busy
+                                    ? null
+                                    : () => openPeerFirewallHints(peer),
+                                child: const Text('Ver regras de firewall'),
+                              ),
                           ],
                         ),
                       ),
@@ -417,26 +369,29 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
                       runSpacing: 8,
                       primaryFullWidthWhenOdd: true,
                       children: <Widget>[
-                        FilledButton.tonalIcon(
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 10,
+                        // A configuração traz a chave privada, uma vez só:
+                        // quem apenas consulta não pode gastá-la nem levá-la.
+                        if (canWrite)
+                          FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 10,
+                              ),
+                            ),
+                            onPressed: busy ? null : () => openPeerConfig(peer),
+                            icon: Icon(
+                              supportsQr
+                                  ? Icons.qr_code_2
+                                  : Icons.description_outlined,
+                              size: 17,
+                            ),
+                            label: Text(
+                              supportsQr ? 'QR / Config' : 'Config',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
                           ),
-                          onPressed: () => _openConfig(peer),
-                          icon: Icon(
-                            supportsQr
-                                ? Icons.qr_code_2
-                                : Icons.description_outlined,
-                            size: 17,
-                          ),
-                          label: Text(
-                            supportsQr ? 'QR / Config' : 'Config',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
                         if (peer.pingMonitorId != null)
                           OutlinedButton.icon(
                             style: OutlinedButton.styleFrom(
@@ -465,7 +420,7 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
                                 vertical: 10,
                               ),
                             ),
-                            onPressed: () => _renamePeer(peer),
+                            onPressed: busy ? null : () => _renamePeer(peer),
                             icon: const Icon(Icons.edit_outlined, size: 17),
                             label: const Text(
                               'Renomear',
@@ -480,7 +435,7 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
                                 vertical: 10,
                               ),
                             ),
-                            onPressed: () => _rotatePeer(peer),
+                            onPressed: busy ? null : () => rotatePeerKeys(peer),
                             icon: const Icon(Icons.key_outlined, size: 17),
                             label: const Text(
                               'Rotacionar',
@@ -495,7 +450,9 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage> {
                                 vertical: 10,
                               ),
                             ),
-                            onPressed: () => _revokePeer(peer),
+                            onPressed: busy
+                                ? null
+                                : () => revokePeerAccess(peer),
                             icon: Icon(
                               Icons.delete_outline,
                               size: 17,

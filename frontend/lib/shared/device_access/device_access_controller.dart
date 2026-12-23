@@ -30,7 +30,12 @@ class DeviceAccessController extends Notifier<DeviceAccessRequest?> {
   Completer<bool>? _pendingCompleter;
 
   @override
-  DeviceAccessRequest? build() => null;
+  DeviceAccessRequest? build() {
+    final abandoned = _pendingCompleter;
+    _pendingCompleter = null;
+    if (abandoned != null && !abandoned.isCompleted) abandoned.complete(false);
+    return null;
+  }
 
   /// Solicita abertura do modal global `DeviceAccessHost` e aguarda conclusão.
   Future<bool> requestAccess({

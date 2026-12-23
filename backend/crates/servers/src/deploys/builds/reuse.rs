@@ -56,6 +56,20 @@ async fn stored_images(
     Ok(Some(stored))
 }
 
+/// A aplicação tem imagens e falta alguma desta versão no registry?
+///
+/// # Errors
+///
+/// Registry.
+pub async fn missing_images(
+    ctx: &AppContext,
+    application: &deploy_applications::Model,
+    tag: &str,
+) -> AppResult<bool> {
+    Ok(!applications::images_of(application).is_empty()
+        && stored_images(ctx, application, tag).await?.is_none())
+}
+
 /// A compilação que já produziu este commit (por outro ref, em geral). Só vale
 /// se o registry ainda guarda exatamente o que ela produziu.
 ///
@@ -160,7 +174,9 @@ mod tests {
         live::LiveExecutions,
         runs,
         testing::*,
+        webhook, RunStatus,
     };
+    use crate::dtos::deploys::HookInput;
 
     const DIGEST: &str = "sha256:abc";
 
@@ -255,6 +271,59 @@ mod tests {
         assert_eq!(opened.len(), 1);
         assert_eq!(opened[0].build_id, Some(original.id));
         assert_eq!(opened[0].commit_sha, COMMIT_A);
+    }
+
+    #[tokio::test]
+    async fn branch_que_volta_a_um_commit_antigo_publica_de_novo() {
+        let ctx = test_ctx().await;
+        let store = FakeStore::install(&ctx);
+        store.put("app/api", COMMIT_A, DIGEST, origin("build"));
+        let agent = insert_agent(&ctx, "srv").await;
+        let app = app_with_image(&ctx).await;
+        let target = insert_target(&ctx, app.id, agent.id, "Produção", "app", true).await;
+        built_on_main(&ctx, &app, "succeeded").await;
+        let newer = insert_build(&ctx, app.id, "succeeded", None).await;
+        let mut active: deploy_builds::ActiveModel = newer.into();
+        active.commit_sha = Set("b".repeat(40));
+        active.update(&ctx.db).await.expect("commit novo");
+        let live = insert_run(&ctx, app.id, target.id, RunStatus::Succeeded, None).await;
+        at_commit(&ctx, live, &"b".repeat(40)).await;
+
+        // `git push --force` devolvendo a main ao commit anterior.
+        let build = builds::request(&ctx, push(&app, "refs/heads/main"))
+            .await
+            .expect("pedido")
+            .expect("a branch mudou de commit");
+
+        assert_eq!(finished(&ctx, build.id).await.status, "succeeded");
+        let opened = runs::recent(&ctx.db, Some(target.id), 5)
+            .await
+            .expect("deploys");
+        assert_eq!(opened[0].commit_sha, COMMIT_A);
+        assert_eq!(opened[0].status, RunStatus::AwaitingApproval.as_str());
+    }
+
+    #[tokio::test]
+    async fn aviso_do_actions_nao_abre_deploy_do_que_a_central_nao_compilou() {
+        let ctx = test_ctx().await;
+        let store = FakeStore::install(&ctx);
+        let agent = insert_agent(&ctx, "srv").await;
+        let app = app_with_image(&ctx).await;
+        insert_target(&ctx, app.id, agent.id, "Produção", "app", true).await;
+        let claims = serde_json::from_value(json!({
+            "repository": "acme/app", "ref": "refs/heads/main", "sha": COMMIT_A,
+            "event_name": "push", "exp": 0,
+        }))
+        .expect("claims");
+        let input = HookInput::default();
+        let notice = || webhook::handle(&ctx, &claims, &input);
+
+        let early = notice().await.expect("aviso");
+        assert!(early.runs.is_empty());
+        assert!(early.message.contains("NetMonitor"), "{}", early.message);
+
+        store.put("app/api", COMMIT_A, DIGEST, origin("manual_push"));
+        assert_eq!(notice().await.expect("aviso").runs.len(), 1);
     }
 
     #[tokio::test]

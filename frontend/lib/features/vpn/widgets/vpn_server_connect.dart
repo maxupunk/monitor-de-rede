@@ -26,7 +26,7 @@ class VpnServerConnectDialog extends ConsumerStatefulWidget {
       _VpnServerConnectDialogState();
 }
 
-enum _VpnConnectStage { loading, needsSetup, ready }
+enum _VpnConnectStage { loading, failed, needsSetup, ready }
 
 class _VpnServerConnectDialogState
     extends ConsumerState<VpnServerConnectDialog> {
@@ -46,11 +46,11 @@ class _VpnServerConnectDialogState
     if (vpn.error != null) {
       setState(() {
         _error = vpn.error;
-        _stage = _VpnConnectStage.needsSetup;
+        _stage = _VpnConnectStage.failed;
       });
       return;
     }
-    if (!vpn.isConfigured) {
+    if (!vpn.isConfigured || vpn.serverState!.isDisabled) {
       setState(() => _stage = _VpnConnectStage.needsSetup);
       return;
     }
@@ -93,6 +93,31 @@ class _VpnServerConnectDialogState
       );
     }
 
+    if (_stage == _VpnConnectStage.failed) {
+      return AlertDialog(
+        title: const Text('Não foi possível verificar a VPN'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Text(_error ?? 'A central não respondeu.'),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton.icon(
+            onPressed: () {
+              setState(() => _stage = _VpnConnectStage.loading);
+              _init();
+            },
+            icon: const Icon(Icons.refresh),
+            label: const Text('Tentar novamente'),
+          ),
+        ],
+      );
+    }
+
+    final disabled = ref.watch(vpnProvider).serverState?.isDisabled ?? false;
     return AlertDialog(
       icon: Icon(
         Icons.vpn_lock_outlined,
@@ -101,12 +126,17 @@ class _VpnServerConnectDialogState
             .resolve(SemanticTone.warning, context.colorScheme)
             .foreground,
       ),
-      title: const Text('Configure o servidor VPN primeiro'),
+      title: Text(
+        disabled
+            ? 'O servidor VPN está desativado'
+            : 'Configure o servidor VPN primeiro',
+      ),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 420),
         child: Text(
-          _error ??
-              'O servidor WireGuard ainda não está configurado. Defina o endereço público e a faixa da VPN para gerar o túnel deste servidor.',
+          disabled
+              ? 'Nenhum dispositivo conecta enquanto ele estiver assim. Reative-o para gerar o túnel deste servidor.'
+              : 'O servidor WireGuard ainda não está configurado. Defina o endereço público e a faixa da VPN para gerar o túnel deste servidor.',
         ),
       ),
       actions: <Widget>[

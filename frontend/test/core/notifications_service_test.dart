@@ -92,6 +92,8 @@ class _FakeWebNotificationsBridge implements WebNotificationsBridge {
   @override
   Future<BrowserPushSubscription?> subscribe(String vapidPublicKey) async {
     subscribedVapidKeys.add(vapidPublicKey);
+    // Como o navegador: quem já está inscrito recebe a mesma inscrição.
+    if (currentSubscription != null) return currentSubscription;
     const created = BrowserPushSubscription(
       endpoint: 'https://push.example.test/sub/abc123',
       p256dh: 'BOr7fakeP256dhKeyValue',
@@ -182,6 +184,7 @@ ApiClient _buildMockApiClient({
   void Function(int nextCount)? onSubscriptionCountChanged,
   bool includePublicKeyInStatus = true,
   Map<String, dynamic>? testPushResponse,
+  bool subscriptionBelongsToAnother = false,
 }) {
   final dio = Dio(BaseOptions(validateStatus: (_) => true))
     ..httpClientAdapter = _MockHttpAdapter((options) {
@@ -209,6 +212,11 @@ ApiClient _buildMockApiClient({
         });
       }
       if (options.method == 'POST' && path == '/push/subscriptions') {
+        if (subscriptionBelongsToAnother) {
+          return _jsonResponse(403, <String, dynamic>{
+            'message': 'Esta subscrição Web Push pertence a outro usuário.',
+          });
+        }
         onSubscriptionCountChanged?.call(subscriptionCountProvider() + 1);
         return _jsonResponse(200, <String, dynamic>{
           'success': true,
@@ -394,6 +402,10 @@ void main() {
     test(
       'unsubscribeFromWebPush sends DELETE /push/subscriptions with endpoint and updates state',
       () async {
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          pushRegisteredForPrefKey:
+              '1|VAPID_PUBLIC_KEY_FROM_STATUS|https://push.example.test/sub/existing',
+        });
         final requests = <_RecordedRequest>[];
         var subCount = 1;
         final bridge = _FakeWebNotificationsBridge(
@@ -441,6 +453,79 @@ void main() {
         expect(state.subscriptionCount, 0);
       },
     );
+
+    group('inscrição do navegador × central', () {
+      const existing = BrowserPushSubscription(
+        endpoint: 'https://push.example.test/sub/existing',
+        p256dh: 'p256',
+        auth: 'auth',
+      );
+
+      (ProviderContainer, _FakeWebNotificationsBridge, List<_RecordedRequest>)
+      setUpWith({required int count, bool belongsToAnother = false}) {
+        final requests = <_RecordedRequest>[];
+        var subCount = count;
+        final bridge = _FakeWebNotificationsBridge(
+          permission: NotificationPermissionState.granted,
+          currentSubscription: existing,
+        );
+        final container = ProviderContainer(
+          overrides: <Override>[
+            apiClientProvider.overrideWithValue(
+              _buildMockApiClient(
+                requests: requests,
+                subscriptionCountProvider: () => subCount,
+                onSubscriptionCountChanged: (n) => subCount = n,
+                subscriptionBelongsToAnother: belongsToAnother,
+              ),
+            ),
+            webNotificationsBridgeProvider.overrideWithValue(bridge),
+            authProvider.overrideWith(
+              () => _TestAuthNotifier(_authenticatedState()),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        return (container, bridge, requests);
+      }
+
+      Iterable<_RecordedRequest> posts(List<_RecordedRequest> requests) =>
+          requests.where(
+            (r) => r.method == 'POST' && r.path == '/push/subscriptions',
+          );
+
+      test(
+        'central que perdeu a inscrição a recebe de volta, uma vez',
+        () async {
+          final (container, bridge, requests) = setUpWith(count: 0);
+          final notifier = container.read(notificationsProvider.notifier);
+          await notifier.refreshStatus();
+          await notifier.refreshStatus();
+          await notifier.refreshStatus();
+
+          expect(posts(requests), hasLength(1));
+          expect(bridge.subscribedVapidKeys, <String>[
+            'VAPID_PUBLIC_KEY_FROM_STATUS',
+          ]);
+          final state = container.read(notificationsProvider);
+          expect(state.isSubscribed, isTrue);
+          expect(state.subscriptionCount, 1);
+        },
+      );
+
+      test('inscrição de outra conta sai deste navegador', () async {
+        final (container, bridge, _) = setUpWith(
+          count: 0,
+          belongsToAnother: true,
+        );
+        final notifier = container.read(notificationsProvider.notifier);
+        await notifier.refreshStatus();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(bridge.unsubscribeCalls, 1);
+        expect(container.read(notificationsProvider).isSubscribed, isFalse);
+      });
+    });
 
     test('sendTestPush calls POST /push/test and parses result', () async {
       final requests = <_RecordedRequest>[];

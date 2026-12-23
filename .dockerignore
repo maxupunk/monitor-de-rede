@@ -6,6 +6,8 @@
 .agents/
 .claude/
 **/.env
+**/.env.*
+!.env.example
 backend/tmp/
 docs/
 node_modules/
@@ -17,7 +19,13 @@ frontend/.flutter-plugins-dependencies
 frontend/android/.gradle/
 frontend/android/local.properties
 backend/target/
-*.sqlite
-*.sqlite-shm
-*.sqlite-wal
+# Bancos e registry do desenvolvimento local: dados de verdade não entram na
+# camada de build (e cada gravação neles invalidaria o cache da compilação).
+**/*.sqlite
+**/*.sqlite-shm
+**/*.sqlite-wal
+backend/registry/
+logs/
+frontend/android/key.properties
+**/*.jks
 .DS_Store

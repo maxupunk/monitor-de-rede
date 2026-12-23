@@ -104,9 +104,15 @@ fn missing_dump_warned() -> &'static Mutex<HashSet<String>> {
     WARNED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// O arquivo em que o watcher publica o estado de uma interface.
+#[must_use]
+pub fn status_file_name(interface_name: &str) -> String {
+    format!("{interface_name}.status")
+}
+
 /// Lê e interpreta o dump publicado pelo container WireGuard.
 pub async fn read_status(sink: &dyn VpnConfigSink, interface_name: &str) -> Vec<WgPeerStatus> {
-    let Some(dump) = sink.read(&format!("{interface_name}.status")).await else {
+    let Some(dump) = sink.read(&status_file_name(interface_name)).await else {
         if let Ok(mut warned) = missing_dump_warned().lock() {
             if warned.insert(interface_name.to_string()) {
                 tracing::warn!(

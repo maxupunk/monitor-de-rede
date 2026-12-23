@@ -1,5 +1,7 @@
 //! Entrega de uma notificação a todos os canais configurados (§8.9).
 
+use std::collections::HashMap;
+
 use loco_rs::app::AppContext;
 
 use super::{
@@ -23,8 +25,9 @@ pub enum Delivery {
 }
 
 impl Delivery {
-    /// Um canal que recebeu basta: o operador foi avisado, e repetir por causa
-    /// dos outros duplicaria a mensagem em quem já a tem.
+    /// Um canal que recebeu basta: o operador foi avisado, e repetir para todos
+    /// duplicaria a mensagem em quem já a tem. O canal que falhou tem a fila
+    /// dele ([`super::redelivery`]).
     #[must_use]
     pub fn of(outcomes: &[ChannelOutcome]) -> Self {
         if outcomes.contains(&ChannelOutcome::Delivered) {
@@ -90,18 +93,28 @@ impl NotificationService {
     /// já está gravado no banco quando chegamos aqui — deixar a exceção subir
     /// desfaria o trabalho útil por causa do acessório.
     pub async fn notify(&self, ctx: &AppContext, message: &NotificationMessage) {
-        self.deliver(ctx, message).await;
+        self.attempt_all(ctx, message, &HashMap::new()).await;
     }
 
-    /// Como [`Self::notify`], dizendo se vale repetir — para quem tem a mensagem
-    /// guardada (o outbox).
-    pub async fn deliver(&self, ctx: &AppContext, message: &NotificationMessage) -> Delivery {
-        let deliveries =
-            futures::future::join_all(self.channels.iter().map(|channel| async move {
-                let outcome = channel.attempt(ctx, message).await;
-                (channel.name(), outcome)
-            }))
-            .await;
+    /// Como [`Self::notify`], dizendo o que aconteceu em cada canal — para quem
+    /// tem a mensagem guardada e pode repetir (o outbox). Os canais que são chave
+    /// de `except` não são tentados.
+    pub async fn attempt_all(
+        &self,
+        ctx: &AppContext,
+        message: &NotificationMessage,
+        except: &HashMap<String, bool>,
+    ) -> Vec<(String, ChannelOutcome)> {
+        let deliveries = futures::future::join_all(
+            self.channels
+                .iter()
+                .filter(|channel| !except.contains_key(channel.name()))
+                .map(|channel| async move {
+                    let outcome = channel.attempt(ctx, message).await;
+                    (channel.name().to_string(), outcome)
+                }),
+        )
+        .await;
         for (channel, outcome) in &deliveries {
             tracing::debug!(
                 channel,
@@ -110,8 +123,19 @@ impl NotificationService {
                 "notificação processada"
             );
         }
-        let outcomes: Vec<ChannelOutcome> =
-            deliveries.into_iter().map(|(_, outcome)| outcome).collect();
-        Delivery::of(&outcomes)
+        deliveries
+    }
+
+    /// Tenta um canal só. O que não existe mais responde como não configurado.
+    pub async fn attempt_one(
+        &self,
+        ctx: &AppContext,
+        message: &NotificationMessage,
+        name: &str,
+    ) -> ChannelOutcome {
+        match self.channels.iter().find(|channel| channel.name() == name) {
+            Some(channel) => channel.attempt(ctx, message).await,
+            None => ChannelOutcome::Skipped,
+        }
     }
 }

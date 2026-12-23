@@ -5,6 +5,10 @@ import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/registry_models.dart';
 
+/// Reanalisar uma imagem lê as camadas dela (e, na primeira vez, baixa a base
+/// de avisos); a limpeza apaga os arquivos antes de responder.
+const Duration _registryWorkTimeout = Duration(minutes: 10);
+
 @immutable
 class RegistryState {
   const RegistryState({
@@ -135,6 +139,7 @@ class RegistryNotifier extends Notifier<RegistryState> {
     final raw = await _api.post<List<dynamic>>(
       '/registry/versions/$versionId/scan',
       data: const <String, dynamic>{},
+      timeout: _registryWorkTimeout,
     );
     return List<RegistryFindingView>.unmodifiable(
       asJsonList(raw, RegistryFindingView.fromJson),
@@ -164,6 +169,7 @@ class RegistryNotifier extends Notifier<RegistryState> {
     final raw = await _api.post<Map<String, dynamic>>(
       '/registry/collect',
       data: const <String, dynamic>{},
+      timeout: _registryWorkTimeout,
     );
     await fetchOverview();
     return parseIntOrNull(raw['freedBytes']) ?? 0;

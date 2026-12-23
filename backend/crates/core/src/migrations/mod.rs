@@ -5,11 +5,12 @@
 //! tudo num `Migrator` só (núcleo primeiro: as tabelas das áreas só têm FK para
 //! as daqui). As entidades de todas as tabelas continuam em [`crate::models`].
 //!
-//! **Uma migration por tabela (ou grupo de tabelas), e só de criação.** O
-//! sistema nunca foi instalado: mudar o esquema é editar a migration que cria a
-//! tabela e recriar o banco de desenvolvimento — nada de migration de `ALTER`,
-//! de dados ou de compatibilidade (DB-02). A ordem de criação, invertida, está
-//! em `models::tables::CREATION_ORDER` para a limpeza entre testes.
+//! **Migration publicada nunca é editada.** O sistema está em produção: toda
+//! mudança de esquema é uma migration nova, registrada no fim da lista, que
+//! leva o banco instalado ao esquema novo sem perder dados e vale também num
+//! banco recém-criado, nos dois dialetos (AGENTS §3). A ordem de criação das
+//! tabelas, invertida, está em `models::tables::CREATION_ORDER` para a limpeza
+//! entre testes.
 //!
 //! **`auth_tokens` não é criada.** A autenticação é `loco_rs::auth::JWT`,
 //! stateless. O nome permanece no `CREATION_ORDER` para uma eventual adoção
@@ -17,7 +18,7 @@
 
 pub use sea_orm_migration::{MigrationTrait, MigratorTrait};
 
-/// Migrator do banco de logs (`/data/logs.sqlite`), separado do principal.
+/// Migrator do banco de logs (`netmonitor_logs`), separado do principal.
 pub mod logs;
 
 mod m20220101_000001_users;

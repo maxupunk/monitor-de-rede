@@ -581,7 +581,15 @@ class _AlertRuleFormBodyState extends ConsumerState<_AlertRuleFormBody> {
               for (final d in refs.devices)
                 DropdownMenuItem<int?>(value: d.id, child: Text(d.name)),
             ],
-            onChanged: (v) => setState(() => _deviceId = v),
+            onChanged: (v) => setState(() {
+              _deviceId = v;
+              // O limite era de um monitor ou site do dispositivo anterior:
+              // junto com o novo, a regra não valeria para ninguém.
+              if (v != null) {
+                _monitorId = null;
+                _siteId = null;
+              }
+            }),
           ),
           const SizedBox(height: 12),
           ResponsiveFieldRow(

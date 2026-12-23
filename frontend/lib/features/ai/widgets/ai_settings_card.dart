@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
@@ -8,6 +9,8 @@ import 'package:netmonitor_app/features/ai/widgets/ai_installed_models_panel.dar
 import 'package:netmonitor_app/features/ai/widgets/ai_model_catalog_sheet.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_model_pull_panel.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_proactive_settings_section.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_secret_key_field.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_settings_read_only.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -31,7 +34,8 @@ class AiSettingsCard extends ConsumerStatefulWidget {
 class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
   AiSettings _form = const AiSettings();
   bool _hydrated = false;
-  bool _showApiKey = false;
+  bool _openRouterKeyStored = false;
+  bool _openCodeKeyStored = false;
 
   final _ollamaUrlCtrl = TextEditingController();
   final _ollamaModelCtrl = TextEditingController();
@@ -47,7 +51,7 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await ref.read(aiSettingsProvider.notifier).load();
-      if (mounted) _hydrate();
+      if (mounted && !_hydrated) _hydrate();
     });
   }
 
@@ -71,9 +75,11 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
     _ollamaUrlCtrl.text = loaded.ollamaBaseUrl ?? 'http://ollama:11434/v1';
     _ollamaModelCtrl.text = loaded.ollamaModel ?? '';
     _pullModelCtrl.text = loaded.ollamaModel ?? '';
-    _openRouterKeyCtrl.text = loaded.openrouterApiKey ?? '';
+    _openRouterKeyCtrl.clear();
+    _openRouterKeyStored = loaded.openrouterApiKey?.isNotEmpty ?? false;
     _openRouterModelCtrl.text = loaded.openrouterModel ?? 'openrouter/free';
-    _openCodeKeyCtrl.text = loaded.opencodeApiKey ?? '';
+    _openCodeKeyCtrl.clear();
+    _openCodeKeyStored = loaded.opencodeApiKey?.isNotEmpty ?? false;
     _openCodeModelCtrl.text =
         loaded.opencodeModel ?? 'muse-spark-1.3-contributor-free';
     _customPromptCtrl.text = loaded.customSystemPrompt ?? '';
@@ -86,12 +92,9 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
     if (driver == 'ollama') {
       notifier.loadOllamaModels(baseUrl: _ollamaUrlCtrl.text);
     } else if (driver == 'openrouter') {
-      notifier.loadOpenRouterModels(apiKey: _openRouterKeyCtrl.text);
+      notifier.loadOpenRouterModels();
     } else if (driver == 'opencode') {
-      notifier.loadOpenCodeModels(
-        apiKey: _openCodeKeyCtrl.text,
-        baseUrl: _form.opencodeBaseUrl,
-      );
+      notifier.loadOpenCodeModels(baseUrl: _form.opencodeBaseUrl);
     }
   }
 
@@ -99,13 +102,18 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
     return _form.copyWith(
       ollamaBaseUrl: _ollamaUrlCtrl.text.trim(),
       ollamaModel: _ollamaModelCtrl.text.trim(),
-      openrouterApiKey: _openRouterKeyCtrl.text.trim(),
+      openrouterApiKey: secretToSend(
+        _openRouterKeyCtrl.text,
+        stored: _openRouterKeyStored,
+      ),
       openrouterModel: _openRouterModelCtrl.text.trim(),
-      opencodeApiKey: _openCodeKeyCtrl.text.trim(),
+      opencodeApiKey: secretToSend(
+        _openCodeKeyCtrl.text,
+        stored: _openCodeKeyStored,
+      ),
       opencodeModel: _openCodeModelCtrl.text.trim(),
-      customSystemPrompt: _customPromptCtrl.text.trim().isEmpty
-          ? null
-          : _customPromptCtrl.text.trim(),
+      customSystemPrompt: _customPromptCtrl.text.trim(),
+      clearCustomSystemPrompt: _customPromptCtrl.text.trim().isEmpty,
     );
   }
 
@@ -132,6 +140,14 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
   Future<void> _testConnection() async {
     final payload = _buildPayload();
     final driver = payload.activeDriver;
+    if (driver == 'ollama' && (payload.ollamaModel ?? '').isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Escolha um modelo do Ollama para testar a conexão.'),
+        ),
+      );
+      return;
+    }
     final res = await ref
         .read(aiSettingsProvider.notifier)
         .testConnection(
@@ -142,7 +158,11 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
           apiKey: driver == 'openrouter'
               ? payload.openrouterApiKey
               : (driver == 'opencode' ? payload.opencodeApiKey : null),
-          model: payload.currentModelLabel,
+          model: switch (driver) {
+            'openrouter' => payload.openrouterModel ?? '',
+            'opencode' => payload.opencodeModel ?? '',
+            _ => payload.ollamaModel ?? '',
+          },
         );
     if (!mounted || res == null) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -162,20 +182,61 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
         .save(_buildPayload());
     if (!mounted) return;
     if (ok) {
+      // A central completa o que ficou vazio e guarda a chave digitada.
+      _hydrate();
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Configurações de IA salvas.')),
       );
     }
   }
 
+  Widget _buildReadOnly(AiSettingsState state) {
+    final settings = state.settings;
+    return SectionCard(
+      title: 'Assistente IA',
+      subtitle: 'Provedor principal, modelo, automação e resumos proativos',
+      icon: Icons.smart_toy_outlined,
+      iconTone: SemanticTone.ai,
+      child: settings == null
+          ? (state.error == null
+                ? const LoadingStateView(
+                    message: 'Carregando configurações de IA...',
+                  )
+                : ErrorStateView(
+                    message: state.error!,
+                    onRetry: () => ref.read(aiSettingsProvider.notifier).load(),
+                  ))
+          : AiSettingsReadOnly(
+              rows: <(String, String)>[
+                ('Situação', settings.enabled ? 'Ativo' : 'Desativado'),
+                ('Provedor', settings.activeDriver),
+                ('Modelo', settings.currentModelLabel),
+                ('Estilo de resposta', settings.responseStyle.label),
+                ('Testes ativos de rede', settings.activeToolsMode.label),
+                ('Ações do sistema', settings.actionMode.label),
+                ('Ações em containers', settings.containerActions.label),
+              ],
+            ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(aiSettingsProvider);
-    if (!_hydrated && state.settings != null) {
+    final auth = ref.watch(authProvider);
+    if (auth.user != null && !auth.isAdmin) return _buildReadOnly(state);
+
+    if (!_hydrated && !state.loading && state.settings != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_hydrated) _hydrate();
+        if (mounted && !_hydrated && !ref.read(aiSettingsProvider).loading) {
+          _hydrate();
+        }
       });
     }
+    // Sem a configuração gravada, salvar trocaria tudo pelos padrões.
+    final unavailable = !_hydrated && state.error != null;
+    final enabledChanged =
+        state.settings != null && state.settings!.enabled != _form.enabled;
 
     final catalog = switch (_form.activeDriver) {
       'openrouter' => state.openRouterCatalog,
@@ -190,10 +251,17 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
       iconTone: SemanticTone.ai,
       trailing: Switch(
         value: _form.enabled,
-        onChanged: (v) => setState(() => _form = _form.copyWith(enabled: v)),
+        onChanged: _hydrated
+            ? (v) => setState(() => _form = _form.copyWith(enabled: v))
+            : null,
       ),
       child: state.loading && !_hydrated
           ? const LoadingStateView(message: 'Carregando configurações de IA...')
+          : unavailable
+          ? ErrorStateView(
+              message: state.error!,
+              onRetry: () => ref.read(aiSettingsProvider.notifier).load(),
+            )
           : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
@@ -204,7 +272,19 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
                   ),
                   const SizedBox(height: 12),
                 ],
+                if (enabledChanged) ...<Widget>[
+                  NestedPanel(
+                    tone: SemanticTone.info,
+                    child: Text(
+                      _form.enabled
+                          ? 'Salve para ativar o Assistente.'
+                          : 'Salve para desativar o Assistente.',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 AppDropdownFormField<String>(
+                  key: ValueKey<String>(_form.activeDriver),
                   initialValue: _form.activeDriver,
                   decoration: const InputDecoration(
                     labelText: 'Provedor ativo',
@@ -235,10 +315,20 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
                   onChanged: (value) {
                     if (value == null) return;
                     setState(() => _form = _form.copyWith(activeDriver: value));
+                    ref.read(aiSettingsProvider.notifier).clearTestResult();
                     _loadModelsForDriver(value);
                   },
                 ),
                 const SizedBox(height: 12),
+                if (catalog != null &&
+                    !catalog.isOnline &&
+                    (catalog.errorMessage?.isNotEmpty ?? false)) ...<Widget>[
+                  NestedPanel(
+                    tone: SemanticTone.warning,
+                    child: Text(catalog.errorMessage!),
+                  ),
+                  const SizedBox(height: 12),
+                ],
 
                 if (_form.activeDriver == 'ollama') ...<Widget>[
                   TextField(
@@ -379,19 +469,13 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
                   const SizedBox(height: 8),
                   AiInstalledModelsPanel(baseUrl: () => _ollamaUrlCtrl.text),
                 ] else if (_form.activeDriver == 'openrouter') ...<Widget>[
-                  TextField(
+                  AiSecretKeyField(
+                    key: const ValueKey<String>('_openRouterKeyCtrl'),
                     controller: _openRouterKeyCtrl,
-                    obscureText: !_showApiKey,
-                    decoration: InputDecoration(
-                      labelText: 'Chave de API OpenRouter',
-                      suffixIcon: IconButton(
-                        icon: Icon(
-                          _showApiKey ? Icons.visibility_off : Icons.visibility,
-                        ),
-                        onPressed: () =>
-                            setState(() => _showApiKey = !_showApiKey),
-                      ),
-                    ),
+                    label: 'Chave de API OpenRouter',
+                    stored: _openRouterKeyStored,
+                    onRemove: () =>
+                        setState(() => _openRouterKeyStored = false),
                   ),
                   const SizedBox(height: 12),
                   Row(
@@ -423,19 +507,12 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
                     monospace: true,
                   ),
                   const SizedBox(height: 8),
-                  TextField(
+                  AiSecretKeyField(
+                    key: const ValueKey<String>('_openCodeKeyCtrl'),
                     controller: _openCodeKeyCtrl,
-                    obscureText: !_showApiKey,
-                    decoration: InputDecoration(
-                      labelText: 'Chave de API OpenCode',
-                      suffixIcon: IconButton(
-                        icon: Icon(
-                          _showApiKey ? Icons.visibility_off : Icons.visibility,
-                        ),
-                        onPressed: () =>
-                            setState(() => _showApiKey = !_showApiKey),
-                      ),
-                    ),
+                    label: 'Chave de API OpenCode',
+                    stored: _openCodeKeyStored,
+                    onRemove: () => setState(() => _openCodeKeyStored = false),
                   ),
                   const SizedBox(height: 12),
                   Row(

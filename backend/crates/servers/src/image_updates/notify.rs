@@ -19,7 +19,7 @@ use netmonitor_core::{
 
 use crate::central::Central;
 
-use super::{settings::ImageUpdateSettings, RunTrigger};
+use super::{runs, settings::ImageUpdateSettings, RunTrigger};
 
 /// Momento de um run automático que pode gerar notificação.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +166,10 @@ pub async fn detected(
     deliver(ctx, &msg, &url, &tag, "Ver atualizações").await;
 
     if let Ok(txn) = begin_write(&ctx.db).await {
+        if let Err(error) = runs::lock_checks(&txn, &[host_key.probe_id()]).await {
+            tracing::warn!(%host_key, %error, "o aviso enviado não foi anotado");
+            return;
+        }
         for row in pending {
             if let Ok(Some(current)) = image_update_checks::Entity::find_by_id(row.id)
                 .one(&txn)

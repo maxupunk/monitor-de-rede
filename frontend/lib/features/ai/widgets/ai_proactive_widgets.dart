@@ -1,8 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_chat_blocked_notice.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_conversation_actions.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -23,8 +26,9 @@ class AiAskButton extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final enabled = ref.watch(aiSettingsProvider).settings?.enabled ?? true;
-    if (!enabled) return const SizedBox.shrink();
+    if (ref.watch(aiChatBlockedProvider) != null) {
+      return const SizedBox.shrink();
+    }
 
     final aiColors = context.semanticColors.resolve(
       SemanticTone.ai,
@@ -69,9 +73,22 @@ class _AiAlertSummaryCardState extends ConsumerState<AiAlertSummaryCard> {
   Future<void> _generateNow() async {
     setState(() => _generating = true);
     try {
-      await ref
+      final summary = await ref
           .read(aiAlertFeedbackProvider.notifier)
           .requestSummary(widget.alertId);
+      if (summary == null && mounted) {
+        showAiActionError(
+          context,
+          'O alerta já foi resolvido ou já tinha um resumo.',
+        );
+      }
+    } catch (err) {
+      if (mounted) {
+        showAiActionError(
+          context,
+          describeError(err, fallback: 'Falha ao gerar o resumo.'),
+        );
+      }
     } finally {
       if (mounted) setState(() => _generating = false);
     }

@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use netmonitor_core::ai::{risk::AiToolRisk, tools::ToolKind};
+use netmonitor_core::{
+    ai::{risk::AiToolRisk, tools::ToolKind},
+    areas::Area,
+};
 
 /// Desfecho de uma execução (e o "último" da tarefa).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -180,6 +183,14 @@ pub struct ScheduledTask {
     /// Por que ela não roda agora (área desligada); `None` quando roda. A
     /// tela desliga "Executar agora" e esconde a próxima execução com isto.
     pub blocked_reason: Option<String>,
+    /// Por que quem lê não pode rodar, retomar nem editar (papel na área da
+    /// ferramenta), com o que fazer; `None` quando pode.
+    pub access_reason: Option<String>,
+    /// Quem lê vê os dados da área: sem isto, `arguments` e `last_message`
+    /// vêm vazios e o histórico é recusado.
+    pub can_read: bool,
+    /// Quem lê pode pausar e excluir (o dono sempre pode).
+    pub can_stop: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -271,6 +282,8 @@ pub struct ScheduledTaskEvent {
     pub id: i64,
     pub name: String,
     pub status: Option<ScheduledTaskStatus>,
+    /// A área da ferramenta: o SSE só entrega a quem tem acesso a ela.
+    pub area: Area,
 }
 
 fn empty_object() -> Value {

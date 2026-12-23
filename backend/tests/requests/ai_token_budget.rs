@@ -747,3 +747,103 @@ async fn ask_user_remove_opcoes_inventadas_e_preenche_todos_os_recursos_reais() 
     })
     .await;
 }
+
+/// O texto do erro que a tela recebeu, se houve.
+fn erro(eventos: &[HarnessEvent]) -> Option<&str> {
+    eventos.iter().find_map(|evento| match evento {
+        HarnessEvent::Error { message } => Some(message.as_str()),
+        _ => None,
+    })
+}
+
+/// Provedor que responde `200` sem escrever nada: a tela ficava com uma
+/// resposta em branco, sem dizer o que houve.
+#[tokio::test]
+#[serial]
+async fn resposta_vazia_do_provedor_vira_erro_com_o_que_fazer() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let vazia = AiChatChunk::default;
+        let (_, eventos) = conversar_treinado(
+            &ctx,
+            "quais dispositivos estão offline?",
+            vec![vazia()],
+            ToolLoading::OnDemand,
+        )
+        .await;
+        assert!(
+            erro(&eventos).is_some_and(|texto| texto.contains("sem escrever")),
+            "{eventos:?}"
+        );
+        assert!(matches!(eventos.last(), Some(HarnessEvent::Done)));
+
+        // O cartão de confirmação já responde: vazio depois dele não é erro.
+        let (_, eventos) = conversar_treinado(
+            &ctx,
+            "Marque para amanhã às 9 horas verificar os contêineres.",
+            vec![agendamento(), vazia()],
+            ToolLoading::OnDemand,
+        )
+        .await;
+        assert_eq!(cartoes(&eventos), 1);
+        assert_eq!(erro(&eventos), None);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn resposta_cortada_no_limite_avisa_a_tela() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let cortada = AiChatChunk {
+            finish_reason: Some("length".into()),
+            ..texto("Os dispositivos offline são")
+        };
+        let (_, eventos) = conversar_treinado(
+            &ctx,
+            "quais dispositivos estão offline?",
+            vec![cortada],
+            ToolLoading::OnDemand,
+        )
+        .await;
+        assert!(eventos.iter().any(|evento| matches!(
+            evento,
+            HarnessEvent::Notice { message, settings: true, .. } if message.contains("cortada")
+        )));
+        assert_eq!(erro(&eventos), None);
+    })
+    .await;
+}
+
+/// Provedor que numera do zero a cada resposta: o cartão novo não pode nascer
+/// com o id do que ainda está na tela — confirmar o antigo rodaria o novo.
+#[tokio::test]
+#[serial]
+async fn id_repetido_em_outra_pergunta_ganha_cartao_com_id_proprio() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let mut ids = Vec::new();
+        for conversa in ["c-1", "c-2"] {
+            let (settings, mut request) = pedido_treinado(
+                "Marque para amanhã às 9 horas verificar os contêineres.",
+                ToolLoading::OnDemand,
+            );
+            request.actor.user_id = Some(4242);
+            request.memory.conversation_key = Some(conversa.into());
+            let (_, eventos) = rodar(
+                &ctx,
+                settings,
+                request,
+                vec![agendamento(), texto("Proposta enviada.")],
+            )
+            .await;
+            ids.extend(eventos.iter().find_map(|evento| match evento {
+                HarnessEvent::ConfirmationRequired { id, .. } => Some(id.clone()),
+                _ => None,
+            }));
+        }
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        let balcao = netmonitor_assistant::approvals::ApprovalDesk::from_context(&ctx);
+        assert!(ids.iter().all(|id| balcao.is_pending(4242, id)));
+    })
+    .await;
+}

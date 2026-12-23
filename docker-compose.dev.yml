@@ -8,7 +8,7 @@
 # 127.0.0.1, banco `netmonitor_dev` e os logs em `netmonitor_logs`). A senha é
 # fixa e de desenvolvimento: a porta só escuta no loopback.
 #
-# Recriar o banco do zero (o esquema muda editando a migration, AGENTS §3):
+# Recriar o banco do zero (mudança de esquema é sempre migration nova, AGENTS §3):
 #
 #   docker compose -f docker-compose.dev.yml down -v
 #   docker compose -f docker-compose.dev.yml up -d

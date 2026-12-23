@@ -19,6 +19,8 @@ Future<bool> showConfirmActionDialog({
       final colors = dialogContext.semanticColors.resolve(tone, scheme);
 
       return AlertDialog(
+        // Mensagem longa, letra grande ou teclado aberto num celular pequeno.
+        scrollable: true,
         shape: RoundedRectangleBorder(borderRadius: AppTheme.borderRadius),
         icon: Container(
           width: 48,

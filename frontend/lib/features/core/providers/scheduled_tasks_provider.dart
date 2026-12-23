@@ -14,6 +14,7 @@ class ScheduledTasksState {
     this.loaded = false,
     this.loading = false,
     this.catalogLoading = false,
+    this.catalogError,
     this.lastEventTaskId,
     this.lastEventStatus,
     this.lastEventSeq = 0,
@@ -25,6 +26,7 @@ class ScheduledTasksState {
   final bool loaded;
   final bool loading;
   final bool catalogLoading;
+  final String? catalogError;
   final int? lastEventTaskId;
   final String? lastEventStatus;
   final int lastEventSeq;
@@ -43,6 +45,8 @@ class ScheduledTasksState {
     bool? loaded,
     bool? loading,
     bool? catalogLoading,
+    String? catalogError,
+    bool clearCatalogError = false,
     int? lastEventTaskId,
     String? lastEventStatus,
     int? lastEventSeq,
@@ -55,6 +59,9 @@ class ScheduledTasksState {
       loaded: loaded ?? this.loaded,
       loading: loading ?? this.loading,
       catalogLoading: catalogLoading ?? this.catalogLoading,
+      catalogError: clearCatalogError
+          ? null
+          : (catalogError ?? this.catalogError),
       lastEventTaskId: lastEventTaskId ?? this.lastEventTaskId,
       lastEventStatus: lastEventStatus ?? this.lastEventStatus,
       lastEventSeq: lastEventSeq ?? this.lastEventSeq,
@@ -65,9 +72,19 @@ class ScheduledTasksState {
 
 class ScheduledTasksNotifier extends Notifier<ScheduledTasksState> {
   @override
-  ScheduledTasksState build() => const ScheduledTasksState();
+  ScheduledTasksState build() {
+    _catalogInFlight = null;
+    return const ScheduledTasksState();
+  }
 
+  // sessão: só cresce.
+  int _tasksRequest = 0;
+
+  /// "Começou" e "terminou" chegam pelo SSE quase juntos, e cada um pede a
+  /// lista: só vale a resposta do pedido mais novo, senão a de antes chega
+  /// depois e a tarefa fica "Executando..." para sempre.
   Future<void> fetchTasks({bool quiet = false}) async {
+    final request = ++_tasksRequest;
     if (!quiet) {
       state = state.copyWith(loading: true, clearError: true);
     }
@@ -75,19 +92,34 @@ class ScheduledTasksNotifier extends Notifier<ScheduledTasksState> {
       final raw = await ref
           .read(apiClientProvider)
           .get<dynamic>('/scheduled-tasks');
+      if (request != _tasksRequest) return;
       state = state.copyWith(
         tasks: asJsonList<ScheduledTask>(raw, ScheduledTask.fromJson),
         loaded: true,
         loading: false,
+        clearError: true,
       );
     } catch (err) {
+      if (request != _tasksRequest) return;
       state = state.copyWith(loading: false, error: describeError(err));
     }
   }
 
-  Future<void> fetchCatalog() async {
-    if (state.catalog.isNotEmpty || state.catalogLoading) return;
-    state = state.copyWith(catalogLoading: true);
+  Future<void>? _catalogInFlight;
+
+  /// O catálogo muda quando uma área é ligada ou desligada: quem abre o
+  /// formulário pede com `force`. Uma leitura em curso é compartilhada.
+  Future<void> fetchCatalog({bool force = false}) {
+    final inFlight = _catalogInFlight;
+    if (inFlight != null) return inFlight;
+    if (state.catalog.isNotEmpty && !force) return Future<void>.value();
+    return _catalogInFlight = _loadCatalog().whenComplete(
+      () => _catalogInFlight = null,
+    );
+  }
+
+  Future<void> _loadCatalog() async {
+    state = state.copyWith(catalogLoading: true, clearCatalogError: true);
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -97,7 +129,10 @@ class ScheduledTasksNotifier extends Notifier<ScheduledTasksState> {
         catalogLoading: false,
       );
     } catch (err) {
-      state = state.copyWith(catalogLoading: false, error: describeError(err));
+      state = state.copyWith(
+        catalogLoading: false,
+        catalogError: describeError(err),
+      );
     }
   }
 

@@ -230,6 +230,7 @@ class AiSettings {
     AiProactiveSettings? proactive,
     AiDeciderSettings? decider,
     String? customSystemPrompt,
+    bool clearCustomSystemPrompt = false,
   }) {
     return AiSettings(
       enabled: enabled ?? this.enabled,
@@ -254,7 +255,9 @@ class AiSettings {
       responseStyle: responseStyle ?? this.responseStyle,
       proactive: proactive ?? this.proactive,
       decider: decider ?? this.decider,
-      customSystemPrompt: customSystemPrompt ?? this.customSystemPrompt,
+      customSystemPrompt: clearCustomSystemPrompt
+          ? null
+          : (customSystemPrompt ?? this.customSystemPrompt),
     );
   }
 

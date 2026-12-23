@@ -186,7 +186,8 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Text(
-            '${dockerTransferSummary(transfer.spec)} · iniciada '
+            '${dockerTransferSummary(transfer.spec)} · '
+            '${transfer.startedAt == null ? 'pedida' : 'iniciada'} '
             '${formatRelativeTime(transfer.startedAt ?? transfer.createdAt)}'
             '${transfer.createdBy == null ? '' : ' por ${transfer.createdBy}'}',
             style: context.textTheme.bodySmall?.copyWith(
@@ -258,7 +259,7 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
             CodeViewer(
               code: (console ?? const <String>[]).join('\n'),
               maxHeight: 280,
-              followTail: transfer.status == 'running',
+              followTail: busy || transfer.status == 'running',
             ),
         ],
       ),
@@ -271,6 +272,29 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
     bool busy,
   ) {
     if (!widget.canDecide) return const <Widget>[];
+    if (busy) {
+      return const <Widget>[
+        NestedPanel(
+          tone: SemanticTone.info,
+          child: Row(
+            children: <Widget>[
+              SizedBox.square(
+                dimension: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Executando a sua decisão nos servidores… Acompanhe no '
+                  'console.',
+                ),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(height: 8),
+      ];
+    }
     switch (transfer.status) {
       case 'awaiting_decision':
         return <Widget>[
@@ -309,15 +333,15 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
                 tone: SemanticTone.warning,
                 icon: Icons.power_settings_new,
                 label: 'Derrubar a origem',
-                onPressed: busy ? null : _retire,
+                onPressed: _retire,
               ),
               OutlinedButton.icon(
-                onPressed: busy ? null : _keepBoth,
+                onPressed: _keepBoth,
                 icon: const Icon(Icons.copy_all_outlined, size: 18),
                 label: const Text('Manter as duas'),
               ),
               OutlinedButton.icon(
-                onPressed: busy ? null : _undo,
+                onPressed: _undo,
                 icon: const Icon(Icons.undo, size: 18),
                 label: const Text('Desfazer'),
               ),
@@ -356,10 +380,10 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
                 tone: SemanticTone.error,
                 icon: Icons.delete_forever_outlined,
                 label: 'Remover a origem de vez',
-                onPressed: busy ? null : _remove,
+                onPressed: _remove,
               ),
               OutlinedButton.icon(
-                onPressed: busy ? null : _undo,
+                onPressed: _undo,
                 icon: const Icon(Icons.undo, size: 18),
                 label: const Text('Desfazer (religar a origem)'),
               ),
@@ -372,7 +396,7 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
           Align(
             alignment: Alignment.centerLeft,
             child: OutlinedButton.icon(
-              onPressed: busy ? null : _cancel,
+              onPressed: _cancel,
               icon: const Icon(Icons.event_busy_outlined, size: 18),
               label: const Text('Cancelar agendamento'),
             ),

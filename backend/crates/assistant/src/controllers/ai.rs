@@ -38,6 +38,7 @@ use crate::{
 use netmonitor_core::{
     areas::{self, Area, AreaSet},
     audit::{self, require_admin, AuditAction, AuditActor, ResourceType},
+    roles::AreaAccess,
     shared::errors::{AppError, AppResult},
 };
 
@@ -45,8 +46,8 @@ const ADMIN_CONFIG_FORBIDDEN: &str =
     "Apenas administradores podem gerenciar configurações, provedores e modelos de IA.";
 
 /// Guarda das listagens de modelos: listar pelo que está salvo vale para
-/// qualquer usuário autenticado; mandar outra URL ou outra chave na query é
-/// configurar a IA, e isso é do administrador
+/// qualquer usuário autenticado; mandar outra URL na query é configurar a IA, e
+/// isso é do administrador
 /// ([`settings::listing_overrides_saved`]).
 async fn require_model_listing(
     ctx: &AppContext,
@@ -191,21 +192,26 @@ async fn latest_digest(State(ctx): State<AppContext>) -> AppResult<Response> {
     Ok(format::json(digest::latest(&ctx.db).await?)?)
 }
 
-/// `GET /api/ai/mentions?q=` — sugestões para o `@` do chat.
+/// `GET /api/ai/mentions?q=` — sugestões para o `@` do chat, só das áreas
+/// ligadas que quem pergunta enxerga.
 async fn search_mentions(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Query(query): Query<AiMentionQuery>,
 ) -> AppResult<Response> {
     let term = query.q.unwrap_or_default();
-    let enabled_areas = AreaSet::from_enabled(&areas::load(&ctx.db).await?);
-    let docker = if enabled_areas.contains(Area::Servers) {
+    let actor = require_authenticated_actor(&ctx, &headers).await?;
+    let access = AreaAccess::load(&ctx.db, actor.user_id).await;
+    let visible_areas =
+        AreaSet::from_enabled(&areas::load(&ctx.db).await?).intersect(access.visible());
+    let docker = if visible_areas.contains(Area::Servers) {
         let central = Central::from_context(&ctx)?;
         central.local_containers(&ctx).await
     } else {
         None
     };
     Ok(format::json(
-        mentions::search_with_areas(&ctx.db, docker.as_deref(), &term, enabled_areas).await?,
+        mentions::search_with_areas(&ctx.db, docker.as_deref(), &term, visible_areas).await?,
     )?)
 }
 
@@ -269,7 +275,6 @@ async fn list_ollama_models(
         query.base_url.as_deref(),
         settings.ollama_base_url.as_deref(),
         settings::DEFAULT_OLLAMA_BASE_URL,
-        None,
     );
     require_model_listing(&ctx, &headers, overrides).await?;
     let base_url = model_cleanup::resolve_base_url(&settings, query.base_url);
@@ -451,9 +456,10 @@ async fn pull_decider_model(
     Ok(sse_json_response(progress))
 }
 
+/// Só a URL: chave em query string fica no log do proxy e no histórico. Para
+/// listar com uma chave nova, salve-a antes.
 #[derive(Debug, Deserialize)]
 struct OpenCodeModelsQuery {
-    api_key: Option<String>,
     base_url: Option<String>,
 }
 
@@ -468,7 +474,6 @@ async fn list_opencode_models(
         query.base_url.as_deref(),
         settings.opencode_base_url.as_deref(),
         settings::OPENCODE_DEFAULT_BASE_URL,
-        query.api_key.as_deref(),
     );
     require_model_listing(&ctx, &headers, overrides).await?;
     let base_url = query
@@ -477,39 +482,22 @@ async fn list_opencode_models(
         .or_else(|| settings.opencode_base_url.clone())
         .unwrap_or_else(|| settings::OPENCODE_DEFAULT_BASE_URL.to_string());
 
-    let mut api_key = query.api_key;
-    if api_key.as_deref() == Some(settings::MASKED_KEY) || api_key.is_none() {
-        if settings::opencode_url_matches(Some(&base_url), settings.opencode_base_url.as_deref()) {
-            api_key = settings.opencode_api_key;
-        } else {
-            api_key = None;
-        }
-    }
+    // A chave salva só vai ao endereço para o qual foi salva.
+    let api_key = settings.opencode_api_key.filter(|_| !overrides);
 
     let result = opencode::list_models(&base_url, api_key.as_deref()).await;
     Ok(format::json(result)?)
 }
 
-#[derive(Debug, Deserialize)]
-struct OpenRouterModelsQuery {
-    api_key: Option<String>,
-}
-
-/// `GET /api/ai/openrouter/models` — lista modelos disponíveis na API do OpenRouter.
+/// `GET /api/ai/openrouter/models` — lista modelos disponíveis na API do
+/// OpenRouter, com a chave salva.
 async fn list_openrouter_models(
     State(ctx): State<AppContext>,
     headers: HeaderMap,
-    Query(query): Query<OpenRouterModelsQuery>,
 ) -> AppResult<Response> {
+    require_model_listing(&ctx, &headers, false).await?;
     let settings = settings::load(&ctx.db).await?;
-    let overrides = settings::listing_overrides_saved(None, None, "", query.api_key.as_deref());
-    require_model_listing(&ctx, &headers, overrides).await?;
-    let mut api_key = query.api_key;
-    if api_key.as_deref() == Some(settings::MASKED_KEY) || api_key.is_none() {
-        api_key = settings.openrouter_api_key;
-    }
-
-    let result = openrouter::list_models(api_key.as_deref()).await;
+    let result = openrouter::list_models(settings.openrouter_api_key.as_deref()).await;
     Ok(format::json(result)?)
 }
 

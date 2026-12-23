@@ -176,27 +176,32 @@ class MonitorsNotifier extends Notifier<MonitorsState> {
     }
   }
 
+  /// O que não pôde ser lido fica como estava: uma falha não é "nenhum
+  /// dispositivo cadastrado".
   Future<void> fetchReferenceCatalogs() async {
     final api = ref.read(apiClientProvider);
-    final results = await Future.wait<dynamic>(<Future<dynamic>>[
-      api.get<dynamic>('/devices').catchError((_) => const <dynamic>[]),
-      api.get<dynamic>('/probes').catchError((_) => const <dynamic>[]),
-      api.get<dynamic>('/sites').catchError((_) => const <dynamic>[]),
-    ]);
+    Future<List<T>?> read<T>(
+      String path,
+      T Function(Map<String, dynamic>) fromJson,
+    ) async {
+      try {
+        final raw = await api.get<dynamic>(path);
+        return PaginatedResult<T>.fromDynamic(raw, fromJson).data;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final (devices, probes, sites) = await (
+      read('/devices', DeviceRefOption.fromJson),
+      read('/probes', ProbeRefOption.fromJson),
+      read('/sites', SiteRefOption.fromJson),
+    ).wait;
     state = state.copyWith(
-      devices: PaginatedResult<DeviceRefOption>.fromDynamic(
-        results[0],
-        DeviceRefOption.fromJson,
-      ).data,
-      probes: PaginatedResult<ProbeRefOption>.fromDynamic(
-        results[1],
-        ProbeRefOption.fromJson,
-      ).data,
-      sites: PaginatedResult<SiteRefOption>.fromDynamic(
-        results[2],
-        SiteRefOption.fromJson,
-      ).data,
-      catalogsLoaded: true,
+      devices: devices,
+      probes: probes,
+      sites: sites,
+      catalogsLoaded: devices != null ? true : null,
     );
   }
 
@@ -296,18 +301,25 @@ class MonitorsNotifier extends Notifier<MonitorsState> {
     }
   }
 
-  Future<bool> runMonitor(int id) async {
+  /// `pending`: quem mede é um agente, e a resposta dele ainda vem.
+  Future<({bool ok, bool pending})> runMonitor(int id) async {
     state = state.copyWith(runningId: id, clearError: true);
     try {
-      await ref.read(apiClientProvider).post<dynamic>('/monitors/$id/run');
+      final raw = await ref
+          .read(apiClientProvider)
+          .post<dynamic>('/monitors/$id/run');
+      final result = raw is Map ? asJsonMap(raw['result']) : null;
+      final pending =
+          asJsonMap(result?['data'])['reason'] == 'dispatched_to_probe';
+      if (pending) return (ok: true, pending: true);
       await Future.wait<void>(<Future<void>>[
         if (state.currentMonitor?.id == id) fetchMonitorById(id),
         if (state.loaded || state.currentMonitor?.id != id) fetchMonitors(),
       ]);
-      return true;
+      return (ok: true, pending: false);
     } catch (err) {
       state = state.copyWith(error: describeActionError(err));
-      return false;
+      return (ok: false, pending: false);
     } finally {
       if (state.runningId == id) state = state.copyWith(clearRunningId: true);
     }

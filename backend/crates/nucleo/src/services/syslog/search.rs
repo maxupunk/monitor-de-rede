@@ -17,8 +17,20 @@
 //!
 //! Daí a estratégia: **sondar o índice com um teto e decidir**. Até
 //! [`DENSITY_LIMIT`] casamentos o filtro é a lista de ids do índice; acima
-//! disso o termo é denso e o `LIKE` volta a ser o caminho rápido. Os dois
-//! ramos ficam abaixo de 1 ms.
+//! disso o termo é denso e o `LIKE` volta a ser o caminho rápido.
+//!
+//! **O índice casa por token, e "vazio" dele não prova ausência**: `sda1` não
+//! acha `/dev/sda1` nem `google` acha `www.google.com`, que o PostgreSQL guarda
+//! como um token só. Por isso a resposta vazia é conferida pelo `LIKE`: custa a
+//! varredura da janela, e é o preço de a tela não dizer "nenhum log" com o log
+//! lá.
+//!
+//! **Limitação conhecida: o resultado pode vir parcial.** Quando o índice acha
+//! alguma linha, o `LIKE` não roda, e as que têm o termo dentro de outro token
+//! ficam de fora: no PostgreSQL, `10.0.0.5` acha "from 10.0.0.5 via ssh" e pode
+//! não trazer "10.0.0.5:53". Rodar o `LIKE` sempre resolveria, mas varreria a
+//! janela em toda busca por IP, que é a mais comum. A saída é um índice de
+//! trigramas (`pg_trgm`), que casa por pedaço.
 //!
 //! **A escolha é feita em tempo de execução**, não em compilação: o índice pode
 //! não existir (SQLite sem FTS5, banco anterior à migration, Postgres sem
@@ -75,11 +87,19 @@ pub trait LogSearch: Send + Sync {
 pub struct LikeSearch;
 
 impl LikeSearch {
-    /// A mensagem contém o termo, com `%` e `_` do usuário escapados
-    /// ([`sql_like::contains`]).
+    /// A mensagem contém o termo, sem distinguir caixa e com `%` e `_` do
+    /// usuário escapados. O índice também ignora a caixa: se o `LIKE` puro do
+    /// PostgreSQL entrasse no termo denso, procurar `Link` esconderia todos os
+    /// `link` — e só quando houvesse muitos.
     #[must_use]
     pub fn expr(termo: &str) -> SimpleExpr {
-        sql_like::contains(device_logs::Column::Message, termo)
+        let sem_caixa = Self::contains_ignore_case(termo);
+        if termo.is_ascii() {
+            return sem_caixa;
+        }
+        // O `LOWER` do SQLite não dobra acentos: o termo como foi digitado
+        // continua valendo.
+        sem_caixa.or(sql_like::contains(device_logs::Column::Message, termo))
     }
 
     /// Substring sem caixa na mensagem ([`sql_like::contains_ignore_case`]).
@@ -117,11 +137,7 @@ impl LogSearch for Fts5Search {
             literal(&frase_fts5(termo)),
             DENSITY_LIMIT + 1
         );
-        match sonda_ids(db, DatabaseBackend::Sqlite, &sql).await {
-            Some(ids) if ids.len() <= DENSITY_LIMIT => id_in(ids),
-            // Denso, ou o índice recusou a consulta: o `LIKE` cobre os dois.
-            _ => LikeSearch::expr(termo),
-        }
+        pela_sonda(sonda_ids(db, DatabaseBackend::Sqlite, &sql).await, termo)
     }
 }
 
@@ -137,47 +153,41 @@ impl LogSearch for TsVectorSearch {
     async fn condition(&self, db: &DatabaseConnection, termo: &str) -> SimpleExpr {
         // `simple`, e não `portuguese`: a configuração de idioma aplica
         // *stemming*, e mensagem de roteador é vocabulário técnico em inglês
-        // misturado com identificadores. Quando o termo é composto por tokens
-        // alfanuméricos, usa `to_tsquery` com `:*` no último token para igualar
-        // a busca por prefixo do FTS5 no SQLite.
-        let sql = if let Some(prefix_query) = tsquery_prefix(termo) {
-            format!(
-                "SELECT id FROM device_logs \
-                 WHERE to_tsvector('simple', message) @@ to_tsquery('simple', {}) LIMIT {}",
-                literal(&prefix_query),
-                DENSITY_LIMIT + 1
-            )
-        } else {
-            format!(
-                "SELECT id FROM device_logs \
-                 WHERE to_tsvector('simple', message) @@ plainto_tsquery('simple', {}) LIMIT {}",
-                literal(termo),
-                DENSITY_LIMIT + 1
-            )
-        };
-        match sonda_ids(db, DatabaseBackend::Postgres, &sql).await {
-            Some(ids) if ids.len() <= DENSITY_LIMIT => id_in(ids),
-            _ => LikeSearch::expr(termo),
-        }
+        // misturado com identificadores.
+        let sql = format!(
+            "SELECT id FROM device_logs \
+             WHERE to_tsvector('simple', message) @@ {} LIMIT {}",
+            tsquery(termo),
+            DENSITY_LIMIT + 1
+        );
+        pela_sonda(sonda_ids(db, DatabaseBackend::Postgres, &sql).await, termo)
     }
 }
 
+/// A consulta do termo ao `tsvector`. Palavras simples aceitam prefixo no
+/// último token (`:*`), como o FTS5 no SQLite; com pontuação (um IP, `ether1:`)
+/// quem separa os tokens é o próprio PostgreSQL, sem prefixo.
+fn tsquery(termo: &str) -> String {
+    match tsquery_prefix(termo) {
+        Some(prefixo) => format!("to_tsquery('simple', {})", literal(&prefixo)),
+        None => format!("plainto_tsquery('simple', {})", literal(termo)),
+    }
+}
+
+/// As palavras de um termo só de letras e números ASCII separados por espaço —
+/// o que o índice procura em qualquer ordem. `None` com pontuação ou vazio.
+pub(super) fn plain_words(termo: &str) -> Option<Vec<&str>> {
+    let simples = termo
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace());
+    let words: Vec<&str> = termo.split_ascii_whitespace().collect();
+    (simples && !words.is_empty()).then_some(words)
+}
+
 /// Monta uma expressão `to_tsquery` com busca por prefixo (`:*`) quando o termo
-/// contém apenas tokens alfanuméricos separados por espaço. Termos com
-/// pontuação caem em `plainto_tsquery`.
+/// só tem [`plain_words`].
 fn tsquery_prefix(termo: &str) -> Option<String> {
-    let trimmed = termo.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace())
-    {
-        return None;
-    }
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
+    let tokens = plain_words(termo)?;
     let last = tokens.len() - 1;
     let parts: Vec<String> = tokens
         .into_iter()
@@ -191,6 +201,16 @@ fn tsquery_prefix(termo: &str) -> Option<String> {
         })
         .collect();
     Some(parts.join(" & "))
+}
+
+/// O filtro conforme o que o índice respondeu: os ids quando são poucos; o
+/// `LIKE` quando o termo é denso, o índice recusou a consulta ou não achou nada
+/// (ver a nota do módulo).
+fn pela_sonda(ids: Option<Vec<i64>>, termo: &str) -> SimpleExpr {
+    match ids {
+        Some(ids) if !ids.is_empty() && ids.len() <= DENSITY_LIMIT => id_in(ids),
+        _ => LikeSearch::expr(termo),
+    }
 }
 
 /// Lista de ids como condição. Vazia vira `1 = 0` — sem isso, um `IN ()` seria
@@ -438,6 +458,51 @@ mod tests {
         assert_eq!(quantas(&db, "login failure").await, 1, "frase");
         // O caso que custava 847 ms com `LIKE` numa janela larga.
         assert_eq!(quantas(&db, "inexistente").await, 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn o_pedaco_no_meio_do_token_tambem_e_achado() {
+        // O índice responde "nada" para um pedaço que não começa o token; a
+        // tela diria "nenhum log" com o log lá.
+        let db = banco_com(&["erro em /dev/xsda1", "consulta de WWW.Google.com"]).await;
+        assert_eq!(quantas(&db, "sda1").await, 1);
+        assert_eq!(quantas(&db, "oogle").await, 1, "e sem distinguir caixa");
+    }
+
+    #[test]
+    fn no_postgres_o_ip_tambem_passa_pelo_indice() {
+        // A busca mais comum: direto no `LIKE` ela varreria a janela inteira.
+        assert_eq!(tsquery("10.0.0.5"), "plainto_tsquery('simple', '10.0.0.5')");
+        assert_eq!(tsquery("o'brien"), "plainto_tsquery('simple', 'o''brien')");
+        assert_eq!(tsquery("link do"), "to_tsquery('simple', 'link & do:*')");
+    }
+
+    #[test]
+    fn o_like_entra_quando_o_indice_nao_acha_nada_ou_acha_demais() {
+        use sea_orm::QueryTrait;
+        let sql = |ids: Option<Vec<i64>>| {
+            device_logs::Entity::find()
+                .filter(pela_sonda(ids, "10.0.0"))
+                .build(DatabaseBackend::Postgres)
+                .to_string()
+        };
+        assert!(!sql(Some(vec![7])).contains("LIKE"));
+        assert!(sql(Some(Vec::new())).contains("%10.0.0%"));
+        assert!(sql(None).contains("%10.0.0%"));
+        let denso = i64::try_from(DENSITY_LIMIT).unwrap() + 1;
+        assert!(sql(Some((0..denso).collect())).contains("%10.0.0%"));
+    }
+
+    #[test]
+    fn o_like_ignora_a_caixa_como_o_indice() {
+        use sea_orm::QueryTrait;
+        let sql = device_logs::Entity::find()
+            .filter(LikeSearch::expr("Link"))
+            .build(DatabaseBackend::Postgres)
+            .to_string();
+        assert!(sql.contains("LOWER("), "{sql}");
+        assert!(sql.contains("%link%"), "{sql}");
     }
 
     #[tokio::test]

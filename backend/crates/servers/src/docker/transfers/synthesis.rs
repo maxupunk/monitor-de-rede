@@ -1096,6 +1096,7 @@ pub fn synthesize(
             volumes: copies,
             images: images.into_values().collect(),
             networks: networks.needs.into_values().collect(),
+            ..TransferSpec::default()
         },
     })
 }

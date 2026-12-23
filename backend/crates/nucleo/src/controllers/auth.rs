@@ -2,11 +2,15 @@ use crate::{
     mailers::auth::AuthMailer,
     models::{
         _entities::users,
-        users::{LoginParams, RegisterParams},
+        users::{hash_password_off_runtime, LoginParams, RegisterParams},
     },
     services::{
-        audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
-        auth::setup::{map_model_error, SetupParams, SetupService},
+        audit::{record_as, AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
+        auth::{
+            refused_login::{self, RefusedLoginGate},
+            session::{self, SessionEnd},
+            setup::{map_model_error, SetupParams, SetupService},
+        },
         shared::{
             errors::{AppError, AppResult},
             transaction::begin_write,
@@ -61,6 +65,66 @@ fn enforce_auth_rate_limit(ctx: &AppContext, scope: &str, key: &str) -> AppResul
     ))
 }
 
+/// Registra na trilha uma ação do próprio `user` sobre a conta `target`.
+async fn audit_account(
+    ctx: &AppContext,
+    headers: &HeaderMap,
+    user: &users::Model,
+    action: AuditAction,
+    target: &users::Model,
+    description: String,
+) {
+    record_as(
+        &ctx.db,
+        AuditActor::from_user_id(user.id, headers),
+        AuditEntryInput {
+            action,
+            resource_type: ResourceType::User,
+            resource_id: Some(target.id),
+            resource_label: Some(target.email.clone()),
+            description: Some(description),
+            changes: None,
+        },
+    )
+    .await;
+}
+
+/// Registra um login recusado, dentro do limite de [`refused_login`].
+///
+/// Quem tentou não provou quem é: o registro fica sem usuário, só com o IP — e
+/// por isso não conta como o último login da conta (`UserService::last_logins`).
+/// O e-mail digitado só entra quando é o de uma conta — no campo de e-mail
+/// também se digita senha por engano.
+async fn audit_refused_login(
+    ctx: &AppContext,
+    headers: &HeaderMap,
+    ip: &str,
+    account: Option<&users::Model>,
+    reason: &str,
+) {
+    let refusal = RefusedLoginGate::shared().admit(ip);
+    let Some(description) = refused_login::description(refusal, reason) else {
+        return;
+    };
+    let actor = AuditActor {
+        user_id: None,
+        ..AuditActor::from_user_id(0, headers)
+    };
+    record_as(
+        &ctx.db,
+        actor,
+        AuditEntryInput {
+            action: AuditAction::Login,
+            resource_type: ResourceType::User,
+            resource_id: account.map(|user| user.id),
+            resource_label: account.map(|user| user.email.clone()),
+            description: Some(description),
+            changes: None,
+        },
+    )
+    .await;
+}
+
 /// Diz se a instalação ainda espera o primeiro usuário.
 ///
 /// Público de propósito — é a pergunta que o frontend faz **antes** de ter
@@ -90,6 +154,18 @@ async fn setup(
         &crate::services::shared::rate_limit::extract_client_ip(&headers),
     )?;
     let user = SetupService::new(&ctx.db).complete(&params).await?;
+    audit_account(
+        &ctx,
+        &headers,
+        &user,
+        AuditAction::Create,
+        &user,
+        format!(
+            "Instalação concluída: {} é o primeiro administrador",
+            user.email
+        ),
+    )
+    .await;
     Ok(format::json(issue_session(&ctx, &user)?)?)
 }
 
@@ -103,13 +179,12 @@ async fn setup(
 async fn register(
     auth: auth::JWT,
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Json(params): Json<RegisterParams>,
 ) -> AppResult<Response> {
-    let actor = users::Model::find_by_pid(&ctx.db, &auth.claims.pid)
-        .await
-        .map_err(map_model_error)?;
+    let actor = session::user_of(&ctx.db, &auth.claims).await?;
     let role = crate::services::users::Role::from_str(&actor.role)?;
-    if !actor.active || !role.can_manage_users() {
+    if !role.can_manage_users() {
         return Err(AppError::forbidden(
             "Apenas administradores podem criar usuários.",
         ));
@@ -123,6 +198,16 @@ async fn register(
     )
     .await
     .map_err(map_model_error)?;
+    // Antes do e-mail: a conta já existe, mesmo que o envio falhe.
+    audit_account(
+        &ctx,
+        &headers,
+        &actor,
+        AuditAction::Create,
+        &user,
+        format!("Usuário {} criado", user.email),
+    )
+    .await;
 
     let user = user
         .into_active_model()
@@ -222,10 +307,24 @@ async fn reset(
 
         return Ok(format::json(())?);
     };
-    user.into_active_model()
+    let user = user
+        .into_active_model()
         .reset_password(&ctx.db, &params.password)
         .await
         .map_err(map_model_error)?;
+    session::announce_end(&ctx, user.id, SessionEnd::PasswordChanged);
+    audit_account(
+        &ctx,
+        &headers,
+        &user,
+        AuditAction::Update,
+        &user,
+        format!(
+            "Senha de {} redefinida pelo link de recuperação",
+            user.email
+        ),
+    )
+    .await;
 
     Ok(format::json(())?)
 }
@@ -263,11 +362,16 @@ async fn login(
 
     let Ok(user) = users::Model::find_by_email(&ctx.db, &email).await else {
         tracing::debug!(email, "login recusado: e-mail sem cadastro");
+        // O mesmo custo da conferência de uma senha: sem ele, a resposta mais
+        // rápida entregaria quais e-mails têm conta.
+        let _ = hash_password_off_runtime(params.password).await;
+        audit_refused_login(&ctx, &headers, &ip, None, "e-mail sem cadastro").await;
         return Err(AppError::unauthorized(RECUSA));
     };
 
     if !user.verify_password_async(params.password.clone()).await {
         tracing::debug!(email, "login recusado: senha incorreta");
+        audit_refused_login(&ctx, &headers, &ip, Some(&user), "senha incorreta").await;
         return Err(AppError::unauthorized(RECUSA));
     }
 
@@ -276,6 +380,7 @@ async fn login(
     // entrando.
     if !user.active {
         tracing::info!(user_pid = %user.pid, "login recusado: usuário desativado");
+        audit_refused_login(&ctx, &headers, &ip, Some(&user), "usuário desativado").await;
         return Err(AppError::unauthorized(
             "Este usuário está desativado. Procure um administrador.",
         ));
@@ -300,14 +405,7 @@ async fn login(
 
 #[debug_handler]
 async fn current(auth: auth::JWT, State(ctx): State<AppContext>) -> AppResult<Response> {
-    let user = users::Model::find_by_pid(&ctx.db, &auth.claims.pid)
-        .await
-        .map_err(map_model_error)?;
-    if !user.active {
-        return Err(AppError::unauthorized(
-            "Este usuário está desativado. Procure um administrador.",
-        ));
-    }
+    let user = session::user_of(&ctx.db, &auth.claims).await?;
     Ok(format::json(UserResponse::new(&user))?)
 }
 

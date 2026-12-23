@@ -123,6 +123,9 @@ pub struct VpnPeerListItem {
     pub peer: VpnPeerResponse,
     #[serde(flatten)]
     pub hints: PeerHints,
+    /// O IP cadastrado no dispositivo está ausente ou fora da faixa da VPN: o
+    /// túnel não funciona até ele ser corrigido lá.
+    pub address_misplaced: bool,
     /// `null` quando o dispositivo do peer já foi removido — a linha continua
     /// aparecendo para que o operador consiga revogá-la.
     #[ts(as = "Option<VpnPeerDeviceView>")]
@@ -161,6 +164,9 @@ pub struct VpnServerStateResponse {
     pub bytes_rx: i64,
     #[ts(type = "number")]
     pub bytes_tx: i64,
+    /// `false`: o serviço WireGuard não publica o estado da interface há mais
+    /// de um minuto, e nenhum dispositivo conecta. `null` quando não se sabe.
+    pub interface_up: Option<bool>,
     pub persistent_keepalive: i32,
     pub profiles: Vec<ProfileCard>,
 }

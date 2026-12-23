@@ -147,6 +147,7 @@ impl WifiSource {
                 reason: Some(reason),
                 progress: None,
                 cancel: None,
+                cancel_in_queue: None,
             },
         )
         .await?;

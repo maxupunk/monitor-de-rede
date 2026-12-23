@@ -596,12 +596,14 @@ class RegistryVulnerabilitiesTab extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        _OpenVulnerabilitiesSection(
-          repositories:
-              overview?.repositories ?? const <RegistryRepositoryView>[],
-          canAdmin: canAdmin,
-        ),
-        const SizedBox(height: 14),
+        // Sem a visão geral, "nenhuma vulnerabilidade" seria mentira.
+        if (overview != null) ...<Widget>[
+          _OpenVulnerabilitiesSection(
+            repositories: overview!.repositories,
+            canAdmin: canAdmin,
+          ),
+          const SizedBox(height: 14),
+        ],
         const RegistryVulnerabilityAlertsCard(showRegistryLink: false),
         const SizedBox(height: 14),
         SectionCard(

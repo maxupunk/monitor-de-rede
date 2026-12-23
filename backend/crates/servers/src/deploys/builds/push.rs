@@ -150,7 +150,7 @@ pub async fn handle(
             continue;
         }
         followed_by_any = true;
-        if let Some(build) = request(
+        let requested = request(
             ctx,
             Ask {
                 application_id: application.id,
@@ -169,9 +169,12 @@ pub async fn handle(
                 no_cache: false,
             },
         )
-        .await?
-        {
-            created.push(build.id);
+        .await;
+        match requested {
+            Ok(Some(build)) => created.push(build.id),
+            // Já compilado, ou a aplicação foi removida enquanto o aviso chegava.
+            Ok(None) | Err(AppError::NotFound(_)) => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(PushResponse {

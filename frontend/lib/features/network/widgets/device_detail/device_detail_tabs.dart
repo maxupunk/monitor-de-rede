@@ -2,10 +2,12 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/device_presentation.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
+import 'package:netmonitor_app/features/network/models/wifi_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
 import 'package:netmonitor_app/features/network/providers/sites_networks_provider.dart';
 import 'package:netmonitor_app/features/network/providers/wifi_provider.dart';
@@ -469,7 +471,7 @@ class DeviceWifiTab extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final wifi = ref.watch(wifiClientsProvider);
     final snapshot = wifi.snapshotFor(device.id);
-    final canWrite = ref.watch(authProvider).canWrite;
+    final canWrite = ref.watch(authProvider).canWriteIn(ProductArea.network);
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -504,6 +506,7 @@ class DeviceWifiTab extends ConsumerWidget {
           ],
         );
         final failed = snapshot?.status == 'failed';
+        final stations = snapshot?.stations ?? const <WifiStationModel>[];
         final problem = wifi.error ?? (failed ? snapshot!.error : null);
         return SectionCard(
           title: 'Clientes Wi-Fi · ${device.name}',
@@ -514,7 +517,7 @@ class DeviceWifiTab extends ConsumerWidget {
           iconTone: SemanticTone.plugin,
           trailing: isCompact ? null : actions,
           footer: isCompact ? actions : null,
-          child: failed || problem != null
+          child: (failed || problem != null) && stations.isEmpty
               ? NestedPanel(
                   tone: SemanticTone.error,
                   child: Text(
@@ -530,47 +533,56 @@ class DeviceWifiTab extends ConsumerWidget {
                   icon: Icons.wifi_find,
                   tone: SemanticTone.plugin,
                 )
-              : snapshot.stations.isEmpty
+              : stations.isEmpty
               ? const EmptyStateView(
                   title: 'Nenhum cliente Wi-Fi conectado neste AP',
                   icon: Icons.wifi_off,
                   tone: SemanticTone.plugin,
                 )
               : Column(
-                  children: snapshot.stations
-                      .map((st) {
-                        return ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: SemanticChip(
-                            label: formatSignalDbm(st.signalDbm),
-                            tone: wifiSignalTone(st.signalDbm),
-                            compact: true,
-                          ),
-                          title: Text(
-                            st.hostname ?? st.vendor ?? st.mac,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                          ),
-                          subtitle: Text(
-                            '${st.mac}${st.ip != null ? ' · ${st.ip}' : ''}'
-                            '${st.ssid != null ? ' · ${st.ssid}' : ''}'
-                            '${st.band != null ? ' (${wifiBandLabel(st.band)})' : ''}',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: st.distance != null
-                              ? Text(
-                                  formatDistanceRange(
-                                    st.distance!.minM,
-                                    st.distance!.maxM,
-                                  ),
-                                )
-                              : null,
-                        );
-                      })
-                      .toList(growable: false),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    if (problem != null)
+                      NestedPanel(
+                        tone: SemanticTone.warning,
+                        child: Text(
+                          'O último pedido de leitura falhou: $problem '
+                          'A lista é da leitura anterior.',
+                        ),
+                      ),
+                    ...stations.map((st) {
+                      return ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: SemanticChip(
+                          label: formatSignalDbm(st.signalDbm),
+                          tone: wifiSignalTone(st.signalDbm),
+                          compact: true,
+                        ),
+                        title: Text(
+                          st.hostname ?? st.vendor ?? st.mac,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        subtitle: Text(
+                          '${st.mac}${st.ip != null ? ' · ${st.ip}' : ''}'
+                          '${st.ssid != null ? ' · ${st.ssid}' : ''}'
+                          '${st.band != null ? ' (${wifiBandLabel(st.band)})' : ''}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: st.distance != null
+                            ? Text(
+                                formatDistanceRange(
+                                  st.distance!.minM,
+                                  st.distance!.maxM,
+                                ),
+                              )
+                            : null,
+                      );
+                    }),
+                  ],
                 ),
         );
       },

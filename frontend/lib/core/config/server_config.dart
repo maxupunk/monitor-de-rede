@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -83,15 +84,28 @@ String _webOrigin() {
   return '';
 }
 
+const String _probePath = '/api/auth/setup';
+
+final RegExp _httpScheme = RegExp(r'^https?://', caseSensitive: false);
+
+/// Telas em que o navegador costuma estar quando o endereço é copiado dele.
+final RegExp _copiedPagePath = RegExp(r'/(login|setup|server-config)/*$');
+
 /// Normaliza a URL informada pelo operador:
-/// - garante esquema (`http://` se omitido);
+/// - garante esquema (`http://` se omitido), aceitando `Https://` do teclado do
+///   celular, que começa a frase com maiúscula;
+/// - descarta o que vem junto ao copiar da barra do navegador (`/login?…`);
 /// - remove `/api` e barras finais redundantes.
 String normalizeServerUrl(String raw) {
   var value = raw.trim();
   if (value.isEmpty) return '';
-  if (!value.startsWith('http://') && !value.startsWith('https://')) {
-    value = 'http://$value';
-  }
+  final scheme = _httpScheme.firstMatch(value)?.group(0);
+  value = scheme == null
+      ? 'http://$value'
+      : '${scheme.toLowerCase()}${value.substring(scheme.length)}';
+  value = value
+      .replaceFirst(RegExp(r'[?#].*$'), '')
+      .replaceFirst(_copiedPagePath, '');
   while (value.endsWith('/')) {
     value = value.substring(0, value.length - 1);
   }
@@ -102,6 +116,46 @@ String normalizeServerUrl(String raw) {
     value = value.substring(0, value.length - 1);
   }
   return value;
+}
+
+/// Endereço que respondeu de fato, depois de um redirecionamento.
+///
+/// Um proxy que manda `http` para `https` atende o `GET` do teste, mas recusa o
+/// `POST` do login (o cliente não repete `POST` redirecionado): guardar o
+/// endereço digitado deixaria a central "acessível" e o login impossível.
+String _effectiveServerUrl(http.BaseResponse response, String requested) {
+  if (response case http.BaseResponseWithUrl(:final url)) {
+    final reached = url.toString();
+    final end = reached.lastIndexOf(_probePath);
+    if (url.hasAuthority && end > 0) {
+      return normalizeServerUrl(reached.substring(0, end));
+    }
+  }
+  return requested;
+}
+
+/// Por que o teste não chegou à central, com o que fazer a respeito.
+String _describeProbeFailure(Object error, Duration timeout) {
+  if (error is TimeoutException) {
+    return 'O servidor não respondeu em ${timeout.inSeconds} s. Confira se o '
+        'celular está na mesma rede (ou na VPN) e se a porta está certa.';
+  }
+  final text = error.toString();
+  if (text.contains('CERTIFICATE_VERIFY_FAILED')) {
+    return 'O certificado HTTPS deste servidor não é reconhecido pelo '
+        'aplicativo. Use um certificado público válido ou o endereço http:// '
+        'pela rede local ou VPN.';
+  }
+  if (text.contains('HandshakeException') ||
+      text.contains('WRONG_VERSION_NUMBER')) {
+    return 'O servidor não aceitou a conexão segura. Confira se este endereço '
+        'usa http:// em vez de https://.';
+  }
+  if (text.contains('Failed host lookup')) {
+    return 'Nome do servidor não encontrado. Confira o endereço ou use o IP.';
+  }
+  return 'Não foi possível conectar ao servidor NetMonitor. Confira o '
+      'endereço, a porta e a rede.';
 }
 
 class ServerConfigNotifier extends Notifier<ServerConfigState> {
@@ -185,7 +239,7 @@ class ServerConfigNotifier extends Notifier<ServerConfigState> {
     http.Client? client,
   }) async {
     final normalized = normalizeServerUrl(rawUrl);
-    final uri = Uri.tryParse('$normalized/api/auth/setup');
+    final uri = Uri.tryParse('$normalized$_probePath');
     if (normalized.isEmpty || uri == null || !uri.hasAuthority) {
       return ServerProbeResult(
         ok: false,
@@ -197,12 +251,15 @@ class ServerConfigNotifier extends Notifier<ServerConfigState> {
     final httpClient = client ?? http.Client();
     final stopwatch = Stopwatch()..start();
     try {
-      final response = await httpClient
-          .get(
-            uri,
-            headers: const <String, String>{'Accept': 'application/json'},
-          )
-          .timeout(timeout);
+      final request = http.Request('GET', uri)
+        ..headers['Accept'] = 'application/json';
+      final (response, reachedUrl) = await () async {
+        final streamed = await httpClient.send(request);
+        return (
+          await http.Response.fromStream(streamed),
+          _effectiveServerUrl(streamed, normalized),
+        );
+      }().timeout(timeout);
       stopwatch.stop();
 
       if (response.statusCode >= 200 && response.statusCode < 300) {
@@ -225,7 +282,7 @@ class ServerConfigNotifier extends Notifier<ServerConfigState> {
         }
         return ServerProbeResult(
           ok: true,
-          normalizedUrl: normalized,
+          normalizedUrl: reachedUrl,
           statusCode: response.statusCode,
           needsSetup: needsSetup,
           latencyMs: stopwatch.elapsedMilliseconds,
@@ -239,13 +296,13 @@ class ServerConfigNotifier extends Notifier<ServerConfigState> {
         latencyMs: stopwatch.elapsedMilliseconds,
         error: 'Servidor respondeu com HTTP ${response.statusCode}.',
       );
-    } catch (_) {
+    } catch (err) {
       stopwatch.stop();
       return ServerProbeResult(
         ok: false,
         normalizedUrl: normalized,
         latencyMs: stopwatch.elapsedMilliseconds,
-        error: 'Não foi possível conectar ao servidor NetMonitor.',
+        error: _describeProbeFailure(err, timeout),
       );
     } finally {
       if (client == null) {

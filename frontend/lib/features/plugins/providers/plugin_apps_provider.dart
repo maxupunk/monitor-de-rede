@@ -132,6 +132,7 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
 
   /// A recarga mais recente de cada frota: uma resposta de recarga mais antiga
   /// que chegue depois não sobrescreve a mais nova.
+  // sessão: só cresce.
   final Map<int, int> _fleetGeneration = <int, int>{};
 
   /// Últimos lotes terminados que o SSE entregou, mesmo com a frota ainda
@@ -139,7 +140,13 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
   final Map<int, PluginBatchView> _finishedBatches = <int, PluginBatchView>{};
 
   @override
-  PluginAppsState build() => const PluginAppsState();
+  PluginAppsState build() {
+    _launched.clear();
+    _autoReadTriggeredAt.clear();
+    _rereadAfter.clear();
+    _finishedBatches.clear();
+    return const PluginAppsState();
+  }
 
   PluginsRepository get _repo => ref.read(pluginsRepositoryProvider);
 

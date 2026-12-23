@@ -5,6 +5,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/registry_models.dart';
 import 'package:netmonitor_app/features/servers/providers/registry_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -175,6 +176,7 @@ class _RegistryRepositoryDetailBodyState
                               'Vulnerabilidades · ${shortRegistryDigest(v.digest)}',
                           maxWidth: 780,
                           builder: (_) => RegistryFindingsDialogBody(
+                            repositoryId: widget.repositoryId,
                             version: v,
                             applicationId: _detail?.repository.applicationId,
                             canAdmin: widget.canAdmin,
@@ -186,7 +188,6 @@ class _RegistryRepositoryDetailBodyState
                       if (widget.canAdmin)
                         OutlinedButton.icon(
                           onPressed: () async {
-                            final messenger = ScaffoldMessenger.of(context);
                             try {
                               await ref
                                   .read(registryProvider.notifier)
@@ -194,9 +195,10 @@ class _RegistryRepositoryDetailBodyState
                               if (!mounted) return;
                               await _load();
                             } catch (err) {
-                              if (!mounted) return;
-                              messenger.showSnackBar(
-                                SnackBar(content: Text(describeError(err))),
+                              if (!context.mounted) return;
+                              await showDockerActionError(
+                                context,
+                                describeError(err),
                               );
                             }
                           },
@@ -214,9 +216,6 @@ class _RegistryRepositoryDetailBodyState
                           child: TextButton.icon(
                             onPressed: v.canDelete
                                 ? () async {
-                                    final messenger = ScaffoldMessenger.of(
-                                      context,
-                                    );
                                     final ok = await showConfirmActionDialog(
                                       context: context,
                                       title:
@@ -234,11 +233,10 @@ class _RegistryRepositoryDetailBodyState
                                       if (!mounted) return;
                                       await _load();
                                     } catch (err) {
-                                      if (!mounted) return;
-                                      messenger.showSnackBar(
-                                        SnackBar(
-                                          content: Text(describeError(err)),
-                                        ),
+                                      if (!context.mounted) return;
+                                      await showDockerActionError(
+                                        context,
+                                        describeError(err),
                                       );
                                     }
                                   }
@@ -262,11 +260,13 @@ class _RegistryRepositoryDetailBodyState
 class RegistryFindingsDialogBody extends ConsumerStatefulWidget {
   const RegistryFindingsDialogBody({
     super.key,
+    required this.repositoryId,
     required this.version,
     required this.applicationId,
     required this.canAdmin,
   });
 
+  final int repositoryId;
   final RegistryVersionView version;
   final int? applicationId;
   final bool canAdmin;
@@ -282,6 +282,9 @@ class _RegistryFindingsDialogBodyState
   bool _loading = true;
   bool _scanning = false;
   String? _error;
+
+  /// O resumo da análise: depois de "Analisar de novo", é o da nova.
+  late RegistryScanSummary? _scan = widget.version.scan;
 
   @override
   void initState() {
@@ -321,13 +324,17 @@ class _RegistryFindingsDialogBodyState
       _scanning = true;
       _error = null;
     });
+    final notifier = ref.read(registryProvider.notifier);
     try {
-      final list = await ref
-          .read(registryProvider.notifier)
-          .rescanVersion(widget.version.id);
+      final list = await notifier.rescanVersion(widget.version.id);
+      final detail = await notifier.repositoryDetail(widget.repositoryId);
       if (!mounted) return;
       setState(() {
         _findings = list;
+        _scan = detail.versions
+            .where((version) => version.id == widget.version.id)
+            .firstOrNull
+            ?.scan;
         _scanning = false;
       });
     } catch (err) {
@@ -380,14 +387,14 @@ class _RegistryFindingsDialogBodyState
           crossAxisAlignment: WrapCrossAlignment.center,
           children: <Widget>[
             SemanticChip(
-              label: registryScanSentence(widget.version.scan),
-              tone: registryScanTone(widget.version.scan),
+              label: registryScanSentence(_scan),
+              tone: registryScanTone(_scan),
             ),
             if (widget.canAdmin)
               OutlinedButton.icon(
                 onPressed: _scanning ? null : _rescan,
                 icon: const Icon(Icons.refresh, size: 16),
-                label: const Text('Analisar de novo'),
+                label: Text(_scanning ? 'Analisando…' : 'Analisar de novo'),
               ),
           ],
         ),
@@ -400,9 +407,9 @@ class _RegistryFindingsDialogBodyState
           const LoadingStateView(message: 'Lendo relatório SBOM/OSV...')
         else if (_findings.isEmpty)
           EmptyStateView(
-            title: registryScanSentence(widget.version.scan),
+            title: registryScanSentence(_scan),
             icon: Icons.verified_user_outlined,
-            tone: registryScanTone(widget.version.scan),
+            tone: registryScanTone(_scan),
           )
         else
           ..._findings.map(

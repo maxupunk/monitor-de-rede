@@ -5,10 +5,7 @@
 //! salva assina a tarefa e ela roda com o papel dessa pessoa
 //! ([`super::runner`]).
 
-use std::{
-    collections::{HashMap, HashSet},
-    str::FromStr,
-};
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use loco_rs::prelude::AppContext;
@@ -19,6 +16,7 @@ use sea_orm::{
 use serde_json::{json, Value};
 
 use super::{
+    access::{self, Reader, Refusal},
     arguments, events,
     model::{
         SchedulableTool, SchedulableToolKind, ScheduledTask, ScheduledTaskInput,
@@ -38,12 +36,15 @@ use crate::{
             pagination::{paginate, PaginatedResponse},
             transaction::begin_write,
         },
-        users::Role,
     },
 };
-use netmonitor_core::ai::{
-    args::ToolArgs,
-    tools::{invalid_action_reason, ToolContract, UnattendedTools},
+use netmonitor_core::{
+    ai::{
+        args::ToolArgs,
+        tools::{invalid_action_reason, ToolContract, UnattendedTools},
+    },
+    areas::Area,
+    roles::{AreaAccess, Role},
 };
 
 /// Quantas próximas execuções a conferência mostra.
@@ -54,7 +55,8 @@ const UPCOMING: usize = 3;
 pub struct Author {
     pub actor: AuditActor,
     pub user_id: i64,
-    pub role: Role,
+    /// O papel em cada área (ADR 019): é ele que diz o que pode ser agendado.
+    pub access: AreaAccess,
     pub origin: ScheduledTaskOrigin,
 }
 
@@ -76,8 +78,8 @@ impl Author {
         let Some(user) = user.filter(|user| user.active) else {
             return Err(AppError::forbidden("Usuário não identificado."));
         };
-        let role = Role::from_str(&user.role)?;
-        if !role.can_write() {
+        let access = AreaAccess::of_user(&user)?;
+        if !access.role_in(Area::Core).is_some_and(Role::can_write) {
             return Err(AppError::forbidden(
                 "Seu perfil é só de leitura: peça a um operador para agendar tarefas.",
             ));
@@ -85,18 +87,35 @@ impl Author {
         Ok(Self {
             actor,
             user_id: user.id,
-            role,
+            access,
             origin,
         })
     }
+
+    fn reader(&self) -> Reader {
+        Reader {
+            user_id: Some(self.user_id),
+            access: self.access.clone(),
+        }
+    }
 }
 
-/// O catálogo do que pode ser agendado, só com as áreas ligadas (ADR 017).
+/// O catálogo do que `reader` pode agendar, só com as áreas ligadas (ADR 017).
+/// A ação exclusiva do administrador fica, marcada: a tela explica o motivo.
 #[must_use]
-pub fn catalog(areas: netmonitor_core::areas::AreaSet) -> Vec<SchedulableTool> {
+pub fn catalog(
+    areas: netmonitor_core::areas::AreaSet,
+    reader: &AreaAccess,
+) -> Vec<SchedulableTool> {
     UnattendedTools::for_areas(areas)
         .contracts()
         .into_iter()
+        .filter(|contract| {
+            matches!(
+                access::refusal(reader, contract),
+                None | Some(Refusal::AdminOnly)
+            )
+        })
         .map(|contract| SchedulableTool {
             name: contract.name.to_string(),
             description: contract.description.to_string(),
@@ -169,13 +188,16 @@ async fn check(
     };
 
     if let Some(contract) = &contract {
-        if contract.admin_only && author.is_some_and(|author| author.role != Role::Admin) {
-            errors.push("Só o administrador pode agendar esta ação".to_string());
+        let refusal = author.and_then(|author| access::refusal(&author.access, contract));
+        if let Some(refusal) = refusal {
+            errors.push(refusal.for_author());
         }
         let problems = arguments::problems(&contract.parameters, &arguments);
         let arguments_ok = problems.is_empty();
         errors.extend(problems);
-        if arguments_ok {
+        // A prévia lê o alvo (o container, o alerta): quem não alcança a
+        // ferramenta também não a vê.
+        if arguments_ok && refusal.is_none() {
             let args = ToolArgs::from_value(arguments.clone())
                 .with_actor(author.map_or_else(AuditActor::default, |author| author.actor.clone()));
             match tools.preview(ctx, tool, &args).await {
@@ -206,22 +228,17 @@ async fn check(
     (checked, preview)
 }
 
-/// Exige papel de administrador quando a ferramenta é `admin_only`.
+/// Exige que `author` alcance a ferramenta da tarefa ([`access`]).
 ///
 /// # Errors
 ///
-/// `Forbidden` quando um operador tenta gerenciar ou disparar ação exclusiva de
-/// administrador.
+/// `Forbidden` sem acesso à área dela, só com leitura para uma ação ou, na
+/// ação exclusiva, sem ser administrador.
 pub(super) fn check_tool_permission(tool: &str, author: &Author) -> AppResult<()> {
-    let admin_only = UnattendedTools::new()
-        .contract(tool)
-        .is_ok_and(|contract| contract.admin_only);
-    if admin_only && author.role != Role::Admin {
-        return Err(AppError::forbidden(
-            "Só o administrador pode gerenciar ou executar esta ação",
-        ));
+    match access::refusal_of_tool(&author.access, tool) {
+        Some(refusal) => Err(AppError::forbidden(refusal.for_author())),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 async fn active_tools(ctx: &AppContext) -> AppResult<UnattendedTools> {
@@ -310,44 +327,82 @@ async fn owner_names(
     Ok(found.into_iter().collect())
 }
 
-/// Todas as tarefas, por nome.
+/// As tarefas que `reader` pode ver, por nome. A do próprio, numa área que ele
+/// perdeu, vem sem os dados dela e com o motivo.
 ///
 /// # Errors
 ///
 /// Erro do banco.
-pub async fn list(db: &DatabaseConnection) -> AppResult<Vec<ScheduledTask>> {
-    let rows = scheduled_tasks::Entity::find()
+pub async fn list(db: &DatabaseConnection, reader: &Reader) -> AppResult<Vec<ScheduledTask>> {
+    let mut rows = scheduled_tasks::Entity::find()
         .order_by_asc(scheduled_tasks::Column::Name)
         .all(db)
         .await?;
+    rows.retain(|row| reader.can_list(row));
     let names = owner_names(db, &rows).await?;
     let areas = netmonitor_core::areas::load(db).await?;
     Ok(rows
         .iter()
         .map(|row| {
             let owner = row.user_id.and_then(|id| names.get(&id).cloned());
-            view::task(row, owner, &areas)
+            view::task(row, owner, &areas, reader)
         })
         .collect())
+}
+
+/// A linha de uma tarefa cujos dados `reader` pode ver.
+///
+/// # Errors
+///
+/// `NotFound`, `Forbidden` (área sem acesso) ou erro do banco.
+pub async fn find_readable(
+    db: &DatabaseConnection,
+    id: i64,
+    reader: &Reader,
+) -> AppResult<scheduled_tasks::Model> {
+    let row = find(db, id).await?;
+    match access::unreadable_area(&reader.access, &row.tool) {
+        Some(area) => Err(AppError::forbidden(Refusal::NoAccess(area).for_author())),
+        None => Ok(row),
+    }
+}
+
+/// A linha de uma tarefa que `reader` pode pausar ou excluir.
+///
+/// # Errors
+///
+/// `NotFound`, `Forbidden` (nem alcança a ferramenta nem é o dono) ou erro do
+/// banco.
+pub async fn find_stoppable(
+    db: &DatabaseConnection,
+    id: i64,
+    reader: &Reader,
+) -> AppResult<scheduled_tasks::Model> {
+    let row = find(db, id).await?;
+    match reader.stop_refusal(&row) {
+        Some(refusal) => Err(AppError::forbidden(refusal.for_author())),
+        None => Ok(row),
+    }
 }
 
 /// Uma tarefa no contrato da tela.
 ///
 /// # Errors
 ///
-/// `NotFound` ou erro do banco.
-pub async fn get(db: &DatabaseConnection, id: i64) -> AppResult<ScheduledTask> {
-    present(db, &find(db, id).await?).await
+/// `NotFound`, `Forbidden` (área sem acesso) ou erro do banco.
+pub async fn get(db: &DatabaseConnection, id: i64, reader: &Reader) -> AppResult<ScheduledTask> {
+    present(db, &find_readable(db, id, reader).await?, reader).await
 }
 
 async fn present(
     db: &DatabaseConnection,
     row: &scheduled_tasks::Model,
+    reader: &Reader,
 ) -> AppResult<ScheduledTask> {
     let names = owner_names(db, std::slice::from_ref(row)).await?;
     let owner = row.user_id.and_then(|id| names.get(&id).cloned());
     let areas = netmonitor_core::areas::load(db).await?;
-    Ok(view::task(row, owner, &areas))
+    Ok(view::task(row, owner, &areas, reader))
 }
 
 fn snapshot(row: &scheduled_tasks::Model) -> Value {
@@ -430,8 +485,8 @@ pub async fn create(
         },
     )
     .await;
-    events::publish(ctx, row.id, &row.name, None).await;
-    present(&ctx.db, &row).await
+    events::publish(ctx, &row, None).await;
+    present(&ctx.db, &row, &author.reader()).await
 }
 
 /// Substitui a tarefa. Quem salva passa a assiná-la.
@@ -486,12 +541,13 @@ pub async fn update(
         },
     )
     .await;
-    events::publish(ctx, row.id, &row.name, None).await;
-    present(&ctx.db, &row).await
+    events::publish(ctx, &row, None).await;
+    present(&ctx.db, &row, &author.reader()).await
 }
 
 /// Pausa ou retoma. Retomar recalcula a próxima execução a partir de agora:
-/// o que venceu durante a pausa não roda.
+/// o que venceu durante a pausa não roda. Pausar, o dono sempre pode; retomar
+/// pede o alcance da ferramenta.
 ///
 /// # Errors
 ///
@@ -502,9 +558,9 @@ pub async fn set_enabled(
     enabled: bool,
     author: &Author,
 ) -> AppResult<ScheduledTask> {
-    let current = find(&ctx.db, id).await?;
-    check_tool_permission(&current.tool, author)?;
+    let current = find_stoppable(&ctx.db, id, &author.reader()).await?;
     if enabled {
+        check_tool_permission(&current.tool, author)?;
         // Quem retoma assina: confere de novo se pode rodar a ferramenta.
         let input = ScheduledTaskInput {
             name: current.name.clone(),
@@ -538,22 +594,21 @@ pub async fn set_enabled(
         },
     )
     .await;
-    events::publish(ctx, row.id, &row.name, None).await;
-    present(&ctx.db, &row).await
+    events::publish(ctx, &row, None).await;
+    present(&ctx.db, &row, &author.reader()).await
 }
 
-/// Exclui a tarefa e o histórico dela.
+/// Exclui a tarefa e o histórico dela. O dono sempre pode.
 ///
 /// # Errors
 ///
-/// `NotFound` ou erro do banco.
+/// `NotFound`, `Forbidden` ou erro do banco.
 pub async fn delete(
     ctx: &AppContext,
     id: i64,
     author: &Author,
 ) -> AppResult<scheduled_tasks::Model> {
-    let row = find(&ctx.db, id).await?;
-    check_tool_permission(&row.tool, author)?;
+    let row = find_stoppable(&ctx.db, id, &author.reader()).await?;
     // O SQLite só aplica o `CASCADE` com `foreign_keys=ON`: o histórico sai à
     // mão, nos dois bancos.
     let txn = begin_write(&ctx.db).await?;
@@ -583,7 +638,7 @@ pub async fn delete(
         },
     )
     .await;
-    events::publish(ctx, id, &row.name, None).await;
+    events::publish(ctx, &row, None).await;
     Ok(row)
 }
 
@@ -591,14 +646,15 @@ pub async fn delete(
 ///
 /// # Errors
 ///
-/// `NotFound` ou erro do banco.
+/// `NotFound`, `Forbidden` (área sem acesso) ou erro do banco.
 pub async fn runs(
     db: &DatabaseConnection,
     task_id: i64,
+    reader: &Reader,
     page: u64,
     limit: u64,
 ) -> AppResult<PaginatedResponse<ScheduledTaskRun>> {
-    find(db, task_id).await?;
+    find_readable(db, task_id, reader).await?;
     paginate(
         db,
         scheduled_task_runs::Entity::find()

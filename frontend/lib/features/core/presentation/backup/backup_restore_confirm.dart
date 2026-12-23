@@ -19,7 +19,7 @@ List<String> restoreImpact({required bool isFull}) => <String>[
     'Sites, redes, equipamentos, monitores, regras de alerta, VPN, DNS e '
         'ajustes de hoje são apagados e trocados pelos do backup.',
     'O histórico ligado a eles também é apagado: métricas, resultados, '
-        'alertas e tarefas agendadas.',
+        'alertas e testes de enlace.',
     'Senhas e plugins só continuam nos equipamentos que forem os mesmos '
         'de hoje.',
     'Usuários e senhas de acesso não mudam.',

@@ -8,6 +8,7 @@ use crate::{
     dtos::resources::SiteInput,
     models::sites,
     services::{
+        alerts::recovery::{close_for_removal, Removal},
         audit::{
             AuditAction, AuditActor, AuditChanges, AuditEntryInput, AuditService, ResourceType,
         },
@@ -156,6 +157,7 @@ async fn destroy(
         .one(&ctx.db)
         .await?
         .ok_or_else(|| AppError::not_found("Site não encontrado"))?;
+    close_for_removal(&ctx, Removal::Site(id), "Site removido").await?;
     ResourceCleanupService::delete_site(&ctx.db, id).await?;
 
     let _ = AuditService::new(&ctx.db)

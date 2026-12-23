@@ -19,6 +19,7 @@ use crate::{
             repository,
         },
         shared::errors::AppResult,
+        syslog::matcher::PATTERN_KEY,
     },
 };
 
@@ -130,7 +131,7 @@ fn signature(
             })
     };
     let id = |value: Option<i64>| value.map_or_else(String::new, |value| value.to_string());
-    format!(
+    let mut signature = format!(
         "{}|{}|{}|{}|{}|{}",
         text("field"),
         text("operator"),
@@ -138,7 +139,15 @@ fn signature(
         id(site),
         id(device),
         id(monitor)
-    )
+    );
+    // Toda regra de log conta ocorrências: sem o que ela procura, "uma falha de
+    // disco" e "um laço na rede" passariam por iguais, e a segunda nunca seria
+    // criada.
+    if let Some(pattern) = condition.get(PATTERN_KEY).and_then(Value::as_str) {
+        signature.push('|');
+        signature.push_str(pattern);
+    }
+    signature
 }
 
 fn rule_signature(rule: &alert_rules::Model) -> String {
@@ -380,6 +389,23 @@ mod tests {
         );
         assert_eq!(numerica, textual);
         assert_eq!(numerica, "latencyMs|gt|200|||");
+    }
+
+    #[test]
+    fn nenhum_modelo_do_catalogo_passa_por_outro() {
+        // Dois modelos com a mesma assinatura: aplicar um faria o outro
+        // aparecer como "já configurada" sem existir.
+        let mut seen: HashMap<String, &str> = HashMap::new();
+        for template in templates::all() {
+            if template.rule_type != crate::services::syslog::matcher::RULE_TYPE {
+                continue;
+            }
+            let signature = template_signature(&template, TemplateScope::global());
+            if let Some(other) = seen.insert(signature, template.key) {
+                panic!("{} e {other} têm a mesma assinatura", template.key);
+            }
+        }
+        assert!(seen.len() > 1);
     }
 
     #[test]

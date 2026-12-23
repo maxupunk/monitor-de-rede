@@ -1,12 +1,12 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
-import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/docker_transfer_models.dart';
 import 'package:netmonitor_app/features/servers/utils/collection_helpers.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_transfer_presentation.dart';
+import 'package:netmonitor_app/core/realtime/stream_resync.dart';
 
 const int _maxConsoleLines = 4000;
 const int _pageSize = 20;
@@ -31,7 +31,9 @@ class DockerTransfersState {
   final Map<int, DockerTransferView> items;
   final Map<int, List<String>> consoles;
 
-  /// Migrações com uma ação pedida e ainda sem resposta.
+  /// Migrações com uma decisão pedida e ainda sem desfecho: a central aceita o
+  /// pedido na hora e só publica o novo estado quando a ação termina (parar a
+  /// origem pode levar minutos).
   final Set<int> busy;
   final bool loaded;
   final bool loading;
@@ -81,19 +83,21 @@ class DockerTransfersState {
 class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
   /// Quantos eventos do SSE já chegaram, e em qual deles cada migração mudou:
   /// é o que diz se o item é mais novo que uma consulta em curso.
+  // sessão: só cresce.
   int _liveEvents = 0;
   final Map<int, int> _liveAt = <int, int>{};
 
   @override
   DockerTransfersState build() {
+    _liveAt.clear();
+    _deciding.clear();
     // O que terminou com o SSE caído não volta no snapshot da reconexão (o
     // servidor só guarda as ativas): busca uma vez ao reconectar.
-    ref.listen<bool>(sseServiceProvider.select((s) => s.isConnected), (
-      previous,
-      connected,
-    ) {
-      if (previous != false || !connected) return;
+    onSseReconnected(ref, () {
       if (state.loaded || state.items.isNotEmpty) fetch();
+      for (final transfer in state.active) {
+        if (state.consoles.containsKey(transfer.id)) openConsole(transfer.id);
+      }
     });
     return const DockerTransfersState();
   }
@@ -128,6 +132,8 @@ class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
       };
       state = state.copyWith(
         items: Map<int, DockerTransferView>.unmodifiable(next),
+        // Conferidas agora: uma decisão cujo fim se perdeu não prende o card.
+        busy: more ? null : state.busy.intersection(_deciding),
         loaded: true,
         loading: false,
         page: page,
@@ -208,17 +214,32 @@ class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
     return transfer;
   }
 
+  /// Pedidos de decisão cuja resposta ainda não voltou.
+  final Set<int> _deciding = <int>{};
+
   Future<void> _decide(int id, String action, [Object? body]) async {
+    final startedAt = _liveEvents;
+    _deciding.add(id);
     state = state.copyWith(busy: <int>{...state.busy, id});
     try {
       await _api.post<Map<String, dynamic>>(
         '/docker/transfers/$id/$action',
         data: body ?? const <String, dynamic>{},
       );
-      await openConsole(id);
+      // O desfecho pode ter chegado pelo SSE antes desta resposta.
+      if ((_liveAt[id] ?? 0) > startedAt) _release(id);
+    } catch (_) {
+      _release(id);
+      rethrow;
     } finally {
-      state = state.copyWith(busy: <int>{...state.busy}..remove(id));
+      _deciding.remove(id);
     }
+    await openConsole(id);
+  }
+
+  void _release(int id) {
+    if (!state.busy.contains(id)) return;
+    state = state.copyWith(busy: <int>{...state.busy}..remove(id));
   }
 
   /// Derrubar a origem: parada, sem reiniciar sozinha, guardada.
@@ -291,7 +312,12 @@ class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
       state = state.copyWith(
         consoles: Map<int, List<String>>.unmodifiable(<int, List<String>>{
           ...state.consoles,
-          id: saved,
+          // O gravado fica um pouco atrás do que o SSE já mostrou.
+          id: mergeConsoleLines(
+            saved,
+            state.consoles[id] ?? const <String>[],
+            _maxConsoleLines,
+          ),
         }),
       );
     } catch (_) {
@@ -316,6 +342,7 @@ class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
 
   void _applyLive(DockerTransferView transfer) {
     _liveAt[transfer.id] = ++_liveEvents;
+    if (!_deciding.contains(transfer.id)) _release(transfer.id);
     state = state.copyWith(
       items: Map<int, DockerTransferView>.unmodifiable(
         <int, DockerTransferView>{...state.items, transfer.id: transfer},

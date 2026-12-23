@@ -16,6 +16,7 @@ use crate::{
         audit::{
             AuditAction, AuditActor, AuditChanges, AuditEntryInput, AuditService, ResourceType,
         },
+        auth::session::{self, SessionEnd},
         shared::errors::{AppError, AppResult},
         users::UserService,
     },
@@ -30,11 +31,16 @@ fn actor_pid(headers: &HeaderMap) -> AppResult<&str> {
 }
 
 async fn index(State(ctx): State<AppContext>) -> AppResult<Response> {
-    let users = UserService::new(&ctx.db).list().await?;
+    let service = UserService::new(&ctx.db);
+    let users = service.list().await?;
+    let last_logins = service.last_logins().await?;
     Ok(format::json(
         users
             .into_iter()
-            .map(UserDetailResponse::from)
+            .map(|user| {
+                let last_login = last_logins.get(&user.id);
+                UserDetailResponse::from(user).with_last_login(last_login)
+            })
             .collect::<Vec<_>>(),
     )?)
 }
@@ -77,6 +83,7 @@ async fn update(
     Json(input): Json<UpdateUserInput>,
 ) -> AppResult<Response> {
     let old = UserService::new(&ctx.db).find(id).await?;
+    let old_password = old.password.clone();
     let user = UserService::new(&ctx.db)
         .update(actor_pid(&headers)?, id, &input)
         .await?;
@@ -91,7 +98,13 @@ async fn update(
                 resource_type: ResourceType::User,
                 resource_id: Some(user.id),
                 resource_label: Some(user.email.clone()),
-                description: Some(format!("Usuário {} atualizado", user.email)),
+                // O antes e o depois não levam a senha: sem isto, a troca dela
+                // pareceria uma edição que não mudou nada.
+                description: Some(if old_password == user.password {
+                    format!("Usuário {} atualizado", user.email)
+                } else {
+                    format!("Usuário {} atualizado (senha alterada)", user.email)
+                }),
                 changes: Some(AuditChanges {
                     old: serde_json::to_value(UserDetailResponse::from(old)).ok(),
                     new: serde_json::to_value(UserDetailResponse::from(user.clone())).ok(),
@@ -100,8 +113,20 @@ async fn update(
         )
         .await;
 
-    publish_access(&ctx, &user);
-    Ok(format::json(UserDetailResponse::from(user))?)
+    // A senha nova derruba as sessões abertas com a antiga; só o papel mudou,
+    // a sessão continua com o acesso novo.
+    if !user.active {
+        session::announce_end(&ctx, user.id, SessionEnd::Disabled);
+    } else if old_password != user.password {
+        session::announce_end(&ctx, user.id, SessionEnd::PasswordChanged);
+    } else {
+        publish_access(&ctx, &user);
+    }
+    let last_logins = UserService::new(&ctx.db).last_logins().await?;
+    let last_login = last_logins.get(&user.id);
+    Ok(format::json(
+        UserDetailResponse::from(user).with_last_login(last_login),
+    )?)
 }
 
 /// Avisa a sessão do próprio usuário que o acesso dele mudou (ADR 019): o
@@ -129,6 +154,7 @@ async fn destroy(
     UserService::new(&ctx.db)
         .delete(actor_pid(&headers)?, id)
         .await?;
+    session::announce_end(&ctx, id, SessionEnd::Deleted);
 
     let _ = AuditService::new(&ctx.db)
         .log(

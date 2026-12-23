@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/ai/data/ai_repository.dart';
@@ -102,6 +103,9 @@ class AiDeciderNotifier extends Notifier<AiDeciderState> {
 
   @override
   AiDeciderState build() {
+    // O download em curso, se havia, é o da sessão anterior: termina calado.
+    _cancelPull = null;
+    _pullCancelled = true;
     ref.onDispose(() => _cancelPull?.call());
     return const AiDeciderState();
   }
@@ -122,7 +126,10 @@ class AiDeciderNotifier extends Notifier<AiDeciderState> {
         providers: providers,
         loading: false,
       );
-      await loadModels(settings);
+      // Consultar o provedor é do administrador: para os demais, a recusa
+      // apareceria como "Ollaya fora do ar".
+      final auth = ref.read(authProvider);
+      if (auth.user == null || auth.isAdmin) await loadModels(settings);
     } catch (err) {
       state = state.copyWith(
         loading: false,
@@ -147,24 +154,45 @@ class AiDeciderNotifier extends Notifier<AiDeciderState> {
     }
   }
 
+  /// A última consulta de modelos: trocar de provedor rápido não pode deixar
+  /// na tela a resposta do anterior.
+  // sessão: só cresce.
+  int _modelsRequest = 0;
+
   Future<void> loadModels(AiDeciderSettings decider) async {
+    final request = ++_modelsRequest;
     state = state.copyWith(loadingModels: true);
+    DeciderModelsResponse response;
     try {
-      final response = await _repo.fetchDeciderModels(decider);
-      state = state.copyWith(models: response, loadingModels: false);
+      response = await _repo.fetchDeciderModels(decider);
     } catch (err) {
-      state = state.copyWith(
-        loadingModels: false,
-        models: DeciderModelsResponse(
-          online: false,
-          managesModels: decider.provider == 'ollaya',
-          errorMessage: describeError(
-            err,
-            fallback: 'Falha ao consultar provedor.',
-          ),
+      response = DeciderModelsResponse(
+        online: false,
+        managesModels: decider.provider == 'ollaya',
+        errorMessage: describeError(
+          err,
+          fallback: 'Falha ao consultar provedor.',
         ),
       );
     }
+    if (!ref.mounted || request != _modelsRequest) return;
+    var modelState = state.modelState;
+    // O modelo já está na memória: o aviso do fim do carregamento não chegou
+    // (ou nem houve o que carregar).
+    if (modelState != null &&
+        modelState.state == 'loading' &&
+        isModelInstalled(response.loaded, modelState.model)) {
+      modelState = DeciderModelState(
+        model: modelState.model,
+        baseUrl: modelState.baseUrl,
+        state: 'ready',
+      );
+    }
+    state = state.copyWith(
+      models: response,
+      loadingModels: false,
+      modelState: modelState,
+    );
   }
 
   void applyModelState(Map<String, dynamic> data) {
@@ -191,6 +219,8 @@ class AiDeciderNotifier extends Notifier<AiDeciderState> {
     );
     try {
       await _repo.warmUpDeciderModel(decider);
+      // Já quente, a central não publica evento nenhum: confere a memória.
+      await loadModels(decider);
     } catch (err) {
       state = state.copyWith(
         modelState: DeciderModelState(

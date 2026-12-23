@@ -22,7 +22,7 @@ use netmonitor_core::{
         grep::{GrepFilter, GrepRecord, GrepSource, Scan, SCAN_CAP},
         risk::RiskAssessment,
         series::{chart_points, round2, Sample},
-        tools::{audit, AiToolHandler, ToolGroup, ToolKind, ToolOutput, VIA_AI},
+        tools::{audit, via_label, AiToolHandler, ToolGroup, ToolKind, ToolOutput},
     },
     audit::{AuditAction, AuditEntryInput, ResourceType},
     shared::errors::AppResult,
@@ -957,8 +957,9 @@ Conforme a configuração, roda direto ou pede confirmação ao usuário."
                 resource_id: None,
                 resource_label: Some(label),
                 description: Some(format!(
-                    "Container {name} {} ({VIA_AI})",
-                    target.action.done()
+                    "Container {name} {} ({})",
+                    target.action.done(),
+                    via_label(args)
                 )),
                 changes: None,
             },
@@ -989,6 +990,10 @@ impl DockerLogs {
 
 #[async_trait]
 impl GrepSource for DockerLogs {
+    fn area(&self) -> Area {
+        Area::Servers
+    }
+
     async fn scan(&self, ctx: &AppContext, filter: &GrepFilter) -> AppResult<Result<Scan, String>> {
         let Some(identifier) = filter.container.as_deref() else {
             return Ok(Err(

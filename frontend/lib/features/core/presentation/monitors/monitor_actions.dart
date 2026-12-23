@@ -58,10 +58,18 @@ Future<void> runMonitorWithFeedback(
   MonitorModel monitor,
 ) async {
   final messenger = ScaffoldMessenger.of(context);
-  final ok = await ref.read(monitorsProvider.notifier).runMonitor(monitor.id);
+  final run = await ref.read(monitorsProvider.notifier).runMonitor(monitor.id);
   if (!context.mounted) return;
-  if (!ok) {
+  if (!run.ok) {
     _notify(messenger, _failure(ref, 'Não foi possível verificar agora.'));
+    return;
+  }
+  if (run.pending) {
+    _notify(
+      messenger,
+      'Verificação de ${monitor.name} enviada ao agente. O resultado aparece '
+      'aqui assim que ele responder.',
+    );
     return;
   }
   final state = ref.read(monitorsProvider);

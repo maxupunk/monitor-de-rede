@@ -3,6 +3,7 @@
 //! Controller extrai, valida, delega e serializa: o conceito, a detecção e a
 //! validação vivem em [`crate::services::server_addresses`].
 
+use axum::http::HeaderMap;
 use loco_rs::prelude::*;
 
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
     },
     services::{
         agents::install_address,
+        audit::record_setting,
         server_addresses::{self, CustomAddress, ServerAddress, StoredAddresses},
         shared::errors::AppResult,
     },
@@ -34,8 +36,10 @@ async fn index(State(ctx): State<AppContext>) -> AppResult<Response> {
 /// `PUT /api/server-addresses` — grava o documento do operador.
 async fn save(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Json(entrada): Json<SaveServerAddressesInput>,
 ) -> AppResult<Response> {
+    let antes = server_addresses::stored(&ctx.db).await?;
     server_addresses::save(
         &ctx.db,
         StoredAddresses {
@@ -57,6 +61,16 @@ async fn save(
         },
     )
     .await?;
+    let depois = server_addresses::stored(&ctx.db).await?;
+    record_setting(
+        &ctx.db,
+        &headers,
+        "Endereços do servidor",
+        "Endereços deste servidor alterados",
+        &antes,
+        &depois,
+    )
+    .await;
 
     // Devolve a lista já resolvida: a tela precisa dos ids que o servidor
     // sorteou para os itens novos, e de um segundo `GET` a menos.

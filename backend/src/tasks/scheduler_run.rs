@@ -172,8 +172,8 @@ async fn shutdown_signal() {
 ///
 /// Quem decide quando parar é o hospedeiro: o processo dedicado passa
 /// [`shutdown_signal`]; o servidor passa um futuro que nunca completa, e o laço
-/// termina com o processo — depois de o Loco drenar as conexões SSE, e não no
-/// primeiro `SIGTERM`, enquanto elas ainda recebem os eventos do ciclo.
+/// termina com o processo — depois da drenagem com prazo do `App::serve`, e não
+/// no primeiro `SIGTERM`, enquanto as abas ainda recebem os eventos do ciclo.
 ///
 /// O ciclo roda **dentro** deste processo, e não como subprocesso por tique
 /// (ADR 007): assim o socket ICMP, o pool de conexões e as cadências internas

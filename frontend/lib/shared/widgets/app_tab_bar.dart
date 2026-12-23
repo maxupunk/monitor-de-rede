@@ -388,6 +388,9 @@ class _AppTab extends StatelessWidget {
       selected: selected,
       button: true,
       label: count == null ? item.label : '${item.label} ($count)',
+      // `excludeSemantics` tira também o toque do `InkWell`: sem repeti-lo
+      // aqui, o leitor de tela anunciava a aba e não conseguia abri-la.
+      onTap: onTap,
       excludeSemantics: true,
       child: InkWell(
         onTap: onTap,

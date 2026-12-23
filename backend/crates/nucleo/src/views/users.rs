@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use netmonitor_core::{areas::Area, roles::AreaAccess};
+use sea_orm::prelude::DateTimeWithTimeZone;
 use serde::Serialize;
 
 use crate::models::_entities::users;
@@ -28,8 +29,19 @@ pub struct UserDetailResponse {
     pub role: String,
     pub area_roles: BTreeMap<Area, String>,
     pub active: bool,
+    /// O último login registrado na auditoria. Só a listagem o preenche.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_login_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl UserDetailResponse {
+    #[must_use]
+    pub fn with_last_login(mut self, at: Option<&DateTimeWithTimeZone>) -> Self {
+        self.last_login_at = at.map(DateTimeWithTimeZone::to_rfc3339);
+        self
+    }
 }
 
 impl From<users::Model> for UserDetailResponse {
@@ -42,6 +54,7 @@ impl From<users::Model> for UserDetailResponse {
             area_roles,
             role: user.role,
             active: user.active,
+            last_login_at: None,
             created_at: user.created_at.to_rfc3339(),
             updated_at: user.updated_at.to_rfc3339(),
         }

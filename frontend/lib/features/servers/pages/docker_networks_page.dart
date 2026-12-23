@@ -2,10 +2,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_empty_list.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_history_widgets.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -109,7 +111,8 @@ class _DockerNetworksPageState extends ConsumerState<DockerNetworksPage> {
         ),
         const SizedBox(height: 14),
         if (filtered.isEmpty)
-          const EmptyStateView(
+          DockerEmptyList(
+            loaded: docker.current.inventoryLoaded,
             title: 'Nenhuma rede encontrada',
             icon: Icons.hub_outlined,
           )
@@ -177,8 +180,10 @@ class _DockerNetworksPageState extends ConsumerState<DockerNetworksPage> {
                                   const SizedBox(width: 6),
                                   Flexible(
                                     child: SemanticChip(
-                                      label:
-                                          '${net.connectedContainers} containers',
+                                      label: countNoun(
+                                        net.connectedContainers,
+                                        'container',
+                                      ),
                                       tone: SemanticTone.info,
                                       compact: true,
                                     ),
@@ -437,7 +442,9 @@ class _NetworkDetailBodyState extends ConsumerState<_NetworkDetailBody> {
               onChanged: (v) => setState(() => _selectedContainerId = v),
             ),
             action: FilledButton(
-              onPressed: _selectedContainerId == null ? null : _connect,
+              onPressed: _selectedContainerId == null || docker.actionLoading
+                  ? null
+                  : _connect,
               child: const Text('Conectar'),
             ),
           ),
@@ -478,7 +485,9 @@ class _NetworkDetailBodyState extends ConsumerState<_NetworkDetailBody> {
                       IconButton(
                         tooltip: 'Desconectar',
                         icon: const Icon(Icons.link_off),
-                        onPressed: () => _disconnect(c),
+                        onPressed: docker.actionLoading
+                            ? null
+                            : () => _disconnect(c),
                       ),
                   ],
                 ),

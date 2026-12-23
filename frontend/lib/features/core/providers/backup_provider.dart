@@ -56,6 +56,7 @@ class BackupState {
     this.upload,
     this.fullDownloadReceivedBytes,
     this.pendingWarnings = const <String>[],
+    this.pendingOrigin,
     this.restoreNotes = const <String>[],
     this.lastRestore,
     this.error,
@@ -74,6 +75,9 @@ class BackupState {
   final String? pendingName;
   final BackupCountsResponse? pendingCounts;
   final List<String> pendingWarnings;
+
+  /// Quando e por qual versão o arquivo escolhido foi feito, como ele diz.
+  final String? pendingOrigin;
 
   /// O que ficou para o operador saber depois de restaurar: onde está a cópia
   /// da configuração anterior e os avisos do servidor.
@@ -110,6 +114,7 @@ class BackupState {
     String? pendingName,
     BackupCountsResponse? pendingCounts,
     List<String>? pendingWarnings,
+    String? pendingOrigin,
     List<String>? restoreNotes,
     bool clearPending = false,
     BackupUploadProgress? upload,
@@ -141,6 +146,9 @@ class BackupState {
       pendingWarnings: clearPending
           ? const <String>[]
           : (pendingWarnings ?? this.pendingWarnings),
+      pendingOrigin: clearPending
+          ? null
+          : (pendingOrigin ?? this.pendingOrigin),
       restoreNotes: restoreNotes ?? this.restoreNotes,
       upload: clearUpload ? null : (upload ?? this.upload),
       fullDownloadReceivedBytes: clearFullDownload
@@ -159,10 +167,12 @@ class BackupState {
 
 class BackupNotifier extends Notifier<BackupState> {
   CancelToken? _fullDownloadCancel;
+  // sessão: só cresce.
   int _planTicket = 0;
 
   @override
   BackupState build() {
+    _fullDownloadCancel = null;
     ref.onDispose(() => _fullDownloadCancel?.cancel());
     // O aviso do fim de um backup pode ter saído enquanto a conexão estava
     // fora: ao reconectar, uma leitura só põe o plano em dia.
@@ -405,6 +415,7 @@ class BackupNotifier extends Notifier<BackupState> {
         pendingName: filename,
         pendingCounts: BackupCountsResponse.fromJson(raw),
         pendingWarnings: asStringList(raw['warnings']),
+        pendingOrigin: _origin(raw),
         clearUpload: true,
       );
       return true;
@@ -412,6 +423,14 @@ class BackupNotifier extends Notifier<BackupState> {
       state = state.copyWith(clearUpload: true, fileError: describeError(err));
       return false;
     }
+  }
+
+  static String? _origin(Map<String, dynamic> preview) {
+    final generatedAt = preview['generatedAt'] as String?;
+    if (parseDateOrNull(generatedAt) == null) return null;
+    final version = preview['appVersion'] as String?;
+    return 'Feito em ${formatDateTime(generatedAt)}'
+        '${version == null || version.isEmpty ? '' : ' · versão $version'}';
   }
 
   /// O navegador ou o sistema não entregou o arquivo escolhido.

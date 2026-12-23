@@ -53,6 +53,7 @@ use crate::{
             },
             updates,
         },
+        alerts::recovery::{close_for_removal, Removal},
         audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
         shared::errors::{AppError, AppResult},
     },
@@ -325,7 +326,10 @@ async fn destroy(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
-    let probe = AgentService::new(&ctx.db).delete(id).await?;
+    let service = AgentService::new(&ctx.db);
+    service.ensure_removable(id).await?;
+    close_for_removal(&ctx, Removal::Probe(id), "Agente removido").await?;
+    let probe = service.delete(id).await?;
     disconnect_session(&ctx, probe.id);
     publish_deleted(&ctx, probe.id).await;
     audit(

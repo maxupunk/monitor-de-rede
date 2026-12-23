@@ -3,16 +3,26 @@
 //! Gravar o novo estado e avisar as telas pelo barramento são um passo só —
 //! quem reconhece pela tela e quem reconhece pela IA passam pelo mesmo lugar.
 
+use std::collections::HashMap;
+
 use chrono::Utc;
 use loco_rs::prelude::AppContext;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde_json::{json, Value};
 
-use super::{contracts::AlertStatus, feed, silence};
+use super::{
+    contracts::{AlertEvaluationScope, AlertStatus},
+    feed, repository, silence,
+};
 use crate::{
-    models::alert_events,
+    models::{_entities::alert_events as alert_events_entity, alert_events, alert_rules, devices},
     services::shared::{errors::AppResult, transaction::begin_write},
 };
+
+/// Chave de `alert_events.data` com o instante em que alguém encerrou o alerta
+/// — à mão, ou ao desligar a regra dele. O aviso que ainda não saiu é retirado
+/// (`notifications::revival::withdrawal_of`).
+pub const CLOSED_MANUALLY_AT: &str = "closedManuallyAt";
 
 fn action_payload(event: &alert_events::Model) -> Value {
     json!({
@@ -126,6 +136,64 @@ pub async fn unsilence(
 ///
 /// Propaga erro do banco.
 pub async fn close(ctx: &AppContext, event: alert_events::Model) -> AppResult<alert_events::Model> {
+    close_because(ctx, event, None).await
+}
+
+/// Encerra os alertas abertos que a regra não vigia mais: ela foi desligada, ou
+/// o escopo mudou. Devolve quantos fecharam.
+///
+/// Nenhuma leitura voltaria a decidir sobre eles, e com o alvo caído ficariam
+/// abertos para sempre. Como em [`close`], ninguém é avisado: quem mexeu na
+/// regra já sabe.
+///
+/// # Errors
+///
+/// Propaga erro do banco.
+pub async fn close_uncovered(
+    ctx: &AppContext,
+    rule: &alert_rules::Model,
+    reason: &str,
+) -> AppResult<usize> {
+    let open = alert_events::Entity::find()
+        .filter(alert_events_entity::Column::AlertRuleId.eq(rule.id))
+        .filter(alert_events_entity::Column::Status.is_in(AlertStatus::OPEN))
+        .all(&ctx.db)
+        .await?;
+    if open.is_empty() {
+        return Ok(0);
+    }
+    let sites: HashMap<i64, Option<i64>> = devices::Entity::find()
+        .filter(devices::Column::Id.is_in(open.iter().filter_map(|event| event.device_id)))
+        .all(&ctx.db)
+        .await?
+        .into_iter()
+        .map(|device| (device.id, device.site_id))
+        .collect();
+
+    let mut closed = 0;
+    for event in open {
+        let scope = AlertEvaluationScope {
+            // Sem equipamento, o alerta não guarda o site do alvo: na dúvida,
+            // ele fica aberto.
+            site_id: event
+                .device_id
+                .map_or(rule.site_id, |id| sites.get(&id).copied().flatten()),
+            device_id: event.device_id,
+            monitor_id: event.monitor_id,
+        };
+        if !repository::covers(rule, scope) {
+            close_because(ctx, event, Some(reason)).await?;
+            closed += 1;
+        }
+    }
+    Ok(closed)
+}
+
+async fn close_because(
+    ctx: &AppContext,
+    event: alert_events::Model,
+    reason: Option<&str>,
+) -> AppResult<alert_events::Model> {
     let txn = begin_write(&ctx.db).await?;
     let current = alert_events::Entity::find_by_id(event.id)
         .one(&txn)
@@ -136,11 +204,14 @@ pub async fn close(ctx: &AppContext, event: alert_events::Model) -> AppResult<al
         return Ok(current);
     }
     let now = Utc::now();
-    let data = silence::merge_data(
+    let mut data = silence::merge_data(
         current.data.clone(),
-        "closedManuallyAt",
+        CLOSED_MANUALLY_AT,
         json!(now.to_rfc3339()),
     );
+    if let Some(reason) = reason {
+        data = silence::merge_data(Some(data), "closedReason", json!(reason));
+    }
     let mut active: alert_events::ActiveModel = current.into();
     active.status = Set(AlertStatus::Resolved.as_str().into());
     active.resolved_at = Set(Some(now.into()));

@@ -1,4 +1,4 @@
-use crate::shared::transaction::begin_write;
+use crate::shared::{crypto::sha256_hex, transaction::begin_write};
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use loco_rs::{auth::jwt, hash, prelude::*};
@@ -11,6 +11,9 @@ pub use super::_entities::users::{self, ActiveModel, Entity, Model};
 pub const MAGIC_LINK_LENGTH: i8 = 32;
 pub const MAGIC_LINK_EXPIRATION_MIN: i8 = 5;
 pub const RESET_TOKEN_EXPIRATION_MIN: i64 = 30;
+
+/// Campo do JWT com a marca da senha — ver [`Model::accepts_session`].
+const SESSION_STAMP_CLAIM: &str = "pwd";
 
 /// Valida a política de senha do sistema: no mínimo 8 caracteres e ao menos 1 letra maiúscula.
 pub fn validate_password(password: &str) -> std::result::Result<(), validator::ValidationError> {
@@ -397,9 +400,29 @@ impl Model {
     ///
     /// when could not convert user claims to jwt token
     pub fn generate_jwt(&self, secret: &str, expiration: u64) -> ModelResult<String> {
+        let claims =
+            Map::from_iter([(SESSION_STAMP_CLAIM.to_owned(), self.session_stamp().into())]);
         jwt::JWT::new(secret)
-            .generate_token(expiration, self.pid.to_string(), Map::new())
+            .generate_token(expiration, self.pid.to_string(), claims)
             .map_err(ModelError::from)
+    }
+
+    /// Marca da senha atual, levada no JWT: trocar a senha muda a marca e
+    /// encerra toda sessão aberta com a anterior, sem guardar token no banco.
+    /// É o resumo do hash Argon2 (que tem sal), não da senha.
+    fn session_stamp(&self) -> String {
+        let mut stamp = sha256_hex(&self.password);
+        stamp.truncate(16);
+        stamp
+    }
+
+    /// O token foi emitido para a senha atual? Token sem a marca (emitido
+    /// antes de ela existir) vale até expirar.
+    #[must_use]
+    pub fn accepts_session(&self, claims: &Map<String, serde_json::Value>) -> bool {
+        claims
+            .get(SESSION_STAMP_CLAIM)
+            .is_none_or(|stamp| stamp.as_str() == Some(self.session_stamp().as_str()))
     }
 }
 

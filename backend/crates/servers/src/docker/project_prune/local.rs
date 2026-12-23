@@ -2,6 +2,8 @@
 //! arquivos são lidos e removidos pelo [`helper`], e a limpeza só executa a
 //! prévia que o operador aprovou.
 
+use std::collections::BTreeSet;
+
 use agent_protocol::docker::projects::{
     ProjectPruneOutcome, ProjectPrunePlan, ProjectPrunePlanRequest, ProjectPruneRequest,
 };
@@ -20,6 +22,8 @@ use crate::docker::{
 
 /// Quantos links encadeados a prévia segue.
 const MAX_LINK_ROUNDS: usize = 8;
+/// Quantos arquivos compose encadeados (`include:` dentro de `include:`).
+const MAX_INCLUDE_ROUNDS: usize = 8;
 
 /// A prévia da limpeza de um projeto deste host.
 ///
@@ -60,6 +64,7 @@ pub async fn plan(
 
     let compose = read_compose(&request.image, &facts).await?;
     blockers.extend(plan::compose_blockers(&compose));
+    facts.warnings.extend(plan::compose_warnings(&compose));
     let mut keep = plan::keep_set(&facts, &compose);
     // Um link que fica pode apontar para outro: cada volta abre as pastas dos
     // alvos novos.
@@ -90,21 +95,17 @@ pub async fn plan(
     Ok(plan::assemble(&facts, &keep, Vec::new(), blockers))
 }
 
-async fn read_compose(
+/// Lê os arquivos pedidos; o que não existe (ou não é arquivo comum) vira
+/// impedimento em `missing`.
+async fn read_files(
     image: &str,
-    facts: &plan::ProjectFacts,
-) -> Result<ComposeFacts, DockerError> {
-    if facts.config_files.is_empty() {
-        return Ok(ComposeFacts::default());
-    }
-    let output = helper::run(image, &facts.working_dir, Task::Read, &facts.config_files).await?;
-    let mut files = Vec::with_capacity(facts.config_files.len());
-    let mut missing = Vec::new();
-    for (path, content) in facts
-        .config_files
-        .iter()
-        .zip(helper::parse_read(&output, facts.config_files.len()))
-    {
+    working_dir: &str,
+    paths: &[String],
+    missing: &mut Vec<String>,
+) -> Result<Vec<(String, String)>, DockerError> {
+    let output = helper::run(image, working_dir, Task::Read, paths).await?;
+    let mut files = Vec::with_capacity(paths.len());
+    for (path, content) in paths.iter().zip(helper::parse_read(&output, paths.len())) {
         match content {
             Some(content) => files.push((path.clone(), content)),
             None => missing.push(format!(
@@ -113,8 +114,35 @@ async fn read_compose(
             )),
         }
     }
-    let mut compose = plan::compose_facts(&files);
-    compose.errors.extend(missing);
+    Ok(files)
+}
+
+/// Os arquivos compose do projeto e os que eles puxam.
+async fn read_compose(
+    image: &str,
+    facts: &plan::ProjectFacts,
+) -> Result<ComposeFacts, DockerError> {
+    if facts.config_files.is_empty() {
+        return Ok(ComposeFacts::default());
+    }
+    let dir = facts.working_dir.as_str();
+    let mut errors = Vec::new();
+    let files = read_files(image, dir, &facts.config_files, &mut errors).await?;
+    let mut seen: BTreeSet<String> = facts.config_files.iter().cloned().collect();
+    let mut nested: Vec<(String, String)> = Vec::new();
+    let mut compose = plan::compose_facts(dir, &nested, &files);
+    for _ in 0..MAX_INCLUDE_ROUNDS {
+        let unread: Vec<String> = compose.nested.difference(&seen).cloned().collect();
+        if unread.is_empty() {
+            compose.errors.extend(errors);
+            return Ok(compose);
+        }
+        nested.extend(read_files(image, dir, &unread, &mut errors).await?);
+        seen.extend(unread);
+        compose = plan::compose_facts(dir, &nested, &files);
+    }
+    errors.push("Os arquivos compose do projeto se incluem demais: limpe pelo servidor".into());
+    compose.errors.extend(errors);
     Ok(compose)
 }
 

@@ -37,6 +37,11 @@ class _LogsPageState extends ConsumerState<LogsPage> {
   void initState() {
     super.initState();
     _logsNotifier = ref.read(logsProvider.notifier);
+    // Os filtros sobrevivem à saída da tela: sem repor o texto, a lista
+    // voltaria filtrada com o campo de busca vazio.
+    if (widget.deviceId == null) {
+      _searchCtrl.text = ref.read(logsProvider).filters.search;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       final notifier = ref.read(logsProvider.notifier);
@@ -120,7 +125,8 @@ class _LogsPageState extends ConsumerState<LogsPage> {
             : 'text/plain; charset=utf-8',
         context: context,
         successMessage:
-            'Exportação (${format.toUpperCase()}, ${formatBytes(result.bytes.length)}) pronta ($filename).',
+            'Exportação (${format.toUpperCase()}, ${formatBytes(result.bytes.length)}) pronta ($filename). '
+            'O arquivo traz as ${formatInteger(logExportMaxLines)} linhas mais recentes, no máximo.',
       );
     } catch (err) {
       if (!mounted) return;
@@ -204,16 +210,19 @@ class _LogsPageState extends ConsumerState<LogsPage> {
     final useFilterSheet = maxWidth < 900;
     final activeCount = _activeFilterCount(state.filters);
 
+    final liveTone = state.tailReconnecting
+        ? SemanticTone.warning
+        : SemanticTone.success;
     final livePill = FilledButton.tonal(
       style: FilledButton.styleFrom(
         visualDensity: isCompactTop
             ? VisualDensity.compact
             : VisualDensity.standard,
         backgroundColor: state.tailing
-            ? sem.resolve(SemanticTone.success, scheme).container
+            ? sem.resolve(liveTone, scheme).container
             : null,
         foregroundColor: state.tailing
-            ? sem.resolve(SemanticTone.success, scheme).onContainer
+            ? sem.resolve(liveTone, scheme).onContainer
             : null,
         padding: EdgeInsets.symmetric(
           horizontal: isCompactTop ? 12 : 14,
@@ -232,7 +241,9 @@ class _LogsPageState extends ConsumerState<LogsPage> {
           ),
           const SizedBox(width: 6),
           Text(
-            state.tailing
+            state.tailReconnecting
+                ? 'Reconectando…'
+                : state.tailing
                 ? (isCompactTop ? 'Parar' : 'Parar Ao Vivo')
                 : 'Ao Vivo',
           ),
@@ -307,11 +318,7 @@ class _LogsPageState extends ConsumerState<LogsPage> {
 
     final searchField = TextField(
       controller: _searchCtrl,
-      onChanged: (v) {
-        ref
-            .read(logsProvider.notifier)
-            .applyFilters(state.filters.copyWith(search: v));
-      },
+      onChanged: ref.read(logsProvider.notifier).searchChanged,
       decoration: InputDecoration(
         hintText: 'Buscar mensagem de log...',
         prefixIcon: const Icon(Icons.search, size: 20),
@@ -380,7 +387,7 @@ class _LogsPageState extends ConsumerState<LogsPage> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      'Busca cursor-paginada, classificação de padrões e tail em tempo real',
+                      'Mensagens dos equipamentos e deste servidor, com busca e acompanhamento ao vivo',
                       style: context.textTheme.bodyMedium?.copyWith(
                         color: scheme.onSurfaceVariant,
                       ),
@@ -436,11 +443,7 @@ class _LogsPageState extends ConsumerState<LogsPage> {
           UnifiedFilterBar(
             searchController: _searchCtrl,
             searchHint: 'Buscar mensagem de log...',
-            onSearchChanged: (v) {
-              ref
-                  .read(logsProvider.notifier)
-                  .applyFilters(state.filters.copyWith(search: v));
-            },
+            onSearchChanged: ref.read(logsProvider.notifier).searchChanged,
             activeFilterCount: activeCount,
             filterSheetTitle: 'Filtrar logs',
             filterSheetSubtitle:
@@ -758,6 +761,9 @@ class _LogsPageState extends ConsumerState<LogsPage> {
   Widget build(BuildContext context) {
     final state = ref.watch(logsProvider);
     final devices = ref.watch(monitorsProvider).devices;
+    // A linha do ao vivo chega sem o nome do dispositivo (consultá-lo a cada
+    // linha pesaria na ingestão): ele sai do catálogo que a tela já tem.
+    final deviceNames = <int, String>{for (final d in devices) d.id: d.name};
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -807,12 +813,25 @@ class _LogsPageState extends ConsumerState<LogsPage> {
                       NestedPanel(
                         tone: SemanticTone.caution,
                         child: Text(
-                          state.nat?.explanation ??
-                              'NAT mascarando IPs de origem: vincule cada equipamento pelo hostname em Origens.',
+                          'O Docker troca o IP de origem pelo do gateway '
+                          '(${state.nat!.gateways.isEmpty ? 'da bridge' : state.nat!.gateways.join(', ')}). '
+                          'Vincule cada equipamento pelo nome dele em Origens.',
                           style: context.textTheme.bodySmall?.copyWith(
                             fontWeight: FontWeight.w600,
                           ),
                         ),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    if (state.loading && state.entries.isNotEmpty)
+                      const LinearProgressIndicator(minHeight: 2),
+                    if (state.error != null &&
+                        state.entries.isNotEmpty) ...<Widget>[
+                      InlineErrorPanel(
+                        message: state.error!,
+                        onRetry: () => ref
+                            .read(logsProvider.notifier)
+                            .fetchLogs(reset: true),
                       ),
                       const SizedBox(height: 8),
                     ],
@@ -853,7 +872,10 @@ class _LogsPageState extends ConsumerState<LogsPage> {
                     final hasAppName =
                         entry.appName != null && entry.appName!.isNotEmpty;
                     final sourceLabel =
-                        entry.deviceName ?? entry.hostname ?? entry.sourceIp;
+                        entry.deviceName ??
+                        deviceNames[entry.deviceId] ??
+                        entry.hostname ??
+                        entry.sourceIp;
                     return InkWell(
                       borderRadius: AppTheme.borderRadius,
                       onTap: () => showLogDetailSheet(
@@ -861,6 +883,7 @@ class _LogsPageState extends ConsumerState<LogsPage> {
                         ref: ref,
                         entry: entry,
                         template: tmpl,
+                        sourceLabel: sourceLabel,
                       ),
                       child: NestedPanel(
                         padding: const EdgeInsets.symmetric(
@@ -876,10 +899,7 @@ class _LogsPageState extends ConsumerState<LogsPage> {
                                   child: Row(
                                     children: <Widget>[
                                       SemanticChip(
-                                        label:
-                                            (entry.severityLabel ??
-                                                    'SEV ${entry.severity ?? '-'}')
-                                                .toUpperCase(),
+                                        label: entry.severityText.toUpperCase(),
                                         tone: entry.severityTone,
                                         compact: true,
                                       ),

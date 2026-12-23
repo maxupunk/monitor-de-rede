@@ -6,6 +6,8 @@ import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
 import 'package:netmonitor_app/features/ai/utils/ai_chat_logic.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_conversation_actions.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_device_access_warning.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_tool_chart.dart';
 import 'package:netmonitor_app/shared/device_access/device_access.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -206,8 +208,10 @@ class _AiToolCardState extends ConsumerState<AiToolCard> {
     final scheme = context.colorScheme;
     final isDevice = isDeviceAccessTool(tool.name);
     final summaryText = tool.summary ?? '';
-    final isDeviceWrite =
-        isDevice && summaryText.toUpperCase().contains('ALTERA O EQUIPAMENTO');
+    final isDeviceWrite = isDeviceWriteRequest(tool.name, summaryText);
+    final decidedElsewhere = isDecidedElsewhere(tool);
+    final failed = tool.status == AiToolStatus.error;
+    final errorText = tool.result?['error'];
     final missingAccess = missingAccessIn(tool.result);
     final isAdmin = ref.watch(authProvider).canManagePlugins;
 
@@ -222,6 +226,7 @@ class _AiToolCardState extends ConsumerState<AiToolCard> {
 
     final statusLabel = switch (tool.status) {
       AiToolStatus.running => 'Executando...',
+      AiToolStatus.done when decidedElsewhere => 'Confirmado',
       AiToolStatus.done => tool.autoApproved ? 'Auto-aprovado' : 'Concluído',
       AiToolStatus.error => 'Falhou',
       AiToolStatus.awaiting => 'Aguardando aprovação',
@@ -348,46 +353,30 @@ class _AiToolCardState extends ConsumerState<AiToolCard> {
               ),
             ),
           ],
+          if (decidedElsewhere) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(
+              'Confirmado em outra tela; o resultado aparece onde foi confirmado.',
+              style: context.textTheme.bodySmall,
+            ),
+          ],
+          // O motivo da falha à vista, sem precisar abrir os detalhes.
+          if (failed &&
+              errorText is String &&
+              errorText.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(
+              errorText,
+              style: context.textTheme.bodySmall?.copyWith(
+                color: scheme.error,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
           // Alerta obrigatório de alucinação para ToolKind::DeviceAccess (ADR 012).
           if (isDevice && tool.status == AiToolStatus.awaiting) ...<Widget>[
             const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: isDeviceWrite
-                    ? context.semanticColors.error
-                    : context.semanticColors.warningContainer,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Icon(
-                    isDeviceWrite
-                        ? Icons.dangerous_outlined
-                        : Icons.warning_amber_outlined,
-                    size: 18,
-                    color: isDeviceWrite
-                        ? context.semanticColors.onError
-                        : context.semanticColors.onWarningContainer,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      isDeviceWrite
-                          ? 'A IA pode errar (alucinar). Este comando ALTERA a configuração do equipamento — revise antes de aprovar.'
-                          : 'Acesso real ao equipamento, só leitura. A IA pode interpretar errado o que ler.',
-                      style: context.textTheme.bodySmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                        color: isDeviceWrite
-                            ? context.semanticColors.onError
-                            : context.semanticColors.onWarningContainer,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
+            AiDeviceAccessWarning(write: isDeviceWrite),
           ],
           if (tool.status == AiToolStatus.awaiting) ...<Widget>[
             const SizedBox(height: 10),
@@ -397,9 +386,12 @@ class _AiToolCardState extends ConsumerState<AiToolCard> {
               alignment: WrapAlignment.end,
               children: <Widget>[
                 OutlinedButton(
-                  onPressed: () => ref
-                      .read(aiChatProvider.notifier)
-                      .cancelTool(widget.messageId, tool.id),
+                  onPressed: () async {
+                    final error = await ref
+                        .read(aiChatProvider.notifier)
+                        .cancelTool(widget.messageId, tool.id);
+                    if (context.mounted) showAiActionError(context, error);
+                  },
                   child: const Text('Cancelar'),
                 ),
                 FilledButton.icon(

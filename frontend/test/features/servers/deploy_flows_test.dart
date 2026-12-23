@@ -188,6 +188,7 @@ class _Deploys extends DeploysNotifier {
   final List<DeploySetupInput> setups = <DeploySetupInput>[];
 
   bool failing = false;
+  String consoleStatus = 'succeeded';
   int buildFetches = 0;
   DeployReadinessView readiness = const DeployReadinessView(
     ready: true,
@@ -246,6 +247,10 @@ class _Deploys extends DeploysNotifier {
   Future<DeployReadinessView> targetReadiness(int targetId) async => readiness;
 
   @override
+  Future<DeployRunView> approveRun(int runId, {required String when}) async =>
+      throw const ApiException(message: 'O agente saiu do ar', statusCode: 409);
+
+  @override
   Future<List<DeployRepositoryView>> githubRepositories({
     int? connectionId,
     int? credentialId,
@@ -292,7 +297,7 @@ class _Deploys extends DeploysNotifier {
   @override
   Future<void> openRunConsole(int runId) async {
     _orFail(null);
-    applyRunPayload(_runJson(runId, 'succeeded'));
+    applyRunPayload(_runJson(runId, consoleStatus));
   }
 
   @override
@@ -479,6 +484,52 @@ void main() {
       expect(container.read(deploysProvider).targetById(7)?.enabled, isFalse);
     });
 
+    test('o console não perde linha repetida nem a mais nova', () async {
+      final log = Completer<Object>();
+      api.responses['/deploys/runs/20/log'] = log;
+      api.responses['/deploys/runs/20'] = _runJson(20, 'running');
+      final opening = notifier.openRunConsole(20);
+      notifier.applyRunLinesPayload(<String, dynamic>{
+        'runId': 20,
+        'lines': <String>['espera', 'espera', 'subiu'],
+      });
+      log.complete(<String, dynamic>{'log': 'clone\nespera\n'});
+      await opening;
+      expect(container.read(deploysProvider).runConsoles[20], <String>[
+        'clone',
+        'espera',
+        'espera',
+        'subiu',
+      ]);
+
+      api.responses['/deploys/builds/3/log'] = <String, dynamic>{
+        'log': 'a\nb\nc\n',
+      };
+      final building = notifier.openBuildConsole(3);
+      notifier.applyBuildLinesPayload(<String, dynamic>{
+        'buildId': 3,
+        'lines': <String>['d'],
+      });
+      await building;
+      expect(container.read(deploysProvider).buildConsoles[3], <String>[
+        'a',
+        'b',
+        'c',
+        'd',
+      ]);
+    });
+
+    test('console fechado enquanto carrega não volta', () async {
+      final log = Completer<Object>();
+      api.responses['/deploys/runs/20/log'] = log;
+      api.responses['/deploys/runs/20'] = _runJson(20, 'running');
+      final opening = notifier.openRunConsole(20);
+      notifier.closeRunConsole(20);
+      log.complete(<String, dynamic>{'log': 'a'});
+      await opening;
+      expect(container.read(deploysProvider).runConsoles, isEmpty);
+    });
+
     test('falha ao listar servidores e compilações fica visível', () async {
       await notifier.fetchAgents();
       await notifier.fetchRecentBuilds();
@@ -638,6 +689,49 @@ void main() {
       expect(input.target.reference, 'staging');
     });
 
+    testWidgets('alvo de outra aplicação não leva o .env do repositório', (
+      tester,
+    ) async {
+      final deploys =
+          _Deploys.withState(
+              DeploysState(
+                overview: DeployOverview.fromJson(_overviewJson()).withGithub(),
+                agents: const <DeployAgentView>[_agent],
+              ),
+            )
+            ..compose = (_, _) async =>
+                DeployComposeDiscovery.fromJson(const <String, dynamic>{
+                  'envTemplates': <Map<String, dynamic>>[
+                    <String, dynamic>{
+                      'name': '.env.example',
+                      'content': 'SENHA=de-outro\n',
+                    },
+                  ],
+                });
+      await _open(tester, deploys, showDeploySetupDialog);
+      await _tap(tester, find.text('acme/um'));
+      await _tap(tester, find.text('Criar nova aplicação'));
+      await _tap(tester, find.text('Loja (acme/loja)').last);
+      await _tap(tester, find.text('Próximo'));
+      expect(find.widgetWithText(TextField, 'um'), findsNothing);
+      await tester.enterText(_field('Projeto Docker Compose'), 'loja-hml');
+      await _tap(tester, find.text('Próximo'));
+      await _tap(tester, find.text('Concluir configuração'));
+      final input = deploys.setups.single;
+      expect(input.applicationId, 1);
+      expect(input.env, isNull);
+      expect(find.textContaining('Deploy configurado'), findsOneWidget);
+    });
+
+    testWidgets('"Adicionar alvo" abre já no servidor', (tester) async {
+      final deploys = _Deploys();
+      await _pump(tester, deploys, const DeploysPage(), size: _phone);
+      await _tap(tester, find.byTooltip('Ações da aplicação'));
+      await _tap(tester, find.text('Adicionar alvo'));
+      expect(_field('Projeto Docker Compose'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('a resposta do repositório anterior é descartada', (
       tester,
     ) async {
@@ -695,6 +789,40 @@ void main() {
   });
 
   group('erros que deixam tentar de novo', () {
+    testWidgets('sem a visão geral não diz que não há aplicação', (
+      tester,
+    ) async {
+      final deploys = _Deploys.withState(
+        const DeploysState(error: 'A central não respondeu.'),
+      );
+      await _pump(tester, deploys, const DeploysPage());
+      expect(find.text('A central não respondeu.'), findsOneWidget);
+      expect(find.text('Tentar novamente'), findsOneWidget);
+      expect(find.text('Nenhuma aplicação automatizada'), findsNothing);
+    });
+
+    testWidgets('a recusa da ação aparece por cima do diálogo', (tester) async {
+      final deploys = _Deploys.withState(
+        DeploysState(
+          overview: DeployOverview.fromJson(
+            _overviewJson(
+              runs: <Map<String, dynamic>>[_runJson(20, 'awaiting_approval')],
+            ),
+          ),
+        ),
+      )..consoleStatus = 'awaiting_approval';
+      await _open(
+        tester,
+        deploys,
+        (context) => showDeployRunDialog(context, runId: 20, canAdmin: true),
+      );
+      await _tap(tester, find.text('Publicar agora'));
+      expect(find.byType(SnackBar), findsNothing);
+      expect(find.textContaining('O agente saiu do ar'), findsOneWidget);
+      await _tap(tester, find.text('Entendi'));
+      expect(find.text('Publicar agora'), findsOneWidget);
+    });
+
     testWidgets('o .env não abre para edição sem ter carregado', (
       tester,
     ) async {

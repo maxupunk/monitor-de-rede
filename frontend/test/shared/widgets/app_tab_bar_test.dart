@@ -51,6 +51,30 @@ void main() {
       expect(find.byTooltip('Abas anteriores'), findsNothing);
     });
 
+    testWidgets('o leitor de tela consegue abrir a aba', (tester) async {
+      final handle = tester.ensureSemantics();
+      var selected = 0;
+      await _pump(
+        tester,
+        800,
+        AppTabBar(
+          tabs: _items().take(3).toList(),
+          selectedIndex: 0,
+          onSelected: (i) => selected = i,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final node = tester.getSemantics(find.bySemanticsLabel('Projetos'));
+      expect(
+        node,
+        isSemantics(label: 'Projetos', isButton: true, hasTapAction: true),
+      );
+      tester.semantics.tap(find.semantics.byLabel('Projetos'));
+      expect(selected, 2);
+      handle.dispose();
+    });
+
     testWidgets('com estouro, a seta leva até a última aba', (tester) async {
       var selected = 0;
       await _pump(

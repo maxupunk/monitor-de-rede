@@ -229,7 +229,12 @@ pub async fn ingest<R: AsyncRead + Unpin>(
     let _push = storage::push_gate().read().await;
     let unpacked = unpack(store, archive, room).await?;
     let txn = begin_write(db).await?;
-    for (digest, size) in &unpacked.blobs {
+    catalog::lock_repository(&txn, repository_id).await?;
+    // Em ordem: duas imagens com as mesmas camadas novas, guardadas juntas,
+    // esperariam uma pela outra.
+    let mut blobs: Vec<(&Digest, &u64)> = unpacked.blobs.iter().collect();
+    blobs.sort_unstable_by_key(|(digest, _)| digest.as_str());
+    for (digest, size) in blobs {
         catalog::link_blob(&txn, repository_id, digest, *size).await?;
     }
     for digest in &unpacked.top {

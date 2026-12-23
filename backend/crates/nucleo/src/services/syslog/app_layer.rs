@@ -37,7 +37,7 @@ use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::{layer::Context, registry::LookupSpan, Layer};
 
 use super::{
-    parser::ParsedLog,
+    parser::{sem_nul, ParsedLog},
     queue::{LogQueue, LogSource, PendingLog},
 };
 use crate::services::devices::system_device::resolver;
@@ -228,7 +228,7 @@ where
             app_name: Some(metadata.target().to_string()),
             pid: std::process::id().try_into().ok(),
             topics: None,
-            message: mensagem,
+            message: sem_nul(mensagem.into()).into_owned(),
         };
 
         // Antes de o pipeline montar (boot, migrations) não há fila: a linha

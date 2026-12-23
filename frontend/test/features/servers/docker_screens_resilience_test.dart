@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/auth/area_access.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
@@ -17,9 +18,11 @@ import 'package:netmonitor_app/features/servers/pages/docker_images_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_networks_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_transfers_page.dart';
 import 'package:netmonitor_app/features/servers/pages/docker_updates_page.dart';
+import 'package:netmonitor_app/features/servers/pages/docker_volumes_page.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_transfers_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/collection_helpers.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_project_usage.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_container_detail_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_transfer_wizard.dart';
@@ -38,9 +41,11 @@ class _ScriptedApi extends ApiClient {
 
   final FutureOr<Object?> Function(String call, Object? data) handler;
   final List<String> calls = <String>[];
+  final Map<String, Duration?> timeouts = <String, Duration?>{};
 
-  Future<T> _answer<T>(String call, [Object? data]) async {
+  Future<T> _answer<T>(String call, Duration? timeout, [Object? data]) async {
     calls.add(call);
+    timeouts[call] = timeout;
     return await handler(call, data) as T;
   }
 
@@ -50,7 +55,7 @@ class _ScriptedApi extends ApiClient {
     Map<String, dynamic>? queryParameters,
     Duration? timeout,
     dynamic cancelToken,
-  }) => _answer<T>('GET $path');
+  }) => _answer<T>('GET $path', timeout);
 
   @override
   Future<T> post<T>(
@@ -59,7 +64,7 @@ class _ScriptedApi extends ApiClient {
     Map<String, dynamic>? queryParameters,
     Duration? timeout,
     dynamic cancelToken,
-  }) => _answer<T>('POST $path', data);
+  }) => _answer<T>('POST $path', timeout, data);
 
   @override
   Future<T> delete<T>(
@@ -68,7 +73,7 @@ class _ScriptedApi extends ApiClient {
     Map<String, dynamic>? queryParameters,
     Duration? timeout,
     dynamic cancelToken,
-  }) => _answer<T>('DELETE $path');
+  }) => _answer<T>('DELETE $path', timeout);
 }
 
 _ScriptedApi _refusingApi() =>
@@ -85,6 +90,28 @@ class _HostApi extends DockerHostApi {
   final Map<String, Completer<ContainerHistoryResponse>> containerHistories =
       <String, Completer<ContainerHistoryResponse>>{};
   Completer<String>? follow;
+
+  /// As próximas inspeções que falham, antes de voltar a responder.
+  int failingDetails = 0;
+
+  T _detailOrFail<T>(T value) {
+    if (failingDetails == 0) return value;
+    failingDetails--;
+    throw const NetworkException();
+  }
+
+  @override
+  Future<DockerImageDetail> imageDetail(String id) async =>
+      _detailOrFail(DockerImageDetail.fromJson(<String, dynamic>{'id': id}));
+
+  @override
+  Future<DockerVolumeDetail> volumeDetail(String name) async => _detailOrFail(
+    DockerVolumeDetail.fromJson(<String, dynamic>{
+      'name': name,
+      'driver': 'local',
+      'mountpoint': '/var/lib/docker/volumes/$name',
+    }),
+  );
 
   void _act(String call) {
     calls.add(call);
@@ -109,13 +136,15 @@ class _HostApi extends DockerHostApi {
   @override
   Future<DockerContainerDetail> containerDetail(String id) async {
     calls.add('detail $id');
-    return DockerContainerDetail.fromJson(<String, dynamic>{
-      'id': id,
-      'name': 'web',
-      'image': 'app:1',
-      'status': 'running',
-      'running': true,
-    });
+    return _detailOrFail(
+      DockerContainerDetail.fromJson(<String, dynamic>{
+        'id': id,
+        'name': 'web',
+        'image': 'app:1',
+        'status': 'running',
+        'running': true,
+      }),
+    );
   }
 
   @override
@@ -262,6 +291,8 @@ DockerHostView _hostView(
 DockerState _state({
   List<DockerContainerSummary> containers = const <DockerContainerSummary>[],
   List<DockerImageSummary> images = const <DockerImageSummary>[],
+  List<DockerVolumeSummary> volumes = const <DockerVolumeSummary>[],
+  bool inventoryLoaded = true,
   bool online = true,
   bool compose = true,
 }) => DockerState(
@@ -276,6 +307,8 @@ DockerState _state({
       status: const DockerStatusResponse(available: true),
       containers: containers,
       images: images,
+      volumes: volumes,
+      inventoryLoaded: inventoryLoaded,
     ),
   },
 );
@@ -861,5 +894,401 @@ void main() {
     );
     expect(find.textContaining('-1'), findsNothing);
     expect(find.textContaining('2 containers'), findsOneWidget);
+  });
+
+  group('Console: o log gravado e o ao vivo', () {
+    List<String> merge(List<String> saved, List<String> live) =>
+        mergeConsoleLines(saved, live, 100);
+
+    test('linha repetida não some e o trecho em comum não duplica', () {
+      expect(
+        merge(
+          <String>['a', 'espera', 'espera'],
+          <String>['espera', 'espera', 'espera', 'b'],
+        ),
+        <String>['a', 'espera', 'espera', 'espera', 'b'],
+      );
+    });
+
+    test('o ao vivo todo mais novo entra inteiro', () {
+      expect(merge(<String>['a', ''], <String>['b', '', 'c']), <String>[
+        'a',
+        '',
+        'b',
+        '',
+        'c',
+      ]);
+    });
+
+    test('depois de uma queda, o gravado preenche o buraco', () {
+      expect(
+        merge(<String>['a', 'b', 'c', 'd'], <String>['a', 'b', 'd', 'e']),
+        <String>['a', 'b', 'c', 'd', 'e'],
+      );
+      expect(merge(<String>['a', 'b', 'c'], <String>['a', 'b']), <String>[
+        'a',
+        'b',
+        'c',
+      ]);
+    });
+  });
+
+  group('Docker depois de uma queda do SSE', () {
+    (ProviderContainer, _Sse, _ScriptedApi) boot(
+      FutureOr<Object?> Function(String call, Object? data) handler,
+    ) {
+      final sse = _Sse();
+      final api = _ScriptedApi(handler);
+      final container = ProviderContainer(
+        overrides: <Override>[
+          apiClientProvider.overrideWithValue(api),
+          sseServiceProvider.overrideWith(() => sse),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.listen(dockerProvider, (_, _) {});
+      return (container, sse, api);
+    }
+
+    Map<String, dynamic> operation(String state, {String? line}) =>
+        <String, dynamic>{
+          'operationId': 'op',
+          'hostKey': _hostKey,
+          'kind': 'compose',
+          'target': 'portal',
+          'state': state,
+          'line': ?line,
+        };
+
+    test('operação e log não ficam em andamento para sempre', () async {
+      final (container, sse, api) = boot(
+        (call, _) => call.endsWith('/logs/follow')
+            ? <String, dynamic>{'streamId': 's1'}
+            : <dynamic>[],
+      );
+      final notifier = container.read(dockerProvider.notifier)
+        ..applyOperationEvent(operation('running', line: 'baixando'));
+      await notifier.fetchHosts();
+      await notifier.startLogStream('c1');
+
+      sse.move(SseConnectionState.reconnecting);
+      await pumpEventQueue();
+      expect(container.read(dockerProvider).operations.single.isRunning, true);
+      sse.move(SseConnectionState.connected);
+      await pumpEventQueue();
+
+      var state = container.read(dockerProvider);
+      expect(state.operations.single.isRunning, isFalse);
+      expect(state.operations.single.message, dockerOperationLostMessage);
+      expect(state.logStreams['s1']!.ended, isNotNull);
+      expect(api.calls, contains('DELETE /docker/log-streams/s1'));
+      expect(api.calls.where((c) => c == 'GET /docker/hosts'), hasLength(2));
+
+      // Ainda rodava: o andamento volta, sem o aviso.
+      notifier.applyOperationEvent(operation('running', line: 'subindo'));
+      state = container.read(dockerProvider);
+      expect(state.operations.single.isRunning, isTrue);
+      expect(state.operations.single.message, isNull);
+    });
+
+    test('as linhas que chegam antes da resposta não se perdem', () async {
+      final answer = Completer<Object?>();
+      final (container, _, _) = boot((_, _) => answer.future);
+      final notifier = container.read(dockerProvider.notifier);
+      final starting = notifier.startLogStream('c1');
+      notifier.applyLogStreamEvent(<String, dynamic>{
+        'streamId': 's1',
+        'entries': <dynamic>[
+          <String, dynamic>{'stream': 'stdout', 'message': 'primeira'},
+        ],
+      });
+      answer.complete(<String, dynamic>{'streamId': 's1'});
+      await starting;
+      expect(
+        container.read(dockerProvider).logStreams['s1']!.entries.single.message,
+        'primeira',
+      );
+    });
+
+    test('a tela espera o que a central espera do agente', () async {
+      final (container, _, api) = boot((_, _) => <String, dynamic>{});
+      final notifier = container.read(dockerProvider.notifier);
+      await notifier.fetchProjectPrunePlan('portal');
+      await notifier.pruneProject('portal', token: 't', confirm: 'portal');
+      await notifier.pruneImages();
+      await notifier.removeVolume('dados');
+      await notifier.removeImage('sha');
+      await notifier.clearContainerLogs('c1');
+      final byEnd = <String, Duration?>{
+        for (final entry in api.timeouts.entries)
+          entry.key.split('/').skip(4).join('/'): entry.value,
+      };
+      expect(
+        byEnd['compose/portal/prune/plan'],
+        greaterThan(const Duration(minutes: 12)),
+      );
+      expect(
+        byEnd['compose/portal/prune'],
+        greaterThan(const Duration(minutes: 35)),
+      );
+      for (final path in <String>[
+        'images/prune',
+        'volumes/dados',
+        'images/sha',
+        'containers/c1/logs',
+      ]) {
+        expect(byEnd[path], dockerLifecycleTimeout, reason: path);
+      }
+    });
+  });
+
+  group('Listas do Docker', () {
+    const volume = DockerVolumeSummary(
+      name: 'dados',
+      driver: 'local',
+      mountpoint: '/v',
+      scope: 'local',
+      labels: <String, String>{},
+    );
+
+    testWidgets('antes da primeira resposta não diz que não há volume', (
+      tester,
+    ) async {
+      await _pump(
+        tester,
+        const DockerVolumesPage(),
+        seed: _state(inventoryLoaded: false),
+      );
+      expect(find.text('Nenhum volume encontrado'), findsNothing);
+      expect(find.textContaining('Aguardando os dados'), findsOneWidget);
+    });
+
+    testWidgets('desconectado e sem dados: diz isso, sem girar para sempre', (
+      tester,
+    ) async {
+      await _pump(
+        tester,
+        const DockerVolumesPage(),
+        seed: _state(inventoryLoaded: false, online: false),
+      );
+      expect(find.text('Sem dados deste servidor'), findsOneWidget);
+    });
+
+    testWidgets('a inspeção que falhou abre ao tentar de novo', (tester) async {
+      final api = _HostApi()..failingDetails = 1;
+      await _pump(
+        tester,
+        const DockerVolumesPage(),
+        api: api,
+        seed: _state(volumes: <DockerVolumeSummary>[volume]),
+      );
+      await tester.tap(find.text('dados'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Tentar novamente'));
+      await tester.pumpAndSettle();
+      expect(find.text('Tentar novamente'), findsNothing);
+      expect(find.text('/var/lib/docker/volumes/dados'), findsOneWidget);
+    });
+
+    testWidgets('o mesmo para a imagem', (tester) async {
+      final api = _HostApi()..failingDetails = 1;
+      await _pump(
+        tester,
+        const DockerImagesPage(),
+        api: api,
+        seed: _state(
+          images: const <DockerImageSummary>[
+            DockerImageSummary(
+              id: 'sha256:a',
+              repoTags: <String>['app:1'],
+              repoDigests: <String>[],
+              created: 1700000000,
+              size: 1000,
+              labels: <String, String>{},
+              containers: 0,
+            ),
+          ],
+        ),
+      );
+      await tester.tap(find.text('app:1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Tentar novamente'));
+      await tester.pumpAndSettle();
+      expect(find.text('Tentar novamente'), findsNothing);
+      expect(find.text('Camadas'), findsOneWidget);
+    });
+
+    testWidgets('detalhe que não carregou não vira "sem volume"', (
+      tester,
+    ) async {
+      final container = _container('id-1');
+      await _pump(
+        tester,
+        _opener(
+          (context) => showDockerContainerDetailSheet(
+            context,
+            container: container,
+            onAction: (_, _) async {},
+          ),
+        ),
+        api: _HostApi()..failingDetails = 1,
+        seed: _state(containers: <DockerContainerSummary>[container]),
+      );
+      await tester.tap(find.text('abrir'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.tap(find.text('Volumes'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Nenhum volume montado'), findsNothing);
+      expect(find.text('Tentar novamente'), findsWidgets);
+    });
+  });
+
+  group('Decisão da migração', () {
+    test('fica em execução até o desfecho chegar pelo SSE', () async {
+      final sse = _Sse();
+      final container = ProviderContainer(
+        overrides: <Override>[
+          apiClientProvider.overrideWithValue(
+            _ScriptedApi(
+              (call, _) => call.startsWith('POST')
+                  ? _transfer(7, 'awaiting_decision')
+                  : <String, dynamic>{'log': ''},
+            ),
+          ),
+          sseServiceProvider.overrideWith(() => sse),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.listen(dockerTransfersProvider, (_, _) {});
+      final notifier = container.read(dockerTransfersProvider.notifier)
+        ..applyTransferPayload(_transfer(7, 'awaiting_decision'));
+
+      await notifier.retireSource(7, retainDays: 7);
+      expect(container.read(dockerTransfersProvider).busy, <int>{7});
+
+      notifier.applyTransferPayload(_transfer(7, 'source_retired'));
+      expect(container.read(dockerTransfersProvider).busy, isEmpty);
+    });
+
+    testWidgets('concluída no histórico, ainda aponta quem segue a origem', (
+      tester,
+    ) async {
+      final central = _ScriptedApi(
+        (call, _) => call.endsWith('/followers')
+            ? <String, dynamic>{
+                'monitors': <dynamic>[
+                  <String, dynamic>{
+                    'id': 1,
+                    'name': 'Site',
+                    'container': 'a',
+                    'targetContainer': 'b',
+                  },
+                ],
+                'deployTargets': <dynamic>[],
+              }
+            : _page(<Map<String, dynamic>>[_transfer(7, 'completed')]),
+      );
+      await _pump(tester, const DockerTransfersPage(), central: central);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(ExpansionTile));
+      await tester.pumpAndSettle();
+      expect(find.text('Apontar para o destino'), findsOneWidget);
+    });
+
+    testWidgets('"Ver em Migrações" fecha também o detalhe do container', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1200, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final router = GoRouter(
+        initialLocation: '/docker/containers',
+        routes: <RouteBase>[
+          ShellRoute(
+            builder: (_, _, child) => Scaffold(body: child),
+            routes: <RouteBase>[
+              GoRoute(
+                path: '/docker/containers',
+                builder: (_, _) => _opener(
+                  (context) => showDialog<void>(
+                    context: context,
+                    builder: (_) => Dialog(
+                      child: _opener(
+                        (context) => showDockerTransferWizard(
+                          context,
+                          kind: 'project',
+                          sourceHost: _hostKey,
+                          sourceRef: 'portal',
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              GoRoute(
+                path: '/docker/transfers',
+                builder: (_, _) => const Text('aba migrações'),
+              ),
+            ],
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[
+            authProvider.overrideWith(_AdminAuth.new),
+            dockerProvider.overrideWith(
+              () => _DockerNotifier(_state(), <String, _HostApi>{
+                _hostKey: _HostApi(),
+              }),
+            ),
+            sseServiceProvider.overrideWith(_Sse.new),
+            apiClientProvider.overrideWithValue(
+              _ScriptedApi(
+                (call, _) => call.endsWith('/plan')
+                    ? <String, dynamic>{
+                        'spec': <String, dynamic>{},
+                        'checks': <dynamic>[],
+                        'blocked': false,
+                        'targetProject': 'portal',
+                        'compose': 'services: {}',
+                        'env': '',
+                      }
+                    : _transfer(7, 'running'),
+              ),
+            ),
+          ],
+          child: MaterialApp.router(
+            theme: AppTheme.light(),
+            routerConfig: router,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('abrir'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('abrir').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('servidor-agent-10'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Conferir'));
+      await tester.tap(find.text('Conferir'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Mover agora'));
+      await tester.tap(find.text('Mover agora'));
+      // Em andamento, o indicador não para: nada de pumpAndSettle.
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.ensureVisible(find.text('Ver em Migrações'));
+      await tester.tap(find.text('Ver em Migrações'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(find.text('aba migrações'), findsOneWidget);
+      expect(find.byType(Dialog), findsNothing);
+    });
   });
 }

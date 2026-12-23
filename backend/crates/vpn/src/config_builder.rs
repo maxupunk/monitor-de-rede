@@ -3,6 +3,8 @@
 //! Função pura: não toca no banco nem no disco, o que a torna trivialmente
 //! testável — e é o que permite ter um snapshot do arquivo inteiro no teste.
 
+use std::net::Ipv4Addr;
+
 use netmonitor_core::shared::errors::AppResult;
 
 use crate::{
@@ -78,7 +80,7 @@ pub fn build_interface_section(input: &ServerInterfaceInput) -> AppResult<String
 pub fn build_peer_section(peer: &PeerEntryInput) -> String {
     let safe_name = sanitize_for_config(&peer.name);
     let public_key = escape_wg_value(&peer.public_key);
-    let ip_address = strip_controls(&peer.ip_address);
+    let ip_address = strip_controls(peer.ip_address.trim());
     let mut lines = vec![
         format!("# {safe_name}"),
         "[Peer]".to_string(),
@@ -92,20 +94,40 @@ pub fn build_peer_section(peer: &PeerEntryInput) -> String {
     lines.join("\n")
 }
 
-/// Gera o arquivo completo, ignorando peers desabilitados (revogação imediata).
+/// Primeira linha de todo arquivo gerado aqui.
+const HEADER: &str = "# Gerado automaticamente pelo NetMonitor — não editar manualmente.";
+
+/// O mesmo arquivo sem peer nenhum; `None` quando não há o que tirar ou o
+/// arquivo não foi gerado pelo NetMonitor.
+#[must_use]
+pub fn strip_peers(contents: &str) -> Option<String> {
+    if !contents.starts_with(HEADER) {
+        return None;
+    }
+    let mut sections = contents.trim_end().split("\n\n");
+    let kept: Vec<&str> = sections.by_ref().take(2).collect();
+    sections.next()?;
+    Some(format!("{}\n", kept.join("\n\n")))
+}
+
+/// Gera o arquivo completo, ignorando peers desabilitados (revogação imediata)
+/// e os que não têm um IPv4.
+///
+/// O endereço vem do cadastro do dispositivo, que pode ter sido apagado: um
+/// `AllowedIPs = /32` invalida o arquivo inteiro — o `wg` recusaria tudo e a
+/// VPN pararia para todos. Um IPv4 fora da faixa continua no arquivo: tirar
+/// quem já está instalado é decisão do operador, que a lista de peers avisa.
 ///
 /// # Errors
 ///
 /// Falha quando o CIDR do servidor é inválido.
 pub fn build(server: &ServerInterfaceInput, peers: &[PeerEntryInput]) -> AppResult<String> {
-    let mut sections = vec![
-        "# Gerado automaticamente pelo NetMonitor — não editar manualmente.".to_string(),
-        build_interface_section(server)?,
-    ];
+    let mut sections = vec![HEADER.to_string(), build_interface_section(server)?];
     sections.extend(
         peers
             .iter()
             .filter(|peer| peer.enabled)
+            .filter(|peer| peer.ip_address.trim().parse::<Ipv4Addr>().is_ok())
             .map(build_peer_section),
     );
     Ok(format!("{}\n", sections.join("\n\n")))
@@ -135,6 +157,47 @@ mod tests {
             ip_address: "10.8.0.11".into(),
             enabled,
         }
+    }
+
+    #[test]
+    fn so_o_peer_sem_ipv4_fica_fora_do_arquivo() {
+        let sem_ip = PeerEntryInput {
+            ip_address: String::new(),
+            ..peer("sem-ip", true, None)
+        };
+        let de_fora = PeerEntryInput {
+            ip_address: "192.168.1.5".into(),
+            ..peer("de-fora", true, None)
+        };
+        let conf = build(
+            &servidor(false),
+            &[sem_ip, de_fora, peer("bom", true, None)],
+        )
+        .unwrap();
+        assert!(!conf.contains("AllowedIPs = /32"));
+        assert!(!conf.contains("PUB-sem-ip"));
+        assert!(
+            conf.contains("AllowedIPs = 192.168.1.5/32"),
+            "quem já está instalado não sai do arquivo em silêncio"
+        );
+        assert!(conf.contains("PUB-bom"));
+    }
+
+    #[test]
+    fn tirar_os_peers_deixa_o_mesmo_arquivo_que_um_servidor_vazio() {
+        let vazio = build(&servidor(false), &[]).unwrap();
+        let cheio = build(
+            &servidor(false),
+            &[peer("a", true, Some("PSK")), peer("b", true, None)],
+        )
+        .unwrap();
+        assert_eq!(strip_peers(&cheio).as_deref(), Some(vazio.as_str()));
+        assert_eq!(strip_peers(&vazio), None, "nada a tirar");
+        assert_eq!(
+            strip_peers("[Interface]\n\n[Peer]\n\n[Peer]\n"),
+            None,
+            "arquivo que não é nosso fica como está"
+        );
     }
 
     #[test]

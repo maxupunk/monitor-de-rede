@@ -9,6 +9,12 @@ Future<void> platformSaveOrShareBytes({
 }) async {
   final xfile = XFile.fromData(bytes, name: filename, mimeType: mimeType);
   await SharePlus.instance.share(
-    ShareParams(files: <XFile>[xfile], subject: filename),
+    ShareParams(
+      files: <XFile>[xfile],
+      // Fora da Web, `XFile.fromData` ignora `name`: o arquivo sairia com um
+      // nome aleatório.
+      fileNameOverrides: <String>[filename],
+      subject: filename,
+    ),
   );
 }

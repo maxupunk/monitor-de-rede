@@ -15,6 +15,8 @@
 //! 2. **Severidade pelos tópicos**: o adapter RouterOS corrige o `<pri>` fixo
 //!    da *action*. O parser apenas aplica os enriquecimentos registrados.
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Datelike, FixedOffset, TimeZone, Utc};
 use syslog_loose::{
     decompose_pri, IncompleteDate, Message, ProcId, SyslogFacility, SyslogSeverity, Variant,
@@ -33,6 +35,37 @@ pub struct ParsedLog {
     pub pid: Option<i32>,
     pub topics: Option<String>,
     pub message: String,
+}
+
+/// Os bytes recebidos, como texto que o banco aceita.
+///
+/// - **UTF-8** passa como está; o corte no teto de tamanho pode partir o último
+///   caractere, e só ele se perde.
+/// - **Latin-1**: equipamento antigo manda acento em um byte. Lida como UTF-8, a
+///   palavra viraria `usu\u{fffd}rio` e a busca não a acharia.
+/// - **NUL** vira espaço: o PostgreSQL recusa `0x00` em texto, e a recusa
+///   derrubaria o **lote inteiro** do escritor — até 500 linhas de outros
+///   equipamentos por causa de um datagrama.
+#[must_use]
+pub fn decode(bruto: &[u8]) -> Cow<'_, str> {
+    let texto = match std::str::from_utf8(bruto) {
+        Ok(texto) => Cow::Borrowed(texto),
+        Err(erro) if erro.error_len().is_some() && bruto[..erro.valid_up_to()].is_ascii() => {
+            Cow::Owned(bruto.iter().map(|byte| char::from(*byte)).collect())
+        }
+        Err(_) => String::from_utf8_lossy(bruto),
+    };
+    sem_nul(texto)
+}
+
+/// Troca o NUL por espaço — ver [`decode`].
+#[must_use]
+pub fn sem_nul(texto: Cow<'_, str>) -> Cow<'_, str> {
+    if texto.contains('\0') {
+        Cow::Owned(texto.replace('\0', " "))
+    } else {
+        texto
+    }
 }
 
 /// Parseia uma linha recebida em `recebido_em`.
@@ -94,7 +127,9 @@ fn converte(mensagem: Message<&str>) -> ParsedLog {
             _ => None,
         },
         topics,
-        message: mensagem.msg.to_owned(),
+        // O RFC 5424 marca a mensagem UTF-8 com um BOM. Invisível na tela, ele
+        // impediria `^padrão` de casar e daria outro hash ao mesmo padrão.
+        message: mensagem.msg.trim_start_matches('\u{feff}').to_owned(),
     }
 }
 
@@ -218,6 +253,35 @@ mod tests {
     fn a_quebra_de_linha_do_tcp_nao_entra_na_mensagem() {
         let linha = parse("<134>Aug 15 10:23:45 host app: mensagem\r\n", agora());
         assert_eq!(linha.message, "mensagem");
+    }
+
+    #[test]
+    fn o_nul_no_meio_da_linha_nao_chega_ao_banco() {
+        // O PostgreSQL recusa `0x00` em texto e o lote inteiro se perderia.
+        let texto = decode(b"<30>Aug 15 10:30:45 ap hostapd: wlan0\0up\0");
+        assert!(!texto.contains('\0'));
+        let linha = parse(texto.trim(), agora());
+        assert_eq!(linha.message, "wlan0 up");
+        // Sem NUL e já em UTF-8 não há cópia.
+        assert!(matches!(decode("ação".as_bytes()), Cow::Borrowed("ação")));
+    }
+
+    #[test]
+    fn o_acento_em_latin1_e_lido_e_o_utf8_cortado_nao_vira_lixo() {
+        assert_eq!(decode(b"usu\xe1rio inv\xe1lido"), "usuário inválido");
+        // Cortado no teto, no meio do `ã` (0xC3 0xA3): só o fim se perde.
+        assert_eq!(decode(b"conex\xc3\xa3o n\xc3"), "conexão n\u{fffd}");
+        // UTF-8 com um byte estragado continua sendo UTF-8.
+        assert_eq!(decode(b"conex\xc3\xa3o \xff ok"), "conexão \u{fffd} ok");
+    }
+
+    #[test]
+    fn o_bom_do_rfc5424_nao_entra_na_mensagem() {
+        let linha = parse(
+            "<165>1 2026-08-15T10:31:02Z servidor app - - - \u{feff}link down",
+            agora(),
+        );
+        assert_eq!(linha.message, "link down");
     }
 
     #[test]

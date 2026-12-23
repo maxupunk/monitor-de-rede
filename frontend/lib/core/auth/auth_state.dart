@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/legacy.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/area_access.dart';
 import 'package:netmonitor_app/core/auth/auth_storage.dart';
+import 'package:netmonitor_app/core/auth/session_scoped_store.dart';
 import 'package:netmonitor_app/core/navigation/nav_models.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
@@ -90,6 +91,7 @@ class AuthState {
     this.loading = false,
     this.savingMenu = false,
     this.error,
+    this.notice,
     this.needsSetup,
     this.currentArea = ProductArea.core,
     this.initialized = false,
@@ -101,6 +103,9 @@ class AuthState {
   final bool loading;
   final bool savingMenu;
   final String? error;
+
+  /// Por que a sessão acabou sem a pessoa pedir — a tela de login explica.
+  final String? notice;
   final bool? needsSetup;
   final ProductArea currentArea;
   final bool initialized;
@@ -137,6 +142,8 @@ class AuthState {
     bool? savingMenu,
     String? error,
     bool clearError = false,
+    String? notice,
+    bool clearNotice = false,
     bool? needsSetup,
     bool clearNeedsSetup = false,
     ProductArea? currentArea,
@@ -149,12 +156,30 @@ class AuthState {
       loading: loading ?? this.loading,
       savingMenu: savingMenu ?? this.savingMenu,
       error: clearError ? null : (error ?? this.error),
+      notice: clearNotice ? null : (notice ?? this.notice),
       needsSetup: clearNeedsSetup ? null : (needsSetup ?? this.needsSetup),
       currentArea: currentArea ?? this.currentArea,
       initialized: initialized ?? this.initialized,
     );
   }
 }
+
+/// `role` do `user:access_updated` quando a central encerrou a sessão (conta
+/// desativada, excluída ou senha trocada).
+const String revokedRole = 'revoked';
+
+const Duration _logoutNoticeTimeout = Duration(seconds: 3);
+
+const String _sessionExpiredNotice =
+    'Sua sessão terminou. Entre novamente para voltar de onde parou.';
+
+/// O motivo do fim da sessão que a central avisa pelo SSE.
+String _revokedNotice(Object? reason) => switch (reason) {
+  'password' => 'A senha deste usuário foi trocada. Entre com a senha nova.',
+  'disabled' => 'Este usuário foi desativado. Procure um administrador.',
+  'deleted' => 'Este usuário foi excluído. Procure um administrador.',
+  _ => _sessionExpiredNotice,
+};
 
 class AuthNotifier extends Notifier<AuthState> {
   final AuthStorage _storage = AuthStorage();
@@ -163,9 +188,12 @@ class AuthNotifier extends Notifier<AuthState> {
   AuthState build() {
     ref.listen<int>(sessionExpiredSignalProvider, (prev, next) {
       if (prev != null && next != prev && state.isAuthenticated) {
-        _clearLocalSession();
+        _clearLocalSession(notice: _sessionExpiredNotice);
       }
     });
+    ref.onDispose(
+      SessionScopedStore.onPersistentSessionCleared(handleSignedOutElsewhere),
+    );
     return const AuthState();
   }
 
@@ -181,6 +209,15 @@ class AuthNotifier extends Notifier<AuthState> {
       user: parsedUser,
       rememberMe: loaded.rememberMe,
       initialized: true,
+    );
+  }
+
+  /// Outra aba do navegador saiu da sessão gravada: esta sai junto. Sessão
+  /// que vive só nesta aba ("Permanecer logado" desmarcado) não é afetada.
+  void handleSignedOutElsewhere() {
+    if (!state.isAuthenticated || !state.rememberMe) return;
+    _clearLocalSession(
+      notice: 'A sessão foi encerrada em outra aba deste navegador.',
     );
   }
 
@@ -217,7 +254,7 @@ class AuthNotifier extends Notifier<AuthState> {
     String password, {
     bool rememberMe = true,
   }) async {
-    state = state.copyWith(loading: true, clearError: true);
+    state = state.copyWith(loading: true, clearError: true, clearNotice: true);
     try {
       final response = await ref
           .read(apiClientProvider)
@@ -298,6 +335,9 @@ class AuthNotifier extends Notifier<AuthState> {
       state = state.copyWith(
         loading: false,
         error: _describeError(err, 'Falha ao concluir a instalação.'),
+        // Outra pessoa concluiu antes: sem isto o roteador prende em `/setup`,
+        // e a mensagem manda para um login que não abre.
+        needsSetup: err is ApiException && err.isConflict ? false : null,
       );
       return false;
     }
@@ -310,6 +350,9 @@ class AuthNotifier extends Notifier<AuthState> {
       final response = await ref
           .read(apiClientProvider)
           .get<dynamic>('/auth/me');
+      // Saiu (ou trocou de conta) enquanto a resposta vinha: gravá-la traria
+      // de volta a sessão encerrada.
+      if (state.token != token) return;
       final user = AuthUser.tryFromJson(response);
       if (user != null) {
         state = state.copyWith(user: user);
@@ -320,8 +363,8 @@ class AuthNotifier extends Notifier<AuthState> {
         );
       }
     } catch (err) {
-      if (err is ApiException && err.isUnauthorized) {
-        await logout();
+      if (err is ApiException && err.isUnauthorized && state.token == token) {
+        await _clearLocalSession(notice: _sessionExpiredNotice);
       }
     }
   }
@@ -332,6 +375,11 @@ class AuthNotifier extends Notifier<AuthState> {
     if (current == null) return;
     final userId = payload['userId'];
     if (userId is! num || userId.toInt() != current.id) return;
+
+    if (payload['role'] == revokedRole) {
+      _clearLocalSession(notice: _revokedNotice(payload['reason']));
+      return;
+    }
 
     final nextRole = UserRole.tryParse(payload['role']) ?? current.role;
     final nextAreaRoles = parseAreaRoles(payload['areaRoles']);
@@ -391,7 +439,12 @@ class AuthNotifier extends Notifier<AuthState> {
         redirectTo ?? '/login';
     try {
       if (token != null && token.isNotEmpty) {
-        await ref.read(apiClientProvider).post<dynamic>('/auth/logout');
+        // Só registra a saída na auditoria: central fora do ar não segura a
+        // pessoa na sessão.
+        await ref
+            .read(apiClientProvider)
+            .post<dynamic>('/auth/logout')
+            .timeout(_logoutNoticeTimeout);
       }
     } catch (_) {
       // Limpeza local continua obrigatória mesmo se o token já expirou.
@@ -420,13 +473,16 @@ class AuthNotifier extends Notifier<AuthState> {
     );
   }
 
-  Future<void> _clearLocalSession() async {
+  Future<void> _clearLocalSession({String? notice}) async {
     ref.read(sessionTokenProvider.notifier).state = null;
-    await _storage.clear();
+    await _storage.clear(persistent: state.rememberMe);
     state = state.copyWith(
+      savingMenu: false,
       clearToken: true,
       clearUser: true,
       clearError: true,
+      notice: notice,
+      clearNotice: notice == null,
       currentArea: ProductArea.core,
     );
   }

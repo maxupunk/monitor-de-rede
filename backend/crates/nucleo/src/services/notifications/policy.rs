@@ -67,7 +67,7 @@ pub const RETRY_WINDOW_HOURS: i64 = 24;
 const RETRY_MIN_SECONDS: i64 = 60;
 const RETRY_MAX_SECONDS: i64 = 15 * 60;
 
-/// Quando repetir uma mensagem pedida em `created_at` que nenhum canal
+/// Quando repetir uma mensagem que espera desde `created_at` e nenhum canal
 /// aceitou; `None` = prazo esgotado.
 ///
 /// A espera é a idade da mensagem, entre um e quinze minutos: dobra a cada
@@ -149,6 +149,8 @@ pub enum SuppressReason {
     Maintenance,
     /// Nenhum canal aceitou a mensagem dentro do prazo de repetição.
     Undelivered,
+    /// O alerta foi encerrado por alguém, ou apagado, antes de a mensagem sair.
+    Withdrawn,
 }
 
 impl SuppressReason {
@@ -161,6 +163,7 @@ impl SuppressReason {
             Self::Inhibited => "inhibited",
             Self::Maintenance => "maintenance",
             Self::Undelivered => "undelivered",
+            Self::Withdrawn => "withdrawn",
         }
     }
 }

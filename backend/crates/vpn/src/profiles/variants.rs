@@ -276,6 +276,26 @@ pub fn linux_bash_variant(context: &PeerConfigContext, conf_content: &str) -> Ar
             .to_string(),
         "  exit 1".to_string(),
         "fi".to_string(),
+    ]);
+    if context
+        .dns_servers
+        .as_deref()
+        .is_some_and(|dns| !dns.trim().is_empty())
+    {
+        // Com `DNS =` no perfil o `wg-quick` chama o `resolvconf`, que nem toda
+        // distribuição traz: sem ele o túnel inteiro é desfeito.
+        lines.extend([
+            String::new(),
+            "# Sem resolvconf o wg-quick derruba o tunel ao aplicar o DNS: melhor subir sem ele."
+                .to_string(),
+            "if ! command -v resolvconf >/dev/null 2>&1; then".to_string(),
+            "  sed -i '/^DNS *=/d' \"$CONF\"".to_string(),
+            "  echo 'Aviso: resolvconf nao encontrado; o tunel sobe sem trocar o DNS desta maquina.' >&2"
+                .to_string(),
+            "fi".to_string(),
+        ]);
+    }
+    lines.extend([
         String::new(),
         step("Sobe o túnel agora e a cada reinício"),
         "if command -v systemctl >/dev/null 2>&1; then".to_string(),
@@ -489,6 +509,19 @@ mod tests {
     #[test]
     fn o_powershell_bate_com_o_esperado() {
         insta::assert_snapshot!(windows_winget_variant(&contexto(), CONF).content);
+    }
+
+    #[test]
+    fn dns_sem_resolvconf_nao_impede_o_tunel_de_subir() {
+        let sem_dns = linux_bash_variant(&contexto(), CONF).content;
+        assert!(!sem_dns.contains("resolvconf"));
+
+        let mut context = contexto();
+        context.dns_servers = Some("1.1.1.1".into());
+        let content = linux_bash_variant(&context, CONF).content;
+        let ajuste = content.find("sed -i '/^DNS *=/d'").expect("tira o DNS");
+        let subida = content.find("systemctl restart").expect("sobe o túnel");
+        assert!(ajuste < subida);
     }
 
     #[test]

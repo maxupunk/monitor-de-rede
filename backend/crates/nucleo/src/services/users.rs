@@ -4,23 +4,25 @@
 //! último administrador e política de acesso ficam aqui para serem usadas por
 //! qualquer interface futura sem duplicar regra de negócio.
 
-use std::str::FromStr;
+use std::{collections::HashMap, str::FromStr};
 
 use axum::http::Method;
 use loco_rs::model::ModelError;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
-    IntoActiveModel, ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+    prelude::DateTimeWithTimeZone, ActiveModelTrait, ColumnTrait, ConnectionTrait,
+    DatabaseConnection, EntityTrait, IntoActiveModel, ModelTrait, QueryFilter, QueryOrder,
+    QuerySelect, Select, Set,
 };
 use validator::Validate;
 
 use crate::{
     dtos::users::{CreateUserInput, UpdateUserInput},
     models::{
-        _entities::users,
+        _entities::{audit_logs, users},
         users::{self as user_model, RegisterParams},
     },
     services::{
+        audit::AuditAction,
         auth::setup::map_model_error,
         shared::{
             errors::{AppError, AppResult},
@@ -34,12 +36,14 @@ use crate::{
 pub use netmonitor_core::roles::{AreaAccess, Role};
 
 /// Rotas de plugin de dispositivo: `/api/plugins*`, `/api/plugin-runs*`,
-/// `/api/plugin-approvals*`, `/api/plugin-auto-accept*` e as de plugin e
-/// credencial sob `/api/devices/{id}`.
+/// `/api/plugin-approvals*`, `/api/plugin-auto-accept*` e as de plugin,
+/// credencial e acesso dedicado (ADR 016) sob `/api/devices/{id}`.
 fn is_plugin_path(path: &str) -> bool {
     path.starts_with("/api/plugin")
         || (path.starts_with("/api/devices/")
-            && (path.contains("/plugins") || path.contains("/credentials")))
+            && ["/plugins", "/credentials", "/access"]
+                .iter()
+                .any(|part| path.contains(part)))
 }
 
 /// Política única das rotas protegidas.
@@ -143,6 +147,14 @@ pub fn request_is_allowed(role: Role, method: &Method, path: &str) -> bool {
             || role.can_manage_docker();
     }
 
+    // A configuração de um dispositivo VPN leva a chave privada, entregue uma
+    // vez só: quem apenas consulta não pode lê-la nem gastá-la.
+    if path.starts_with("/api/vpn/peers/")
+        && (path.ends_with("/config") || path.ends_with("/qrcode"))
+    {
+        return role.can_write();
+    }
+
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || role.can_write()
 }
 
@@ -161,6 +173,25 @@ impl<'a> UserService<'a> {
             .order_by_asc(users::Column::Name)
             .all(self.db)
             .await?)
+    }
+
+    /// O último login de cada usuário, pela trilha de auditoria (que tem prazo
+    /// de retenção: quem não entra há mais tempo fica sem data).
+    pub async fn last_logins(&self) -> AppResult<HashMap<i64, DateTimeWithTimeZone>> {
+        let rows: Vec<(Option<i64>, DateTimeWithTimeZone)> = audit_logs::Entity::find()
+            .select_only()
+            .column(audit_logs::Column::UserId)
+            .column_as(audit_logs::Column::CreatedAt.max(), "last_login_at")
+            .filter(audit_logs::Column::Action.eq(AuditAction::Login.as_str()))
+            .filter(audit_logs::Column::UserId.is_not_null())
+            .group_by(audit_logs::Column::UserId)
+            .into_tuple()
+            .all(self.db)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(user_id, at)| Some((user_id?, at)))
+            .collect())
     }
 
     pub async fn find(&self, id: i64) -> AppResult<users::Model> {
@@ -304,18 +335,26 @@ impl<'a> UserService<'a> {
             return Ok(());
         }
 
-        let active_admins = users::Entity::find()
-            .filter(users::Column::Role.eq(Role::ADMIN))
-            .filter(users::Column::Active.eq(true))
-            .count(db)
-            .await?;
-        if active_admins <= 1 {
+        if active_admins_locked().all(db).await?.len() <= 1 {
             return Err(AppError::conflict(
                 "Mantenha ao menos um administrador ativo no sistema.",
             ));
         }
         Ok(())
     }
+}
+
+/// Os administradores ativos, com as linhas travadas até o fim da transação: no
+/// PostgreSQL, dois administradores que se rebaixassem ao mesmo tempo veriam,
+/// cada um, dois ativos — e o sistema ficaria sem nenhum. O segundo agora
+/// espera o primeiro e conta de novo. O SQLite ignora a trava: ali o
+/// `begin_write` já põe os escritores em fila.
+fn active_admins_locked() -> Select<users::Entity> {
+    users::Entity::find()
+        .filter(users::Column::Role.eq(Role::ADMIN))
+        .filter(users::Column::Active.eq(true))
+        .order_by_asc(users::Column::Id)
+        .lock_exclusive()
 }
 
 fn validation_error_for_password(error: validator::ValidationError) -> AppError {
@@ -346,6 +385,8 @@ mod tests {
             "/api/plugin-approvals/9:1",
             "/api/devices/4/plugins/2/actions/detect",
             "/api/devices/4/credentials",
+            "/api/devices/4/access/dedicated",
+            "/api/devices/4/access/dedicated/rotate",
         ] {
             assert!(
                 request_is_allowed(Role::Admin, &Method::POST, path),
@@ -407,6 +448,27 @@ mod tests {
             &Method::DELETE,
             "/api/users/2"
         ));
+    }
+
+    #[test]
+    fn chave_do_dispositivo_vpn_nao_e_leitura() {
+        for path in ["/api/vpn/peers/3/config", "/api/vpn/peers/3/qrcode"] {
+            assert!(!request_is_allowed(Role::Viewer, &Method::GET, path));
+            assert!(request_is_allowed(Role::Operator, &Method::GET, path));
+        }
+        assert!(request_is_allowed(
+            Role::Viewer,
+            &Method::GET,
+            "/api/vpn/peers"
+        ));
+    }
+
+    #[test]
+    fn contagem_de_administradores_trava_as_linhas_no_postgres() {
+        use sea_orm::{DatabaseBackend, QueryTrait};
+        let sql = |backend| active_admins_locked().build(backend).to_string();
+        assert!(sql(DatabaseBackend::Postgres).ends_with("FOR UPDATE"));
+        assert!(!sql(DatabaseBackend::Sqlite).contains("FOR UPDATE"));
     }
 
     #[test]

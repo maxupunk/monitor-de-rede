@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
+import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/storage_models.dart';
@@ -54,7 +55,16 @@ class StoragesNotifier extends Notifier<StoragesState> {
   final LatestRequest _storagesRequest = LatestRequest();
 
   @override
-  StoragesState build() => const StoragesState();
+  StoragesState build() {
+    // O que mudou com o stream fora do ar não é reenviado.
+    ref.onDispose(
+      ref.read(sseServiceProvider.notifier).onEvent(<String>[
+        'stream:connected',
+        'stream:resync',
+      ], (_, _) => refreshIfLoaded()),
+    );
+    return const StoragesState();
+  }
 
   ApiClient get _api => ref.read(apiClientProvider);
 

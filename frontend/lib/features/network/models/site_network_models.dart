@@ -151,6 +151,7 @@ class ProbeModel {
     this.version,
     this.lastHeartbeatAt,
     this.createdAt,
+    this.isAgent = false,
   });
 
   final int id;
@@ -162,6 +163,9 @@ class ProbeModel {
   final String status;
   final String? lastHeartbeatAt;
   final String? createdAt;
+
+  /// É o agente de um servidor: quem o gerencia é a tela de Servidores.
+  final bool isAgent;
 
   /// Ocupada também está de pé: só está medindo agora.
   bool get isOnline => status == 'online' || status == 'busy';
@@ -181,6 +185,7 @@ class ProbeModel {
       lastHeartbeatAt:
           (json['lastHeartbeatAt'] ?? json['lastSeenAt']) as String?,
       createdAt: json['createdAt'] as String?,
+      isAgent: asJsonMap(json['configuration'])['role'] == 'agent',
     );
   }
 
@@ -195,6 +200,7 @@ class ProbeModel {
       status: status ?? this.status,
       lastHeartbeatAt: lastHeartbeatAt ?? this.lastHeartbeatAt,
       createdAt: createdAt,
+      isAgent: isAgent,
     );
   }
 }

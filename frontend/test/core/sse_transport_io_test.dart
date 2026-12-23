@@ -35,4 +35,33 @@ void main() {
     );
     expect(messages, hasLength(1));
   });
+
+  test('servidor que aceita e nunca responde também é queda', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    final sockets = <Socket>[];
+    server.listen(sockets.add);
+    addTearDown(() {
+      for (final socket in sockets) {
+        socket.destroy();
+      }
+    });
+
+    final failed = Completer<Object>();
+    final transport = IoSseTransport(
+      idleTimeout: const Duration(milliseconds: 300),
+    );
+    addTearDown(transport.close);
+    transport.connect(
+      url: Uri.parse('http://127.0.0.1:${server.port}/'),
+      onOpen: () {},
+      onMessage: (_) {},
+      onError: failed.complete,
+    );
+
+    expect(
+      await failed.future.timeout(const Duration(seconds: 5)),
+      isA<TimeoutException>(),
+    );
+  });
 }

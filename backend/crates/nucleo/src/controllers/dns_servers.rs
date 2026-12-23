@@ -1,6 +1,9 @@
 //! Cadastro de resolvedores DNS usado pelos monitores e pelo benchmark.
 
-use axum::{http::StatusCode, response::IntoResponse};
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+};
 use loco_rs::prelude::*;
 use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
 
@@ -8,6 +11,7 @@ use crate::{
     dtos::resources::DnsServerInput,
     models::dns_servers,
     services::{
+        audit::{record, AuditAction, ResourceType},
         network_tools::dns::latency::parse_server_address,
         shared::errors::{AppError, AppResult},
     },
@@ -62,6 +66,27 @@ impl From<dns_servers::Model> for DnsServerResponse {
         }
     }
 }
+/// Só o nome vai para a trilha: a URL de um DoH pode levar o identificador da
+/// conta no provedor.
+async fn audit_change(
+    ctx: &AppContext,
+    headers: &HeaderMap,
+    action: AuditAction,
+    server: (i64, &str),
+    change: &str,
+) {
+    let description = format!("Servidor DNS {} {change}", server.1);
+    record(
+        &ctx.db,
+        headers,
+        action,
+        ResourceType::DnsServer,
+        server,
+        description,
+    )
+    .await;
+}
+
 async fn index(State(ctx): State<AppContext>) -> AppResult<Response> {
     let rows = dns_servers::Entity::find()
         .order_by_asc(dns_servers::Column::Name)
@@ -75,6 +100,7 @@ async fn index(State(ctx): State<AppContext>) -> AppResult<Response> {
 }
 async fn store(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Json(input): Json<DnsServerInput>,
 ) -> AppResult<Response> {
     let name = input
@@ -111,10 +137,19 @@ async fn store(
     }
     .insert(&ctx.db)
     .await?;
+    audit_change(
+        &ctx,
+        &headers,
+        AuditAction::Create,
+        (row.id, &row.name),
+        "cadastrado",
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(DnsServerResponse::from(row))).into_response())
 }
 async fn update(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(input): Json<DnsServerInput>,
 ) -> AppResult<Response> {
@@ -162,14 +197,33 @@ async fn update(
     }
     .update(&ctx.db)
     .await?;
+    let change = if (&row.address, &row.protocol) == (&current.address, &current.protocol) {
+        "atualizado"
+    } else {
+        "atualizado (endereço alterado)"
+    };
+    audit_change(
+        &ctx,
+        &headers,
+        AuditAction::Update,
+        (row.id, &row.name),
+        change,
+    )
+    .await;
     Ok(format::json(DnsServerResponse::from(row))?)
 }
-async fn destroy(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
+async fn destroy(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
     let row = dns_servers::Entity::find_by_id(id)
         .one(&ctx.db)
         .await?
         .ok_or_else(|| AppError::not_found("Servidor DNS não encontrado"))?;
+    let name = row.name.clone();
     row.delete(&ctx.db).await?;
+    audit_change(&ctx, &headers, AuditAction::Delete, (id, &name), "excluído").await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 pub fn routes() -> Routes {

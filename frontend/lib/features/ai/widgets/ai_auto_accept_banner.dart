@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_conversation_actions.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -28,6 +29,7 @@ class AiAutoAcceptBanner extends ConsumerWidget {
 
     var accepted = false;
     var submitting = false;
+    String? error;
 
     await showDialog<void>(
       context: context,
@@ -80,6 +82,13 @@ class AiAutoAcceptBanner extends ConsumerWidget {
                         style: TextStyle(fontSize: 13),
                       ),
                     ),
+                    if (error != null) ...<Widget>[
+                      const SizedBox(height: 8),
+                      NestedPanel(
+                        tone: SemanticTone.error,
+                        child: Text(error!),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -97,13 +106,22 @@ class AiAutoAcceptBanner extends ConsumerWidget {
                   ),
                   onPressed: accepted && !submitting
                       ? () async {
-                          setModalState(() => submitting = true);
-                          await ref
+                          setModalState(() {
+                            submitting = true;
+                            error = null;
+                          });
+                          final failure = await ref
                               .read(aiChatProvider.notifier)
                               .enableAutoAccept(deviceId);
-                          if (dialogCtx.mounted) {
+                          if (!dialogCtx.mounted) return;
+                          if (failure == null) {
                             Navigator.of(dialogCtx).pop();
+                            return;
                           }
+                          setModalState(() {
+                            submitting = false;
+                            error = failure;
+                          });
                         }
                       : null,
                   child: submitting
@@ -122,8 +140,19 @@ class AiAutoAcceptBanner extends ConsumerWidget {
     );
   }
 
-  Future<void> _stopAutoAccept(WidgetRef ref, int deviceId) async {
-    await ref.read(aiChatProvider.notifier).disableAutoAccept(deviceId);
+  Future<void> _stopAutoAccept(
+    BuildContext context,
+    WidgetRef ref,
+    int deviceId,
+  ) async {
+    final error = await ref
+        .read(aiChatProvider.notifier)
+        .disableAutoAccept(deviceId);
+    if (error == null || !context.mounted) return;
+    showAiActionError(
+      context,
+      'O modo automático continua ativo: $error Tente parar de novo.',
+    );
   }
 
   @override
@@ -165,7 +194,7 @@ class AiAutoAcceptBanner extends ConsumerWidget {
                 backgroundColor: semantics.onError,
                 foregroundColor: semantics.error,
               ),
-              onPressed: () => _stopAutoAccept(ref, deviceId),
+              onPressed: () => _stopAutoAccept(context, ref, deviceId),
               child: const Text('Parar'),
             ),
           ],

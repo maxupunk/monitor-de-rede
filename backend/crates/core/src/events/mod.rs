@@ -9,7 +9,7 @@ pub mod interest;
 pub mod notice;
 pub mod presence;
 
-pub use audience::EventAudience;
+pub use audience::{access_change_for, EventAudience};
 pub use bus::{DomainEvent, EncodedEvent, EventBus};
 pub use interest::Interests;
 pub use presence::Presence;

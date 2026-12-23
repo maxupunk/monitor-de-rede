@@ -407,7 +407,8 @@ pub struct Ask {
 }
 
 /// Enfileira e dispara. O mesmo aviso (`delivery_id`) não compila duas vezes,
-/// e o mesmo commit já compilado (ou em curso) no mesmo ref também não.
+/// e o commit em que o ref já está (compilado ou em curso) também não. O ref
+/// que **volta** a um commit anterior (`push --force`) ganha uma linha nova.
 ///
 /// O commit que chega por **outro** ref (a `main` avançada para a `staging`)
 /// ganha uma linha própria na fila: na vez dela o [`runner`] aproveita as
@@ -429,6 +430,7 @@ pub async fn request(ctx: &AppContext, ask: Ask) -> AppResult<Option<deploy_buil
     // Conferir, substituir e inserir numa transação só: dois avisos (ou dois
     // cliques) ao mesmo tempo não viram duas compilações.
     let txn = begin_write(&ctx.db).await?;
+    super::applications::lock(&txn, ask.application_id).await?;
     if let Some(delivery) = &ask.delivery_id {
         let seen = deploy_builds::Entity::find()
             .select_only()
@@ -442,24 +444,24 @@ pub async fn request(ctx: &AppContext, ask: Ask) -> AppResult<Option<deploy_buil
             return Ok(None);
         }
     }
-    // Pelo push, o mesmo commit no mesmo ref não volta à fila nem depois de
+    // Pelo push, o commit em que o ref já está não volta à fila nem depois de
     // pronto. O pedido manual só espera o que está em curso, em qualquer ref.
-    let push = ask.trigger == BuildTrigger::Push;
-    let busy: &[&str] = if push {
-        &["queued", "running", "succeeded"]
-    } else {
-        &["queued", "running"]
-    };
-    let mut same = deploy_builds::Entity::find()
+    let commits = deploy_builds::Entity::find()
         .select_only()
-        .column(deploy_builds::Column::Id)
-        .filter(deploy_builds::Column::ApplicationId.eq(ask.application_id))
-        .filter(deploy_builds::Column::CommitSha.eq(commit.as_str()))
-        .filter(deploy_builds::Column::Status.is_in(busy.iter().copied()));
-    if push {
-        same = same.filter(of_reference());
-    }
-    if same.into_tuple::<i64>().one(&txn).await?.is_some() {
+        .column(deploy_builds::Column::CommitSha)
+        .filter(deploy_builds::Column::ApplicationId.eq(ask.application_id));
+    let same = if ask.trigger == BuildTrigger::Push {
+        commits
+            .filter(of_reference())
+            .filter(deploy_builds::Column::Status.is_in(["queued", "running", "succeeded"]))
+            .order_by_desc(deploy_builds::Column::Id)
+    } else {
+        commits
+            .filter(deploy_builds::Column::CommitSha.eq(commit.as_str()))
+            .filter(deploy_builds::Column::Status.is_in(["queued", "running"]))
+    };
+    let same = same.into_tuple::<String>().one(&txn).await?;
+    if same.is_some_and(|same| same == commit) {
         return Ok(None);
     }
     // A que ainda espera, da mesma aplicação e ref, sai da fila.

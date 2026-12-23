@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/areas/area_models.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/core/presentation/widgets/snmp_credential_dropdown.dart';
@@ -574,6 +576,7 @@ class _SnmpProfilesBodyState extends ConsumerState<_SnmpProfilesBody> {
   @override
   Widget build(BuildContext context) {
     final profiles = ref.watch(snmpProfilesProvider);
+    final canWrite = ref.watch(authProvider).canWriteIn(ProductArea.network);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -587,11 +590,12 @@ class _SnmpProfilesBodyState extends ConsumerState<_SnmpProfilesBody> {
               '${profiles.length} perfis disponíveis',
               style: context.textTheme.labelLarge,
             ),
-            OutlinedButton.icon(
-              onPressed: () => setState(() => _creating = !_creating),
-              icon: Icon(_creating ? Icons.close : Icons.add, size: 18),
-              label: Text(_creating ? 'Fechar formulário' : 'Novo perfil'),
-            ),
+            if (canWrite)
+              OutlinedButton.icon(
+                onPressed: () => setState(() => _creating = !_creating),
+                icon: Icon(_creating ? Icons.close : Icons.add, size: 18),
+                label: Text(_creating ? 'Fechar formulário' : 'Novo perfil'),
+              ),
           ],
         ),
         if (_creating) ...<Widget>[
@@ -696,7 +700,7 @@ class _SnmpProfilesBodyState extends ConsumerState<_SnmpProfilesBody> {
                         : SemanticTone.primary,
                     compact: true,
                   ),
-                  if (!p.isBuiltin)
+                  if (canWrite && !p.isBuiltin)
                     IconButton(
                       tooltip: 'Excluir perfil',
                       icon: const Icon(Icons.delete_outline, size: 18),

@@ -2,8 +2,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
-import 'package:netmonitor_app/core/network/sse_client.dart';
-import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/link_test_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
@@ -12,6 +10,7 @@ import 'package:netmonitor_app/features/network/providers/topology_provider.dart
 import 'package:netmonitor_app/features/network/widgets/link_tests/link_test_schedule_sheet.dart';
 import 'package:netmonitor_app/features/network/widgets/link_tests/link_test_telemetry_cards.dart';
 import 'package:netmonitor_app/features/network/widgets/link_tests/link_test_wizard_sheet.dart';
+import 'package:netmonitor_app/core/realtime/stream_resync.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -289,14 +288,11 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
         state.activeTests.where((t) => t.id != _dismissedId).firstOrNull;
     final compareA = state.tests[_compareA];
     final compareB = state.tests[_compareB];
-    // Reconectou: o que terminou durante a queda não é reenviado.
-    ref.listen(sseServiceProvider.select((s) => s.connectionState), (
-      previous,
-      next,
-    ) {
-      if (next == SseConnectionState.connected && previous != next) {
-        ref.read(linkTestsProvider.notifier).resyncActive();
-      }
+    listenStreamReconnect(ref, () {
+      ref.read(linkTestsProvider.notifier)
+        ..resyncActive()
+        ..fetchSchedules();
+      _reloadPage(page: state.page);
     });
 
     final activeFilterCount =

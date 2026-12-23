@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use loco_rs::app::AppContext;
+use sea_orm::DatabaseTransaction;
 use tokio::sync::Notify;
 
 use agent_protocol::{docker::stacks::validate_image_tag, policy::Permission};
@@ -101,13 +102,27 @@ fn scheduled_status(
     if when == DeployWhen::Now {
         return (RunStatus::Queued, None);
     }
-    match Window::from_columns(target.window_start.as_deref(), target.window_end.as_deref()) {
-        Ok(Some(window)) if !window.contains(now.time()) => (
-            RunStatus::Scheduled,
-            Some(window.next_opening(now).with_timezone(&Utc)),
-        ),
-        _ => (RunStatus::Queued, None),
+    match window_of(target) {
+        None => (RunStatus::Queued, None),
+        Some(window) => match reopening(&window, now) {
+            Some(opening) => (RunStatus::Scheduled, Some(opening)),
+            // Dentro da janela o instante também fica gravado: é ele que diz ao
+            // despachante que este deploy respeita a janela, se ela fechar
+            // antes de chegar a vez dele.
+            None => (RunStatus::Queued, Some(now.with_timezone(&Utc))),
+        },
     }
+}
+
+fn window_of(target: &deploy_targets::Model) -> Option<Window> {
+    Window::from_columns(target.window_start.as_deref(), target.window_end.as_deref())
+        .ok()
+        .flatten()
+}
+
+/// Quando a janela volta a abrir; `None` com ela aberta.
+fn reopening(window: &Window, now: DateTime<Local>) -> Option<DateTime<Utc>> {
+    (!window.contains(now.time())).then(|| window.next_opening(now).with_timezone(&Utc))
 }
 
 /// O `.env` com que o deploy sobe.
@@ -133,8 +148,44 @@ struct Ask<'a> {
     after_run_id: Option<i64>,
 }
 
+/// O que um pedido encontrou.
+enum Requested {
+    Created(deploy_runs::Model),
+    /// O alvo já está nesta versão, ou a caminho dela, por este deploy.
+    AlreadyThere(deploy_runs::Model),
+}
+
+/// Cria o deploy de um aviso, salvo se o alvo já estiver nesta versão. A
+/// conferência e a criação são uma coisa só: dois avisos do mesmo commit ao
+/// mesmo tempo não viram dois deploys.
+async fn create_once(ctx: &AppContext, ask: Ask<'_>) -> AppResult<Requested> {
+    let txn = begin_write(&ctx.db).await?;
+    applications::lock_target(&txn, ask.target.id).await?;
+    let current = runs::at_version(
+        &txn,
+        ask.target.id,
+        &ask.revision.commit_sha,
+        &ask.revision.image_tag,
+    )
+    .await?;
+    if let Some(run) = current {
+        return Ok(Requested::AlreadyThere(run));
+    }
+    create_in(ctx, txn, ask).await.map(Requested::Created)
+}
+
 async fn create(ctx: &AppContext, ask: Ask<'_>) -> AppResult<deploy_runs::Model> {
     let txn = begin_write(&ctx.db).await?;
+    applications::lock_target(&txn, ask.target.id).await?;
+    create_in(ctx, txn, ask).await
+}
+
+/// Substitui os pendentes e grava o deploy novo, com o alvo já travado.
+async fn create_in(
+    ctx: &AppContext,
+    txn: DatabaseTransaction,
+    ask: Ask<'_>,
+) -> AppResult<deploy_runs::Model> {
     let mut superseded = Vec::new();
     for run in runs::pending_for_target(&txn, ask.target.id).await? {
         if runs::transition_in(
@@ -198,8 +249,8 @@ async fn create(ctx: &AppContext, ask: Ask<'_>) -> AppResult<deploy_runs::Model>
     Ok(run)
 }
 
-/// Os deploys de um push: um por alvo, na ordem dos alvos. Na estratégia
-/// sequencial, cada um espera o anterior (canário).
+/// Os deploys de um push: um por alvo que ainda não está na versão, na ordem
+/// dos alvos. Na estratégia sequencial, cada um espera o anterior (canário).
 ///
 /// # Errors
 ///
@@ -215,7 +266,7 @@ pub async fn request_from_hook(
     let mut created = Vec::with_capacity(targets.len());
     let mut previous: Option<i64> = None;
     for target in targets {
-        let run = create(
+        let requested = create_once(
             ctx,
             Ask {
                 application,
@@ -230,9 +281,21 @@ pub async fn request_from_hook(
                 after_run_id: if sequential { previous } else { None },
             },
         )
-        .await?;
-        previous = Some(run.id);
-        created.push(run);
+        .await;
+        match requested {
+            // Removido enquanto o aviso chegava: os outros seguem.
+            Err(AppError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+            Ok(Requested::Created(run)) => {
+                previous = Some(run.id);
+                created.push(run);
+            }
+            // Segue sendo o canário do próximo enquanto não termina.
+            Ok(Requested::AlreadyThere(run)) if !runs::status_of(&run).is_terminal() => {
+                previous = Some(run.id);
+            }
+            Ok(Requested::AlreadyThere(_)) => {}
+        }
     }
     Ok(created)
 }
@@ -577,6 +640,30 @@ async fn fail(ctx: &AppContext, run_id: i64, to: RunStatus, message: String) -> 
     close(ctx, run_id, RunStatus::Queued, to, message).await
 }
 
+/// Devolve o deploy à espera da próxima abertura da janela.
+async fn reschedule(
+    ctx: &AppContext,
+    run_id: i64,
+    from: RunStatus,
+    next: DateTime<Utc>,
+) -> AppResult<()> {
+    let changed = runs::transition(
+        &ctx.db,
+        run_id,
+        &[from],
+        RunStatus::Scheduled,
+        Change {
+            scheduled_for: Some(Some(next)),
+            ..Change::default()
+        },
+    )
+    .await?;
+    if changed {
+        events::publish_run(ctx, run_id).await;
+    }
+    Ok(())
+}
+
 /// Uma passada: janelas que abriram viram fila; da fila, começa quem pode.
 ///
 /// # Errors
@@ -637,27 +724,9 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
         // Se a central ficou fora e passou do fim da janela de manutenção,
         // reagenda para a próxima abertura em vez de disparar fora da janela.
         if let Ok(target) = applications::find_target(&ctx.db, run.target_id).await {
-            if let Ok(Some(window)) =
-                Window::from_columns(target.window_start.as_deref(), target.window_end.as_deref())
-            {
-                if !window.contains(local_now.time()) {
-                    let next = window.next_opening(local_now).with_timezone(&Utc);
-                    if runs::transition(
-                        &ctx.db,
-                        run.id,
-                        &[RunStatus::Scheduled],
-                        RunStatus::Scheduled,
-                        Change {
-                            scheduled_for: Some(Some(next)),
-                            ..Change::default()
-                        },
-                    )
-                    .await?
-                    {
-                        events::publish_run(ctx, run.id).await;
-                    }
-                    continue;
-                }
+            if let Some(next) = window_of(&target).and_then(|w| reopening(&w, local_now)) {
+                reschedule(ctx, run.id, RunStatus::Scheduled, next).await?;
+                continue;
             }
         }
         if runs::transition(
@@ -718,6 +787,15 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
                 }
                 Err(AppError::NotFound(_)) => {}
                 Err(error) => return Err(error),
+            }
+        }
+        // Entrou na fila dentro da janela, mas a vez só chegou depois de ela
+        // fechar (o canário esperou aprovação, o deploy da frente demorou).
+        // Quem pediu "agora" não tem horário gravado e segue.
+        if run.scheduled_for.is_some() {
+            if let Some(next) = window_of(&target).and_then(|w| reopening(&w, local_now)) {
+                reschedule(ctx, run.id, RunStatus::Queued, next).await?;
+                continue;
             }
         }
         let Some(probe_id) = target.probe_id else {
@@ -859,6 +937,114 @@ mod tests {
         assert_eq!(status, RunStatus::Queued);
         let (status, _) = initial_status(&night, false, DeployWhen::Window, at(23));
         assert_eq!(status, RunStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn quem_so_chega_a_vez_com_a_janela_fechada_espera_a_proxima() {
+        let ctx = test_ctx().await;
+        let agent = insert_agent(&ctx, "srv").await;
+        let app = built_by_github(&ctx, insert_app(&ctx, "App", "app").await).await;
+        let _agent = FakeAgent::connect(&ctx, agent.id, vec![Permission::Deploy], vec![]).await;
+        let mut ids = Vec::new();
+        for (name, when) in [("Janela", DeployWhen::Window), ("Agora", DeployWhen::Now)] {
+            let row = insert_target(&ctx, app.id, agent.id, name, name, false).await;
+            let mut active: deploy_targets::ActiveModel = row.into();
+            active.window_start = Set(Some("23:00".into()));
+            active.window_end = Set(Some("05:00".into()));
+            let row = active.update(&ctx.db).await.expect("alvo");
+            let run = insert_run(&ctx, app.id, row.id, RunStatus::Queued, None).await;
+            let (status, scheduled_for) = initial_status(&row, false, when, at(23));
+            assert_eq!(status, RunStatus::Queued);
+            let mut active: deploy_runs::ActiveModel = run.into();
+            active.scheduled_for = Set(scheduled_for.map(Into::into));
+            ids.push(active.update(&ctx.db).await.expect("deploy").id);
+        }
+
+        // A vez dos dois só chega às 10h, com a janela fechada.
+        let started = dispatch(&ctx, at(10).with_timezone(&Utc))
+            .await
+            .expect("ciclo");
+
+        assert_eq!(started, 1);
+        let waiting = runs::find(&ctx.db, ids[0]).await.expect("deploy");
+        assert_eq!(runs::status_of(&waiting), RunStatus::Scheduled);
+        assert_eq!(
+            waiting.scheduled_for.map(|at| at.with_timezone(&Local)),
+            Some(at(23))
+        );
+        let now = runs::find(&ctx.db, ids[1]).await.expect("deploy");
+        assert_ne!(runs::status_of(&now), RunStatus::Scheduled);
+    }
+
+    fn revision() -> Revision {
+        Revision {
+            commit_sha: COMMIT_A.into(),
+            commit_message: None,
+            reference: Some("main".into()),
+            image_tag: COMMIT_A.into(),
+            build_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dois_avisos_juntos_do_mesmo_commit_abrem_um_deploy_so() {
+        let ctx = test_ctx().await;
+        let agent = insert_agent(&ctx, "srv").await;
+        let app = insert_app(&ctx, "App", "app").await;
+        let target = insert_target(&ctx, app.id, agent.id, "Prod", "app", true).await;
+        let reference = crate::deploys::refs::GitRef::parse("refs/heads/main").expect("ref");
+        let revision = revision();
+        let ask =
+            || crate::deploys::webhook::request_revision(&ctx, &app, &reference, &revision, None);
+
+        let (first, second) = tokio::join!(ask(), ask());
+
+        let opened = first.expect("aviso").len() + second.expect("aviso").len();
+        assert_eq!(opened, 1);
+        let runs = runs::recent(&ctx.db, Some(target.id), 10)
+            .await
+            .expect("deploys");
+        assert_eq!(runs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn alvo_removido_no_meio_do_aviso_nao_derruba_os_outros() {
+        let ctx = test_ctx().await;
+        let agent = insert_agent(&ctx, "srv").await;
+        let app = insert_app(&ctx, "App", "app").await;
+        let gone = insert_target(&ctx, app.id, agent.id, "Antigo", "old", false).await;
+        let kept = insert_target(&ctx, app.id, agent.id, "Prod", "app", false).await;
+        crate::deploys::removal::remove_target(&ctx, gone.id)
+            .await
+            .expect("removido");
+
+        let created = request_from_hook(&ctx, &app, &[gone, kept.clone()], &revision(), None)
+            .await
+            .expect("aviso");
+
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].target_id, kept.id);
+    }
+
+    #[tokio::test]
+    async fn o_canario_vale_mesmo_quando_ja_estava_a_caminho() {
+        let ctx = test_ctx().await;
+        let agent = insert_agent(&ctx, "srv").await;
+        let app = insert_app(&ctx, "App", "app").await;
+        let mut active: deploy_applications::ActiveModel = app.into();
+        active.rollout = Set(Rollout::Sequential.as_str().into());
+        let app = active.update(&ctx.db).await.expect("aplicação");
+        let first = insert_target(&ctx, app.id, agent.id, "Homologação", "hom", false).await;
+        let second = insert_target(&ctx, app.id, agent.id, "Produção", "prod", false).await;
+        // Publicado à mão pouco antes do aviso do mesmo commit.
+        let canary = insert_run(&ctx, app.id, first.id, RunStatus::Running, None).await;
+
+        let created = request_from_hook(&ctx, &app, &[first, second], &revision(), None)
+            .await
+            .expect("aviso");
+
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].after_run_id, Some(canary.id));
     }
 
     #[test]

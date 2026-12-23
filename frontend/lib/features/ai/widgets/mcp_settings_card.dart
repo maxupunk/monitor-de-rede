@@ -151,7 +151,13 @@ class _McpSettingsCardState extends ConsumerState<McpSettingsCard> {
           : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                if (state.error != null) ...<Widget>[
+                if (state.error != null && !state.loaded) ...<Widget>[
+                  InlineErrorPanel(
+                    message: state.error!,
+                    onRetry: () => ref.read(mcpProvider.notifier).loadAll(),
+                  ),
+                  const SizedBox(height: 12),
+                ] else if (state.error != null) ...<Widget>[
                   NestedPanel(
                     tone: SemanticTone.error,
                     child: Text(state.error!),
@@ -309,6 +315,8 @@ class _McpSettingsCardState extends ConsumerState<McpSettingsCard> {
                 const SizedBox(height: 12),
                 if (state.loadingTokens && !state.tokensLoaded)
                   const LoadingStateView(message: 'Carregando tokens MCP...')
+                else if (!state.tokensLoaded && state.error != null)
+                  const Text('Os tokens não carregaram; veja o erro acima.')
                 else if (state.tokens.isEmpty)
                   const EmptyStateView(
                     title: 'Nenhum token MCP criado',

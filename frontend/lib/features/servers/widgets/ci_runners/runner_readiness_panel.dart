@@ -106,7 +106,18 @@ class RunnerReadinessPanel extends StatelessWidget {
     }
 
     final data = readiness;
-    if (data == null) return const SizedBox.shrink();
+    if (data == null) {
+      // A conferência não terminou: sem ela não dá para criar o pool.
+      if (onRefresh == null) return const SizedBox.shrink();
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: OutlinedButton.icon(
+          onPressed: onRefresh,
+          icon: const Icon(Icons.refresh, size: 16),
+          label: const Text('Conferir novamente'),
+        ),
+      );
+    }
 
     final summaryTone = data.hasErrors
         ? SemanticTone.error

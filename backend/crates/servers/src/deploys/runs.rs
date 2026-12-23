@@ -328,6 +328,39 @@ pub async fn live_by_targets<C: ConnectionTrait>(
         .collect())
 }
 
+/// O deploy que já leva (ou levou) o alvo a esta versão: o último que está no
+/// ar, rodando ou a caminho, se for dela.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn at_version<C: ConnectionTrait>(
+    db: &C,
+    target_id: i64,
+    commit: &str,
+    tag: &str,
+) -> AppResult<Option<deploy_runs::Model>> {
+    Ok(latest_at(
+        recent(db, Some(target_id), 20).await?,
+        commit,
+        tag,
+    ))
+}
+
+fn latest_at(
+    history: Vec<deploy_runs::Model>,
+    commit: &str,
+    tag: &str,
+) -> Option<deploy_runs::Model> {
+    history
+        .into_iter()
+        .find(|run| {
+            let status = status_of(run);
+            status == RunStatus::Succeeded || !status.is_terminal()
+        })
+        .filter(|run| run.commit_sha == commit && run.image_tag == tag)
+}
+
 /// O alvo tem um deploy rodando?
 ///
 /// # Errors
@@ -595,5 +628,60 @@ mod tests {
         let mut buffer = LogBuffer::from_saved(Some("antes\n"));
         buffer.push("depois");
         assert_eq!(buffer.text(), "antes\ndepois\n");
+    }
+
+    fn reached(history: &[deploy_runs::Model], commit: &str, tag: &str) -> bool {
+        latest_at(history.to_vec(), commit, tag).is_some()
+    }
+
+    fn run(id: i64, status: RunStatus, commit: &str) -> deploy_runs::Model {
+        let now = Utc::now().into();
+        deploy_runs::Model {
+            id,
+            application_id: 1,
+            target_id: 1,
+            trigger: "webhook".into(),
+            triggered_by: None,
+            reference: Some("main".into()),
+            commit_sha: commit.into(),
+            commit_message: None,
+            image_tag: commit.into(),
+            env_version_id: None,
+            status: status.as_str().into(),
+            stage: None,
+            rollback_of_run_id: None,
+            after_run_id: None,
+            backup_id: None,
+            approved_by: None,
+            approved_at: None,
+            scheduled_for: None,
+            error: None,
+            log: None,
+            started_at: None,
+            finished_at: None,
+            duration_ms: None,
+            build_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn mesma_versao_no_ar_ou_na_fila_nao_repete() {
+        let history = vec![
+            run(3, RunStatus::Failed, "b"),
+            run(2, RunStatus::Succeeded, "a"),
+        ];
+        assert!(reached(&history, "a", "a"));
+        assert!(
+            !reached(&history, "b", "b"),
+            "falha não conta como versão no ar"
+        );
+        let queued = vec![
+            run(4, RunStatus::Queued, "c"),
+            run(2, RunStatus::Succeeded, "a"),
+        ];
+        assert!(reached(&queued, "c", "c"));
+        assert!(!reached(&queued, "a", "a"), "a fila já leva outra versão");
     }
 }

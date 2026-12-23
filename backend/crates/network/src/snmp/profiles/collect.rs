@@ -3,6 +3,9 @@ use std::collections::HashMap;
 use super::model::{DiscoveredSensor, SensorStateSpec, SnmpDeviceProfile};
 use crate::snmp::client::{SnmpClient, SnmpError};
 
+/// O texto de um sensor que o agente não respondeu.
+pub const NO_READING: &str = "Sem leitura";
+
 /// Coleta os valores de todos os sensores descritos no perfil SNMP fornecido.
 pub async fn collect_profile_sensors(
     client: &SnmpClient,
@@ -34,7 +37,7 @@ pub async fn collect_profile_sensors(
                     .and_then(|v| v.as_ref())
                     .map(|v| v.text())
                     .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| "Sem leitura".to_string());
+                    .unwrap_or_else(|| NO_READING.to_string());
                 (None, None, text)
             }
         };

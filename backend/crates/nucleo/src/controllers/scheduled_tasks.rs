@@ -2,7 +2,7 @@
 //! e histórico.
 //!
 //! Extrai, valida, delega (`services::scheduled_tasks`) e serializa.
-//! Leitura é de todos; escrita é de `operator`/`admin` pela regra padrão de
+//! Leitura é de quem vê a área da ferramenta (ADR 019); escrita é de `operator`/`admin` pela regra padrão de
 //! `users::request_is_allowed` — e o serviço confere de novo o papel de quem
 //! assina, porque é com ele que a tarefa vai rodar.
 
@@ -11,13 +11,16 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use loco_rs::prelude::*;
+use netmonitor_core::roles::AreaAccess;
 use serde::Deserialize;
 
 use crate::{
+    controllers::auth_guard::authenticated_user,
     dtos::resources::PaginationQuery,
     services::{
         audit::AuditActor,
         scheduled_tasks::{
+            access::Reader,
             model::{
                 ScheduledTaskInput, ScheduledTaskOrigin, ScheduledTaskPreviewInput,
                 ScheduledTaskStarted,
@@ -40,14 +43,26 @@ async fn author(ctx: &AppContext, headers: &HeaderMap) -> AppResult<Author> {
     Author::load(&ctx.db, actor, ScheduledTaskOrigin::User).await
 }
 
-async fn index(State(ctx): State<AppContext>) -> AppResult<Response> {
-    Ok(format::json(service::list(&ctx.db).await?)?)
+/// O acesso de quem lê: a tarefa e o resultado são da área da ferramenta.
+async fn reader(ctx: &AppContext, headers: &HeaderMap) -> AppResult<Reader> {
+    let user = authenticated_user(ctx, headers).await?;
+    Ok(Reader {
+        user_id: Some(user.id),
+        access: AreaAccess::of_user(&user)?,
+    })
 }
 
-async fn catalog(State(ctx): State<AppContext>) -> AppResult<Response> {
+async fn index(State(ctx): State<AppContext>, headers: HeaderMap) -> AppResult<Response> {
+    let reader = reader(&ctx, &headers).await?;
+    Ok(format::json(service::list(&ctx.db, &reader).await?)?)
+}
+
+async fn catalog(State(ctx): State<AppContext>, headers: HeaderMap) -> AppResult<Response> {
+    let reader = reader(&ctx, &headers).await?;
     let enabled = netmonitor_core::areas::load(&ctx.db).await?;
     Ok(format::json(service::catalog(
         netmonitor_core::areas::AreaSet::from_enabled(&enabled),
+        &reader.access,
     ))?)
 }
 
@@ -72,8 +87,13 @@ async fn store(
     Ok((StatusCode::CREATED, Json(created)).into_response())
 }
 
-async fn show(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
-    Ok(format::json(service::get(&ctx.db, id).await?)?)
+async fn show(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    let reader = reader(&ctx, &headers).await?;
+    Ok(format::json(service::get(&ctx.db, id, &reader).await?)?)
 }
 
 async fn update(
@@ -124,13 +144,16 @@ async fn run(
 
 async fn runs(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Query(query): Query<PaginationQuery>,
 ) -> AppResult<Response> {
+    let reader = reader(&ctx, &headers).await?;
     Ok(format::json(
         service::runs(
             &ctx.db,
             id,
+            &reader,
             query.page.unwrap_or(1),
             query.limit.unwrap_or(20),
         )

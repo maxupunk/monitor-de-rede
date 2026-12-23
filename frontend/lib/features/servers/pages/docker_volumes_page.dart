@@ -7,6 +7,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_empty_list.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -22,6 +23,9 @@ class _DockerVolumesPageState extends ConsumerState<DockerVolumesPage> {
   final TextEditingController _searchController = TextEditingController();
   String _search = '';
 
+  /// Volumes com a exportação em curso: baixar um grande leva minutos.
+  final Set<String> _exporting = <String>{};
+
   @override
   void dispose() {
     _searchController.dispose();
@@ -29,6 +33,15 @@ class _DockerVolumesPageState extends ConsumerState<DockerVolumesPage> {
   }
 
   Future<void> _exportVolume(String name) async {
+    if (!_exporting.add(name)) return;
+    setState(() {});
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Exportando $name… O arquivo é salvo quando a cópia terminar.',
+        ),
+      ),
+    );
     try {
       final result = await ref.read(dockerProvider.notifier).exportVolume(name);
       if (!mounted) return;
@@ -42,11 +55,13 @@ class _DockerVolumesPageState extends ConsumerState<DockerVolumesPage> {
       );
     } catch (err) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Erro ao exportar volume: ${describeError(err)}'),
-        ),
+      await showDockerActionError(
+        context,
+        'Erro ao exportar o volume $name: ${describeError(err)}',
       );
+    } finally {
+      _exporting.remove(name);
+      if (mounted) setState(() {});
     }
   }
 
@@ -78,6 +93,7 @@ class _DockerVolumesPageState extends ConsumerState<DockerVolumesPage> {
       builder: (_) => _VolumeDetailBody(
         volumeName: volume.name,
         canExport: canExport,
+        exporting: _exporting.contains(volume.name),
         onExport: () => _exportVolume(volume.name),
       ),
     );
@@ -110,7 +126,8 @@ class _DockerVolumesPageState extends ConsumerState<DockerVolumesPage> {
         ),
         const SizedBox(height: 14),
         if (filtered.isEmpty)
-          const EmptyStateView(
+          DockerEmptyList(
+            loaded: docker.current.inventoryLoaded,
             title: 'Nenhum volume encontrado',
             icon: Icons.storage_outlined,
           )
@@ -140,9 +157,20 @@ class _DockerVolumesPageState extends ConsumerState<DockerVolumesPage> {
                     children: <Widget>[
                       if (canExport)
                         IconButton(
-                          tooltip: 'Exportar .tar.gz',
-                          icon: const Icon(Icons.download_outlined),
-                          onPressed: () => _exportVolume(vol.name),
+                          tooltip: _exporting.contains(vol.name)
+                              ? 'Exportando…'
+                              : 'Exportar .tar.gz',
+                          icon: _exporting.contains(vol.name)
+                              ? const SizedBox.square(
+                                  dimension: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.download_outlined),
+                          onPressed: _exporting.contains(vol.name)
+                              ? null
+                              : () => _exportVolume(vol.name),
                         ),
                       if (canLifecycle)
                         IconButton(
@@ -165,12 +193,16 @@ class _VolumeDetailBody extends ConsumerStatefulWidget {
   const _VolumeDetailBody({
     required this.volumeName,
     required this.canExport,
+    required this.exporting,
     required this.onExport,
   });
 
   final String volumeName;
   final bool canExport;
-  final VoidCallback onExport;
+
+  /// Já havia uma exportação dele em curso ao abrir.
+  final bool exporting;
+  final Future<void> Function() onExport;
 
   @override
   ConsumerState<_VolumeDetailBody> createState() => _VolumeDetailBodyState();
@@ -180,6 +212,7 @@ class _VolumeDetailBodyState extends ConsumerState<_VolumeDetailBody> {
   DockerVolumeDetail? _detail;
   bool _loading = true;
   String? _error;
+  late bool _exporting = widget.exporting;
 
   @override
   void initState() {
@@ -187,7 +220,17 @@ class _VolumeDetailBodyState extends ConsumerState<_VolumeDetailBody> {
     Future<void>.microtask(_load);
   }
 
+  Future<void> _export() async {
+    setState(() => _exporting = true);
+    await widget.onExport();
+    if (mounted) setState(() => _exporting = false);
+  }
+
   Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       final d = await ref
           .read(dockerProvider.notifier)
@@ -237,9 +280,11 @@ class _VolumeDetailBodyState extends ConsumerState<_VolumeDetailBody> {
         if (widget.canExport) ...<Widget>[
           const SizedBox(height: 14),
           FilledButton.icon(
-            onPressed: widget.onExport,
+            onPressed: _exporting ? null : _export,
             icon: const Icon(Icons.download_outlined),
-            label: const Text('Exportar volume (.tar.gz)'),
+            label: Text(
+              _exporting ? 'Exportando…' : 'Exportar volume (.tar.gz)',
+            ),
           ),
         ],
       ],

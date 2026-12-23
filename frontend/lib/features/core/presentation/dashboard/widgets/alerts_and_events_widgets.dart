@@ -27,8 +27,15 @@ class ActiveAlertsWidget extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final alerts = ref.watch(alertsProvider);
     final auth = ref.watch(authProvider);
-    final active = alerts.activeAlerts.take(6).toList(growable: false);
-    final attention = alerts.attention(DateTime.now());
+    final now = DateTime.now();
+    // O que exige atenção vem primeiro: a lista só mostra seis.
+    final sorted = <AlertEvent>[...alerts.activeAlerts]
+      ..sort((a, b) {
+        final byRank = a.attentionRank(now).compareTo(b.attentionRank(now));
+        return byRank != 0 ? byRank : b.id.compareTo(a.id);
+      });
+    final active = sorted.take(6).toList(growable: false);
+    final attention = alerts.attention(now);
 
     return SectionCard(
       title: 'Alertas ativos',

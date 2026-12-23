@@ -142,7 +142,11 @@ class AlertsNotifier extends Notifier<AlertsState> {
   Map<String, dynamic> _rulesQuery = const <String, dynamic>{};
 
   @override
-  AlertsState build() => const AlertsState();
+  AlertsState build() {
+    _changedDuringFetch.clear();
+    _rulesQuery = const <String, dynamic>{};
+    return const AlertsState();
+  }
 
   Future<void> fetchActiveAlerts() async {
     final ticket = _listRequest.begin();
@@ -160,6 +164,11 @@ class AlertsNotifier extends Notifier<AlertsState> {
           if (_changedDuringFetch.contains(a.id)) a.id: a,
       };
       final ids = fetched.map((a) => a.id).toSet();
+      // Mudou no meio da busca e a tela ainda não o conhecia: a resposta traz
+      // o estado de antes, e o evento não volta.
+      final stale = ids.any(
+        (id) => _changedDuringFetch.contains(id) && !changed.containsKey(id),
+      );
       state = state.copyWith(
         alertEvents: <AlertEvent>[
           ...changed.values.where((a) => !ids.contains(a.id)),
@@ -169,6 +178,7 @@ class AlertsNotifier extends Notifier<AlertsState> {
         loaded: true,
         listError: null,
       );
+      if (stale) await fetchActiveAlerts();
     } catch (err) {
       if (!_listRequest.isCurrent(ticket)) return;
       state = state.copyWith(loading: false, listError: describeError(err));
@@ -644,8 +654,14 @@ class AlertsNotifier extends Notifier<AlertsState> {
     }
   }
 
+  /// A central apaga os alertas junto com a regra: nenhum outro evento os
+  /// tiraria da tela.
   void removeAlertRule(int id) {
+    List<AlertEvent> others(List<AlertEvent> list) =>
+        list.where((a) => a.alertRuleId != id).toList(growable: false);
     state = state.copyWith(
+      alertEvents: others(state.alertEvents),
+      historyItems: others(state.historyItems),
       alertRules: state.alertRules
           .where((r) => r.id != id)
           .toList(growable: false),

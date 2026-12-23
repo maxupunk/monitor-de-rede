@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/network/sse_client.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/features/network/models/link_test_models.dart';
@@ -474,6 +476,161 @@ void main() {
       await _pump(tester);
       expect(find.textContaining('Caminho:'), findsNothing);
     });
+  });
+
+  group('sair sem salvar', () {
+    Future<GoRouter> openRouted(WidgetTester tester, FakeApi api) async {
+      final router = GoRouter(
+        initialLocation: '/topology',
+        routes: <RouteBase>[
+          GoRoute(
+            path: '/topology',
+            builder: (_, _) => const Scaffold(body: TopologyPage()),
+          ),
+          GoRoute(
+            path: '/devices',
+            builder: (_, _) => const Scaffold(body: Text('Lista')),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            api.apiOverride,
+            authProvider.overrideWith(FakeAuthNotifier.new),
+          ],
+          child: MaterialApp.router(
+            theme: AppTheme.light(),
+            routerConfig: router,
+          ),
+        ),
+      );
+      await _pump(tester);
+      return router;
+    }
+
+    Future<void> move(WidgetTester tester) async {
+      tester.widget<TopologyHud>(find.byType(TopologyHud)).onToggleEditLayout();
+      await _pump(tester);
+      _dragCommit(tester, 1, const Offset(10, 10));
+      await _pump(tester);
+    }
+
+    TopologyCanvasView canvas(WidgetTester tester) =>
+        tester.widget<TopologyCanvasView>(find.byType(TopologyCanvasView));
+
+    testWidgets('avisa, e a volta traz o que foi movido para salvar', (
+      tester,
+    ) async {
+      final api = _api();
+      final router = await openRouted(tester, api);
+      await move(tester);
+      router.go('/devices');
+      await _pump(tester);
+      expect(find.text('Lista'), findsOneWidget);
+      expect(find.textContaining('ainda não foram salvas'), findsOneWidget);
+      await tester.tap(find.text('Voltar ao mapa'));
+      await _pump(tester);
+      expect(canvas(tester).positions[1], const Offset(10, 10));
+      await tester.tap(find.text('Salvar'));
+      await _pump(tester);
+      final sent =
+          api.callsTo('PATCH /topology/layout').single.json['nodes'] as List;
+      expect(sent.single, <String, dynamic>{
+        'deviceId': 1,
+        'x': 10.0,
+        'y': 10.0,
+      });
+    });
+
+    testWidgets('sem nada movido, sai calado', (tester) async {
+      final router = await openRouted(tester, _api());
+      router.go('/devices');
+      await _pump(tester);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('equipamento excluído no intervalo sai do rascunho', (
+      tester,
+    ) async {
+      var nodes = <Map<String, dynamic>>[_node(1), _node(2)];
+      final router = await openRouted(
+        tester,
+        _api(<String, FakeHandler>{
+          'GET /topology': (_) => _graph(nodes: nodes, edges: const []),
+        }),
+      );
+      await move(tester);
+      router.go('/devices');
+      await _pump(tester);
+      nodes = <Map<String, dynamic>>[_node(2)];
+      router.go('/topology');
+      await _pump(tester);
+      expect(find.text('Salvar'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('trocar de site e voltar mantém o que foi movido', (
+      tester,
+    ) async {
+      await _open(tester, _api());
+      await move(tester);
+      TopologyHud hud() => tester.widget<TopologyHud>(find.byType(TopologyHud));
+      hud().onSiteChanged(3);
+      await _pump(tester);
+      expect(find.text('Salvar'), findsNothing);
+      expect(find.textContaining('ficou guardado'), findsOneWidget);
+      hud().onSiteChanged(null);
+      await _pump(tester);
+      expect(canvas(tester).positions[1], const Offset(10, 10));
+      expect(find.text('Salvar'), findsOneWidget);
+    });
+
+    testWidgets('atualizar e trocar o desenho perguntam antes', (tester) async {
+      final api = _api();
+      await _open(tester, api);
+      await move(tester);
+      await _menu(tester, 'Atualizar');
+      expect(find.text('Descartar o que foi movido?'), findsOneWidget);
+      await tester.tap(find.text('Manter'));
+      await _pump(tester);
+      expect(canvas(tester).positions[1], const Offset(10, 10));
+      expect(api.callsTo('GET /topology'), hasLength(1));
+
+      tester
+          .widget<TopologyHud>(find.byType(TopologyHud))
+          .onLayoutChanged(TopologyLayoutKind.values.last);
+      await _pump(tester);
+      await tester.tap(find.widgetWithText(FilledButton, 'Descartar'));
+      await _pump(tester);
+      expect(canvas(tester).positions[1], isNot(const Offset(10, 10)));
+      expect(find.text('Salvar'), findsNothing);
+    });
+  });
+
+  test('arrastar com filtro não desloca os nós escondidos', () {
+    final nodes = <TopologyNodeModel>[
+      for (final id in const <int>[1, 2, 3])
+        TopologyNodeModel.fromJson(_node(id)),
+    ];
+    final output = resolveTopologyLayoutState(
+      visibleNodes: nodes,
+      visibleEdges: const <TopologyEdgeModel>[],
+      layoutMode: TopologyLayoutKind.values.first,
+      providerPositions: const <int, TopologyPosition>{
+        1: TopologyPosition(100, 100),
+        2: TopologyPosition(500, 300),
+        3: TopologyPosition(900, 700),
+      },
+      layoutOverridePositions: const <int, Offset>{1: Offset(10, 10)},
+    );
+    expect(output.positions[1], const Offset(10, 10));
+    expect(output.positions[2], const Offset(500, 300));
+    expect(output.positions[3], const Offset(900, 700));
   });
 
   testWidgets('ao reconectar o mapa busca o que mudou durante a queda', (

@@ -5,6 +5,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/deploy_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_application_fields.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_env_editor.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_placement_readiness.dart';
@@ -118,15 +119,50 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody>
     return null;
   }
 
+  DeployApplicationView? _applicationById(
+    List<DeployApplicationView> applications,
+    int? id,
+  ) => applications.where((app) => app.id == id).firstOrNull;
+
+  /// Um alvo novo para uma aplicação que já existe (`null`: volta a criar
+  /// outra). O que foi preenchido a partir de um repositório escolhido antes
+  /// não é dela — nem o projeto, nem o `.env`.
+  void _adoptApplication(DeployApplicationView? application) {
+    _existingAppId = application?.id;
+    _forgetDiscovery();
+    _references = null;
+    if (!_envTouched) _envContent = '';
+    if (_target.project.text.trim() == _autoFilledProject) {
+      _target.project.text = '';
+    }
+    _autoFilledProject = null;
+    if (application == null) {
+      _syncSuggestedProject();
+      return;
+    }
+    final reference = application.targets.firstOrNull?.reference ?? '';
+    if (!_refManuallyEdited && reference.isNotEmpty) {
+      _target.reference.text = reference;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
-    _existingAppId = widget.presetApplicationId;
     _target = DeployTargetDraft(
       project: widget.presetProject ?? '',
       probeId: widget.presetProbeId,
     );
     final initialDeploys = ref.read(deploysProvider);
+    final presetApplication = _applicationById(
+      initialDeploys.applications,
+      widget.presetApplicationId,
+    );
+    if (presetApplication != null) {
+      _adoptApplication(presetApplication);
+      // Já se sabe a aplicação: falta dizer onde ela roda.
+      _step = 1;
+    }
     final initialConnection = _preferredConnection(
       initialDeploys.githubConnections,
     );
@@ -165,8 +201,15 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody>
           setState(() => _target.probeId = deployAgent.id);
         }
       }
-      final buildAgent = deploys.agents.where((a) => a.allowsBuild).firstOrNull;
-      if (buildAgent != null) setState(() => _buildProbeId = buildAgent.id);
+      // Só troca a escolha que não serve mais: a lista chega depois de a
+      // pessoa já ter começado.
+      if (!deploys.agents.any((a) => a.id == _buildProbeId && a.allowsBuild)) {
+        final buildAgent = deploys.agents
+            .where((a) => a.allowsBuild)
+            .firstOrNull;
+        if (buildAgent != null) setState(() => _buildProbeId = buildAgent.id);
+      }
+      if (_step == 1) _checkReadiness();
     });
   }
 
@@ -483,7 +526,26 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody>
               env: _envContent.trim().isEmpty ? null : _envContent,
             ),
           );
-      if (mounted) Navigator.of(context).pop();
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      final existing = _applicationById(deploys.applications, _existingAppId);
+      Navigator.of(context).pop();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            deploySetupNextStep(
+              builder: existing?.builder ?? _builder,
+              pushReachesCentral:
+                  (existing == null
+                      ? _githubConnectionId
+                      : existing.githubConnectionId) !=
+                  null,
+              requiresApproval: _target.requiresApproval,
+              reference: _target.reference.text.trim(),
+            ),
+          ),
+        ),
+      );
     } catch (err) {
       if (!mounted) return;
       setState(() {
@@ -568,7 +630,11 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody>
                   ),
                 ),
               ],
-              onChanged: (v) => setState(() => _existingAppId = v),
+              onChanged: (v) => setState(
+                () => _adoptApplication(
+                  _applicationById(deploys.applications, v),
+                ),
+              ),
             ),
             const SizedBox(height: 12),
           ],
@@ -715,7 +781,13 @@ class _DeploySetupBodyState extends ConsumerState<_DeploySetupBody>
             agents: deploys.agents,
             databases: dbConnections,
             branches: _references?.branches ?? const <String>[],
-            showVulnerabilityPolicy: _builder == 'netmonitor',
+            showVulnerabilityPolicy:
+                (_applicationById(
+                      deploys.applications,
+                      _existingAppId,
+                    )?.builder ??
+                    _builder) ==
+                'netmonitor',
             onChanged: () => setState(() => _error = null),
             onPlacementChanged: clearReadiness,
             onProjectSubmitted: _checkReadiness,

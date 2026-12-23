@@ -2,8 +2,8 @@
 //!
 //! O que se afirma aqui, contra um Ollama falso em `127.0.0.1`: a lista marca
 //! o modelo do chat como em uso e traz o digest; qualquer papel lista pelo que
-//! está salvo, mas outra URL ou chave na query é do administrador; só o
-//! administrador apaga; o
+//! está salvo, mas outra URL na query é do administrador, e a chave nunca vem
+//! nela; só o administrador apaga; o
 //! modelo do chat é recusado sem chamar o Ollama; o modelo apagado sai pelo
 //! `DELETE /api/delete` com o nome exato, devolve o espaço liberado e fica na
 //! auditoria; um nome que divide o arquivo com outro não devolve disco —
@@ -105,8 +105,8 @@ async fn quem_so_ve_lista_pelo_salvo_mas_nao_aponta_outra_url() {
         assert_eq!(res.status_code(), 403, "{}", res.text());
 
         let res = request
-            .get("/api/ai/openrouter/models")
-            .add_query_param("api_key", "sk-digitada")
+            .get("/api/ai/opencode/models")
+            .add_query_param("base_url", "http://127.0.0.1:9/v1")
             .await;
         assert_eq!(res.status_code(), 403, "{}", res.text());
     })
@@ -220,6 +220,64 @@ async fn apaga_o_modelo_libera_o_disco_e_audita() {
                 && linha.resource_label.as_deref() == Some("ollama:llama3.2:3b")),
             "{auditoria:?}"
         );
+    })
+    .await;
+}
+
+/// Chave em query string ficaria no log do proxy: a rota não a lê, e a salva só
+/// vai ao endereço para o qual foi salva.
+#[tokio::test]
+#[serial]
+async fn lista_do_opencode_usa_so_a_chave_salva_e_no_endereco_dela() {
+    async fn opencode_falso() -> (String, Arc<Mutex<Vec<String>>>) {
+        let chaves = Arc::new(Mutex::new(Vec::<String>::new()));
+        let anota = Arc::clone(&chaves);
+        let rotas = Router::new().route(
+            "/v1/models",
+            get(move |headers: axum::http::HeaderMap| {
+                let chave = headers
+                    .get("authorization")
+                    .and_then(|valor| valor.to_str().ok())
+                    .unwrap_or("sem chave")
+                    .to_string();
+                anota.lock().unwrap().push(chave);
+                async { Json(json!({ "data": [{ "id": "modelo-x" }] })) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endereco = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, rotas).await });
+        (format!("http://{endereco}/v1"), chaves)
+    }
+
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (salvo, chaves) = opencode_falso().await;
+        let (outro, chaves_do_outro) = opencode_falso().await;
+        settings::save(
+            &ctx.db,
+            AiSettings {
+                opencode_base_url: Some(salvo),
+                opencode_api_key: Some("sk-salva".into()),
+                ..AiSettings::default()
+            },
+        )
+        .await
+        .expect("configurações da IA");
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+
+        let res = request
+            .get("/api/ai/opencode/models")
+            .add_query_param("api_key", "sk-na-url")
+            .await;
+        assert_eq!(res.status_code(), 200, "{}", res.text());
+        assert_eq!(*chaves.lock().unwrap(), ["Bearer sk-salva"]);
+
+        let res = request
+            .get("/api/ai/opencode/models")
+            .add_query_param("base_url", outro)
+            .await;
+        assert_eq!(res.status_code(), 200, "{}", res.text());
+        assert_eq!(*chaves_do_outro.lock().unwrap(), ["sem chave"]);
     })
     .await;
 }

@@ -85,6 +85,9 @@ class AiSettingsNotifier extends Notifier<AiSettingsState> {
 
   @override
   AiSettingsState build() {
+    // O download em curso, se havia, é o da sessão anterior: termina calado.
+    _cancelPull = null;
+    _pullCancelled = true;
     ref.onDispose(() => _cancelPull?.call());
     return const AiSettingsState();
   }
@@ -131,7 +134,7 @@ class AiSettingsNotifier extends Notifier<AiSettingsState> {
     String? apiKey,
     required String model,
   }) async {
-    state = state.copyWith(testing: true, clearError: true);
+    state = state.copyWith(testing: true, clearTestResult: true);
     try {
       final res = await _repo.testConnection(
         driver: driver,
@@ -152,6 +155,9 @@ class AiSettingsNotifier extends Notifier<AiSettingsState> {
     }
   }
 
+  /// O resultado era de outro provedor.
+  void clearTestResult() => state = state.copyWith(clearTestResult: true);
+
   Future<void> loadOllamaModels({String? baseUrl}) async {
     try {
       final catalog = await _repo.fetchOllamaModels(baseUrl: baseUrl);
@@ -166,9 +172,9 @@ class AiSettingsNotifier extends Notifier<AiSettingsState> {
     }
   }
 
-  Future<void> loadOpenRouterModels({String? apiKey}) async {
+  Future<void> loadOpenRouterModels() async {
     try {
-      final catalog = await _repo.fetchOpenRouterModels(apiKey: apiKey);
+      final catalog = await _repo.fetchOpenRouterModels();
       state = state.copyWith(openRouterCatalog: catalog);
     } catch (err) {
       state = state.copyWith(
@@ -183,12 +189,9 @@ class AiSettingsNotifier extends Notifier<AiSettingsState> {
     }
   }
 
-  Future<void> loadOpenCodeModels({String? apiKey, String? baseUrl}) async {
+  Future<void> loadOpenCodeModels({String? baseUrl}) async {
     try {
-      final catalog = await _repo.fetchOpenCodeModels(
-        apiKey: apiKey,
-        baseUrl: baseUrl,
-      );
+      final catalog = await _repo.fetchOpenCodeModels(baseUrl: baseUrl);
       state = state.copyWith(openCodeCatalog: catalog);
     } catch (err) {
       state = state.copyWith(

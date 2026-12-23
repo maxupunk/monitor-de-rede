@@ -35,6 +35,7 @@ use crate::{
         maintenance::ComposeRequest,
         operations::{self, Operation},
         project_prune::service as project_prune,
+        transfers::repository::HeldContainers,
     },
     dtos::docker::{
         DockerComposeInput, DockerFollowLogsInput, DockerForceQuery, DockerHistoryQuery,
@@ -301,6 +302,27 @@ async fn resolve_registry_auth(
     }
 }
 
+/// Recriar um container no meio de uma migração trocaria o que ela copia ou
+/// devolve. Sem resposta da Engine, quem explica a falha é a própria operação.
+async fn refuse_held(ctx: &AppContext, host: &DockerHost, id: &str) -> AppResult<()> {
+    let held = HeldContainers::load(&ctx.db).await?;
+    if held.is_empty() {
+        return Ok(());
+    }
+    let Ok(container) = host.engine.inspect_container_raw(id).await else {
+        return Ok(());
+    };
+    let name = container
+        .get("Name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(id);
+    let project = container
+        .pointer("/Config/Labels")
+        .and_then(|labels| labels.get(compose::PROJECT_LABEL))
+        .and_then(serde_json::Value::as_str);
+    held.refuse(host.key.probe_id(), name.trim_start_matches('/'), project)
+}
+
 /// `POST .../containers/{id}/update` — pull da tag e recriação com rollback.
 async fn update_container(
     State(ctx): State<AppContext>,
@@ -309,6 +331,7 @@ async fn update_container(
     Path(path): Path<IdPath>,
 ) -> AppResult<Response> {
     let id = docker::validate_identifier(&path.id, "Container")?;
+    refuse_held(&ctx, &host, &id).await?;
     let audited = label(&host, &id);
     let db = ctx.db.clone();
     let docker_engine = host.engine.clone();

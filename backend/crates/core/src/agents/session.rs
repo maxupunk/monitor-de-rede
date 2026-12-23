@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use agent_protocol::{
     policy::Permission, tunnel::INBOUND_CAPACITY, AgentEvent, Body, Command, Envelope, ErrorCode,
-    Hello, RemoteError, TunnelFrame, WireFrame,
+    Hello, Outcome, RemoteError, TunnelFrame, WireFrame,
 };
 
 /// Pedido que levou isto ou mais aparece no log da aplicação.
@@ -60,31 +60,15 @@ fn policy_mask(permissions: &[Permission]) -> u16 {
 /// Remove um pedido pendente ao ser descartado caso o futuro seja cancelado no
 /// meio — e avisa o agente com um `Cancel`, para ele não seguir executando o
 /// que ninguém mais espera (operação ou deploy cuja tarefa foi abortada).
+///
+/// Pedido já respondido ou cancelado saiu do mapa: aí o descarte não faz nada.
 struct PendingGuard<'a> {
     session: &'a AgentSession,
     id: Uuid,
-    armed: bool,
-}
-
-impl<'a> PendingGuard<'a> {
-    const fn new(session: &'a AgentSession, id: Uuid) -> Self {
-        Self {
-            session,
-            id,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
 }
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
         let removed = self
             .session
             .lock_pending()
@@ -386,7 +370,10 @@ impl AgentSession {
                 },
             );
         }
-        let mut guard = PendingGuard::new(self, call.id);
+        let _guard = PendingGuard {
+            session: self,
+            id: call.id,
+        };
         let deadline_ms = u64::try_from(call.timeout.as_millis()).unwrap_or(u64::MAX);
         let request = Envelope::reply(
             call.id,
@@ -395,25 +382,21 @@ impl AgentSession {
                 command: call.command,
             },
         );
-        if self.outbound.send(request).await.is_err() {
-            return Err(RemoteError::disconnected());
-        }
-        let outcome = match tokio::time::timeout(call.timeout, response).await {
-            Ok(Ok(result)) => {
-                guard.disarm();
-                result
+        // O prazo cobre também a entrada na fila: com o socket travado ela
+        // enche, e o pedido esperaria a queda do canal em vez do prazo dele.
+        let exchange = async {
+            if self.outbound.send(request).await.is_err() {
+                return Err(RemoteError::disconnected());
             }
-            Ok(Err(_)) => {
-                guard.disarm();
-                Err(RemoteError::disconnected())
-            }
-            Err(_) => {
-                guard.disarm();
-                self.cancel(call.id).await;
-                Err(RemoteError::timeout())
-            }
+            response
+                .await
+                .unwrap_or_else(|_| Err(RemoteError::disconnected()))
         };
-        outcome
+        if let Ok(result) = tokio::time::timeout(call.timeout, exchange).await {
+            return result;
+        }
+        self.cancel(call.id).await;
+        Err(RemoteError::timeout())
     }
 
     /// Pedido cujos chunks vão a `on_chunk`, na ordem, no próprio laço de
@@ -494,6 +477,12 @@ impl AgentSession {
                 None
             }
             Body::Response { outcome } => {
+                // Uma ponte que falhou no agente termina sem `Eof`: sem fechar
+                // a rota, a bomba daqui esperaria dados para sempre. No sucesso
+                // a rota fica: o controle passa na frente dos últimos quadros.
+                if matches!(outcome, Outcome::Err { .. }) {
+                    self.unregister_tunnel(envelope.id);
+                }
                 if let Some(pending) = self
                     .lock_pending()
                     .as_mut()
@@ -565,7 +554,7 @@ mod tests {
     use serde_json::json;
 
     use super::{testing::hello, *};
-    use agent_protocol::{DockerCall, Outcome};
+    use agent_protocol::DockerCall;
 
     fn session(policy: Vec<Permission>) -> (AgentSession, mpsc::Receiver<Envelope>) {
         let (tx, rx) = mpsc::channel(8);
@@ -757,6 +746,25 @@ mod tests {
         let aviso = outbound.recv().await.expect("cancel");
         assert_eq!(aviso.id, pedido.id);
         assert!(matches!(aviso.body, Body::Cancel));
+    }
+
+    #[tokio::test]
+    async fn prazo_do_pedido_vale_com_a_fila_de_saida_cheia() {
+        let (tx, _rx) = mpsc::channel(1);
+        let session = AgentSession::new(7, "srv", hello(vec![Permission::Read]), tx.clone());
+        // Socket travado: ninguém tira o que já está na fila.
+        tx.send(Envelope::reply(Uuid::new_v4(), Body::Cancel))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.request(list(), Duration::from_millis(50)),
+        )
+        .await
+        .expect("o pedido não pode passar do prazo dele")
+        .expect_err("ninguém respondeu");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert_eq!(session.pending_count(), 0);
     }
 
     #[tokio::test]

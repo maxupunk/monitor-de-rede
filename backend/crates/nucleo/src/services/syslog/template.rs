@@ -81,8 +81,9 @@ pub fn parse_hash_hex(text: &str) -> Option<i64> {
 }
 
 /// Regex que casa as linhas deste padrão, para pré-preencher uma regra de
-/// alerta `log_pattern`: o texto fixo escapado, cada `#` como `\S+`. O corte
-/// do padrão (`…`) vira "qualquer coisa depois".
+/// alerta `log_pattern`: o texto fixo escapado, cada `#` como `\S*` e cada
+/// espaço como `\s+` — o padrão junta espaços repetidos, a linha original não.
+/// O corte do padrão (`…`) vira "qualquer coisa depois".
 #[must_use]
 pub fn template_to_regex(template: &str) -> String {
     let (body, truncated) = template
@@ -92,7 +93,8 @@ pub fn template_to_regex(template: &str) -> String {
         .split('#')
         .map(regex::escape)
         .collect::<Vec<_>>()
-        .join(r"\S*");
+        .join(r"\S*")
+        .replace(' ', r"\s+");
     if truncated {
         format!("{pattern}.*")
     } else {
@@ -134,5 +136,10 @@ mod tests {
             regex.is_match("login failure for user admin from 192.168.1.9 via ssh (attempt 12)")
         );
         assert!(!regex.is_match("login ok for user admin"));
+
+        // Colunas alinhadas com espaços: o padrão os junta, a linha não.
+        let line = "port  3:   link down";
+        let regex = regex::Regex::new(&template_to_regex(&normalize_message(line))).unwrap();
+        assert!(regex.is_match(line));
     }
 }

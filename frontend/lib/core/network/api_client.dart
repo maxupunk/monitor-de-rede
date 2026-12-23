@@ -88,9 +88,68 @@ bool _isGenericUnauthorizedText(String text) {
 }
 
 const Duration _defaultTimeout = Duration(seconds: 15);
+const Duration _transferTimeout = Duration(minutes: 10);
+
+/// Prazo de conexão de um pedido que pode esperar [responseTimeout].
+///
+/// No navegador, o `connectTimeout` do Dio não mede a conexão: ele cancela o
+/// pedido se os **cabeçalhos** não chegarem no prazo. Sem acompanhar o prazo da
+/// resposta, um `GET` (ou `POST` sem corpo) de 60 s caía sempre aos 15 s.
+Duration connectTimeoutFor(Duration responseTimeout, {bool isWeb = kIsWeb}) {
+  return isWeb && responseTimeout > _defaultTimeout
+      ? responseTimeout
+      : _defaultTimeout;
+}
+
+/// Páginas e textos prontos de proxy (Nginx, Traefik), que nada dizem a quem usa.
+const Set<String> _proxyErrorTexts = <String>{
+  'bad gateway',
+  'service unavailable',
+  'gateway timeout',
+  'request entity too large',
+  'payload too large',
+};
+
+bool _isProxyErrorBody(String body) {
+  final text = body.trim().toLowerCase();
+  return text.startsWith('<') || _proxyErrorTexts.contains(text);
+}
+
+String? _asText(Object? value) => value is String ? value : null;
+
+/// O que dizer quando a resposta de erro não traz mensagem da central.
+String? _messageForStatus(int statusCode) => switch (statusCode) {
+  413 =>
+    'O arquivo é maior do que o servidor (ou o proxy na frente dele) aceita.',
+  502 || 503 || 504 =>
+    'A central não está respondendo no momento (HTTP $statusCode). '
+        'Ela pode estar reiniciando: tente de novo em instantes.',
+  _ => null,
+};
+
+/// Nome do arquivo no `Content-Disposition` (RFC 6266): prefere `filename*`,
+/// que preserva acentos, ao `filename` só ASCII.
+String? filenameFromDisposition(String? disposition) {
+  if (disposition == null) return null;
+  final encoded = RegExp(
+    r"filename\*\s*=\s*UTF-8''([^;]+)",
+    caseSensitive: false,
+  ).firstMatch(disposition)?.group(1);
+  if (encoded != null) {
+    try {
+      return Uri.decodeComponent(encoded.trim());
+    } catch (_) {
+      // Codificação inválida: vale o `filename` simples.
+    }
+  }
+  return RegExp(r'filename="?([^";]+)"?').firstMatch(disposition)?.group(1);
+}
 
 /// Token Bearer mantido em memória para o `ApiClient` e o `SseClient` sem ciclo com `AuthNotifier`.
 final sessionTokenProvider = StateProvider<String?>((ref) => null);
+
+/// Muda quando outra sessão começa (outra conta ou outro servidor).
+final sessionEpochProvider = StateProvider<int>((ref) => 0);
 
 /// Contador incrementado quando a API responde 401 em rota protegida.
 final sessionExpiredSignalProvider = StateProvider<int>((ref) => 0);
@@ -104,8 +163,8 @@ class ApiFieldError {
 
   factory ApiFieldError.fromJson(Map<String, dynamic> json) {
     return ApiFieldError(
-      field: json['field'] as String?,
-      message: (json['message'] as String?) ?? 'Valor inválido.',
+      field: _asText(json['field']),
+      message: _asText(json['message']) ?? 'Valor inválido.',
     );
   }
 }
@@ -136,7 +195,9 @@ class ApiErrorPayload {
         final decoded = jsonDecode(raw);
         return tryFromDynamic(decoded);
       } catch (_) {
-        return ApiErrorPayload(message: raw.trim());
+        return _isProxyErrorBody(raw)
+            ? null
+            : ApiErrorPayload(message: raw.trim());
       }
     }
     if (raw is! Map) return null;
@@ -154,12 +215,12 @@ class ApiErrorPayload {
     }
     final rawDeviceId = json['deviceId'];
     return ApiErrorPayload(
-      message: json['message'] as String?,
-      error: json['error'] as String?,
-      description: json['description'] as String?,
-      code: json['code'] as String?,
+      message: _asText(json['message']),
+      error: _asText(json['error']),
+      description: _asText(json['description']),
+      code: _asText(json['code']),
       deviceId: rawDeviceId is num ? rawDeviceId.toInt() : null,
-      transport: json['transport'] as String?,
+      transport: _asText(json['transport']),
       errors: List.unmodifiable(fieldErrors),
     );
   }
@@ -297,6 +358,8 @@ class ApiClient {
     required this.tokenProvider,
     required this.onUnauthorized,
     this.onNetworkFailure,
+    this.sessionEpoch,
+    this.isWeb = kIsWeb,
     Dio? dio,
   }) : _dio =
            dio ??
@@ -328,6 +391,10 @@ class ApiClient {
 
   /// Chamado quando uma requisição termina sem resposta (ver [ClientFailure]).
   final void Function(ClientFailure failure)? onNetworkFailure;
+
+  /// Qual sessão está aberta (ver [_ofThisSession]).
+  final int Function()? sessionEpoch;
+  final bool isWeb;
   final Dio _dio;
 
   String _buildUrl(String path) {
@@ -382,6 +449,8 @@ class ApiClient {
     if (payloadMessage != null && payloadMessage.isNotEmpty) {
       return payloadMessage;
     }
+    final known = _messageForStatus(statusCode);
+    if (known != null) return known;
     return 'Erro HTTP $statusCode${statusMessage != null && statusMessage.isNotEmpty ? ': $statusMessage' : ''}';
   }
 
@@ -435,10 +504,14 @@ class ApiClient {
     String path,
     Object? rawData, {
     String? incident,
+    required String? sentToken,
   }) {
     final normalizedPath = _normalizeApiPath(path);
     final payload = ApiErrorPayload.tryFromDynamic(rawData);
+    // Só a sessão que fez o pedido expira: um 401 atrasado, de antes de entrar
+    // de novo ou de trocar de servidor, não derruba a sessão atual.
     if (statusCode == 401 &&
+        sentToken == tokenProvider() &&
         _shouldExpireSessionOn401(normalizedPath, payload)) {
       onUnauthorized();
     }
@@ -457,7 +530,11 @@ class ApiClient {
     );
   }
 
-  T _handleResponse<T>(Response<dynamic> response, String path) {
+  T _handleResponse<T>(
+    Response<dynamic> response,
+    String path,
+    String? sentToken,
+  ) {
     final statusCode = response.statusCode ?? 0;
     if (statusCode < 200 || statusCode >= 300) {
       throw _buildApiException(
@@ -466,6 +543,7 @@ class ApiClient {
         path,
         response.data,
         incident: response.headers.value(incidentHeader),
+        sentToken: sentToken,
       );
     }
 
@@ -483,7 +561,10 @@ class ApiClient {
         return decoded as T;
       } on FormatException {
         if (data is T) return data as T;
-        rethrow;
+        throw const FormatException(
+          'A resposta não veio da central NetMonitor. Confira o endereço do '
+          'servidor e se há um proxy ou portal de acesso no caminho.',
+        );
       }
     }
     return data as T;
@@ -502,15 +583,40 @@ class ApiClient {
     return null as T;
   }
 
+  /// A resposta de um pedido da sessão anterior não chega a ninguém: quem
+  /// esperava não existe mais, e tanto o dado quanto o erro (um servidor antigo
+  /// fora do ar) apareceriam na tela da conta que entrou depois.
+  Future<T> _ofThisSession<T>(Future<T> request) {
+    final epoch = sessionEpoch?.call();
+    final completer = Completer<T>();
+    bool current() => epoch == sessionEpoch?.call();
+    request.then(
+      (value) {
+        if (current()) completer.complete(value);
+      },
+      onError: (Object err, StackTrace stack) {
+        if (current()) completer.completeError(err, stack);
+      },
+    );
+    return completer.future;
+  }
+
   Future<T> _runRequest<T>(
+    String method,
+    String path,
+    Future<Response<dynamic>> Function(String url) executor,
+  ) => _ofThisSession<T>(_perform<T>(method, path, executor));
+
+  Future<T> _perform<T>(
     String method,
     String path,
     Future<Response<dynamic>> Function(String url) executor,
   ) async {
     final watch = Stopwatch()..start();
+    final sentToken = tokenProvider();
     try {
       final response = await executor(_buildUrl(path));
-      return _handleResponse<T>(response, path);
+      return _handleResponse<T>(response, path, sentToken);
     } on ApiException {
       rethrow;
     } on DioException catch (err) {
@@ -522,6 +628,7 @@ class ApiClient {
           path,
           err.response!.data,
           incident: err.response!.headers.value(incidentHeader),
+          sentToken: sentToken,
         );
       }
       throw _networkFailure(method, path, err, watch.elapsed);
@@ -561,11 +668,15 @@ class ApiClient {
     return NetworkException.timeout(limit ?? elapsed);
   }
 
-  Options _jsonOptions({Duration? timeout}) => Options(
-    contentType: Headers.jsonContentType,
-    receiveTimeout: timeout ?? _defaultTimeout,
-    sendTimeout: timeout ?? _defaultTimeout,
-  );
+  Options _jsonOptions({Duration? timeout}) {
+    final limit = timeout ?? _defaultTimeout;
+    return Options(
+      contentType: Headers.jsonContentType,
+      connectTimeout: connectTimeoutFor(limit, isWeb: isWeb),
+      receiveTimeout: limit,
+      sendTimeout: limit,
+    );
+  }
 
   Future<T> get<T>(
     String path, {
@@ -698,8 +809,8 @@ class ApiClient {
         cancelToken: cancelToken,
         options: Options(
           contentType: contentType,
-          sendTimeout: const Duration(minutes: 10),
-          receiveTimeout: const Duration(minutes: 10),
+          sendTimeout: _transferTimeout,
+          receiveTimeout: _transferTimeout,
         ),
       ),
     );
@@ -721,8 +832,8 @@ class ApiClient {
         onSendProgress: onSendProgress,
         cancelToken: cancelToken,
         options: Options(
-          sendTimeout: const Duration(minutes: 10),
-          receiveTimeout: const Duration(minutes: 10),
+          sendTimeout: _transferTimeout,
+          receiveTimeout: _transferTimeout,
         ),
       ),
     );
@@ -735,6 +846,8 @@ class ApiClient {
     ProgressCallback? onReceiveProgress,
     CancelToken? cancelToken,
   }) async {
+    final watch = Stopwatch()..start();
+    final sentToken = tokenProvider();
     try {
       final response = await _dio.get<List<int>>(
         _buildUrl(path),
@@ -743,7 +856,8 @@ class ApiClient {
         cancelToken: cancelToken,
         options: Options(
           responseType: ResponseType.bytes,
-          receiveTimeout: const Duration(minutes: 10),
+          connectTimeout: connectTimeoutFor(_transferTimeout, isWeb: isWeb),
+          receiveTimeout: _transferTimeout,
         ),
       );
       final statusCode = response.statusCode ?? 0;
@@ -757,23 +871,24 @@ class ApiClient {
           path,
           rawText,
           incident: response.headers.value(incidentHeader),
+          sentToken: sentToken,
         );
       }
 
-      final disposition = response.headers.value('content-disposition') ?? '';
-      final match = RegExp(r'filename="?([^";]+)"?').firstMatch(disposition);
       final contentType =
           response.headers.value('content-type') ?? 'application/octet-stream';
       return DownloadResult(
         bytes: Uint8List.fromList(response.data ?? const <int>[]),
         contentType: contentType,
-        filename: match?.group(1),
+        filename: filenameFromDisposition(
+          response.headers.value('content-disposition'),
+        ),
       );
     } on ApiException {
       rethrow;
     } on DioException catch (err) {
       if (err.type == DioExceptionType.cancel) rethrow;
-      throw const NetworkException();
+      throw _networkFailure('GET', path, err, watch.elapsed);
     }
   }
 
@@ -808,6 +923,7 @@ class ApiClient {
           path,
           errorBody,
           incident: response.headers[incidentHeader],
+          sentToken: token,
         );
       }
 
@@ -869,6 +985,7 @@ class ApiClient {
           path,
           errorBody,
           incident: response.headers[incidentHeader],
+          sentToken: token,
         );
       }
 
@@ -911,6 +1028,7 @@ final Provider<ApiClient> apiClientProvider = Provider<ApiClient>((ref) {
   return ApiClient(
     baseUrlProvider: () => ref.read(serverConfigProvider).apiBaseUrl,
     tokenProvider: () => ref.read(sessionTokenProvider),
+    sessionEpoch: () => ref.read(sessionEpochProvider),
     onUnauthorized: () {
       ref.read(sessionTokenProvider.notifier).state = null;
       ref.read(sessionExpiredSignalProvider.notifier).state++;

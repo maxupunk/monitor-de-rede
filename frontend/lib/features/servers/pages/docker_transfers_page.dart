@@ -9,6 +9,7 @@ import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_transfers_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_transfer_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_transfer_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_transfer_wizard.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -42,6 +43,14 @@ class _DockerTransfersPageState extends ConsumerState<DockerTransfersPage> {
     final docker = ref.read(dockerProvider);
     final host = docker.selectedHost;
     if (host == null) return;
+    if (!host.online) {
+      await showDockerActionError(
+        context,
+        'O servidor ${host.name} está desconectado. Espere ele voltar ou '
+        'escolha outra origem em "Host Docker".',
+      );
+      return;
+    }
     final projects = composeProjectsOf(docker.current.containers);
     final source = await showDialog<_SourceChoice>(
       context: context,
@@ -141,8 +150,8 @@ class _DockerTransfersPageState extends ConsumerState<DockerTransfersPage> {
             EmptyStateView(
               title: 'Nenhuma migração ainda',
               description:
-                  'Em Projetos ou no detalhe de um container, use "Mover para '
-                  'outro servidor".',
+                  'Em Projetos, use "Mover para outro servidor"; no detalhe de '
+                  'um container, "Copiar para outro servidor".',
               icon: Icons.move_up,
               action: canDecide
                   ? FilledButton.icon(
@@ -171,6 +180,7 @@ class _DockerTransfersPageState extends ConsumerState<DockerTransfersPage> {
                   for (final transfer in past)
                     _HistoryRow(
                       transfer: transfer,
+                      canDecide: canDecide,
                       focused: transfer.id == widget.focusId,
                     ),
                   if (state.hasMore)
@@ -196,9 +206,16 @@ class _DockerTransfersPageState extends ConsumerState<DockerTransfersPage> {
 }
 
 class _HistoryRow extends StatelessWidget {
-  const _HistoryRow({required this.transfer, required this.focused});
+  const _HistoryRow({
+    required this.transfer,
+    required this.canDecide,
+    required this.focused,
+  });
 
   final DockerTransferView transfer;
+
+  /// Concluída, ainda dá para apontar monitores e deploy ao destino.
+  final bool canDecide;
   final bool focused;
 
   @override
@@ -228,7 +245,11 @@ class _HistoryRow extends StatelessWidget {
       ),
       trailing: SemanticChip(label: meta.label, tone: meta.tone, compact: true),
       children: <Widget>[
-        DockerTransferCard(transfer: transfer, consoleOpen: focused),
+        DockerTransferCard(
+          transfer: transfer,
+          canDecide: canDecide,
+          consoleOpen: focused,
+        ),
         const SizedBox(height: 8),
       ],
     );

@@ -28,6 +28,7 @@ class _DeciderBenchmarkPageState extends ConsumerState<DeciderBenchmarkPage> {
     super.initState();
     _tab = resolveBenchmarkTab(widget.initialTab);
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       ref.read(aiBenchmarkProvider.notifier).loadChat();
       ref.read(aiBenchmarkProvider.notifier).loadDecider();
       ref.read(aiSettingsProvider.notifier).load();

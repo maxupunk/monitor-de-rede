@@ -230,7 +230,7 @@ fn spawn_scheduler(ctx: &AppContext) {
     }
     let seconds = scheduler_run::resolve_interval_seconds(None);
     // Sem handler de sinal próprio: o laço vive enquanto o servidor viver, e
-    // o encerramento é o do Loco (que drena as conexões antes de sair).
+    // segue publicando durante a drenagem com prazo do `App::serve`.
     spawn_while_leader(
         ctx,
         LeaderRole::Scheduler,

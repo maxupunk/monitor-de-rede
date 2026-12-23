@@ -18,7 +18,10 @@ use agent_protocol::DockerCall;
 use async_trait::async_trait;
 use backend::app::App;
 use loco_rs::{app::AppContext, testing::prelude::*, TestServer};
-use netmonitor_core::models::{_entities::monitors, docker_transfers, probes};
+use netmonitor_core::models::{
+    _entities::{deploy_applications, monitors},
+    deploy_targets, docker_transfers, probes,
+};
 use netmonitor_nucleo::{
     services::agent_runtime::{executor::CommandExecutor, tunnel::TunnelOpener},
     services::agents::{
@@ -601,6 +604,22 @@ async fn move_o_projeto_guarda_a_origem_e_remove_de_vez() {
         let retired = wait_status(&ctx, id, "source_retired").await;
         assert!(retired.retain_until.is_none(), "até o operador limpar");
 
+        // O destino já é a produção: ele volta a receber versão nova. A origem
+        // guardada, não.
+        let held = netmonitor_servers::docker::transfers::repository::HeldContainers::load(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(held.transfer_of(target.id, "x", Some("sgc")), None);
+        assert_eq!(held.transfer_of(source.id, "sgc-db-1", None), Some(id));
+        let update = request
+            .post(&format!(
+                "/api/docker/hosts/agent-{}/containers/db0001/update",
+                source.id
+            ))
+            .await;
+        assert_eq!(update.status_code(), 409, "{}", update.text());
+        assert!(update.text().contains("migração"), "{}", update.text());
+
         let wrong = request
             .post(&format!("/api/docker/transfers/{id}/remove-source"))
             .json(&json!({ "confirm": "outro", "removeVolumes": true }))
@@ -947,6 +966,96 @@ async fn origem_fora_do_ar_e_nome_invalido_sao_recusados() {
     .await;
 }
 
+/// Um alvo de deploy de `application` que publica `project` em `probe`.
+async fn deploy_target(
+    ctx: &AppContext,
+    application: i64,
+    name: &str,
+    probe: i64,
+    project: &str,
+) -> i64 {
+    deploy_targets::ActiveModel {
+        application_id: Set(application),
+        name: Set(name.into()),
+        probe_id: Set(Some(probe)),
+        project: Set(project.into()),
+        reference: Set("main".into()),
+        ..Default::default()
+    }
+    .insert(&ctx.db)
+    .await
+    .expect("alvo")
+    .id
+}
+
+async fn deploy_application(ctx: &AppContext) -> i64 {
+    deploy_applications::ActiveModel {
+        name: Set("SGC".into()),
+        slug: Set("sgc".into()),
+        repository: Set("acme/sgc".into()),
+        compose_files: Set(json!(["docker-compose.yml"])),
+        image_tag_variable: Set("IMAGE_TAG".into()),
+        images: Set(json!([])),
+        rollout: Set("sequential".into()),
+        build_args: Set(json!({})),
+        ..Default::default()
+    }
+    .insert(&ctx.db)
+    .await
+    .expect("aplicação")
+    .id
+}
+
+/// Onde o alvo publica agora: `(servidor, projeto)`.
+async fn publishes_to(ctx: &AppContext, target: i64) -> (Option<i64>, String) {
+    let target = deploy_targets::Entity::find_by_id(target)
+        .one(&ctx.db)
+        .await
+        .unwrap()
+        .expect("alvo");
+    (target.probe_id, target.project)
+}
+
+#[tokio::test]
+#[serial]
+async fn desfazer_o_clone_nao_leva_a_homologacao_para_a_producao() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let application = deploy_application(&ctx).await;
+        let production = deploy_target(&ctx, application, "Produção", source.id, "sgc").await;
+        let mut body = plan_body(&source, &target);
+        body["mode"] = json!("clone");
+        body["targetProject"] = json!("sgc-hml");
+        let id = start_transfer(&request, &body).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+
+        // O operador cria um alvo para o clone, sem apontar nada pela migração.
+        let staging = deploy_target(&ctx, application, "Homologação", target.id, "sgc-hml").await;
+        let undo = request
+            .post(&format!("/api/docker/transfers/{id}/undo"))
+            .await;
+        assert_eq!(undo.status_code(), 202, "{}", undo.text());
+        wait_status(&ctx, id, "undone").await;
+        assert_eq!(
+            publishes_to(&ctx, staging).await,
+            (Some(target.id), "sgc-hml".to_string()),
+            "a homologação não vai para a produção"
+        );
+        assert_eq!(
+            publishes_to(&ctx, production).await,
+            (Some(source.id), "sgc".to_string())
+        );
+        let log = request
+            .get(&format!("/api/docker/transfers/{id}/log"))
+            .await
+            .text();
+        assert!(log.contains("Homologação"), "o operador é avisado: {log}");
+    })
+    .await;
+}
+
 #[tokio::test]
 #[serial]
 async fn monitores_da_origem_passam_para_o_destino() {
@@ -982,6 +1091,8 @@ async fn monitores_da_origem_passam_para_o_destino() {
         .await
         .expect("monitor");
         session_with_role(&mut request, &ctx, Role::Admin).await;
+        let application = deploy_application(&ctx).await;
+        let production = deploy_target(&ctx, application, "Produção", source.id, "sgc").await;
 
         let mut body = plan_body(&source, &target);
         body["targetProject"] = json!("sgc-novo");
@@ -1021,6 +1132,40 @@ async fn monitores_da_origem_passam_para_o_destino() {
             .await;
         let after: Value = serde_json::from_str(&after.text()).unwrap();
         assert!(after["monitors"].as_array().unwrap().is_empty());
+        assert_eq!(
+            publishes_to(&ctx, production).await,
+            (Some(target.id), "sgc-novo".to_string())
+        );
+
+        // Um monitor que o operador criou para o destino não é da migração.
+        let mut own = monitor.clone().into_active_model();
+        own.id = sea_orm::ActiveValue::NotSet;
+        own.name = Set("Banco novo".into());
+        let own = own.insert(&ctx.db).await.expect("monitor do destino");
+
+        // Desfeita a migração, o monitor volta com a origem.
+        let undo = request
+            .post(&format!("/api/docker/transfers/{id}/undo"))
+            .await;
+        assert_eq!(undo.status_code(), 202, "{}", undo.text());
+        wait_status(&ctx, id, "undone").await;
+        let monitor = monitors::Entity::find_by_id(monitor.id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(monitor.probe_id, Some(source.id));
+        assert_eq!(monitor.configuration["container"], "sgc-db-1");
+        assert_eq!(
+            publishes_to(&ctx, production).await,
+            (Some(source.id), "sgc".to_string())
+        );
+        let own = monitors::Entity::find_by_id(own.id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(own.probe_id, Some(target.id), "o dele fica onde está");
     })
     .await;
 }
@@ -1076,6 +1221,12 @@ async fn agendada_comeca_no_horario_e_pode_ser_cancelada() {
         assert!(view["scheduledFor"].is_string());
         assert!(view["startedAt"].is_null(), "não começou");
         let id = view["id"].as_i64().unwrap();
+
+        // Sem destino no ar, os monitores não têm para onde ir.
+        let early = request
+            .post(&format!("/api/docker/transfers/{id}/repoint"))
+            .await;
+        assert_eq!(early.status_code(), 409, "{}", early.text());
 
         // Antes do horário, a rotina não mexe nela.
         netmonitor_servers::docker::transfers::runner::begin_due(&ctx)
@@ -1660,6 +1811,106 @@ async fn recuperacao_so_toca_a_migracao_sem_sinal_de_vida() {
         );
         // A que segue viva (sinal recente) não é tocada.
         wait_status(&ctx, alive.id, "running").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn derrubar_que_falha_no_clonar_devolve_a_origem() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source_seen = seen();
+        let mut stubborn = FakeEngine::with_project(source_seen.clone());
+        stubborn.ignores_stop = true;
+        let source = host(&ctx, "vps-antiga", stubborn).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let mut body = plan_body(&source, &target);
+        body["mode"] = json!("clone");
+        let id = start_transfer(&request, &body).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+        assert_eq!(actions(&source_seen), "", "clonar não toca a origem");
+
+        let retire = request
+            .post(&format!("/api/docker/transfers/{id}/retire-source"))
+            .json(&json!({}))
+            .await;
+        assert_eq!(retire.status_code(), 202, "{}", retire.text());
+        let error = wait_error(&ctx, id, "awaiting_decision").await;
+        assert!(error.contains("continua rodando"), "{error}");
+        assert!(
+            actions(&source_seen).ends_with("db0001:SetRestartPolicy { policy: UnlessStopped }"),
+            "a política de reinício voltou: {}",
+            actions(&source_seen)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn dois_pedidos_iguais_ao_mesmo_tempo_viram_uma_migracao() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let mut body = plan_body(&source, &target);
+        body["scheduledFor"] =
+            json!((chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339());
+        let send = || async { request.post("/api/docker/transfers").json(&body).await };
+        let (a, b, c) = tokio::join!(send(), send(), send());
+        let mut codes = [a, b, c].map(|response| response.status_code().as_u16());
+        codes.sort_unstable();
+        assert_eq!(codes, [202, 409, 409]);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn origem_que_recebe_imagem_nova_nao_migra() {
+    use netmonitor_servers::image_updates::{
+        runs::{self, NewRun},
+        RunStatus, RunTrigger,
+    };
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let created = runs::create(
+            &ctx.db,
+            &[NewRun {
+                probe_id: source.id,
+                container_name: "sgc-db-1".into(),
+                project: Some("sgc".into()),
+                image: "postgres:16".into(),
+                trigger: RunTrigger::Manual,
+                status: RunStatus::Queued,
+                batch_id: None,
+                position: 0,
+                from_image_id: None,
+                from_digest: None,
+                expected_digest: None,
+                revert_to: None,
+                requested_by: None,
+                github_repository: None,
+                github_ref: None,
+                commit_sha: None,
+                not_before: None,
+            }],
+        )
+        .await
+        .unwrap();
+        runs::claim(&ctx.db, created[0].id, chrono::Utc::now())
+            .await
+            .unwrap()
+            .expect("em execução");
+        let started = request
+            .post("/api/docker/transfers")
+            .json(&plan_body(&source, &target))
+            .await;
+        assert_eq!(started.status_code(), 409, "{}", started.text());
+        assert!(started.text().contains("imagem nova"), "{}", started.text());
     })
     .await;
 }

@@ -51,6 +51,7 @@ class VpnPeer {
     required this.connectionStatus,
     this.needsFirewallHint = false,
     this.pingOutsideTunnel = false,
+    this.addressMisplaced = false,
     this.pingMonitorId,
   });
 
@@ -71,6 +72,9 @@ class VpnPeer {
   final VpnConnectionStatus connectionStatus;
   final bool needsFirewallHint;
   final bool pingOutsideTunnel;
+
+  /// O IP do cadastro do dispositivo está ausente ou fora da faixa da VPN.
+  final bool addressMisplaced;
   final int? pingMonitorId;
 
   String get displayName =>
@@ -111,6 +115,7 @@ class VpnPeer {
       connectionStatus: connectionStatus ?? this.connectionStatus,
       needsFirewallHint: needsFirewallHint ?? this.needsFirewallHint,
       pingOutsideTunnel: pingOutsideTunnel ?? this.pingOutsideTunnel,
+      addressMisplaced: addressMisplaced,
       pingMonitorId: clearPingMonitorId
           ? null
           : (pingMonitorId ?? this.pingMonitorId),
@@ -139,6 +144,7 @@ class VpnPeer {
       connectionStatus: VpnConnectionStatus.fromRaw(json['connectionStatus']),
       needsFirewallHint: parseBool(json['needsFirewallHint']),
       pingOutsideTunnel: parseBool(json['pingOutsideTunnel']),
+      addressMisplaced: parseBool(json['addressMisplaced']),
       pingMonitorId: parseIntOrNull(json['pingMonitorId']),
     );
   }

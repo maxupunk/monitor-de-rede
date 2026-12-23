@@ -16,6 +16,8 @@ class VpnRepository {
     return VpnServerStateModel.fromJson(json);
   }
 
+  /// Campo de texto em branco vai como `''`, que apaga o valor gravado: `null`
+  /// significa "não mexer".
   Future<void> saveServer({
     required String? publicEndpoint,
     required int listenPort,
@@ -27,18 +29,20 @@ class VpnRepository {
     await _api.put<dynamic>(
       '/vpn/server',
       data: <String, dynamic>{
-        'publicEndpoint':
-            publicEndpoint != null && publicEndpoint.trim().isNotEmpty
-            ? publicEndpoint.trim()
-            : null,
+        'publicEndpoint': publicEndpoint?.trim() ?? '',
         'listenPort': listenPort,
         'cidr': cidr.trim(),
         'mtu': mtu,
-        'dnsServers': dnsServers != null && dnsServers.trim().isNotEmpty
-            ? dnsServers.trim()
-            : null,
+        'dnsServers': dnsServers?.trim() ?? '',
         'allowPeerToPeer': allowPeerToPeer,
       },
+    );
+  }
+
+  Future<void> setServerActive(bool active) async {
+    await _api.put<dynamic>(
+      '/vpn/server',
+      data: <String, dynamic>{'active': active},
     );
   }
 
@@ -162,7 +166,7 @@ class VpnRepository {
   Future<List<VpnServerAddressHint>> fetchServerAddresses() async {
     try {
       final raw = await _api.get<dynamic>('/server-addresses');
-      final list = raw is List ? raw : (raw is Map ? raw['addresses'] : null);
+      final list = raw is Map ? raw['data'] : raw;
       return asJsonList<VpnServerAddressHint>(
         list,
         VpnServerAddressHint.fromJson,
@@ -213,30 +217,24 @@ class VpnRepository {
   }
 
   Future<List<VpnMetricSample>> fetchDeviceVpnMetrics(int deviceId) async {
-    try {
-      final raw = await _api.get<dynamic>(
-        '/devices/$deviceId/metrics',
-        queryParameters: const <String, dynamic>{
-          'name': 'vpn_rx_bps,vpn_tx_bps',
-        },
-      );
-      final samples = <VpnMetricSample>[];
-      for (final item in asJsonMapList(raw is Map ? raw['data'] : raw)) {
-        final name = (item['metricName'] ?? item['name'])?.toString() ?? '';
-        if (name != 'vpn_rx_bps' && name != 'vpn_tx_bps') continue;
-        final val = parseDoubleOrNull(item['metricValue']);
-        final ts = parseDateOrNull(item['recordedAt']);
-        if (val != null && ts != null) {
-          samples.add(
-            VpnMetricSample(metricName: name, value: val, recordedAt: ts),
-          );
-        }
+    final raw = await _api.get<dynamic>(
+      '/devices/$deviceId/metrics',
+      queryParameters: const <String, dynamic>{'name': 'vpn_rx_bps,vpn_tx_bps'},
+    );
+    final samples = <VpnMetricSample>[];
+    for (final item in asJsonMapList(raw is Map ? raw['data'] : raw)) {
+      final name = (item['metricName'] ?? item['name'])?.toString() ?? '';
+      if (name != 'vpn_rx_bps' && name != 'vpn_tx_bps') continue;
+      final val = parseDoubleOrNull(item['metricValue']);
+      final ts = parseDateOrNull(item['recordedAt']);
+      if (val != null && ts != null) {
+        samples.add(
+          VpnMetricSample(metricName: name, value: val, recordedAt: ts),
+        );
       }
-      samples.sort((a, b) => a.recordedAt.compareTo(b.recordedAt));
-      return samples;
-    } catch (_) {
-      return const <VpnMetricSample>[];
     }
+    samples.sort((a, b) => a.recordedAt.compareTo(b.recordedAt));
+    return samples;
   }
 }
 

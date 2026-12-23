@@ -28,7 +28,7 @@ use sea_orm::{
 use serde_json::{json, Value};
 use serial_test::serial;
 
-use super::prepare_data;
+use super::prepare_data::{self, session_with_role};
 
 const COM_ACOES: ToolPolicy = ToolPolicy {
     allow_active: false,
@@ -50,16 +50,22 @@ async fn with_role(ctx: &AppContext, user: users::Model, role: Role) -> users::M
     active.update(&ctx.db).await.unwrap()
 }
 
-async fn session_with_role(
-    request: &mut loco_rs::TestServer,
-    ctx: &AppContext,
-    role: Role,
-) -> users::Model {
-    let session = prepare_data::init_operator(ctx).await;
-    let user = with_role(ctx, session.user, role).await;
-    let (header, value) = prepare_data::auth_header(&session.token);
-    request.add_header(header, value);
-    user
+/// Operador com estes papéis por área. O papel global vai junto: o usuário de
+/// teste nasce administrador, que alcança todas.
+async fn with_area_roles(ctx: &AppContext, user: users::Model, roles: Value) -> users::Model {
+    let mut active = user.into_active_model();
+    active.role = Set(Role::Operator.as_str().to_string());
+    active.area_roles = Set(Some(roles));
+    active.update(&ctx.db).await.unwrap()
+}
+
+/// Consulta da área Servidores.
+fn containers(cron: &str) -> ScheduledTaskInput {
+    ScheduledTaskInput {
+        name: "Estado dos containers".into(),
+        tool: "get_docker_containers".into(),
+        ..resumo(cron)
+    }
 }
 
 async fn author(ctx: &AppContext, user: &users::Model) -> Author {
@@ -518,6 +524,189 @@ async fn ia_agenda_altera_roda_e_exclui_so_com_confirmacao() {
             .await
             .unwrap();
         assert!(service::find(&ctx.db, id).await.is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn sem_acesso_a_area_nao_agenda_nem_ve_a_tarefa_dela() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let operador = session_with_role(&mut request, &ctx, Role::Operator).await;
+        with_area_roles(&ctx, operador, json!({})).await;
+        let chefe = prepare_data::create_user(&ctx, "chefe", "chefe@loco.com", "Chefe-1234").await;
+        let chefe = with_role(&ctx, chefe, Role::Admin).await;
+        let autor = author(&ctx, &chefe).await;
+        let docker = service::create(&ctx, &containers("0 3 * * *"), &autor)
+            .await
+            .unwrap();
+        service::create(&ctx, &resumo("0 3 * * *"), &autor)
+            .await
+            .unwrap();
+
+        let catalogo = request.get("/api/scheduled-tasks/catalog").await.text();
+        assert!(catalogo.contains("get_system_summary"));
+        assert!(!catalogo.contains("get_docker_containers"), "{catalogo}");
+        assert!(!catalogo.contains("docker_container_action"), "{catalogo}");
+
+        let pedido = json!({
+            "name": "x", "tool": "get_docker_containers", "arguments": {}, "cron": "0 3 * * *"
+        });
+        let recusa = request.post("/api/scheduled-tasks").json(&pedido).await;
+        recusa.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            recusa.text().contains("não tem acesso à área"),
+            "{}",
+            recusa.text()
+        );
+
+        let lista = json_of(&request.get("/api/scheduled-tasks").await.text());
+        assert_eq!(
+            lista.as_array().unwrap().len(),
+            1,
+            "só a do Núcleo: {lista}"
+        );
+        let rota = format!("/api/scheduled-tasks/{}", docker.id);
+        for resposta in [
+            request.get(&rota).await,
+            request.get(&format!("{rota}/runs")).await,
+            request.post(&format!("{rota}/run")).await,
+            request.delete(&rota).await,
+        ] {
+            resposta.assert_status(StatusCode::FORBIDDEN);
+        }
+
+        // O chat, sem um usuário com a área, também não a mostra.
+        let lista = ToolRegistry::new(COM_ACOES)
+            .execute(
+                &ctx,
+                "list_scheduled_tasks",
+                &json!({ "task_id": docker.id }).to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lista.data["total"], 0);
+        assert!(lista.data["recent_runs"].is_null(), "{}", lista.data);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn dono_que_perdeu_a_area_falha_com_o_motivo() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let dono = prepare_data::init_operator(&ctx).await.user;
+        let dono = with_area_roles(&ctx, dono, json!({ "servers": "viewer" })).await;
+        let autor = author(&ctx, &dono).await;
+        let tarefa = service::create(&ctx, &containers("*/5 * * * *"), &autor)
+            .await
+            .expect("com leitura na área, a consulta pode ser agendada");
+        with_area_roles(&ctx, dono, json!({})).await;
+
+        set_next_run(&ctx, tarefa.id, 1).await;
+        for execucao in runner::run_due(&ctx, Utc::now()).await.unwrap() {
+            let run = execucao.await.unwrap().unwrap();
+            assert!(run.result.is_none(), "nada foi lido");
+        }
+        let tarefa = service::find(&ctx.db, tarefa.id).await.unwrap();
+        assert_eq!(tarefa.last_status.as_deref(), Some("failed"));
+        let motivo = tarefa.last_message.unwrap();
+        assert!(motivo.contains("não tem acesso à área"), "{motivo}");
+        assert!(motivo.contains("edite e salve"), "{motivo}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn dono_que_perdeu_a_area_ve_o_motivo_e_so_pode_parar_a_tarefa() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let dono = session_with_role(&mut request, &ctx, Role::Operator).await;
+        let autor = author(&ctx, &dono).await;
+        let id = service::create(&ctx, &containers("0 3 * * *"), &autor)
+            .await
+            .unwrap()
+            .id;
+        // O que a execução deixou gravado é dado da área.
+        let mut linha = service::find(&ctx.db, id)
+            .await
+            .unwrap()
+            .into_active_model();
+        linha.last_message = Set(Some("web parado".into()));
+        linha.arguments = Set(json!({ "host": "agent-1" }));
+        linha.update(&ctx.db).await.unwrap();
+        let dono = with_area_roles(&ctx, dono, json!({})).await;
+
+        let lista = request.get("/api/scheduled-tasks").await.text();
+        assert!(
+            !lista.contains("web parado") && !lista.contains("agent-1"),
+            "{lista}"
+        );
+        let tarefa = json_of(&lista)[0].clone();
+        assert_eq!(tarefa["id"], id);
+        assert_eq!(tarefa["canRead"], false);
+        assert_eq!(tarefa["canStop"], true);
+        let motivo = tarefa["accessReason"].as_str().unwrap();
+        assert!(motivo.contains("não tem acesso à área"), "{motivo}");
+        assert!(motivo.contains("pause ou exclua"), "{motivo}");
+
+        let rota = format!("/api/scheduled-tasks/{id}");
+        let ligar = json!({ "enabled": true });
+        for resposta in [
+            request.get(&rota).await,
+            request.get(&format!("{rota}/runs")).await,
+            request.post(&format!("{rota}/run")).await,
+            request.put(&format!("{rota}/enabled")).json(&ligar).await,
+            request.put(&rota).json(&containers("0 4 * * *")).await,
+        ] {
+            resposta.assert_status(StatusCode::FORBIDDEN);
+        }
+
+        let pausada = request
+            .put(&format!("{rota}/enabled"))
+            .json(&json!({ "enabled": false }))
+            .await;
+        pausada.assert_status_ok();
+        assert!(!pausada.text().contains("web parado"), "{}", pausada.text());
+        assert_eq!(json_of(&pausada.text())["enabled"], false);
+
+        // Pelo chat, a mesma saída.
+        let excluida = ToolRegistry::new(COM_ACOES)
+            .execute_confirmed(
+                &ctx,
+                "delete_scheduled_task",
+                ToolArgs::from_value(json!({ "task_id": id })).with_actor(AuditActor {
+                    user_id: Some(dono.id),
+                    ..AuditActor::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(excluida.data["done"], true, "{}", excluida.data);
+        assert!(service::find(&ctx.db, id).await.is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn impacto_de_desligar_a_area_conta_as_tarefas_em_portugues() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let admin = session_with_role(&mut request, &ctx, Role::Admin).await;
+        let autor = author(&ctx, &admin).await;
+        let docker = containers("0 3 * * *");
+        service::create(&ctx, &docker, &autor).await.unwrap();
+        let uma = request.get("/api/areas/servers/impact").await.text();
+        assert!(
+            uma.contains("1 tarefa agendada usa ferramenta desta área e será pulada,"),
+            "{uma}"
+        );
+        service::create(&ctx, &docker, &autor).await.unwrap();
+        let duas = request.get("/api/areas/servers/impact").await.text();
+        assert!(
+            duas.contains("2 tarefas agendadas usam ferramentas desta área e serão puladas,"),
+            "{duas}"
+        );
     })
     .await;
 }

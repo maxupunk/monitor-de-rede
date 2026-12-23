@@ -178,9 +178,18 @@ pub fn resolve(
         header(headers, "cf-connecting-ip")
             .and_then(parse_ip)
             .or_else(|| {
-                let raw = header(headers, "x-forwarded-for")?;
+                // O HAProxy acrescenta **outra linha** do cabeçalho em vez de
+                // completar a do cliente: ler só a primeira seria ler o que o
+                // cliente escreveu.
                 let mut leftmost = None;
-                for ip in raw.rsplit(',').filter_map(parse_ip) {
+                for ip in headers
+                    .get_all("x-forwarded-for")
+                    .iter()
+                    .rev()
+                    .filter_map(|line| line.to_str().ok())
+                    .flat_map(|line| line.rsplit(','))
+                    .filter_map(parse_ip)
+                {
                     if !trusted.contains(ip) {
                         return Some(ip);
                     }
@@ -295,6 +304,19 @@ mod tests {
         );
         assert_eq!(origin.ip, Some(ip("198.51.100.7")));
         assert!(origin.public);
+    }
+
+    #[test]
+    fn proxy_que_acrescenta_outra_linha_nao_deixa_o_cliente_escolher_o_ip() {
+        let mut map = headers(&[("x-forwarded-for", "10.8.0.5")]);
+        map.append("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+        let origin = resolve(
+            Some(ip("172.18.0.4")),
+            &map,
+            TrustedProxies::private_networks(),
+        );
+        assert_eq!(origin.ip, Some(ip("198.51.100.7")));
+        assert!(!origin.is_internal());
     }
 
     #[test]

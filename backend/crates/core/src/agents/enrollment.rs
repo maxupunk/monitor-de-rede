@@ -19,7 +19,8 @@ use crate::shared::{
 const PREFIX: &str = "nma_";
 const HEX_LEN: usize = 64;
 
-fn vault() -> &'static EphemeralSecretStore {
+/// Os códigos à espera de uso; cada um guarda o id do agente que cadastra.
+pub fn vault() -> &'static EphemeralSecretStore {
     static STORE: OnceLock<EphemeralSecretStore> = OnceLock::new();
     STORE.get_or_init(EphemeralSecretStore::default)
 }

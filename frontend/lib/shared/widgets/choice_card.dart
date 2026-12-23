@@ -34,7 +34,7 @@ class ChoiceCard extends StatelessWidget {
     final scheme = context.colorScheme;
     final colors = context.semanticColors.resolve(tone, scheme);
 
-    return Material(
+    final card = Material(
       color: selected
           ? colors.container.withValues(alpha: 0.55)
           : scheme.surface,
@@ -161,6 +161,14 @@ class ChoiceCard extends StatelessWidget {
           ),
         ),
       ),
+    );
+
+    return Semantics(
+      container: true,
+      button: true,
+      selected: selected,
+      enabled: enabled && onTap != null,
+      child: card,
     );
   }
 }

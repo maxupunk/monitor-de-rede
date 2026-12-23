@@ -31,15 +31,17 @@ import 'package:netmonitor_app/features/core/providers/maintenance_windows_provi
 import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
 import 'package:netmonitor_app/features/core/providers/scheduled_tasks_provider.dart';
 
+void _scheduleMonitorsRefresh(Ref ref, SseBus bus) => bus.scheduleRefresh(
+  'core_monitors_resync',
+  ref.read(monitorsProvider.notifier).refreshLoaded,
+);
+
 void _scheduleCoreResync(Ref ref, SseBus bus) {
   bus.scheduleRefresh(
     'core_alerts_resync',
     ref.read(alertsProvider.notifier).refreshLoaded,
   );
-  bus.scheduleRefresh(
-    'core_monitors_resync',
-    ref.read(monitorsProvider.notifier).refreshLoaded,
-  );
+  _scheduleMonitorsRefresh(ref, bus);
   bus.scheduleRefresh(
     'maintenance_windows',
     ref.read(maintenanceWindowsProvider.notifier).refreshIfLoaded,
@@ -550,6 +552,8 @@ final AreaContribution coreArea = AreaContribution(
       handle: (_, _, bus) {
         final notifier = ref.read(maintenanceWindowsProvider.notifier);
         bus.scheduleRefresh('maintenance_windows', notifier.refreshIfLoaded);
+        // O selo "Em manutenção" do monitor vem da janela.
+        _scheduleMonitorsRefresh(ref, bus);
       },
     ),
     'backup_plan:updated': SseRoute(

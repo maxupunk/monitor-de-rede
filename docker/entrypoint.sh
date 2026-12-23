@@ -5,8 +5,8 @@
 # Roda como root só o que precisa de root, e larga o privilégio antes de chamar
 # a aplicação:
 #
-#   1. acerta o dono de /data, /config e do volume do token do agente local
-#      — volume nomeado nasce do root;
+#   1. acerta o dono de /data e do volume do token do agente local — volume
+#      nomeado nasce do root — e prepara a pasta dos temporários;
 #   2. sobe o watcher do WireGuard, se o container tiver NET_ADMIN, e o
 #      reinicia automaticamente se ele morrer;
 #   3. `exec` na aplicação como `app`, com todas as capabilities removidas.
@@ -32,11 +32,34 @@ log() {
 
 # --- 1. diretórios de escrita -----------------------------------------------
 mkdir -p "${DATA_DIR}" "${WG_CONFIG_DIR}"
+# Só o que está com o dono errado, e sem descer em outro sistema de arquivos: um
+# disco do host montado em /data/storage tem a pasta de montagem acertada, e os
+# arquivos que já estavam lá continuam de quem são. `chown -R` tomava todos.
+#
 # Bind mount de host pode recusar o chown (Windows/WSL, NFS). Não é fatal: se o
 # dono já estiver certo, a aplicação escreve do mesmo jeito — e se não estiver,
 # o erro aparece na primeira escrita, com contexto melhor do que aqui.
-chown -R "${APP_USER}:${APP_USER}" "${DATA_DIR}" "${WG_CONFIG_DIR}" 2>/dev/null \
+find "${DATA_DIR}" "${WG_CONFIG_DIR}" -xdev \
+  \( ! -user "${APP_USER}" -o ! -group "${APP_USER}" \) \
+  -exec chown -h "${APP_USER}:${APP_USER}" {} + 2>/dev/null \
   || log "aviso: não foi possível ajustar o dono de ${DATA_DIR}/${WG_CONFIG_DIR}"
+
+# O dump de um banco passa inteiro pela pasta temporária antes de ir ao destino,
+# e o /tmp do compose é um tmpfs de 100 MB: um banco maior nunca teria backup. A
+# pasta nasce vazia a cada boot do servidor — o que sobrou de um processo morto
+# leva dados do banco e não serve para mais ninguém. Uma tarefa avulsa
+# (`docker compose run`) não a esvazia: pode haver um backup em andamento.
+if [ -z "${TMPDIR:-}" ]; then
+  TMPDIR="${DATA_DIR}/.netmonitor-tmp"
+  if [ "${1:-} ${2:-}" = "backend-cli start" ]; then
+    rm -rf "${TMPDIR}" 2>/dev/null || true
+  fi
+  if ! { mkdir -p "${TMPDIR}" && chmod 0700 "${TMPDIR}" \
+         && chown "${APP_USER}:${APP_USER}" "${TMPDIR}"; } 2>/dev/null; then
+    log "aviso: não foi possível preparar ${TMPDIR}; temporários em /tmp"
+    TMPDIR=/tmp
+  fi
+fi
 
 # A API não monta o socket da Docker Engine (ADR 014): quem monta é o agente
 # local, em outro container. Daqui ela só grava o token dele, num volume que os
@@ -97,5 +120,6 @@ esac
 # `--inh-caps=-all` esvazia o conjunto herdável: nem por engano a aplicação
 # recebe o NET_ADMIN que o watcher usa.
 log "iniciando ${1:-backend-cli} como ${APP_USER}"
+export TMPDIR
 exec setpriv --reuid="${APP_USER}" --regid="${APP_USER}" --groups="${APP_GROUPS}" \
              --inh-caps=-all -- "$@"

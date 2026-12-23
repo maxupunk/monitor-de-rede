@@ -19,10 +19,13 @@ use uuid::Uuid;
 use netmonitor_core::{
     ai::{
         args::{McpToolContext, ToolArgs},
-        tools::{all_handlers, AiToolHandler, McpExposure, ToolKind},
+        tools::{
+            all_handlers, run_handler, run_to_completion, AiToolHandler, McpExposure, ToolKind,
+        },
     },
     areas::{self, AreaSet},
     audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType, VIA_MCP},
+    models::mcp_tokens,
     shared::errors::AppError,
 };
 
@@ -200,6 +203,60 @@ async fn handle_tools_list(
     rpc_ok(id, json!({ "tools": tools }))
 }
 
+/// Executa a ferramenta já autorizada e registra a chamada na auditoria.
+/// Devolve o texto para o agente externo e se foi erro.
+async fn execute_audited(
+    ctx: &AppContext,
+    handler: &dyn AiToolHandler,
+    args: &ToolArgs,
+    actor: AuditActor,
+    token: &mcp_tokens::Model,
+) -> (String, bool) {
+    let name = handler.name();
+    let (text, is_error, audit_suffix) = match run_handler(handler, ctx, args).await {
+        Ok(output) => {
+            let is_business_error = output.data.as_object().is_some_and(|map| {
+                map.len() == 1 && map.get("error").and_then(Value::as_str).is_some()
+            });
+            let serialized =
+                serde_json::to_string(&output.data).unwrap_or_else(|_| "{}".to_owned());
+            (
+                serialized,
+                is_business_error,
+                if is_business_error { "erro" } else { "ok" },
+            )
+        }
+        Err(error) => {
+            let message = match &error {
+                AppError::Internal(_) => {
+                    tracing::error!(%error, tool = name, "falha interna ao executar ferramenta MCP");
+                    "Erro interno ao executar a ferramenta.".to_owned()
+                }
+                other => other.to_string(),
+            };
+            (message, true, "falha")
+        }
+    };
+
+    let _ = AuditService::new(&ctx.db)
+        .log(
+            actor,
+            AuditEntryInput {
+                action: AuditAction::Execute,
+                resource_type: ResourceType::McpTool,
+                resource_id: Some(token.id),
+                resource_label: Some(name.to_owned()),
+                description: Some(format!(
+                    "Ferramenta '{name}' executada ({audit_suffix}) ({VIA_MCP}: {})",
+                    token.name
+                )),
+                changes: None,
+            },
+        )
+        .await;
+    (text, is_error)
+}
+
 async fn handle_tools_call(
     ctx: &AppContext,
     headers: &HeaderMap,
@@ -275,50 +332,28 @@ async fn handle_tools_call(
         return rpc_err(id, JSONRPC_FORBIDDEN, error.to_string());
     }
 
-    let execution = handler.execute(ctx, &tool_args).await;
-
-    let (text, is_error, audit_suffix) = match execution {
-        Ok(output) => {
-            let is_business_error = output.data.as_object().is_some_and(|map| {
-                map.len() == 1 && map.get("error").and_then(Value::as_str).is_some()
-            });
-            let serialized =
-                serde_json::to_string(&output.data).unwrap_or_else(|_| "{}".to_owned());
-            (
-                serialized,
-                is_business_error,
-                if is_business_error { "erro" } else { "ok" },
-            )
-        }
+    // Consulta e teste ativo param se o agente externo desconectar; ação vai
+    // até o fim, com a auditoria.
+    let outcome = if matches!(handler.kind(), ToolKind::Passive | ToolKind::Active) {
+        Ok(execute_audited(ctx, handler.as_ref(), &tool_args, actor, &principal.token).await)
+    } else {
+        let (ctx, token, name) = (ctx.clone(), principal.token.clone(), handler.name());
+        run_to_completion(async move {
+            let handler = all_handlers()
+                .into_iter()
+                .find(|handler| handler.name() == name)
+                .ok_or_else(|| AppError::not_found("Ferramenta indisponível."))?;
+            Ok(execute_audited(&ctx, handler.as_ref(), &tool_args, actor, &token).await)
+        })
+        .await
+    };
+    let (text, is_error) = match outcome {
+        Ok(outcome) => outcome,
         Err(error) => {
-            let message = match &error {
-                AppError::Internal(_) => {
-                    tracing::error!(%error, tool = name, "falha interna ao executar ferramenta MCP");
-                    "Erro interno ao executar a ferramenta.".to_owned()
-                }
-                other => other.to_string(),
-            };
-            (message, true, "falha")
+            tracing::error!(%error, tool = name, "execução de ferramenta MCP interrompida");
+            return rpc_err(id, -32603, "Erro interno ao executar a ferramenta.");
         }
     };
-
-    let _ = AuditService::new(&ctx.db)
-        .log(
-            actor,
-            AuditEntryInput {
-                action: AuditAction::Execute,
-                resource_type: ResourceType::McpTool,
-                resource_id: Some(principal.token.id),
-                resource_label: Some(handler.name().to_owned()),
-                description: Some(format!(
-                    "Ferramenta '{}' executada ({audit_suffix}) ({VIA_MCP}: {})",
-                    handler.name(),
-                    principal.token.name
-                )),
-                changes: None,
-            },
-        )
-        .await;
 
     rpc_ok(
         id,

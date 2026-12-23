@@ -1,3 +1,5 @@
+import 'dart:ui' show Offset;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
@@ -94,7 +96,36 @@ class TopologyState {
   }
 }
 
+/// O que o operador moveu num site e ainda não salvou. Fica guardado quando ele
+/// sai do mapa ou troca de site, para continuar de onde parou.
+@immutable
+class TopologyLayoutDraft {
+  const TopologyLayoutDraft({
+    required this.positions,
+    required this.base,
+    required this.movedNodeIds,
+    required this.layoutReplaced,
+  });
+
+  final Map<int, Offset> positions;
+
+  /// As posições de antes de mover: é para elas que "Descartar" volta.
+  final Map<int, Offset> base;
+  final Set<int> movedNodeIds;
+  final bool layoutReplaced;
+}
+
 class TopologyNotifier extends Notifier<TopologyState> {
+  final Map<int?, TopologyLayoutDraft> _drafts = <int?, TopologyLayoutDraft>{};
+
+  void keepLayoutDraft(int? siteId, TopologyLayoutDraft draft) =>
+      _drafts[siteId] = draft;
+
+  /// Devolve o rascunho do site, uma vez.
+  TopologyLayoutDraft? takeLayoutDraft(int? siteId) => _drafts.remove(siteId);
+
+  void dropLayoutDrafts() => _drafts.clear();
+
   final Map<int, TopologyPosition> _unsavedPositions =
       <int, TopologyPosition>{};
   final LatestRequest _graphRequest = LatestRequest();
@@ -107,7 +138,13 @@ class TopologyNotifier extends Notifier<TopologyState> {
   static const Duration _ownLayoutEchoWindow = Duration(seconds: 10);
 
   @override
-  TopologyState build() => const TopologyState();
+  TopologyState build() {
+    // Rascunho e posições não salvas são de quem os fez.
+    _drafts.clear();
+    _unsavedPositions.clear();
+    _ownLayoutEchoUntil = null;
+    return const TopologyState();
+  }
 
   Future<void> fetchTopology({
     int? siteId,

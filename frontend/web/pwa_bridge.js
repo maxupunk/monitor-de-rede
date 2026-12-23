@@ -125,6 +125,27 @@
       .then(waitForActiveRegistration);
   }
 
+  // A inscrição só vale para a chave VAPID com que foi criada. Se a central foi
+  // reinstalada no mesmo endereço, reaproveitar a antiga deixaria o aparelho
+  // "inscrito" sem nunca receber nada.
+  function usesServerKey(subscription, applicationServerKey) {
+    var current =
+      subscription.options && subscription.options.applicationServerKey;
+    if (!current) {
+      return true;
+    }
+    var bytes = new Uint8Array(current);
+    if (bytes.length !== applicationServerKey.length) {
+      return false;
+    }
+    for (var i = 0; i < bytes.length; i++) {
+      if (bytes[i] !== applicationServerKey[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function serializeSubscription(subscription, includeUserAgent) {
     if (!subscription) {
       return null;
@@ -218,14 +239,20 @@
       return ensurePushRegistration()
         .then(function (reg) {
           return reg.pushManager.getSubscription().then(function (existing) {
-            if (existing) {
+            var applicationServerKey = urlBase64ToUint8Array(vapidPublicKey);
+            var create = function () {
+              return reg.pushManager.subscribe({
+                userVisibleOnly: true,
+                applicationServerKey: applicationServerKey
+              });
+            };
+            if (!existing) {
+              return create();
+            }
+            if (usesServerKey(existing, applicationServerKey)) {
               return existing;
             }
-            var applicationServerKey = urlBase64ToUint8Array(vapidPublicKey);
-            return reg.pushManager.subscribe({
-              userVisibleOnly: true,
-              applicationServerKey: applicationServerKey
-            });
+            return existing.unsubscribe().then(create);
           });
         })
         .then(function (sub) {

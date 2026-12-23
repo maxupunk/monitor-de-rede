@@ -7,13 +7,14 @@
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter,
-    QueryOrder, Set,
+    sea_query::Query, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
+    QueryFilter, QueryOrder, Set,
 };
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    models::{audit_logs, users},
+    models::{_entities::users::Column as UserColumn, audit_logs, users},
     shared::{
         errors::{AppError, AppResult},
         pagination::{normalize_limit, normalize_page, paginate, PaginatedResponse},
@@ -129,6 +130,10 @@ pub enum ResourceType {
     McpTool,
     /// Migração de container ou projeto entre servidores (ADR 026).
     DockerTransfer,
+    /// Resolvedor DNS usado pelos monitores.
+    DnsServer,
+    /// Ligação entre dois dispositivos no mapa.
+    TopologyLink,
 }
 
 impl ResourceType {
@@ -163,6 +168,8 @@ impl ResourceType {
             ResourceType::McpToken => "mcp_token",
             ResourceType::McpTool => "mcp_tool",
             ResourceType::DockerTransfer => "docker_transfer",
+            ResourceType::DnsServer => "dns_server",
+            ResourceType::TopologyLink => "topology_link",
         }
     }
 }
@@ -206,6 +213,8 @@ impl std::str::FromStr for ResourceType {
             "mcp_token" | "mcptoken" => Ok(ResourceType::McpToken),
             "mcp_tool" | "mcptool" => Ok(ResourceType::McpTool),
             "docker_transfer" | "dockertransfer" => Ok(ResourceType::DockerTransfer),
+            "dns_server" | "dnsserver" => Ok(ResourceType::DnsServer),
+            "topology_link" | "topologylink" => Ok(ResourceType::TopologyLink),
             _ => Err(AppError::validation(format!(
                 "Tipo de recurso inválido: {s}"
             ))),
@@ -294,20 +303,62 @@ pub async fn record<C: ConnectionTrait>(
     let actor = AuditActor::from_headers(headers, db)
         .await
         .unwrap_or_default();
-    if let Err(error) = AuditService::new(db)
-        .log(
-            actor,
-            AuditEntryInput {
-                action,
-                resource_type,
-                resource_id: Some(resource.0),
-                resource_label: Some(resource.1.to_owned()),
-                description: Some(description.into()),
-                changes: None,
-            },
-        )
+    record_as(
+        db,
+        actor,
+        AuditEntryInput {
+            action,
+            resource_type,
+            resource_id: Some(resource.0),
+            resource_label: Some(resource.1.to_owned()),
+            description: Some(description.into()),
+            changes: None,
+        },
+    )
+    .await;
+}
+
+/// Registra a mudança de uma configuração do sistema, com o antes e o depois.
+/// Salvar sem mudar nada não vira registro.
+///
+/// O documento vai inteiro para a trilha: só serve para configuração **sem
+/// segredo**.
+pub async fn record_setting<C: ConnectionTrait, T: Serialize>(
+    db: &C,
+    headers: &HeaderMap,
+    label: &str,
+    description: &str,
+    old: &T,
+    new: &T,
+) {
+    let (old, new) = (
+        serde_json::to_value(old).ok(),
+        serde_json::to_value(new).ok(),
+    );
+    if old == new {
+        return;
+    }
+    let actor = AuditActor::from_headers(headers, db)
         .await
-    {
+        .unwrap_or_default();
+    record_as(
+        db,
+        actor,
+        AuditEntryInput {
+            action: AuditAction::Update,
+            resource_type: ResourceType::SystemSetting,
+            resource_id: None,
+            resource_label: Some(label.to_owned()),
+            description: Some(description.to_owned()),
+            changes: Some(AuditChanges { old, new }),
+        },
+    )
+    .await;
+}
+
+/// Grava a entrada de um ator já conhecido; a falha vira só log.
+pub async fn record_as<C: ConnectionTrait>(db: &C, actor: AuditActor, entry: AuditEntryInput) {
+    if let Err(error) = AuditService::new(db).log(actor, entry).await {
         tracing::warn!(%error, "falha ao gravar a auditoria");
     }
 }
@@ -321,7 +372,8 @@ pub struct AuditFilters {
     pub action: Option<String>,
     pub from: Option<DateTime<Utc>>,
     pub to: Option<DateTime<Utc>>,
-    /// Texto na descrição ou no nome do recurso, sem caixa (exato para ASCII).
+    /// Texto na descrição, no nome do recurso, no IP ou no e-mail de quem fez,
+    /// sem caixa (exato para ASCII).
     pub search: Option<String>,
 }
 
@@ -407,6 +459,11 @@ impl<'a, C: ConnectionTrait> AuditService<'a, C> {
             query = query.filter(audit_logs::Column::CreatedAt.lte(to));
         }
         if let Some(search) = filters.search.as_deref().filter(|text| !text.is_empty()) {
+            let authors = Query::select()
+                .column(UserColumn::Id)
+                .from(users::Entity)
+                .cond_where(sql_like::contains_ignore_case(UserColumn::Email, search))
+                .to_owned();
             query = query.filter(
                 Condition::any()
                     .add(sql_like::contains_ignore_case(
@@ -416,11 +473,20 @@ impl<'a, C: ConnectionTrait> AuditService<'a, C> {
                     .add(sql_like::contains_ignore_case(
                         audit_logs::Column::ResourceLabel,
                         search,
-                    )),
+                    ))
+                    .add(sql_like::contains_ignore_case(
+                        audit_logs::Column::IpAddress,
+                        search,
+                    ))
+                    .add(audit_logs::Column::UserId.in_subquery(authors)),
             );
         }
 
-        query = query.order_by_desc(audit_logs::Column::CreatedAt);
+        // O `id` desempata: ações do mesmo instante repetiriam ou sumiriam na
+        // virada da página.
+        query = query
+            .order_by_desc(audit_logs::Column::CreatedAt)
+            .order_by_desc(audit_logs::Column::Id);
 
         let page = normalize_page(page);
         let limit = normalize_limit(limit);

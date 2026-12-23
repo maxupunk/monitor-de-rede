@@ -411,7 +411,7 @@ void main() {
         final loaded = await storage.load();
         expect(loaded.token, 'ephemeral-tok');
         expect(loaded.rememberMe, isFalse);
-        await storage.clear();
+        await storage.clear(persistent: false);
       },
     );
   });

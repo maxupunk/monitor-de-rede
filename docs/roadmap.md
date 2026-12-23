@@ -853,6 +853,16 @@ Cada item carrega severidade, esforço, responsável sugerido e critério de ace
     - Plugins: fila de escrita por equipamento, execução órfã encerrada, máscara de segredo com caracteres especiais.
     - Telas: estado relido ao reconectar, ausência de leitura diferente de zero, erro visível em cada ação.
 
+- [x] **Vistoria final: VPN, IA, logs, acesso, configurações, agente, instalação e revisão das anteriores** 🟢 Concluído (2026-12-23; adendo no ADR [019](adr/019-papel-por-area.md))
+  - **Implementado:**
+    - Acesso: papel conferido em toda rota (teste que lê as rotas da aplicação), tarefa agendada pela área da ferramenta, sessão encerrada ao trocar a senha ou desativar o usuário, ações sensíveis na auditoria.
+    - VPN: dispositivo excluído por qualquer caminho sai do túnel, servidor desativável, watcher parado visível, `.conf` que os aplicativos importam.
+    - IA: segredo mascarado antes de ir ao provedor, aprovação confere a ação do cartão, erro do provedor com o que fazer, conversa que não se perde.
+    - Logs: busca parcial no PostgreSQL, acompanhamento ao vivo filtrado e sem perda, byte nulo não derruba o lote.
+    - Agente e instalação: ponte que não fica presa, autoatualização sem laço, chave de cifra conferida no boot, encerramento limpo, temporários fora do tmpfs.
+    - Revisão das vistorias: backup interrompido no meio, limpeza de resíduo que poupa `include`/`env_file`, deploy único por commit e dentro da janela, coleta do registry que poupa camada em uso, alerta encerrado com a regra, reenvio por canal.
+    - App: voltar do Android, sessão nova sem dados da anterior, prazos na web, releitura única do tempo real (`core/realtime/stream_resync.dart`), rascunho da Topologia.
+
 ---
 
 ## 7. Matriz obrigatória de validação

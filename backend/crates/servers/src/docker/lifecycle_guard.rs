@@ -1,9 +1,50 @@
 //! Recusas comuns a quem para um container e conta com ele depois (limpar
 //! logs, atualizar a imagem, migrar entre servidores).
 
+use std::{
+    collections::HashSet,
+    sync::{LazyLock, Mutex, PoisonError},
+};
+
 use serde_json::Value;
 
 use super::DockerError;
+
+/// Os containers (id e nome) em que uma operação deste agente está mexendo.
+static BUSY: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// A vez de parar, renomear ou recriar um container. Duas ao mesmo tempo se
+/// atropelariam: a volta de uma desfaria o que a outra acabou de criar.
+pub(crate) struct ContainerTurn([String; 2]);
+
+impl ContainerTurn {
+    /// O nome entra junto: no meio da troca ele já é do container novo.
+    ///
+    /// # Errors
+    ///
+    /// `Validation` com outra operação em curso.
+    pub(crate) fn acquire(id: &str, name: &str) -> Result<Self, DockerError> {
+        let name = name.trim_start_matches('/');
+        let keys = [id.to_string(), name.to_string()];
+        let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        if keys.iter().any(|key| busy.contains(key)) {
+            return Err(DockerError::Validation(format!(
+                "Outra operação já está mexendo no container {name}: espere ela terminar"
+            )));
+        }
+        busy.extend(keys.iter().cloned());
+        Ok(Self(keys))
+    }
+}
+
+impl Drop for ContainerTurn {
+    fn drop(&mut self) {
+        let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        for key in &self.0 {
+            busy.remove(key);
+        }
+    }
+}
 
 /// Recusa container com `AutoRemove` (`docker run --rm`): o `stop` o apaga na
 /// hora, com os volumes anônimos, e não sobra o que religar.
@@ -31,6 +72,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn um_container_uma_operacao_por_vez() {
+        let first = ContainerTurn::acquire("id-antigo", "/turno-web").expect("primeira");
+        assert!(ContainerTurn::acquire("id-novo", "turno-web").is_err());
+        assert!(ContainerTurn::acquire("id-antigo", "turno-web-old-1").is_err());
+        assert!(ContainerTurn::acquire("id-outro", "turno-api").is_ok());
+        drop(first);
+        assert!(ContainerTurn::acquire("id-novo", "turno-web").is_ok());
+    }
 
     #[test]
     fn so_o_container_com_rm_e_recusado() {

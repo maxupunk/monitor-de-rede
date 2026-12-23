@@ -225,13 +225,19 @@ class _PluginFleetEmbeddedViewState
                           foregroundColor: semantics.plugin,
                           side: BorderSide(color: semantics.plugin),
                         ),
-                        onPressed: () => _runFleetOp(
-                          () => refreshPluginFleetStatus(
-                            ref,
-                            widget.pluginId,
-                            fleet,
-                          ),
-                        ),
+                        onPressed:
+                            appsState.hasRunningBatch(
+                              widget.pluginId,
+                              statusAction,
+                            )
+                            ? null
+                            : () => _runFleetOp(
+                                () => refreshPluginFleetStatus(
+                                  ref,
+                                  widget.pluginId,
+                                  fleet,
+                                ),
+                              ),
                         icon: const Icon(Icons.refresh, size: 18),
                         label: const Text(
                           'Atualizar redes',

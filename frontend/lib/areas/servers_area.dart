@@ -1,3 +1,4 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -127,6 +128,16 @@ final AiScreenContribution _registryAiScreen = AiScreenContribution(
       'quotaBytes': overview?.quotaBytes ?? 0,
     };
   },
+);
+
+void _refreshDeploys(Ref ref, SseBus bus) => bus.scheduleRefresh(
+  'deploys',
+  () => ref.read(deploysProvider.notifier).refreshIfLoaded(),
+);
+
+void _refreshRegistry(Ref ref, SseBus bus) => bus.scheduleRefresh(
+  'registry',
+  () => ref.read(registryProvider.notifier).refreshIfLoaded(),
 );
 
 /// Área Servidores (ADR 011 / 013 / 014 / 017 / 019 / 021 / 022 / 023):
@@ -429,6 +440,17 @@ final AreaContribution serversArea = AreaContribution(
   ],
   // 10 rotas SSE da área `servers` (incluindo os 4 subtipos de `docker:*` = 10 eventos).
   sseBuilder: (ref) => <String, SseRoute>{
+    // A visão geral dos deploys e o registry são relidos aqui, juntando-se às
+    // recargas de `deploys:updated` e `registry:changed`; consoles, Docker,
+    // bancos e destinos são relidos pelos próprios providers.
+    for (final type in const <String>['stream:connected', 'stream:resync'])
+      type: SseRoute(
+        ephemeral: true,
+        handle: (_, _, bus) {
+          _refreshDeploys(ref, bus);
+          _refreshRegistry(ref, bus);
+        },
+      ),
     'docker:*': SseRoute(
       ephemeral: true,
       handle: (data, event, _) {
@@ -488,26 +510,17 @@ final AreaContribution serversArea = AreaContribution(
     ),
     'deploys:updated': SseRoute(
       ephemeral: true,
-      handle: (_, _, bus) => bus.scheduleRefresh(
-        'deploys',
-        () => ref.read(deploysProvider.notifier).refreshIfLoaded(),
-      ),
+      handle: (_, _, bus) => _refreshDeploys(ref, bus),
     ),
     'registry:changed': SseRoute(
       ephemeral: true,
-      handle: (_, _, bus) => bus.scheduleRefresh(
-        'registry',
-        () => ref.read(registryProvider.notifier).refreshIfLoaded(),
-      ),
+      handle: (_, _, bus) => _refreshRegistry(ref, bus),
     ),
     'probe:status': SseRoute(
       ephemeral: false,
       handle: (data, _, bus) {
         ref.read(dockerProvider.notifier).applyAgentStatus(data);
-        bus.scheduleRefresh(
-          'deploys',
-          () => ref.read(deploysProvider.notifier).refreshIfLoaded(),
-        );
+        _refreshDeploys(ref, bus);
       },
     ),
   },

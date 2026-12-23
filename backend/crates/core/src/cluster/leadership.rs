@@ -20,9 +20,12 @@
 //!
 //! No SQLite não há trava: o processo é sempre líder.
 
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, future::Future, panic::AssertUnwindSafe, sync::Arc, time::Duration,
+};
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use loco_rs::app::AppContext;
 use tokio::sync::watch;
 
@@ -71,6 +74,10 @@ pub trait LeaderLock: Send + Sync {
     /// Solta a trava (e a sessão que a segura).
     async fn release(&self);
 }
+
+/// Espera antes de recomeçar a rotina que entrou em pânico: uma falha que se
+/// repete não pode virar um laço apertado.
+const PANIC_RESTART_DELAY: Duration = Duration::from_secs(10);
 
 /// Quanto o banco pode demorar a responder sobre a trava. Abaixo do
 /// `idle_session_timeout` da sessão (30 s): quem ficou pendurado numa conexão
@@ -264,6 +271,10 @@ impl Leadership {
 /// transação aberta nele é desfeita) e espera voltar a ser líder para
 /// recomeçá-la do início, recuperação de boot incluída.
 ///
+/// Um pânico na rotina também a recomeça, depois de [`PANIC_RESTART_DELAY`]: sem
+/// isso, uma linha inesperada no banco parava o monitoramento (ou os backups)
+/// até alguém reiniciar o processo, com a tela e o healthcheck verdes.
+///
 /// Termina quando a rotina termina sozinha.
 pub async fn while_leader<F, Fut>(
     mut leader: watch::Receiver<bool>,
@@ -278,17 +289,29 @@ pub async fn while_leader<F, Fut>(
             return;
         }
         tracing::info!(rotina = name, "rotina iniciada neste processo (líder)");
-        let run = routine();
+        let run = AssertUnwindSafe(routine()).catch_unwind();
         tokio::pin!(run);
+        // A espera fica fora do `select!`: dentro dele, o futuro guardaria a
+        // leitura do `watch`, que não atravessa threads.
         tokio::select! {
-            () = &mut run => return,
+            outcome = &mut run => {
+                if outcome.is_ok() {
+                    return;
+                }
+            }
             lost = leader.wait_for(|is_leader| !*is_leader) => {
                 if lost.is_err() {
                     return;
                 }
                 tracing::warn!(rotina = name, "liderança perdida: rotina interrompida");
+                continue;
             }
         }
+        tracing::error!(
+            rotina = name,
+            "rotina interrompida por um erro inesperado; recomeça em instantes"
+        );
+        tokio::time::sleep(PANIC_RESTART_DELAY).await;
     }
 }
 
@@ -481,6 +504,25 @@ mod tests {
         settle().await;
         assert_eq!(starts.load(Ordering::SeqCst), 2, "recomeça do início");
         supervisor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rotina_que_entra_em_panico_recomeca() {
+        let (_state, receiver) = watch::channel(true);
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&starts);
+        let supervisor = while_leader(receiver, "teste", move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("linha inesperada");
+                }
+            }
+        });
+        tokio::time::timeout(PANIC_RESTART_DELAY * 2, supervisor)
+            .await
+            .expect("a segunda volta termina sozinha");
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

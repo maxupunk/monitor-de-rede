@@ -12,11 +12,14 @@ class CoreSettingsState {
     this.preferencesLoaded = false,
     this.preferencesLoading = false,
     this.preferencesSaving = false,
+    this.preferencesError,
     this.addresses = const <ServerAddressEntry>[],
     this.preferredAddressId,
     this.domainHttps = false,
     this.addressesLoading = false,
     this.addressesSaving = false,
+    this.addressesLoaded = false,
+    this.addressesError,
     this.snmpProfiles = const <SnmpDeviceProfile>[],
     this.snmpLoading = false,
     this.operatingSystems = const <OperatingSystemOption>[],
@@ -28,11 +31,21 @@ class CoreSettingsState {
   final bool preferencesLoaded;
   final bool preferencesLoading;
   final bool preferencesSaving;
+
+  /// Por que a última leitura ou gravação das preferências falhou.
+  final String? preferencesError;
   final List<ServerAddressEntry> addresses;
   final String? preferredAddressId;
   final bool domainHttps;
   final bool addressesLoading;
   final bool addressesSaving;
+
+  /// A lista em memória é a do servidor. Sem isto, a lista vazia de quem não
+  /// conseguiu ler seria gravada por cima da de verdade.
+  final bool addressesLoaded;
+
+  /// Por que a última leitura ou gravação dos endereços falhou.
+  final String? addressesError;
   final List<SnmpDeviceProfile> snmpProfiles;
   final bool snmpLoading;
   final List<OperatingSystemOption> operatingSystems;
@@ -48,12 +61,17 @@ class CoreSettingsState {
     bool? preferencesLoaded,
     bool? preferencesLoading,
     bool? preferencesSaving,
+    String? preferencesError,
+    bool clearPreferencesError = false,
     List<ServerAddressEntry>? addresses,
     String? preferredAddressId,
     bool clearPreferredAddress = false,
     bool? domainHttps,
     bool? addressesLoading,
     bool? addressesSaving,
+    bool? addressesLoaded,
+    String? addressesError,
+    bool clearAddressesError = false,
     List<SnmpDeviceProfile>? snmpProfiles,
     bool? snmpLoading,
     List<OperatingSystemOption>? operatingSystems,
@@ -66,6 +84,9 @@ class CoreSettingsState {
       preferencesLoaded: preferencesLoaded ?? this.preferencesLoaded,
       preferencesLoading: preferencesLoading ?? this.preferencesLoading,
       preferencesSaving: preferencesSaving ?? this.preferencesSaving,
+      preferencesError: clearPreferencesError
+          ? null
+          : (preferencesError ?? this.preferencesError),
       addresses: addresses ?? this.addresses,
       preferredAddressId: clearPreferredAddress
           ? null
@@ -73,6 +94,10 @@ class CoreSettingsState {
       domainHttps: domainHttps ?? this.domainHttps,
       addressesLoading: addressesLoading ?? this.addressesLoading,
       addressesSaving: addressesSaving ?? this.addressesSaving,
+      addressesLoaded: addressesLoaded ?? this.addressesLoaded,
+      addressesError: clearAddressesError
+          ? null
+          : (addressesError ?? this.addressesError),
       snmpProfiles: snmpProfiles ?? this.snmpProfiles,
       snmpLoading: snmpLoading ?? this.snmpLoading,
       operatingSystems: operatingSystems ?? this.operatingSystems,
@@ -84,13 +109,19 @@ class CoreSettingsState {
 
 class CoreSettingsNotifier extends Notifier<CoreSettingsState> {
   @override
-  CoreSettingsState build() => const CoreSettingsState();
+  CoreSettingsState build() {
+    _addressesInFlight = null;
+    return const CoreSettingsState();
+  }
 
   // --- Global Preferences (/api/settings) ---
 
   Future<void> fetchPreferences({bool force = false}) async {
     if (state.preferencesLoading || (state.preferencesLoaded && !force)) return;
-    state = state.copyWith(preferencesLoading: true, clearError: true);
+    state = state.copyWith(
+      preferencesLoading: true,
+      clearPreferencesError: true,
+    );
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -103,13 +134,16 @@ class CoreSettingsNotifier extends Notifier<CoreSettingsState> {
     } catch (err) {
       state = state.copyWith(
         preferencesLoading: false,
-        error: describeError(err),
+        preferencesError: describeError(err),
       );
     }
   }
 
   Future<bool> savePreferences(SystemPreferences next) async {
-    state = state.copyWith(preferencesSaving: true, clearError: true);
+    state = state.copyWith(
+      preferencesSaving: true,
+      clearPreferencesError: true,
+    );
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -123,7 +157,7 @@ class CoreSettingsNotifier extends Notifier<CoreSettingsState> {
     } catch (err) {
       state = state.copyWith(
         preferencesSaving: false,
-        error: describeError(err),
+        preferencesError: describeError(err),
       );
       return false;
     }
@@ -131,11 +165,21 @@ class CoreSettingsNotifier extends Notifier<CoreSettingsState> {
 
   // --- Server Addresses (/api/server-addresses) ---
 
-  Future<void> fetchServerAddresses({bool force = false}) async {
-    if (state.addressesLoading || (state.addresses.isNotEmpty && !force)) {
-      return;
-    }
-    state = state.copyWith(addressesLoading: true, clearError: true);
+  Future<void>? _addressesInFlight;
+
+  /// Quem pede com uma leitura em curso espera por ela: devolver na hora
+  /// abriria o formulário com a lista ainda vazia.
+  Future<void> fetchServerAddresses({bool force = false}) {
+    final inFlight = _addressesInFlight;
+    if (inFlight != null) return inFlight;
+    if (state.addressesLoaded && !force) return Future<void>.value();
+    return _addressesInFlight = _loadServerAddresses().whenComplete(
+      () => _addressesInFlight = null,
+    );
+  }
+
+  Future<void> _loadServerAddresses() async {
+    state = state.copyWith(addressesLoading: true, clearAddressesError: true);
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -149,11 +193,12 @@ class CoreSettingsNotifier extends Notifier<CoreSettingsState> {
         clearPreferredAddress: raw['preferredId'] == null,
         domainHttps: raw['domainHttps'] == true,
         addressesLoading: false,
+        addressesLoaded: true,
       );
     } catch (err) {
       state = state.copyWith(
         addressesLoading: false,
-        error: describeError(err),
+        addressesError: describeError(err),
       );
     }
   }
@@ -164,7 +209,7 @@ class CoreSettingsNotifier extends Notifier<CoreSettingsState> {
     required String? preferredId,
     required bool domainHttps,
   }) async {
-    state = state.copyWith(addressesSaving: true, clearError: true);
+    state = state.copyWith(addressesSaving: true, clearAddressesError: true);
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -186,10 +231,14 @@ class CoreSettingsNotifier extends Notifier<CoreSettingsState> {
         clearPreferredAddress: raw['preferredId'] == null,
         domainHttps: raw['domainHttps'] == true,
         addressesSaving: false,
+        addressesLoaded: true,
       );
       return true;
     } catch (err) {
-      state = state.copyWith(addressesSaving: false, error: describeError(err));
+      state = state.copyWith(
+        addressesSaving: false,
+        addressesError: describeError(err),
+      );
       return false;
     }
   }
@@ -215,6 +264,7 @@ class CoreSettingsNotifier extends Notifier<CoreSettingsState> {
   }
 
   Future<bool> saveSnmpProfile(SnmpDeviceProfile profile) async {
+    state = state.copyWith(clearError: true);
     try {
       await ref
           .read(apiClientProvider)
@@ -228,6 +278,7 @@ class CoreSettingsNotifier extends Notifier<CoreSettingsState> {
   }
 
   Future<bool> deleteSnmpProfile(String profileId) async {
+    state = state.copyWith(clearError: true);
     try {
       await ref
           .read(apiClientProvider)

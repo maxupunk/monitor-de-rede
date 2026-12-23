@@ -603,7 +603,9 @@ pub async fn stream_bundled_ollama_install(
                 }
             };
 
-            if pipe_ndjson_response(create_res, "Ollama", &tx, is_last).await && is_last {
+            // Fora do último nome, só termina aqui quem falhou (ou a tela que
+            // fechou): seguir mandaria um "concluído" depois do erro.
+            if pipe_ndjson_response(create_res, "Ollama", &tx, is_last).await {
                 return;
             }
         }
@@ -1046,5 +1048,44 @@ mod tests {
         std::fs::write(&path, format!("location sha256-{HEAD} offset")).expect("grafo");
         let error = check_graph_references(spec, dir.path()).await.unwrap_err();
         assert!(error.contains(HEAD), "{error}");
+    }
+
+    /// O registro do primeiro nome falhou: o apelido não é tentado, e a tela
+    /// não recebe um "concluído" depois do erro.
+    #[tokio::test]
+    async fn erro_ao_registrar_o_modelo_encerra_a_instalacao() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let app = axum::Router::new()
+            .route("/api/blobs/{digest}", axum::routing::get(|| async { "" }))
+            .route(
+                "/api/create",
+                axum::routing::post(move || {
+                    let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        if first {
+                            "{\"error\":\"sem espaço no disco\"}\n"
+                        } else {
+                            "{\"status\":\"success\"}\n"
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let spec = crate::ollama::bundled_model("lfm3-netmonitor:q8_0").unwrap();
+        let events: Vec<ModelPullProgress> =
+            stream_bundled_ollama_install(root, "lfm3-netmonitor:q8_0".into(), spec)
+                .await
+                .unwrap()
+                .collect()
+                .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let last = events.last().unwrap();
+        assert_eq!(last.error.as_deref(), Some("sem espaço no disco"));
     }
 }

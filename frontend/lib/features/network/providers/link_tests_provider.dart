@@ -188,7 +188,10 @@ class LinkTestsNotifier extends Notifier<LinkTestsState> {
   LinkTestPageFilter _pageFilter = const LinkTestPageFilter();
 
   @override
-  LinkTestsState build() => const LinkTestsState();
+  LinkTestsState build() {
+    _pageFilter = const LinkTestPageFilter();
+    return const LinkTestsState();
+  }
 
   void focus(int? id) {
     state = id == null

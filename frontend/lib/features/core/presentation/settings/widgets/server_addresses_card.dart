@@ -44,6 +44,13 @@ class _ServerAddressesCardState extends ConsumerState<ServerAddressesCard> {
           : null,
       child: settings.addressesLoading && settings.addresses.isEmpty
           ? const LoadingStateView(message: 'Detectando endereços...')
+          : settings.addressesError != null && settings.addresses.isEmpty
+          ? ErrorStateView(
+              message: settings.addressesError!,
+              onRetry: () => ref
+                  .read(coreSettingsProvider.notifier)
+                  .fetchServerAddresses(force: true),
+            )
           : Column(
               children: <Widget>[
                 for (final entry in settings.addresses) ...<Widget>[
@@ -77,6 +84,14 @@ Future<void> showServerAddressesSheet(
   if (!context.mounted) return;
 
   final current = ref.read(coreSettingsProvider);
+  // Editar por cima de uma lista que não foi lida apagaria as correções e os
+  // endereços personalizados já gravados.
+  if (current.addressesError != null) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(current.addressesError!)));
+    return;
+  }
   await showAdaptiveFormSheet<void>(
     context: context,
     title: 'Endereços deste servidor',
@@ -105,6 +120,7 @@ class _ServerAddressesSheetBodyState
   String? _preferredId;
   bool _domainHttps = false;
   bool _saving = false;
+  String? _error;
   int _customSeq = 0;
 
   @override
@@ -141,7 +157,23 @@ class _ServerAddressesSheetBodyState
   }
 
   Future<void> _save() async {
-    setState(() => _saving = true);
+    final unnamed = _customEntries.any(
+      (c) =>
+          (c['value'] ?? '').trim().isNotEmpty &&
+          (c['label'] ?? '').trim().isEmpty,
+    );
+    if (unnamed) {
+      setState(
+        () => _error =
+            'Dê um rótulo a cada endereço personalizado: é ele que '
+            'diz quando usá-lo.',
+      );
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
     final overrides = <String, String>{};
     _overrideCtrls.forEach((k, ctrl) {
       if (ctrl.text.trim().isNotEmpty) {
@@ -162,13 +194,28 @@ class _ServerAddressesSheetBodyState
     if (ok) {
       Navigator.of(context).pop();
     } else {
-      setState(() => _saving = false);
+      setState(() {
+        _saving = false;
+        _error =
+            ref.read(coreSettingsProvider).addressesError ??
+            'Não foi possível salvar os endereços.';
+      });
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final allAddresses = widget.initialState.addresses;
+    // Os personalizados deste formulário, inclusive os recém-adicionados: dá
+    // para criar um endereço e já marcá-lo como padrão.
+    final preferable = <(String, String)>[
+      for (final entry in _builtins) (entry.id, entry.label),
+      for (final entry in _customEntries)
+        if ((entry['label'] ?? '').trim().isNotEmpty)
+          (entry['id']!, entry['label']!),
+    ];
+    final preferred = preferable.any((e) => e.$1 == _preferredId)
+        ? _preferredId
+        : null;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -195,7 +242,12 @@ class _ServerAddressesSheetBodyState
                   ],
                 ),
                 Text(
-                  '${entry.description} · Detectado: ${entry.detected ?? 'nenhum'} (${entry.source})',
+                  '${entry.description} · '
+                  '${entry.detected != null
+                      ? 'Detectado: ${entry.detected}'
+                      : entry.overridden
+                      ? 'Não detectado'
+                      : entry.source}',
                   style: context.textTheme.bodySmall?.copyWith(
                     color: context.colorScheme.onSurfaceVariant,
                   ),
@@ -260,7 +312,8 @@ class _ServerAddressesSheetBodyState
                         labelText: 'Rótulo',
                         isDense: true,
                       ),
-                      onChanged: (v) => _customEntries[i]['label'] = v,
+                      onChanged: (v) =>
+                          setState(() => _customEntries[i]['label'] = v),
                     ),
                     TextFormField(
                       initialValue: _customEntries[i]['value'],
@@ -274,6 +327,7 @@ class _ServerAddressesSheetBodyState
                 ),
               ),
               IconButton(
+                tooltip: 'Remover endereço',
                 icon: Icon(
                   Icons.delete_outline,
                   color: context.colorScheme.error,
@@ -286,9 +340,8 @@ class _ServerAddressesSheetBodyState
         ],
         const SizedBox(height: 8),
         AppDropdownFormField<String?>(
-          initialValue: allAddresses.any((e) => e.id == _preferredId)
-              ? _preferredId
-              : null,
+          key: ValueKey<String?>(preferred),
+          initialValue: preferred,
           decoration: const InputDecoration(
             labelText: 'Endereço padrão preferido',
           ),
@@ -297,10 +350,10 @@ class _ServerAddressesSheetBodyState
               value: null,
               child: Text('Automático', overflow: TextOverflow.ellipsis),
             ),
-            for (final e in allAddresses)
+            for (final (id, label) in preferable)
               DropdownMenuItem<String?>(
-                value: e.id,
-                child: Text(e.label, overflow: TextOverflow.ellipsis),
+                value: id,
+                child: Text(label, overflow: TextOverflow.ellipsis),
               ),
           ],
           onChanged: (v) => setState(() => _preferredId = v),
@@ -314,11 +367,15 @@ class _ServerAddressesSheetBodyState
             'Agentes remotos passam a usar https:// automaticamente.',
           ),
         ),
+        if (_error != null) ...<Widget>[
+          const SizedBox(height: 10),
+          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+        ],
         const SizedBox(height: 14),
         FilledButton.icon(
           onPressed: _saving ? null : _save,
           icon: const Icon(Icons.save_outlined),
-          label: const Text('Salvar endereços'),
+          label: Text(_saving ? 'Salvando...' : 'Salvar endereços'),
         ),
       ],
     );

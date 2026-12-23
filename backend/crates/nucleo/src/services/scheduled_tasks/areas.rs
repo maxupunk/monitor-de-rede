@@ -29,10 +29,14 @@ pub async fn consequence(db: &DatabaseConnection, area: Area) -> AppResult<Optio
         .count(db)
         .await?;
     Ok((count > 0).then(|| {
+        let tasks = count_noun(count, "tarefa agendada", "tarefas agendadas");
+        let effect = if count == 1 {
+            "usa ferramenta desta área e será pulada"
+        } else {
+            "usam ferramentas desta área e serão puladas"
+        };
         Consequence::new(format!(
-            "{} usa{} ferramenta desta área e será pulada, com o motivo, até a área voltar.",
-            count_noun(count, "tarefa agendada", "tarefas agendadas"),
-            if count == 1 { "" } else { "m" }
+            "{tasks} {effect}, com o motivo, até a área voltar."
         ))
     }))
 }

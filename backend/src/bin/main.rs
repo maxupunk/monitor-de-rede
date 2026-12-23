@@ -6,8 +6,12 @@ use loco_rs::cli;
 // ambiente antes de existir qualquer thread (`secret_files`).
 fn main() -> loco_rs::Result<()> {
     backend::secret_files::load();
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(cli::main::<App, Migrator>())
+        .build()?;
+    let outcome = runtime.block_on(cli::main::<App, Migrator>());
+    // Descartar o runtime esperaria, sem prazo, a tarefa bloqueante em
+    // andamento (a cópia de um backup para o NAS, por exemplo).
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    outcome
 }

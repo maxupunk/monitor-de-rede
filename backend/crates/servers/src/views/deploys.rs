@@ -130,7 +130,12 @@ impl DeployRunView {
             backup_id: run.backup_id,
             approved_by: run.approved_by.clone(),
             approved_at: run.approved_at.as_ref().map(timestamp),
-            scheduled_for: run.scheduled_for.as_ref().map(timestamp),
+            // Depois que ele sai da espera, o horário já passou.
+            scheduled_for: run
+                .scheduled_for
+                .as_ref()
+                .filter(|_| status_of(run) == RunStatus::Scheduled)
+                .map(timestamp),
             error: run.error.clone(),
             created_at: timestamp(&run.created_at),
             started_at: run.started_at.as_ref().map(timestamp),

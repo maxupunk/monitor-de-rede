@@ -236,6 +236,11 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
 
   Future<void> _toggleRule(AlertRule rule, bool enabled) async {
     setState(() => _togglingRules.add(rule.id));
+    final open = ref
+        .read(alertsProvider)
+        .activeAlerts
+        .where((a) => a.alertRuleId == rule.id)
+        .length;
     // Só a chave: a central mantém o resto da regra como está.
     final ok = await ref.read(alertsProvider.notifier).updateAlertRule(
       rule.id,
@@ -246,6 +251,10 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
     if (!ok) {
       _notify(
         ref.read(alertsProvider).error ?? 'Não foi possível alterar a regra.',
+      );
+    } else if (!enabled && open > 0) {
+      _notify(
+        'Regra desligada. ${countNoun(open, 'alerta aberto dela foi encerrado', 'alertas abertos dela foram encerrados')}.',
       );
     }
   }

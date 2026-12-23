@@ -100,8 +100,13 @@ impl OutboxState {
             let _ = std::fs::create_dir_all(parent);
         }
         let temporary = path.with_extension("tmp");
-        if std::fs::write(&temporary, text).is_ok() && std::fs::rename(&temporary, path).is_ok() {
-            *persisted = version;
+        match std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path)) {
+            Ok(()) => *persisted = version,
+            Err(error) => tracing::warn!(
+                %error,
+                arquivo = %path.display(),
+                "buffer offline não gravado (disco cheio?): um reinício do agente perde o que espera envio"
+            ),
         }
     }
 }

@@ -209,6 +209,15 @@ impl SourceRegistry {
         }
     }
 
+    /// Esquece as origens vistas: os dispositivos a que apontavam deixaram de
+    /// valer. Cada uma volta na próxima linha que chegar.
+    pub fn reset(&self) {
+        self.fontes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// Começa a observar uma mensagem correlacionada a uma ativação.
     pub fn expect_confirmation(&self, marker: &str) {
         let mut confirmacoes = self

@@ -123,6 +123,7 @@ class NavContext {
     this.apps = const <NavApp>[],
     this.canInstallPwa = false,
     this.enabledAreas,
+    this.writableAreas,
     this.menu,
   });
 
@@ -133,6 +134,9 @@ class NavContext {
   /// Áreas visíveis (ligadas e com acesso). Se `null`, todas são exibidas.
   /// `ProductArea.core` é sempre considerado ligado.
   final Set<ProductArea>? enabledAreas;
+
+  /// Áreas em que o usuário pode alterar. Se `null`, nada é escondido por isso.
+  final Set<ProductArea>? writableAreas;
 
   /// Menu pessoal (fixados no topo, ocultos fora).
   final MenuPrefs? menu;
@@ -146,12 +150,17 @@ class NavLeafSpec {
     required this.icon,
     this.to,
     this.action,
+    this.writeArea,
   });
 
   final String title;
   final IconData icon;
   final String? to;
   final NavAction? action;
+
+  /// Área em que o item exige escrita, quando ele só serve para agir: pode não
+  /// ser a do menu (o diagnóstico fica em Rede, mas a API é do Núcleo).
+  final ProductArea? writeArea;
 }
 
 /// Especificação declarada por cada área.

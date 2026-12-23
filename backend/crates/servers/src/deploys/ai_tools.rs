@@ -423,6 +423,10 @@ impl AiToolHandler for DeployLog {
         "get_deploy_log"
     }
 
+    fn external_text(&self) -> bool {
+        true
+    }
+
     fn mcp_exposure(&self) -> McpExposure {
         McpExposure::DeploysRead
     }
@@ -562,6 +566,10 @@ impl AiToolHandler for BuildLog {
 
     fn name(&self) -> &'static str {
         "get_build_log"
+    }
+
+    fn external_text(&self) -> bool {
+        true
     }
 
     fn mcp_exposure(&self) -> McpExposure {

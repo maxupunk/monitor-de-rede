@@ -28,6 +28,8 @@ Future<PluginDetail?> showPluginEditorDialog({
         ? '${existing.summary.slug} · v${existing.summary.version}'
         : 'Defina o manifesto JSON, script Rhai, documentação de uso e testes.',
     maxWidth: 860,
+    // Um toque fora não joga o código digitado fora: quem fecha é o botão.
+    isDismissible: existing?.summary.source == 'builtin',
     builder: (_) => _PluginEditorBody(
       existing: existing,
       exclusiveDeviceId: exclusiveDeviceId,
@@ -64,6 +66,32 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
   String? _error;
 
   bool get _isBuiltin => widget.existing?.summary.source == 'builtin';
+
+  /// O texto dos editores como foi aberto ou gravado por último.
+  late String _savedText;
+
+  String get _currentText => <String>[
+    _manifestCtrl.text,
+    _scriptCtrl.text,
+    _usageCtrl.text,
+    _testsCtrl.text,
+  ].join('\u0000');
+
+  Future<void> _close() async {
+    if (_saving) return;
+    if (_currentText != _savedText) {
+      final discard = await showConfirmActionDialog(
+        context: context,
+        title: 'Descartar as alterações?',
+        message: 'O que você mudou neste plugin ainda não foi salvo.',
+        confirmLabel: 'Descartar',
+        cancelLabel: 'Continuar editando',
+        tone: SemanticTone.warning,
+      );
+      if (!discard || !mounted) return;
+    }
+    Navigator.of(context).pop();
+  }
 
   @override
   void initState() {
@@ -123,6 +151,7 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
       ),
     );
     _exclusive = widget.exclusiveDeviceId != null;
+    _savedText = _currentText;
   }
 
   @override
@@ -190,6 +219,7 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
   Future<void> _save({bool runTestsAfter = false}) async {
     final pkg = _buildPackage();
     if (pkg == null) return;
+    final sentText = _currentText;
     setState(() {
       _saving = true;
       _error = null;
@@ -215,6 +245,7 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
             );
       }
       _saved = detail;
+      _savedText = sentText;
       if (runTestsAfter) {
         await ref
             .read(pluginsProvider.notifier)
@@ -264,6 +295,16 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
 
   @override
   Widget build(BuildContext context) {
+    return PopScope(
+      canPop: _isBuiltin,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _close();
+      },
+      child: _buildEditor(context),
+    );
+  }
+
+  Widget _buildEditor(BuildContext context) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -402,7 +443,7 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
           alignment: WrapAlignment.end,
           children: <Widget>[
             TextButton(
-              onPressed: _saving ? null : () => Navigator.of(context).pop(),
+              onPressed: _saving ? null : _close,
               child: const Text('Fechar'),
             ),
             if (_isBuiltin)

@@ -5,11 +5,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/network/sse_client.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
+import 'package:netmonitor_app/core/utils/debouncer.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
+import 'package:netmonitor_app/core/utils/latest_request.dart';
 import 'package:netmonitor_app/features/core/models/log_models.dart';
 
 const int _liveTailMaxLines = 5000;
+
+/// Teto de linhas do arquivo exportado (`MAX_EXPORT_LIMIT` no servidor).
+const int logExportMaxLines = 10000;
 
 @immutable
 class LogsState {
@@ -20,12 +25,15 @@ class LogsState {
     this.sources = const <LogSourceEntry>[],
     this.unknownCount = 0,
     this.nat,
+    this.metrics = const LogIngestMetrics(),
+    this.sourcesError,
     this.setupGuide,
     this.nextCursor,
     this.hasMore = false,
     this.loading = false,
     this.loadingMore = false,
     this.tailing = false,
+    this.tailReconnecting = false,
     this.error,
   });
 
@@ -35,12 +43,18 @@ class LogsState {
   final List<LogSourceEntry> sources;
   final int unknownCount;
   final LogNatDiagnostics? nat;
+  final LogIngestMetrics metrics;
+  final String? sourcesError;
   final SetupGuide? setupGuide;
   final String? nextCursor;
   final bool hasMore;
   final bool loading;
   final bool loadingMore;
   final bool tailing;
+
+  /// O ao vivo está ligado, mas a conexão caiu e está voltando: silêncio aqui
+  /// não quer dizer que nada aconteceu.
+  final bool tailReconnecting;
   final String? error;
 
   bool get natMasking => (nat?.unresolvedMaskedCount ?? 0) > 0;
@@ -55,6 +69,9 @@ class LogsState {
     List<LogSourceEntry>? sources,
     int? unknownCount,
     LogNatDiagnostics? nat,
+    LogIngestMetrics? metrics,
+    String? sourcesError,
+    bool clearSourcesError = false,
     SetupGuide? setupGuide,
     String? nextCursor,
     bool clearNextCursor = false,
@@ -62,6 +79,7 @@ class LogsState {
     bool? loading,
     bool? loadingMore,
     bool? tailing,
+    bool? tailReconnecting,
     String? error,
     bool clearError = false,
   }) {
@@ -72,13 +90,51 @@ class LogsState {
       sources: sources ?? this.sources,
       unknownCount: unknownCount ?? this.unknownCount,
       nat: nat ?? this.nat,
+      metrics: metrics ?? this.metrics,
+      sourcesError: clearSourcesError
+          ? null
+          : (sourcesError ?? this.sourcesError),
       setupGuide: setupGuide ?? this.setupGuide,
       nextCursor: clearNextCursor ? null : (nextCursor ?? this.nextCursor),
       hasMore: hasMore ?? this.hasMore,
       loading: loading ?? this.loading,
       loadingMore: loadingMore ?? this.loadingMore,
       tailing: tailing ?? this.tailing,
+      tailReconnecting: tailReconnecting ?? this.tailReconnecting,
       error: clearError ? null : (error ?? this.error),
+    );
+  }
+}
+
+/// Uma página de `GET /api/logs`.
+class _LogPage {
+  const _LogPage({
+    required this.entries,
+    required this.templates,
+    required this.nextCursor,
+    required this.hasMore,
+  });
+
+  final List<LogEntry> entries;
+  final List<LogTemplateInfo> templates;
+  final String? nextCursor;
+  final bool hasMore;
+
+  factory _LogPage.fromJson(Map<String, dynamic> raw) {
+    final meta = raw['meta'] is Map
+        ? asJsonMap(raw['meta'])
+        : const <String, dynamic>{};
+    final templates = raw['templates'];
+    return _LogPage(
+      entries: asJsonList<LogEntry>(raw['data'], LogEntry.fromJson),
+      templates: templates is List
+          ? templates
+                .map(LogTemplateInfo.tryFromJson)
+                .whereType<LogTemplateInfo>()
+                .toList(growable: false)
+          : const <LogTemplateInfo>[],
+      nextCursor: meta['nextCursor'] as String?,
+      hasMore: meta['hasMore'] == true,
     );
   }
 }
@@ -88,17 +144,27 @@ class LogsNotifier extends Notifier<LogsState> {
   StreamSubscription<SseEvent>? _tailSub;
   StreamSubscription<SseConnectionState>? _tailStateSub;
 
+  final LatestRequest _listRequest = LatestRequest();
+  final Debouncer _searchDebounce = Debouncer();
+
+  /// Os filtros a que as linhas da tela pertencem.
+  LogFilters? _loadedFilters;
+  bool _catchingUp = false;
+
   @override
   LogsState build() {
-    ref.onDispose(_closeTail);
+    _loadedFilters = null;
+    _catchingUp = false;
+    ref.onDispose(() {
+      _searchDebounce.cancel();
+      _closeTail();
+    });
     return const LogsState();
   }
 
-  Map<String, dynamic> _queryParams({String? before, int limit = 100}) {
+  Map<String, dynamic> _filterParams() {
     final f = state.filters;
     return <String, dynamic>{
-      'limit': limit,
-      if (before != null && before.isNotEmpty) 'cursor': before,
       if (f.deviceId != null) 'deviceId': f.deviceId,
       if (f.severity != null) 'severity': f.severity,
       if (f.hours != null)
@@ -111,54 +177,68 @@ class LogsNotifier extends Notifier<LogsState> {
     };
   }
 
+  Future<_LogPage> _requestPage({String? cursor}) async {
+    final raw = await ref
+        .read(apiClientProvider)
+        .get<Map<String, dynamic>>(
+          '/logs',
+          queryParameters: <String, dynamic>{
+            'limit': 100,
+            'cursor': ?cursor,
+            ..._filterParams(),
+          },
+        );
+    return _LogPage.fromJson(raw);
+  }
+
+  Map<String, LogTemplateInfo> _withTemplates(_LogPage page) =>
+      <String, LogTemplateInfo>{
+        ...state.templates,
+        for (final info in page.templates) info.templateHash: info,
+      };
+
   Future<void> fetchLogs({bool reset = true}) async {
     if (reset) {
-      state = state.copyWith(loading: true, clearError: true);
+      state = state.copyWith(
+        loading: true,
+        loadingMore: false,
+        clearError: true,
+      );
     } else {
-      if (!state.hasMore || state.loadingMore || state.nextCursor == null) {
+      if (!state.hasMore ||
+          state.loading ||
+          state.loadingMore ||
+          state.nextCursor == null) {
         return;
       }
       state = state.copyWith(loadingMore: true, clearError: true);
     }
 
+    final ticket = _listRequest.begin();
+    final filters = state.filters;
     try {
-      final raw = await ref
-          .read(apiClientProvider)
-          .get<Map<String, dynamic>>(
-            '/logs',
-            queryParameters: _queryParams(
-              before: reset ? null : state.nextCursor,
-            ),
-          );
-      final newEntries = asJsonList<LogEntry>(raw['data'], LogEntry.fromJson);
-      final rawTemplates = raw['templates'] is List
-          ? raw['templates'] as List
-          : const [];
-      final updatedTemplates = <String, LogTemplateInfo>{...state.templates};
-      for (final t in rawTemplates) {
-        final info = LogTemplateInfo.tryFromJson(t);
-        if (info != null) updatedTemplates[info.templateHash] = info;
-      }
-
-      final meta = raw['meta'] is Map
-          ? asJsonMap(raw['meta'])
-          : const <String, dynamic>{};
-      final nextCursor = (meta['nextCursor'] ?? raw['nextCursor']) as String?;
-      final hasMore = meta['hasMore'] == true || raw['hasMore'] == true;
-
+      final page = await _requestPage(cursor: reset ? null : state.nextCursor);
+      if (!_listRequest.isCurrent(ticket)) return;
+      _loadedFilters = filters;
       state = state.copyWith(
         entries: reset
-            ? newEntries
-            : <LogEntry>[...state.entries, ...newEntries],
-        templates: updatedTemplates,
-        nextCursor: nextCursor,
-        clearNextCursor: nextCursor == null,
-        hasMore: hasMore,
+            ? page.entries
+            : <LogEntry>[...state.entries, ...page.entries],
+        templates: _withTemplates(page),
+        nextCursor: page.nextCursor,
+        clearNextCursor: page.nextCursor == null,
+        hasMore: page.hasMore,
         loading: false,
         loadingMore: false,
       );
     } catch (err) {
+      if (!_listRequest.isCurrent(ticket)) return;
+      // As linhas de outro filtro não ficam na tela como se fossem deste.
+      final stale = reset && !identical(_loadedFilters, filters);
       state = state.copyWith(
+        entries: stale ? const <LogEntry>[] : null,
+        hasMore: stale ? false : null,
+        clearNextCursor: stale,
         loading: false,
         loadingMore: false,
         error: describeError(err),
@@ -167,12 +247,23 @@ class LogsNotifier extends Notifier<LogsState> {
   }
 
   Future<void> applyFilters(LogFilters next) async {
-    final wasTailing = state.tailing;
-    if (wasTailing) stopTail();
-    state = state.copyWith(filters: next);
+    _searchDebounce.cancel();
+    _closeTail();
+    final otherDevice = next.deviceId != state.filters.deviceId;
+    state = state.copyWith(
+      filters: next,
+      entries: otherDevice ? const <LogEntry>[] : null,
+      hasMore: otherDevice ? false : null,
+      clearNextCursor: otherDevice,
+    );
     await fetchLogs(reset: true);
-    if (wasTailing) startTail();
+    if (state.tailing) _openTail();
   }
+
+  /// A busca espera a digitação parar: uma consulta por palavra, não por tecla.
+  void searchChanged(String text) => _searchDebounce.run(
+    () => applyFilters(state.filters.copyWith(search: text)),
+  );
 
   Future<void> clearFilters() => applyFilters(const LogFilters());
 
@@ -202,42 +293,111 @@ class LogsNotifier extends Notifier<LogsState> {
     }
   }
 
-  /// Abre stream SSE dedicado `GET /api/logs/stream` (zero polling).
+  /// Liga o acompanhamento ao vivo (`GET /api/logs/stream`, zero polling).
   void startTail() {
+    if (state.tailing && _tailClient != null) return;
+    state = state.copyWith(tailing: true);
+    _openTail();
+  }
+
+  void _openTail() {
     if (_tailClient != null) return;
-    final query = <String, String>{
-      if (state.filters.deviceId != null)
-        'deviceId': '${state.filters.deviceId}',
-      if (state.filters.severity != null)
-        'severity': '${state.filters.severity}',
-    };
-    _tailClient = ref
+    final f = state.filters;
+    final client = ref
         .read(sseServiceProvider.notifier)
-        .openCustomStream(path: '/logs/stream', queryParameters: query);
-    _tailSub = _tailClient!.events.listen((event) {
-      if (event.type == 'stream:connected') return;
-      final entry = LogEntry.fromJson(event.data);
-      if (entry.id == 0 && entry.message.isEmpty) return;
-      if (state.entries.any((e) => e.id == entry.id && entry.id != 0)) return;
-      final next = <LogEntry>[entry, ...state.entries];
-      state = state.copyWith(
-        entries: next.length > _liveTailMaxLines
-            ? next.sublist(0, _liveTailMaxLines)
-            : next,
-      );
-    });
-    _tailStateSub = _tailClient!.connectionStates.listen((connState) {
-      if (connState == SseConnectionState.disconnected && state.tailing) {
-        state = state.copyWith(tailing: false);
+        .openCustomStream(
+          path: '/logs/stream',
+          queryParameters: <String, String>{
+            if (f.deviceId != null) 'deviceId': '${f.deviceId}',
+            if (f.severity != null) 'severity': '${f.severity}',
+            if (f.search.trim().isNotEmpty) 'q': f.search.trim(),
+            if (f.category != null && f.category!.isNotEmpty)
+              'category': f.category!,
+          },
+        );
+    _tailClient = client;
+    _tailSub = client.events.listen(_onTailEvent);
+    _tailStateSub = client.connectionStates.listen((connection) {
+      switch (connection) {
+        case SseConnectionState.connected:
+          state = state.copyWith(tailReconnecting: false);
+        case SseConnectionState.reconnecting:
+          state = state.copyWith(tailReconnecting: true);
+        case SseConnectionState.disconnected:
+          stopTail();
+        case SseConnectionState.connecting:
+          break;
       }
     });
-    state = state.copyWith(tailing: true);
+  }
+
+  void _onTailEvent(SseEvent event) {
+    // Primeiro quadro de cada conexão e aviso de rajada perdida: o que chegou
+    // sem ninguém ouvir está na paginação.
+    if (event.type == 'stream:connected' || event.type == 'stream:resync') {
+      _catchUp();
+      return;
+    }
+    final entry = LogEntry.fromJson(event.data);
+    if (entry.id == 0 && entry.message.isEmpty) return;
+    if (state.entries.any((e) => e.id == entry.id && entry.id != 0)) return;
+    state = state.copyWith(
+      entries: _capped(<LogEntry>[entry, ...state.entries]),
+    );
+  }
+
+  static List<LogEntry> _capped(List<LogEntry> entries) =>
+      entries.length > _liveTailMaxLines
+      ? entries.sublist(0, _liveTailMaxLines)
+      : entries;
+
+  /// Junta à lista o que chegou entre a última linha conhecida e agora.
+  Future<void> _catchUp() async {
+    if (_catchingUp || state.loading) return;
+    _catchingUp = true;
+    final filters = state.filters;
+    final newestKnown = state.entries.fold<int>(
+      0,
+      (newest, e) => e.id > newest ? e.id : newest,
+    );
+    try {
+      final page = await _requestPage();
+      if (!identical(filters, state.filters) || page.entries.isEmpty) return;
+      // A página não alcançou o que já estava na tela: juntar as duas deixaria
+      // um buraco no meio, então a lista recomeça nela.
+      final reachesKnown =
+          newestKnown > 0 &&
+          (!page.hasMore || page.entries.last.id <= newestKnown);
+      if (!reachesKnown) _listRequest.invalidate();
+      final byId = <int, LogEntry>{
+        for (final e in state.entries)
+          if (reachesKnown || e.id > newestKnown) e.id: e,
+        for (final e in page.entries) e.id: e,
+      };
+      state = state.copyWith(
+        entries: _capped(
+          byId.values.toList()..sort((a, b) => b.id.compareTo(a.id)),
+        ),
+        templates: _withTemplates(page),
+        nextCursor: reachesKnown ? null : page.nextCursor,
+        clearNextCursor: !reachesKnown && page.nextCursor == null,
+        hasMore: reachesKnown ? null : page.hasMore,
+        loadingMore: reachesKnown ? null : false,
+      );
+    } catch (err) {
+      if (!identical(filters, state.filters)) return;
+      state = state.copyWith(
+        error: 'Pode faltar linha na lista: ${describeError(err)}',
+      );
+    } finally {
+      _catchingUp = false;
+    }
   }
 
   void stopTail() {
     _closeTail();
-    if (state.tailing) {
-      state = state.copyWith(tailing: false);
+    if (state.tailing || state.tailReconnecting) {
+      state = state.copyWith(tailing: false, tailReconnecting: false);
     }
   }
 
@@ -273,8 +433,14 @@ class LogsNotifier extends Notifier<LogsState> {
         nat: raw['nat'] is Map
             ? LogNatDiagnostics.fromJson(asJsonMap(raw['nat']))
             : null,
+        metrics: raw['metrics'] is Map
+            ? LogIngestMetrics.fromJson(asJsonMap(raw['metrics']))
+            : null,
+        clearSourcesError: true,
       );
-    } catch (_) {}
+    } catch (err) {
+      state = state.copyWith(sourcesError: describeError(err));
+    }
   }
 
   Future<void> bindSource(String bindKey, int? deviceId) async {
@@ -334,7 +500,7 @@ class LogsNotifier extends Notifier<LogsState> {
   }
 
   Future<DownloadResult> exportLogs({String format = 'txt'}) {
-    final params = _queryParams(limit: 5000)..remove('limit');
+    final params = _filterParams();
     if (format != 'txt') params['format'] = format;
     return ref
         .read(apiClientProvider)

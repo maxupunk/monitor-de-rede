@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::{
-    backups::STATUS_FAILED,
+    backups::{STATUS_FAILED, STORAGE_FAILURE},
     discovery::{self, AddressAttempt, CandidateAddress, DatabaseContainer, Inspected},
     jobs::{self, DatabaseJobKind, Job},
     service::{self, Connection},
@@ -56,6 +56,11 @@ pub const UNREACHABLE_ERROR_HINTS: &[&str] = &[
 /// A mensagem descreve uma falha de rede/alcance?
 #[must_use]
 pub fn is_unreachable_message(message: &str) -> bool {
+    // O destino das cópias também "esgota o tempo" e "recusa a conexão": o
+    // banco respondeu, e procurar outro endereço para ele não ajuda.
+    if message.contains(STORAGE_FAILURE) {
+        return false;
+    }
     let lower = message.to_lowercase();
     UNREACHABLE_ERROR_HINTS
         .iter()
@@ -751,6 +756,19 @@ mod tests {
                 Some(STATUS_FAILED),
                 None,
                 true,
+                Some(t0),
+                None
+            )),
+            AddressAdvice::None
+        );
+
+        // O destino das cópias fora do ar não é problema de endereço do banco.
+        let storage_down = format!("erp: {STORAGE_FAILURE} \"NAS\": Tempo esgotado ao conectar");
+        assert_eq!(
+            address_advice(&model_for_advice(
+                Some(STATUS_FAILED),
+                Some(&storage_down),
+                false,
                 Some(t0),
                 None
             )),

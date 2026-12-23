@@ -683,7 +683,11 @@ class _TransferWizardState extends ConsumerState<_TransferWizard> {
           children: <Widget>[
             FilledButton.tonalIcon(
               onPressed: () {
-                Navigator.of(context).pop();
+                // O assistente pode ter saído do detalhe de um container: ele
+                // também fecha, ou ficaria por cima da aba Migrações.
+                Navigator.of(
+                  context,
+                ).popUntil((route) => route is! PopupRoute<dynamic>);
                 context.go('/docker/transfers?transfer=$id');
               },
               icon: const Icon(Icons.swap_horiz, size: 18),

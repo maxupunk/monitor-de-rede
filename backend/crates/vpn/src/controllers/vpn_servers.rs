@@ -3,11 +3,15 @@
 //! Configuração, estado dos túneis, auto-detecção de endpoint e teste de
 //! pré-voo (CGNAT).
 
+use axum::http::HeaderMap;
 use loco_rs::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 
-use netmonitor_core::shared::{body::optional_body, errors::AppResult};
+use netmonitor_core::{
+    audit::{record, AuditAction, ResourceType},
+    shared::{body::optional_body, errors::AppResult},
+};
 
 use crate::{
     central::Central,
@@ -67,6 +71,7 @@ async fn show(State(ctx): State<AppContext>) -> AppResult<Response> {
         peers_connected: state.peers_connected,
         bytes_rx: state.bytes_rx,
         bytes_tx: state.bytes_tx,
+        interface_up: state.interface_up,
         persistent_keepalive: PERSISTENT_KEEPALIVE_SECONDS,
         profiles: registry::list(),
     })?)
@@ -75,11 +80,25 @@ async fn show(State(ctx): State<AppContext>) -> AppResult<Response> {
 /// `PUT /api/vpn/server` — salva e aplica via arquivo compartilhado + `syncconf`.
 async fn update(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Json(input): Json<VpnServerInput>,
 ) -> AppResult<Response> {
     let central = Central::from_context(&ctx)?;
     let (server, network) = server_service::create_or_update(&ctx.db, &input.into()).await?;
     traffic_recorder::notify_peers_changed(&ctx);
+    record(
+        &ctx.db,
+        &headers,
+        AuditAction::Update,
+        ResourceType::SystemSetting,
+        (server.id, "Servidor VPN"),
+        if server.active {
+            "Configuração do servidor VPN salva"
+        } else {
+            "Servidor VPN desativado"
+        },
+    )
+    .await;
 
     // O `public_endpoint` é a origem do endereço "Internet" da lista de
     // endereços deste servidor. Se havia ali uma correção manual e ela acabou

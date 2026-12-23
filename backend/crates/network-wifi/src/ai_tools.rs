@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
     ai::platform::PlatformSection,
+    areas::Area,
     events::{DomainEvent, EventBus},
     shared::errors::AppResult,
 };
@@ -204,6 +205,10 @@ async fn snapshots(ctx: &AppContext) -> AppResult<Vec<WifiDeviceSnapshot>> {
 impl PlatformSection for WifiStatus {
     fn key(&self) -> &'static str {
         "wifi"
+    }
+
+    fn area(&self) -> Area {
+        Area::Network
     }
 
     async fn report(

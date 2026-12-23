@@ -454,6 +454,8 @@ struct Call {
     params: Value,
     progress: Option<mpsc::UnboundedSender<ProgressSample>>,
     cancel: CancellationToken,
+    /// Ver [`ServiceRunRequest::cancel_in_queue`].
+    cancel_in_queue: Option<CancellationToken>,
 }
 
 /// Falha de uma etapa: cancelada ou com motivo.
@@ -676,6 +678,7 @@ impl Job {
             reason: Some(self.reason(idx, keys[0])),
             progress: call.progress,
             cancel: Some(call.cancel),
+            cancel_in_queue: call.cancel_in_queue,
         };
         let run = plugins.execute(request, Some(started_tx));
         tokio::pin!(run);
@@ -836,6 +839,7 @@ impl Job {
                 params: readiness::params(n.engine, LinkTestRole::of(side == n.server)),
                 progress: None,
                 cancel: self.reservation.cancel.clone(),
+                cancel_in_queue: None,
             };
             let installs = plugin.roles.actions.prepare.is_some();
             let verdict = match self.invoke(idx, &[key], call).await {
@@ -919,8 +923,11 @@ impl Job {
                     // Token próprio, como no `stop`: interrompido no meio, o
                     // equipamento ficaria mexido (btest sem autenticação) e
                     // sem o `handle` que desfaz. Cancelado, o teste não mede
-                    // e segue direto para o encerramento.
+                    // e segue direto para o encerramento. Na fila do
+                    // equipamento ele ainda não mexeu em nada: ali o
+                    // cancelamento vale na hora.
                     cancel: CancellationToken::new(),
+                    cancel_in_queue: Some(self.reservation.cancel.clone()),
                 };
                 match self.invoke(idx, &[key], call).await {
                     Ok(run) if run.status == RunStatus::Succeeded => {
@@ -1174,6 +1181,7 @@ impl Job {
                     params,
                     progress: None,
                     cancel: self.reservation.cancel.clone(),
+                    cancel_in_queue: None,
                 };
                 if let Served::Armed(session) = served {
                     self.run_against_armed(
@@ -1413,6 +1421,7 @@ impl Job {
                     params: json!({ "engine": n.engine.as_str(), "handle": cleanup.handle }),
                     progress: None,
                     cancel: CancellationToken::new(),
+                    cancel_in_queue: None,
                 };
                 let stopped = match self.invoke(idx, &[key], call).await {
                     Ok(run) if run.status == RunStatus::Succeeded => {

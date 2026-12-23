@@ -15,11 +15,13 @@ use loco_rs::{app::AppContext, testing::prelude::*, TestServer};
 use netmonitor_core::{
     events::EventBus,
     models::{
-        _entities::alert_events as alert_events_entity, alert_events, alert_rules, devices,
-        maintenance_windows, monitor_results, monitors, notification_outbox, probe_tasks, probes,
+        _entities::{alert_events as alert_events_entity, audit_logs},
+        alert_events, alert_rules, devices, maintenance_windows, monitor_results, monitors,
+        notification_outbox, probe_tasks, probes,
     },
 };
 use netmonitor_nucleo::services::{
+    alerts::{manager, AlertEvaluationContext, AlertEvaluationScope},
     monitoring::{
         contracts::{CheckMetric, CheckResult, MonitorStatus},
         result_processor::process_result,
@@ -49,6 +51,11 @@ struct Webhook {
 impl Webhook {
     /// Sobe o servidor e o configura como o canal de webhook do processo.
     async fn subir() -> Self {
+        Self::subir_em("GENERIC_WEBHOOK_URL").await
+    }
+
+    /// Como [`Self::subir`], para o canal da variável dada.
+    async fn subir_em(variavel: &str) -> Self {
         async fn receber(State(hook): State<Webhook>, Json(corpo): Json<Value>) -> StatusCode {
             let status = *hook.status.lock().unwrap();
             if status.is_success() {
@@ -66,7 +73,7 @@ impl Webhook {
             .route("/", post(receber))
             .with_state(hook.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        std::env::set_var("GENERIC_WEBHOOK_URL", format!("http://127.0.0.1:{porta}/"));
+        std::env::set_var(variavel, format!("http://127.0.0.1:{porta}/"));
         hook
     }
 
@@ -80,6 +87,21 @@ impl Webhook {
             .unwrap()
             .iter()
             .map(|corpo| corpo["message"].clone())
+            .collect()
+    }
+
+    /// Os títulos como o Discord os recebe.
+    fn titulos_do_discord(&self) -> Vec<String> {
+        self.recebidas
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|corpo| {
+                corpo["embeds"][0]["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
             .collect()
     }
 
@@ -100,6 +122,7 @@ fn so_com_webhook(ctx: &AppContext) -> AppContext {
 
 fn limpar_ambiente() {
     std::env::remove_var("GENERIC_WEBHOOK_URL");
+    std::env::remove_var("DISCORD_WEBHOOK_URL");
     agrupamento_padrao();
 }
 
@@ -973,6 +996,390 @@ async fn conferir_o_alerta_de_um_agente_vivo_espera_a_medida_dele() {
         assert!(medidas.is_empty(), "a central não mede no lugar do agente");
         let tarefas = probe_tasks::Entity::find().all(&ctx.db).await.unwrap();
         assert!(tarefas.iter().all(|t| t.monitor_id == monitor_id) && !tarefas.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn desligar_ou_excluir_a_regra_encerra_o_alerta_dela() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        entrar(&mut request, &ctx).await;
+        sem_agrupamento();
+        let hook = Webhook::subir().await;
+        let ctx = so_com_webhook(&ctx);
+        let regra = so_a_regra_do_teste(&request, regra_de_queda()).await;
+        let monitor_id = monitor_quebrado(&request, "Alvo", None).await;
+        processar(&ctx, monitor_id, resultado(MonitorStatus::Down)).await;
+        assert_eq!(evento_da_regra(&ctx, regra).await.status, "active");
+
+        // O alvo segue caído: sem a regra, nenhuma leitura fecharia o alerta.
+        request
+            .put(&format!("/api/alert-rules/{regra}"))
+            .json(&json!({ "enabled": false }))
+            .await
+            .assert_status_ok();
+        let evento = evento_da_regra(&ctx, regra).await;
+        assert_eq!(evento.status, "resolved");
+        assert_eq!(evento.data.unwrap()["closedReason"], "Regra desativada");
+        // O 🚨 que ainda não tinha saído não chega depois de encerrado.
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        assert!(hook.titulos().is_empty(), "{:?}", hook.titulos());
+        let linha = diario(&ctx).await.remove(0);
+        assert_eq!(linha.suppress_reason.as_deref(), Some("withdrawn"));
+
+        // Excluir: a cascata apaga o alerta, e as telas precisam saber antes.
+        let regra = criar_regra(&request, regra_de_queda()).await;
+        processar(&ctx, monitor_id, resultado(MonitorStatus::Down)).await;
+        let aberto = evento_da_regra(&ctx, regra).await;
+        let mut avisos = EventBus::from_context(&ctx).unwrap().subscribe();
+        request.delete(&format!("/api/alert-rules/{regra}")).await;
+        let avisos: Vec<_> = std::iter::from_fn(|| avisos.try_recv().ok()).collect();
+        let fechado = avisos
+            .iter()
+            .position(|aviso| aviso.event_type == "alert:resolved")
+            .expect("o alerta fecha nas telas abertas");
+        assert_eq!(avisos[fechado].payload["id"], aberto.id);
+        let excluida = avisos
+            .iter()
+            .position(|aviso| aviso.event_type == "alert_rule:deleted")
+            .unwrap();
+        assert!(fechado < excluida);
+        limpar_ambiente();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn mudar_o_escopo_encerra_so_o_que_ficou_de_fora() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        entrar(&mut request, &ctx).await;
+        let regra = so_a_regra_do_teste(&request, regra_de_queda()).await;
+        let fica = dispositivo(&ctx, "Fica", None).await;
+        let sai = dispositivo(&ctx, "Sai", None).await;
+        for alvo in [&fica, &sai] {
+            let monitor_id = monitor_quebrado(&request, &alvo.name, Some(alvo.id)).await;
+            processar(&ctx, monitor_id, resultado(MonitorStatus::Down)).await;
+        }
+        request
+            .put(&format!("/api/alert-rules/{regra}"))
+            .json(&json!({ "deviceId": fica.id }))
+            .await
+            .assert_status_ok();
+        let status = |device_id: i64| {
+            let ctx = ctx.clone();
+            async move {
+                alert_events::Entity::find()
+                    .filter(alert_events_entity::Column::DeviceId.eq(device_id))
+                    .one(&ctx.db)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+            }
+        };
+        assert_eq!(status(fica.id).await, "active");
+        assert_eq!(status(sai.id).await, "resolved");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn o_canal_que_falhou_recebe_depois_na_ordem_e_uma_vez_so() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        entrar(&mut request, &ctx).await;
+        sem_agrupamento();
+        let webhook = Webhook::subir().await;
+        let discord = Webhook::subir_em("DISCORD_WEBHOOK_URL").await;
+        let ctx = so_com_webhook(&ctx);
+        so_a_regra_do_teste(&request, regra_de_queda()).await;
+        let monitor_id = monitor_quebrado(&request, "Alvo", None).await;
+
+        discord.responder(StatusCode::BAD_GATEWAY);
+        processar(&ctx, monitor_id, resultado(MonitorStatus::Down)).await;
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        assert_eq!(webhook.titulos().len(), 1);
+        let linhas = diario(&ctx).await;
+        assert_eq!(linhas[0].status, "sent", "um canal aceitou: está anunciado");
+        assert_eq!(linhas[1].kind, "redelivery");
+        assert_eq!(linhas[1].status, "pending");
+        assert!(linhas[1].deliver_after.with_timezone(&Utc) > Utc::now());
+
+        // Ainda fora: a linha espera, sem repetir em quem já recebeu.
+        liberar_agora(&ctx).await;
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        assert_eq!(webhook.titulos().len(), 1);
+        assert_eq!(diario(&ctx).await[1].status, "pending");
+
+        // A volta sai na hora em quem está no ar, e acorda a fila do outro.
+        discord.responder(StatusCode::OK);
+        processar(&ctx, monitor_id, resultado(MonitorStatus::Up)).await;
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        assert_eq!(webhook.titulos().len(), 2);
+        let titulos = discord.titulos_do_discord();
+        assert_eq!(titulos.len(), 2, "{titulos:?}");
+        assert!(
+            titulos[0].contains('🚨') && titulos[1].contains('✅'),
+            "{titulos:?}"
+        );
+        assert!(diario(&ctx).await.iter().all(|row| row.status == "sent"));
+
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        assert_eq!(discord.titulos_do_discord().len(), 2);
+        limpar_ambiente();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn o_prazo_de_repeticao_conta_do_fim_do_silencio() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        entrar(&mut request, &ctx).await;
+        sem_agrupamento();
+        let hook = Webhook::subir().await;
+        let ctx = so_com_webhook(&ctx);
+        let regra = so_a_regra_do_teste(&request, regra_de_queda()).await;
+        let monitor_id = monitor_quebrado(&request, "Alvo", None).await;
+        processar(&ctx, monitor_id, resultado(MonitorStatus::Down)).await;
+
+        // Silenciado antes de o aviso sair: ele não sai.
+        let evento = evento_da_regra(&ctx, regra).await;
+        let rota = format!("/api/alerts/{}/silence", evento.id);
+        request.post(&rota).json(&json!({ "minutes": 60 })).await;
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        assert!(hook.titulos().is_empty(), "{:?}", hook.titulos());
+        let linha = diario(&ctx).await.remove(0);
+        assert_eq!(linha.suppress_reason.as_deref(), Some("silenced"));
+
+        // Trinta horas depois o silêncio acaba e o alvo continua caído.
+        let mut ativo: notification_outbox::ActiveModel = linha.into();
+        ativo.created_at = Set((Utc::now() - Duration::hours(30)).into());
+        ativo.update(&ctx.db).await.unwrap();
+        request.delete(&rota).await.assert_status_ok();
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        processar(&ctx, monitor_id, resultado(MonitorStatus::Down)).await;
+
+        hook.responder(StatusCode::BAD_GATEWAY);
+        liberar_agora(&ctx).await;
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        let linha = diario(&ctx).await.remove(0);
+        assert_eq!(linha.status, "pending", "uma falha só não esgota o prazo");
+
+        hook.responder(StatusCode::OK);
+        liberar_agora(&ctx).await;
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        assert_eq!(hook.titulos(), ["🚨 [CRITICAL] Queda"]);
+        limpar_ambiente();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn fato_visto_uma_vez_so_dispara_mesmo_com_tolerancia_na_regra() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        entrar(&mut request, &ctx).await;
+        let regra = so_a_regra_do_teste(
+            &request,
+            json!({
+                "name": "Túnel caiu",
+                "condition": {
+                    "field": "vpnStatusTransition", "operator": "eq",
+                    "value": "connected_to_disconnected"
+                },
+                "severity": "critical",
+                "durationSeconds": 30
+            }),
+        )
+        .await;
+        let dataset = json!({ "vpnStatusTransition": "connected_to_disconnected" });
+        manager::evaluate(
+            &ctx,
+            &AlertEvaluationContext {
+                scope: AlertEvaluationScope::default(),
+                scope_key: "vpn_peer:1".into(),
+                target_label: "Filial".into(),
+                dataset: dataset.as_object().cloned().unwrap(),
+                message: None,
+                data: serde_json::Map::new(),
+                recovered: false,
+                degraded: false,
+                refresh_open: false,
+            },
+        )
+        .await
+        .expect("avaliação");
+        assert_eq!(evento_da_regra(&ctx, regra).await.status, "active");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn verificar_diz_o_que_aconteceu_e_a_pausa_fica_na_auditoria() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        entrar(&mut request, &ctx).await;
+        let mut payload = regra_de_queda();
+        payload["recoveryWindowSeconds"] = json!(300);
+        let regra = so_a_regra_do_teste(&request, payload).await;
+
+        // Porta aberta: o alvo voltou, mas a regra ainda observa a estabilidade.
+        let porta = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let monitor = json!({
+            "name": "Alvo", "type": "tcp", "target": "127.0.0.1",
+            "port": porta.local_addr().unwrap().port()
+        });
+        let monitor_id = json_of(&request.post("/api/monitors").json(&monitor).await.text())["id"]
+            .as_i64()
+            .unwrap();
+        processar(&ctx, monitor_id, resultado(MonitorStatus::Down)).await;
+        let evento = evento_da_regra(&ctx, regra).await;
+        let verificar = format!("/api/alerts/{}/verify", evento.id);
+        let corpo = json_of(&request.post(&verificar).await.text());
+        assert_eq!(corpo["event"]["status"], "recovering", "{corpo}");
+        let mensagem = corpo["message"].as_str().unwrap();
+        assert!(mensagem.contains("voltou ao normal"), "{mensagem}");
+
+        // Um alerta que sobrou num monitor pausado: nada foi medido.
+        request
+            .post(&format!("/api/monitors/{monitor_id}/disable"))
+            .await
+            .assert_status_ok();
+        let sobra = alerta_avulso(&ctx, "active", Duration::hours(1)).await;
+        let mut ativo: alert_events::ActiveModel = sobra.clone().into();
+        ativo.monitor_id = Set(Some(monitor_id));
+        ativo.update(&ctx.db).await.unwrap();
+        let corpo = json_of(
+            &request
+                .post(&format!("/api/alerts/{}/verify", sobra.id))
+                .await
+                .text(),
+        );
+        let mensagem = corpo["message"].as_str().unwrap();
+        assert!(mensagem.contains("pausado"), "{mensagem}");
+
+        // Reativar mede já, e as duas trocas ficam registradas.
+        let mut ativo: monitors::ActiveModel = monitors::Entity::find_by_id(monitor_id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        ativo.next_run_at = Set(Some((Utc::now() + Duration::hours(1)).into()));
+        ativo.update(&ctx.db).await.unwrap();
+        request
+            .post(&format!("/api/monitors/{monitor_id}/enable"))
+            .await
+            .assert_status_ok();
+        let monitor = monitors::Entity::find_by_id(monitor_id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(monitor.next_run_at.is_none());
+        let registros: Vec<String> = audit_logs::Entity::find()
+            .filter(audit_logs::Column::ResourceId.eq(monitor_id))
+            .all(&ctx.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|linha| linha.description)
+            .collect();
+        for esperado in ["Pausou o monitor", "Reativou o monitor"] {
+            assert!(
+                registros.iter().any(|texto| texto == esperado),
+                "{registros:?}"
+            );
+        }
+    })
+    .await;
+}
+
+/// Uma linha na fila do canal de webhook, criada `atras` no passado.
+async fn atrasada(ctx: &AppContext, titulo: &str, atras: Duration) {
+    let criada = Utc::now() - atras;
+    notification_outbox::ActiveModel {
+        group_key: Set("channel:webhook".into()),
+        kind: Set("redelivery".into()),
+        title: Set(titulo.into()),
+        body: Set("Corpo".into()),
+        severity: Set("warning".into()),
+        metadata: Set(json!({})),
+        status: Set("pending".into()),
+        inhibitable: Set(false),
+        deliver_after: Set(criada.into()),
+        created_at: Set(criada.into()),
+        ..Default::default()
+    }
+    .insert(&ctx.db)
+    .await
+    .expect("linha atrasada");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_fila_de_um_canal_sai_aos_poucos_na_ordem_e_sem_o_vencido() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let hook = Webhook::subir().await;
+        let ctx = so_com_webhook(&ctx);
+        atrasada(&ctx, "vencida", Duration::hours(25)).await;
+        for numero in 0..25 {
+            atrasada(&ctx, &format!("m{numero}"), Duration::hours(1)).await;
+        }
+        // O ciclo do agendador espera o despacho: cada passagem envia um pouco.
+        for esperado in [10, 20, 25] {
+            outbox::dispatch_pending(&ctx).await.expect("despacho");
+            assert_eq!(hook.titulos().len(), esperado);
+        }
+        let ordem: Vec<String> = (0..25).map(|numero| format!("m{numero}")).collect();
+        assert_eq!(hook.titulos(), ordem);
+        let vencida = diario(&ctx).await.remove(0);
+        assert_eq!(vencida.status, "suppressed");
+        assert_eq!(vencida.suppress_reason.as_deref(), Some("undelivered"));
+        limpar_ambiente();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn o_canal_que_voltou_recebe_ja_quando_o_outro_cai() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        entrar(&mut request, &ctx).await;
+        sem_agrupamento();
+        let webhook = Webhook::subir().await;
+        let discord = Webhook::subir_em("DISCORD_WEBHOOK_URL").await;
+        let ctx = so_com_webhook(&ctx);
+        so_a_regra_do_teste(&request, regra_de_queda()).await;
+        let monitor_id = monitor_quebrado(&request, "Alvo", None).await;
+
+        // O webhook perdeu o 🚨 e a próxima tentativa dele está longe.
+        webhook.responder(StatusCode::BAD_GATEWAY);
+        processar(&ctx, monitor_id, resultado(MonitorStatus::Down)).await;
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        let atrasada = diario(&ctx).await.remove(1);
+        assert_eq!(atrasada.group_key, "channel:webhook");
+        let mut ativo: notification_outbox::ActiveModel = atrasada.into();
+        ativo.deliver_after = Set((Utc::now() + Duration::minutes(15)).into());
+        ativo.update(&ctx.db).await.unwrap();
+
+        // Agora é ele que está no ar, e o Discord caiu.
+        webhook.responder(StatusCode::OK);
+        discord.responder(StatusCode::BAD_GATEWAY);
+        processar(&ctx, monitor_id, resultado(MonitorStatus::Up)).await;
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        assert_eq!(webhook.titulos().len(), 1, "a fila saiu sem esperar");
+        assert!(webhook.titulos()[0].contains('🚨'));
+
+        liberar_agora(&ctx).await;
+        outbox::dispatch_pending(&ctx).await.expect("despacho");
+        let titulos = webhook.titulos();
+        assert_eq!(titulos.len(), 2, "{titulos:?}");
+        assert!(titulos[1].contains('✅'), "{titulos:?}");
+        limpar_ambiente();
     })
     .await;
 }

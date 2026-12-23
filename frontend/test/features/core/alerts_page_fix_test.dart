@@ -325,6 +325,63 @@ void main() {
     expect(find.textContaining('Não deu'), findsOneWidget);
   });
 
+  testWidgets('trocar o dispositivo tira o limite do monitor antigo', (
+    tester,
+  ) async {
+    final api = _api(<String, Object? Function(FakeCall)>{
+      'GET /alerts': (_) => <Object>[],
+      'GET /alert-rules': (_) => <Object>[_rule(3, monitorId: 5)],
+      'GET /devices': (_) => <Object>[
+        <String, dynamic>{'id': 8, 'name': 'Switch'},
+      ],
+      'PUT /alert-rules/3': (_) => _rule(3, deviceId: 8),
+    });
+    await pumpCore(
+      tester,
+      coreContainer(api),
+      const AlertsPage(initialTab: 'rules'),
+    );
+    await tester.tap(find.text('Editar'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Todos os dispositivos').last);
+    await tester.tap(find.text('Todos os dispositivos').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Switch').last);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Salvar regra'));
+    await tester.tap(find.text('Salvar regra'));
+    await tester.pumpAndSettle();
+    final body = api.to('PUT /alert-rules/3').single.body! as Map;
+    expect(body['deviceId'], 8);
+    expect(body['monitorId'], isNull);
+  });
+
+  testWidgets('desligar a regra diz que os alertas dela foram encerrados', (
+    tester,
+  ) async {
+    final api = _api(<String, Object? Function(FakeCall)>{
+      'GET /alerts': (_) => <Object>[
+        <String, dynamic>{..._alert(1), 'alertRuleId': 3},
+      ],
+      'GET /alert-rules': (_) => <Object>[_rule(3)],
+      'PUT /alert-rules/3': (_) => <String, dynamic>{
+        ..._rule(3),
+        'enabled': false,
+      },
+    });
+    await pumpCore(
+      tester,
+      coreContainer(api),
+      const AlertsPage(initialTab: 'rules'),
+    );
+    await tester.tap(find.byType(Switch));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Regra desligada. 1 alerta aberto dela foi encerrado.'),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('regra de log sem expressão é denunciada', (tester) async {
     final api = _api(<String, Object? Function(FakeCall)>{
       'GET /alerts': (_) => <Object>[],

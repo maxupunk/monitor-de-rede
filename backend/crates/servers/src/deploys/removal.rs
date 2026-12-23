@@ -89,7 +89,7 @@ async fn drop_runs<C: ConnectionTrait>(
 /// `404`; `Conflict` com um deploy rodando.
 pub async fn remove_target(ctx: &AppContext, id: i64) -> AppResult<deploy_targets::Model> {
     let txn = begin_write(&ctx.db).await?;
-    applications::find_target(&txn, id).await?;
+    applications::lock_target(&txn, id).await?;
     let dropped = Dropped {
         runs: drop_runs(
             &txn,
@@ -113,7 +113,7 @@ pub async fn remove_application(
     id: i64,
 ) -> AppResult<deploy_applications::Model> {
     let txn = begin_write(&ctx.db).await?;
-    applications::find(&txn, id).await?;
+    applications::lock_with_targets(&txn, id).await?;
     let dropped = Dropped {
         runs: drop_runs(
             &txn,

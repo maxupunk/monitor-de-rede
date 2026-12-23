@@ -9,7 +9,7 @@ use netmonitor_core::areas::Area;
 use sea_orm::EntityTrait;
 use serde_json::{json, Value};
 
-use netmonitor_core::ai::tools::{audit, VIA_AI};
+use netmonitor_core::ai::tools::{audit, via_label};
 
 use super::{
     lookup::{device_not_found, find_device},
@@ -137,7 +137,11 @@ impl AiToolHandler for AcknowledgeAlert {
                 resource_type: ResourceType::AlertEvent,
                 resource_id: Some(event.id),
                 resource_label: Some(label.clone()),
-                description: Some(format!("Alerta #{} reconhecido ({VIA_AI})", event.id)),
+                description: Some(format!(
+                    "Alerta #{} reconhecido ({})",
+                    event.id,
+                    via_label(args)
+                )),
                 changes: None,
             },
         )
@@ -212,8 +216,9 @@ impl AiToolHandler for SilenceAlert {
                 resource_id: Some(event.id),
                 resource_label: Some(label.clone()),
                 description: Some(format!(
-                    "Alerta #{} silenciado por {minutes} min ({VIA_AI})",
-                    event.id
+                    "Alerta #{} silenciado por {minutes} min ({})",
+                    event.id,
+                    via_label(args)
                 )),
                 changes: None,
             },
@@ -348,8 +353,9 @@ impl AiToolHandler for CreateMaintenanceWindow {
                 resource_id: Some(row.id),
                 resource_label: Some(row.name.clone()),
                 description: Some(format!(
-                    "Janela de manutenção '{}' criada ({VIA_AI})",
-                    row.name
+                    "Janela de manutenção '{}' criada ({})",
+                    row.name,
+                    via_label(args)
                 )),
                 changes: None,
             },
@@ -487,8 +493,10 @@ impl AiToolHandler for CreateMonitor {
                 resource_id: Some(row.id),
                 resource_label: Some(row.name.clone()),
                 description: Some(format!(
-                    "Monitor '{}' ({}) criado ({VIA_AI})",
-                    row.name, row.r#type
+                    "Monitor '{}' ({}) criado ({})",
+                    row.name,
+                    row.r#type,
+                    via_label(args)
                 )),
                 changes: None,
             },

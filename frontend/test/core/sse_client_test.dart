@@ -128,5 +128,49 @@ void main() {
       client.dispose();
       expect(states, contains(SseConnectionState.connected));
     });
+
+    test('queda longa confere a sessão de tempos em tempos', () async {
+      final transports = <_FakeSseTransport>[];
+      var checks = 0;
+      final client = SseClient(
+        transportFactory: () {
+          final t = _FakeSseTransport();
+          transports.add(t);
+          return t;
+        },
+        backoffCalculator: (_) => Duration.zero,
+        onOutageProlonged: () => checks++,
+      );
+      addTearDown(client.dispose);
+      client.connect(urlBuilder: () => Uri.parse('http://127.0.0.1/stream'));
+
+      Future<void> fail() async {
+        transports.last.simulateError(Exception('drop'));
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+
+      for (var i = 0; i < sessionCheckAttempt - 1; i++) {
+        await fail();
+      }
+      expect(checks, 0, reason: 'um reinício rápido não consulta nada');
+
+      await fail();
+      expect(checks, 1);
+
+      // A central ainda estava fora: só outra conferência acha a sessão vencida.
+      for (var i = 0; i < sessionCheckAttempt - 1; i++) {
+        await fail();
+      }
+      expect(checks, 1);
+      await fail();
+      expect(checks, 2);
+
+      // Voltou e caiu de novo: a contagem recomeça.
+      transports.last.simulateOpen();
+      for (var i = 0; i < sessionCheckAttempt; i++) {
+        await fail();
+      }
+      expect(checks, 3);
+    });
   });
 }

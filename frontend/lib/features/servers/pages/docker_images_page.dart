@@ -7,6 +7,7 @@ import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_empty_list.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -21,6 +22,7 @@ class DockerImagesPage extends ConsumerStatefulWidget {
 class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
   final TextEditingController _searchController = TextEditingController();
   String _search = '';
+  bool _pruning = false;
 
   @override
   void dispose() {
@@ -55,6 +57,7 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
       tone: SemanticTone.warning,
     );
     if (!confirmed || !mounted) return;
+    setState(() => _pruning = true);
     try {
       final result = await ref.read(dockerProvider.notifier).pruneImages();
       if (!mounted) return;
@@ -70,8 +73,13 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
       if (!mounted) return;
       await showDockerActionError(
         context,
-        describeError(err, fallback: 'Não foi possível limpar as imagens.'),
+        describeActionError(
+          err,
+          fallback: 'Não foi possível limpar as imagens.',
+        ),
       );
+    } finally {
+      if (mounted) setState(() => _pruning = false);
     }
   }
 
@@ -150,12 +158,13 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
                       ),
                     ),
                   if (canLifecycle)
-                    const PopupMenuItem<String>(
+                    PopupMenuItem<String>(
                       value: 'prune',
+                      enabled: !_pruning,
                       child: ListTile(
                         dense: true,
-                        leading: Icon(Icons.cleaning_services_outlined),
-                        title: Text('Limpar sem uso'),
+                        leading: const Icon(Icons.cleaning_services_outlined),
+                        title: Text(_pruning ? 'Limpando…' : 'Limpar sem uso'),
                       ),
                     ),
                 ],
@@ -169,16 +178,17 @@ class _DockerImagesPageState extends ConsumerState<DockerImagesPage> {
                 ),
               if (canLifecycle)
                 FilledButton.tonalIcon(
-                  onPressed: _pruneImages,
+                  onPressed: _pruning ? null : _pruneImages,
                   icon: const Icon(Icons.cleaning_services_outlined, size: 18),
-                  label: const Text('Limpar sem uso'),
+                  label: Text(_pruning ? 'Limpando…' : 'Limpar sem uso'),
                 ),
             ],
           ],
         ),
         const SizedBox(height: 14),
         if (filtered.isEmpty)
-          const EmptyStateView(
+          DockerEmptyList(
+            loaded: docker.current.inventoryLoaded,
             title: 'Nenhuma imagem encontrada',
             icon: Icons.layers_outlined,
           )
@@ -303,6 +313,10 @@ class _ImageDetailBodyState extends ConsumerState<_ImageDetailBody> {
   }
 
   Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       final d = await ref
           .read(dockerProvider.notifier)

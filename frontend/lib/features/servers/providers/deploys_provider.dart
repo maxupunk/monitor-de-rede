@@ -6,8 +6,14 @@ import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/utils/collection_helpers.dart';
 import 'package:netmonitor_app/features/servers/utils/deploy_presentation.dart';
+import 'package:netmonitor_app/core/realtime/stream_resync.dart';
 
 const int _maxConsoleLines = 4000;
+
+/// O que passa pelo GitHub ou por um agente: a central faz várias chamadas, de
+/// até 15 s cada. Com os 15 s padrão a tela desistia antes dela — e um PR ou
+/// uma conexão já feitos apareciam como falha.
+const Duration _githubTimeout = Duration(seconds: 90);
 
 @immutable
 class DeploysState {
@@ -135,10 +141,27 @@ class DeploysState {
 /// 40 endpoints de deploy + 9 endpoints de build + 5 eventos SSE. ZERO polling!
 class DeploysNotifier extends Notifier<DeploysState> {
   @override
-  DeploysState build() => const DeploysState();
+  DeploysState build() {
+    onSseReconnected(ref, _onSseReconnected);
+    return const DeploysState();
+  }
+
+  /// O fim de uma compilação e as linhas dos consoles abertos que passaram com
+  /// o SSE caído não são reenviados: confere uma vez. A visão geral já é
+  /// recarregada pelas rotas SSE da área.
+  void _onSseReconnected() {
+    if (state.buildsLoaded) fetchRecentBuilds();
+    for (final runId in state.runConsoles.keys) {
+      openRunConsole(runId).ignore();
+    }
+    for (final buildId in state.buildConsoles.keys) {
+      openBuildConsole(buildId).ignore();
+    }
+  }
 
   ApiClient get _api => ref.read(apiClientProvider);
 
+  // sessão: só cresce.
   int _overviewSeq = 0;
 
   Future<bool> fetchOverview() async {
@@ -375,14 +398,16 @@ class DeploysNotifier extends Notifier<DeploysState> {
     final savedLines = savedLog.isEmpty
         ? <String>[]
         : savedLog.replaceFirst(RegExp(r'\n$'), '').split('\n');
-    final live = state.runConsoles[runId] ?? const <String>[];
-    final extra = live.where((l) => !savedLines.contains(l));
-    state = state.copyWith(
-      runConsoles: Map<int, List<String>>.unmodifiable(<int, List<String>>{
-        ...state.runConsoles,
-        runId: List<String>.unmodifiable(<String>[...savedLines, ...extra]),
-      }),
-    );
+    final live = state.runConsoles[runId];
+    // Fechado enquanto carregava: não volta a juntar linhas.
+    if (live != null) {
+      state = state.copyWith(
+        runConsoles: Map<int, List<String>>.unmodifiable(<int, List<String>>{
+          ...state.runConsoles,
+          runId: mergeConsoleLines(savedLines, live, _maxConsoleLines),
+        }),
+      );
+    }
     applyRun(DeployRunView.fromJson(results[1]));
   }
 
@@ -501,6 +526,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
     final raw = await _api.post<Map<String, dynamic>>(
       '/deploys/github/connections',
       data: <String, dynamic>{'code': code, 'state': callbackState},
+      timeout: _githubTimeout,
     );
     await fetchOverview();
     return DeployGithubConnectionView.fromJson(raw);
@@ -512,6 +538,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
     final raw = await _api.post<Map<String, dynamic>>(
       '/deploys/github/installations',
       data: <String, dynamic>{'installationId': installationId},
+      timeout: _githubTimeout,
     );
     await fetchOverview();
     return DeployGithubConnectionView.fromJson(raw);
@@ -521,6 +548,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
     final raw = await _api.post<Map<String, dynamic>>(
       '/deploys/github/connections/$id/refresh',
       data: const <String, dynamic>{},
+      timeout: _githubTimeout,
     );
     await fetchOverview();
     return DeployGithubConnectionView.fromJson(raw);
@@ -541,6 +569,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
         'connectionId': ?connectionId,
         'credentialId': ?credentialId,
       },
+      timeout: _githubTimeout,
     );
     return List<DeployRepositoryView>.unmodifiable(
       asJsonList(raw, DeployRepositoryView.fromJson),
@@ -559,6 +588,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
         'connectionId': ?connectionId,
         'credentialId': ?credentialId,
       },
+      timeout: _githubTimeout,
     );
     return DeployReferencesView.fromJson(raw);
   }
@@ -578,6 +608,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
         'connectionId': ?connectionId,
         'credentialId': ?credentialId,
       },
+      timeout: _githubTimeout,
     );
     return DeployComposeDiscovery.fromJson(raw);
   }
@@ -600,6 +631,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
     final raw = await _api.get<Map<String, dynamic>>(
       '/deploys/applications/$applicationId/github',
       queryParameters: <String, dynamic>{'centralUrl': centralUrl},
+      timeout: _githubTimeout,
     );
     return DeployGithubStatusView.fromJson(raw);
   }
@@ -611,6 +643,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
     return _api.post<Map<String, dynamic>>(
       '/deploys/applications/$applicationId/github/pull-request',
       data: <String, dynamic>{'centralUrl': centralUrl},
+      timeout: _githubTimeout,
     );
   }
 
@@ -623,6 +656,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
         'probeId': probeId,
         'project': project,
       },
+      timeout: _githubTimeout,
     );
     return DeployReadinessView.fromJson(raw);
   }
@@ -630,6 +664,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
   Future<DeployReadinessView> targetReadiness(int targetId) async {
     final raw = await _api.get<Map<String, dynamic>>(
       '/deploys/targets/$targetId/readiness',
+      timeout: _githubTimeout,
     );
     return DeployReadinessView.fromJson(raw);
   }
@@ -656,6 +691,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
   Future<DeployBranchCommitsView> targetCommits(int targetId) async {
     final raw = await _api.get<Map<String, dynamic>>(
       '/deploys/targets/$targetId/github/commits',
+      timeout: _githubTimeout,
     );
     return DeployBranchCommitsView.fromJson(raw);
   }
@@ -663,6 +699,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
   Future<DeployChangesView> runChanges(int runId) async {
     final raw = await _api.get<Map<String, dynamic>>(
       '/deploys/runs/$runId/changes',
+      timeout: _githubTimeout,
     );
     return DeployChangesView.fromJson(raw);
   }
@@ -678,7 +715,12 @@ class DeploysNotifier extends Notifier<DeploysState> {
     String path,
     Map<String, dynamic> body,
   ) async {
-    final raw = await _api.post<Map<String, dynamic>>(path, data: body);
+    // Publicar resolve o commit no GitHub antes de responder.
+    final raw = await _api.post<Map<String, dynamic>>(
+      path,
+      data: body,
+      timeout: _githubTimeout,
+    );
     final run = DeployRunView.fromJson(raw);
     applyRun(run);
     return run;
@@ -803,13 +845,15 @@ class DeploysNotifier extends Notifier<DeploysState> {
       '/deploys/builds/$buildId/log',
     );
     final log = (raw['log'] as String?) ?? '';
-    final fetched = log.isEmpty ? const <String>[] : log.split('\n');
-    final existing = state.buildConsoles[buildId] ?? const <String>[];
-    final merged = existing.length > fetched.length ? existing : fetched;
+    final saved = log.isEmpty
+        ? const <String>[]
+        : log.replaceFirst(RegExp(r'\n$'), '').split('\n');
+    final live = state.buildConsoles[buildId];
+    if (live == null) return;
     state = state.copyWith(
       buildConsoles: Map<int, List<String>>.unmodifiable(<int, List<String>>{
         ...state.buildConsoles,
-        buildId: List<String>.unmodifiable(merged),
+        buildId: mergeConsoleLines(saved, live, _maxConsoleLines),
       }),
     );
   }
@@ -836,6 +880,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
         if (commit != null && commit.isNotEmpty) 'commit': commit,
         'noCache': noCache,
       },
+      timeout: _githubTimeout,
     );
     final build = DeployServerBuildView.fromJson(raw);
     applyBuild(build);
@@ -846,6 +891,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
     final raw = await _api.post<Map<String, dynamic>>(
       '/deploys/builds/$buildId/rebuild',
       data: const <String, dynamic>{},
+      timeout: _githubTimeout,
     );
     final build = DeployServerBuildView.fromJson(raw);
     applyBuild(build);
@@ -891,6 +937,7 @@ class DeploysNotifier extends Notifier<DeploysState> {
   Future<BuilderReadiness> builderReadiness(int probeId) async {
     final raw = await _api.get<Map<String, dynamic>>(
       '/deploys/agents/$probeId/builder',
+      timeout: _githubTimeout,
     );
     return BuilderReadiness.fromJson(raw);
   }

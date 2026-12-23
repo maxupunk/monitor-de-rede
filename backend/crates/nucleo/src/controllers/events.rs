@@ -1,13 +1,13 @@
 //! Historico de alertas e stream SSE de eventos de dominio.
 
 use axum::extract::Query;
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{header, HeaderValue};
 use axum::response::{
     sse::{Event, KeepAlive, Sse},
     IntoResponse,
 };
 use chrono::Utc;
-use loco_rs::prelude::*;
+use loco_rs::{auth::jwt::UserClaims, prelude::*};
 use netmonitor_core::{
     areas::AreaPolicies,
     events::{EncodedEvent, EventAudience},
@@ -29,7 +29,7 @@ use crate::{
     },
     models::alert_events,
     services::{
-        audit::AuditActor,
+        auth::session,
         events::{DomainEvent, EventBus, Interests, Presence},
         shared::{
             errors::AppResult,
@@ -75,11 +75,12 @@ struct StreamQuery {
 /// Um quadro da conexão: o JSON e se é o primeiro (que leva o `retry`).
 type Frame = (Arc<str>, bool);
 
-/// Envia o que esta conexão pode ver; `false` quando ela fechou.
+/// Envia o que esta conexão pode ver; `false` quando ela acabou: o navegador
+/// fechou, ou o evento entregue encerrou a sessão.
 async fn send_admitted(
     sender: &mpsc::Sender<Frame>,
     audience: &mut EventAudience,
-    events: Vec<Arc<EncodedEvent>>,
+    events: impl IntoIterator<Item = Arc<EncodedEvent>>,
 ) -> bool {
     for encoded in events {
         if !audience.admits(&encoded.event) {
@@ -89,6 +90,7 @@ async fn send_admitted(
             .send((Arc::clone(&encoded.json), false))
             .await
             .is_err()
+            || audience.is_revoked()
         {
             return false;
         }
@@ -96,9 +98,12 @@ async fn send_admitted(
     true
 }
 
-/// Leva o barramento até uma conexão SSE, enquanto ela estiver aberta.
+/// Leva o barramento até uma conexão SSE, enquanto ela estiver aberta e a
+/// sessão dela (`claims`) valer. Voltar no fechamento solta o `sender`, e o
+/// stream termina depois do que já estava na fila.
 async fn relay(
     db: &DatabaseConnection,
+    claims: &UserClaims,
     bus: &EventBus,
     mut audience: EventAudience,
     mut updates: broadcast::Receiver<Arc<EncodedEvent>>,
@@ -132,14 +137,7 @@ async fn relay(
         };
         match received {
             Ok(encoded) => {
-                if !audience.admits(&encoded.event) {
-                    continue;
-                }
-                if sender
-                    .send((Arc::clone(&encoded.json), false))
-                    .await
-                    .is_err()
-                {
+                if !send_admitted(sender, &mut audience, [encoded]).await {
                     return;
                 }
             }
@@ -158,8 +156,13 @@ async fn relay(
                 }
                 // Entre os perdidos pode estar a mudança de acesso deste
                 // usuário ou o último estado de um recurso: os dois são
-                // refeitos agora, e não na próxima coleta.
-                let access = AreaAccess::load(db, audience.user_id()).await;
+                // refeitos agora, e não na próxima coleta. O perdido também
+                // pode ter sido o fim da sessão: só o token diz, porque a
+                // conta continua ativa quando a senha muda. Na dúvida, fecha —
+                // quem reconectar passa pelo guarda.
+                let Ok((_, access)) = session_access(db, claims).await else {
+                    return;
+                };
                 audience.set_access(access);
                 let snapshots = bus.current_encoded_snapshots();
                 if !send_admitted(sender, &mut audience, snapshots).await {
@@ -171,30 +174,39 @@ async fn relay(
     }
 }
 
+/// O dono do token e o que ele pode ver agora; erro quando a sessão não vale.
+async fn session_access(
+    db: &DatabaseConnection,
+    claims: &UserClaims,
+) -> AppResult<(i64, AreaAccess)> {
+    let user = session::user_of(db, claims).await?;
+    Ok((user.id, AreaAccess::of_user(&user)?))
+}
+
 async fn stream(
     State(ctx): State<AppContext>,
-    headers: HeaderMap,
+    auth: auth::JWT,
     Query(query): Query<StreamQuery>,
 ) -> AppResult<Response> {
     let bus = EventBus::from_context(&ctx)?;
+    // Assina antes de ler a sessão: o fim dela entre o guarda e a assinatura
+    // não passaria por aqui.
+    let updates = bus.subscribe_encoded();
+    let claims = auth.claims;
+    // Papel por área (ADR 019): esta conexão só recebe o que o usuário pode ver.
+    let (user_id, access) = session_access(&ctx.db, &claims).await?;
     let interest =
         Interests::from_context(&ctx).connect(query.interest.as_deref().unwrap_or_default());
     // Enquanto o stream estiver aberto, o usuário conta como online: um pedido
     // de aprovação da IA chega na tela, não como notificação no celular.
-    let user_id = AuditActor::from_headers(&headers, &ctx.db)
-        .await
-        .ok()
-        .and_then(|actor| actor.user_id);
-    let presence = user_id.map(|user_id| Presence::from_context(&ctx).connect(user_id));
-    // Papel por área (ADR 019): esta conexão só recebe o que o usuário pode
-    // ver. Sem usuário identificado, só o Núcleo.
-    let access = AreaAccess::load(&ctx.db, user_id).await;
-    let audience = EventAudience::new(user_id, access, AreaPolicies::from_context(&ctx));
-    let updates = bus.subscribe_encoded();
+    let presence = Presence::from_context(&ctx).connect(user_id);
+    let audience = EventAudience::new(Some(user_id), access, AreaPolicies::from_context(&ctx));
     let snapshots = bus.current_encoded_snapshots();
     let (sender, receiver) = mpsc::channel::<Frame>(32);
     let db = ctx.db.clone();
-    tokio::spawn(async move { relay(&db, &bus, audience, updates, snapshots, &sender).await });
+    tokio::spawn(async move {
+        relay(&db, &claims, &bus, audience, updates, snapshots, &sender).await;
+    });
     let stream = ReceiverStream::new(receiver).map(move |(json, first)| {
         // Os guardas vivem com o stream: o navegador fechou, eles caem junto.
         let _presence = &presence;
@@ -325,7 +337,7 @@ mod tests {
         areas::{Area, AreaPolicy, Consequence, Evidence},
         roles::Role,
     };
-    use sea_orm::{ActiveModelTrait, Set};
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
 
     /// Só o que o público do SSE consulta: os eventos `vpn:` são da VPN.
     struct SoVpn;
@@ -363,10 +375,8 @@ mod tests {
         db
     }
 
-    #[tokio::test]
-    async fn conexao_que_perdeu_eventos_refaz_o_acesso_e_o_estado() {
-        let db = banco().await;
-        let user = users::ActiveModel {
+    async fn ana(db: &DatabaseConnection) -> users::Model {
+        users::ActiveModel {
             email: Set("a@b.c".into()),
             password: Set("x".into()),
             name: Set("Ana".into()),
@@ -374,9 +384,102 @@ mod tests {
             active: Set(true),
             ..Default::default()
         }
-        .insert(&db)
+        .insert(db)
         .await
-        .expect("usuário");
+        .expect("usuário")
+    }
+
+    /// Os tipos que chegaram, e se a conexão fechou sozinha.
+    async fn recebidos(mut receiver: mpsc::Receiver<Frame>) -> (Vec<String>, bool) {
+        let mut tipos = Vec::new();
+        let espera = std::time::Duration::from_secs(2);
+        loop {
+            match tokio::time::timeout(espera, receiver.recv()).await {
+                Ok(Some((json, _))) => {
+                    let event: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    tipos.push(event["type"].as_str().unwrap().to_string());
+                }
+                Ok(None) => return (tipos, true),
+                Err(_) => return (tipos, false),
+            }
+        }
+    }
+
+    fn avisa_acesso(bus: &EventBus, user_id: i64, role: &str) {
+        bus.publish_ephemeral(
+            "user:access_updated",
+            serde_json::json!({ "userId": user_id, "role": role, "areaRoles": {} }),
+        );
+    }
+
+    #[tokio::test]
+    async fn sessao_encerrada_entrega_o_aviso_e_fecha_a_conexao() {
+        let db = banco().await;
+        let user = ana(&db).await;
+        let claims = session::claims_for_tests(&user);
+        let bus = EventBus::create();
+        let access = AreaAccess::of_user(&user).unwrap();
+        let audience = EventAudience::new(Some(user.id), access, AreaPolicies::default());
+        let updates = bus.subscribe_encoded();
+        // Mudar de papel não fecha; o fim da sessão fecha, e o cadastro editado
+        // logo depois não a reabre.
+        avisa_acesso(&bus, user.id, "operator");
+        bus.publish_ephemeral("monitor:result", serde_json::json!({}));
+        avisa_acesso(&bus, user.id, netmonitor_core::roles::REVOKED_ROLE);
+        avisa_acesso(&bus, user.id, "operator");
+        bus.publish_ephemeral("monitor:result", serde_json::json!({}));
+        let (sender, receiver) = mpsc::channel::<Frame>(64);
+        let leitor = bus.clone();
+        tokio::spawn(async move {
+            relay(&db, &claims, &leitor, audience, updates, vec![], &sender).await;
+        });
+
+        let (tipos, fechou) = recebidos(receiver).await;
+        assert_eq!(
+            tipos,
+            [
+                "stream:connected",
+                "user:access_updated",
+                "monitor:result",
+                "user:access_updated"
+            ]
+        );
+        assert!(fechou);
+    }
+
+    #[tokio::test]
+    async fn fim_da_sessao_perdido_no_atraso_tambem_fecha_a_conexao() {
+        let db = banco().await;
+        let user = ana(&db).await;
+        let claims = session::claims_for_tests(&user);
+        let bus = EventBus::create();
+        let access = AreaAccess::of_user(&user).unwrap();
+        let audience = EventAudience::new(Some(user.id), access, AreaPolicies::default());
+        let updates = bus.subscribe_encoded();
+        // A senha muda, a conta segue ativa e o aviso se perde na rajada.
+        avisa_acesso(&bus, user.id, netmonitor_core::roles::REVOKED_ROLE);
+        let mut trocada = user.into_active_model();
+        trocada.password = Set("y".into());
+        trocada.update(&db).await.expect("senha nova");
+        for _ in 0..1_100 {
+            bus.publish_ephemeral("monitor:result", serde_json::json!({}));
+        }
+        let (sender, receiver) = mpsc::channel::<Frame>(8_192);
+        let leitor = bus.clone();
+        tokio::spawn(async move {
+            relay(&db, &claims, &leitor, audience, updates, vec![], &sender).await;
+        });
+
+        let (tipos, fechou) = recebidos(receiver).await;
+        assert_eq!(tipos, ["stream:connected", "stream:resync"]);
+        assert!(fechou);
+    }
+
+    #[tokio::test]
+    async fn conexao_que_perdeu_eventos_refaz_o_acesso_e_o_estado() {
+        let db = banco().await;
+        let user = ana(&db).await;
+        let claims = session::claims_for_tests(&user);
         let bus = EventBus::create();
         // A conexão abriu quando a pessoa ainda via a VPN; hoje não vê mais.
         let antigo = AreaAccess::new(Role::Viewer, [(Area::Vpn, Role::Viewer)].into());
@@ -389,20 +492,15 @@ mod tests {
         for _ in 0..1_100 {
             bus.publish_ephemeral("vpn:peers", serde_json::json!({}));
         }
-        let (sender, mut receiver) = mpsc::channel::<Frame>(8_192);
+        let (sender, receiver) = mpsc::channel::<Frame>(8_192);
         let leitor = bus.clone();
-        let tarefa =
-            tokio::spawn(
-                async move { relay(&db, &leitor, audience, updates, vec![], &sender).await },
-            );
+        let tarefa = tokio::spawn(async move {
+            relay(&db, &claims, &leitor, audience, updates, vec![], &sender).await;
+        });
 
-        let mut tipos = Vec::new();
-        let espera = std::time::Duration::from_secs(2);
-        while let Ok(Some((json, _))) = tokio::time::timeout(espera, receiver.recv()).await {
-            let event: serde_json::Value = serde_json::from_str(&json).unwrap();
-            tipos.push(event["type"].as_str().unwrap().to_string());
-        }
+        let (tipos, fechou) = recebidos(receiver).await;
         tarefa.abort();
+        assert!(!fechou, "a sessão ainda vale");
         assert_eq!(
             tipos,
             ["stream:connected", "stream:resync", "core:estado"],

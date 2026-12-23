@@ -246,12 +246,19 @@ pub fn format_log_line(row: &device_logs::Model) -> String {
     };
 
     let source = row.hostname.as_deref().unwrap_or(&row.source_ip);
+    // Uma linha de log é uma linha do arquivo: a quebra que o remetente mandou
+    // dentro da mensagem forjaria outra entrada.
+    let message = single_line(&row.message);
 
     if tag.is_empty() {
-        format!("{timestamp} [{severity}] {source}: {}", row.message)
+        format!("{timestamp} [{severity}] {source}: {message}")
     } else {
-        format!("{timestamp} [{severity}] {source} {tag}: {}", row.message)
+        format!("{timestamp} [{severity}] {source} {tag}: {message}")
     }
+}
+
+fn single_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
 }
 
 /// Sanitiza o identificador de dispositivo para uso seguro em nomes de arquivo.
@@ -284,16 +291,29 @@ pub fn export_filename(
 
 /// Escapa um campo CSV (aspas dobradas, quebras de linha neutralizadas e
 /// envolto em aspas para proteger vírgulas).
+///
+/// O texto vem de quem manda o log: o que a planilha leria como fórmula
+/// (`=HYPERLINK(…)`) ganha um apóstrofo e fica como texto.
 fn csv_field(value: &str) -> String {
-    let escaped = value.replace('"', "\"\"").replace(['\r', '\n'], " ");
-    format!("\"{escaped}\"")
+    let escaped = single_line(&value.replace('"', "\"\""));
+    let guard = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        "'"
+    } else {
+        ""
+    };
+    format!("\"{guard}{escaped}\"")
 }
+
+/// Sem o BOM o Excel abre o arquivo na página de código do Windows, e "crítico"
+/// vira "crÃ­tico".
+const UTF8_BOM: char = '\u{feff}';
 
 /// Serializa as linhas de log para exportação no formato de texto puro ou CSV.
 #[must_use]
 pub fn format_log_export(rows: &[device_logs::Model], is_csv: bool) -> (&'static str, String) {
     if is_csv {
-        let mut csv = String::from("timestamp,severity,source_ip,hostname,app_or_topics,message\n");
+        let mut csv = String::from(UTF8_BOM);
+        csv.push_str("timestamp,severity,source_ip,hostname,app_or_topics,message\n");
         for row in rows {
             let timestamp = row.received_at.to_rfc3339();
             let severity = row.severity.and_then(severity_label).unwrap_or("");
@@ -409,8 +429,20 @@ mod tests {
 
         let (ct_csv, csv) = format_log_export(&rows, true);
         assert_eq!(ct_csv, "text/csv; charset=utf-8");
-        assert!(csv.starts_with("timestamp,severity,source_ip,hostname,app_or_topics,message\n"));
+        assert!(csv
+            .starts_with("\u{feff}timestamp,severity,source_ip,hostname,app_or_topics,message\n"));
         assert!(csv.contains("\"erro\",\"192.168.88.1\",\"MikroTik\",\"system,info\",\"mensagem\""));
+    }
+
+    #[test]
+    fn a_mensagem_do_remetente_nao_vira_formula_nem_outra_linha() {
+        let mut row = linha(None, None, Some(6));
+        row.message = "=HYPERLINK(\"http://x\")\n2026-01-01 [ERRO] forjada".into();
+        let (_, csv) = format_log_export(std::slice::from_ref(&row), true);
+        assert!(csv.contains("\"'=HYPERLINK("), "{csv}");
+        assert_eq!(csv.lines().count(), 2, "cabeçalho e uma linha");
+        let (_, txt) = format_log_export(&[row], false);
+        assert_eq!(txt.lines().count(), 1, "{txt}");
     }
 
     #[test]

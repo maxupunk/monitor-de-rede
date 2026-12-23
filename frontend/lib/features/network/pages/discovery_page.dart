@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/site_network_models.dart';
@@ -8,6 +9,7 @@ import 'package:netmonitor_app/features/network/providers/devices_provider.dart'
 import 'package:netmonitor_app/features/network/providers/sites_networks_provider.dart';
 import 'package:netmonitor_app/features/network/widgets/device_form_sheet.dart';
 import 'package:netmonitor_app/features/network/widgets/discovery/discovery_widgets.dart';
+import 'package:netmonitor_app/core/realtime/stream_resync.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -340,6 +342,12 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
 
   @override
   Widget build(BuildContext context) {
+    listenStreamReconnect(ref, () {
+      ref.read(discoveryProvider.notifier)
+        ..fetchDiscoveryRuns()
+        ..fetchConflicts();
+      ref.read(devicesProvider.notifier).fetchDevices();
+    });
     final discovery = ref.watch(discoveryProvider);
     final networksState = ref.watch(networksProvider);
     final networks = networksState.items;
@@ -356,7 +364,10 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
         .map((d) => d.ipAddress?.trim())
         .whereType<String>()
         .toSet();
-    final canWrite = ref.watch(authProvider).canWrite;
+    final auth = ref.watch(authProvider);
+    final canWrite = auth.canWrite;
+    // Adotar cadastra um dispositivo, que é do Núcleo.
+    final canAdopt = auth.canWriteIn(ProductArea.core);
 
     final allHosts = discovery.scan.hosts;
     final newHosts = allHosts
@@ -490,7 +501,7 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
                 newCount: newCount,
                 managedCount: managedCount,
                 managedIps: managedIps,
-                canWrite: canWrite,
+                canWrite: canAdopt,
                 adopting: _adopting,
                 inventoryError: devicesState.loadError,
                 onRetryInventory: () =>

@@ -1,8 +1,9 @@
 //! O que a área VPN pede ao resto da central (ADR 017).
 //!
 //! Três peças que não são do núcleo nem da área: o motor de alertas (que
-//! avalia o dataset de cada túnel que mudou de estado), a apresentação de um dispositivo (a
-//! mesma das telas de dispositivos) e a lista de endereços da central (que
+//! avalia o dataset de cada túnel que mudou de estado e fecha os alertas do
+//! peer revogado), a apresentação de um dispositivo (a mesma das telas de
+//! dispositivos) e a lista de endereços da central (que
 //! esquece uma correção manual quando ela vira cópia do `public_endpoint`).
 //! O ponto de montagem implementa [`CentralServices`] e o põe no
 //! `shared_store` (`after_context`), em todo processo — o scheduler, que roda
@@ -28,6 +29,15 @@ pub trait CentralServices: Send + Sync {
         &self,
         ctx: &AppContext,
         context: &AlertEvaluationContext,
+    ) -> AppResult<()>;
+
+    /// Fecha os alertas abertos do dispositivo que vai ser excluído, com o aviso
+    /// às telas e a normalização: a exclusão os apagaria em silêncio.
+    async fn close_device_alerts(
+        &self,
+        ctx: &AppContext,
+        device_id: i64,
+        reason: &str,
     ) -> AppResult<()>;
 
     /// O dispositivo do peer como as telas da VPN o mostram — sem o próprio

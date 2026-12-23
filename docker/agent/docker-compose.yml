@@ -1,7 +1,7 @@
 # Agente NetMonitor num servidor remoto (ADR 011).
 #
 # Suba o túnel da VPN antes (script gerado em VPN → Novo peer) e cadastre o
-# agente na central (Agentes → Novo agente): a tela mostra o código de uso
+# servidor na central (Servidores remotos → Conectar servidor): a tela mostra o código de uso
 # único. Depois:
 #
 #   AGENT_SERVER_URL=http://10.8.0.1:3333 AGENT_ENROLL_CODE=nma_... \
@@ -25,8 +25,15 @@ services:
       # `deploy` (deploy contínuo de stacks, ADR 021), `device_io` (plugins),
       # `database`, `volume_export`, `throughput` (teste de vazão a partir
       # deste site) e `migrate` (mover projetos entre servidores, ADR 026)
-      # também ficam fora do padrão.
+      # também ficam fora do padrão. A lista completa, explicada, está na tela
+      # de instalação da central.
       AGENT_ALLOW: ${AGENT_ALLOW:-read,lifecycle,monitor,discovery}
+      # Bancos que a ponte alcança (`IP:porta` ou `faixa:porta`); sem a lista,
+      # `database` no AGENT_ALLOW não libera nenhum (ADR 013).
+      AGENT_DATABASE_TARGETS: ${AGENT_DATABASE_TARGETS:-}
+      # Faixas dos equipamentos para plugins e testes de vazão; vazio aceita
+      # qualquer rede privada.
+      AGENT_DEVICE_CIDRS: ${AGENT_DEVICE_CIDRS:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /proc:/host/proc:ro

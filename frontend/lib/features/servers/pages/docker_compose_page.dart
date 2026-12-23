@@ -5,6 +5,7 @@ import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/area_access.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
@@ -12,6 +13,7 @@ import 'package:netmonitor_app/features/servers/providers/image_updates_provider
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
+import 'package:netmonitor_app/features/servers/widgets/docker_empty_list.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_transfer_wizard.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/image_update_batch_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/project_prune_dialog.dart';
@@ -134,6 +136,8 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
         (selectedHost?.composeAvailable == true) && docker.can('compose');
     final canAct = composeReady && auth.isAdmin;
     final canAutomate = auth.roleIn(ProductArea.servers) == UserRole.admin;
+    // Migrar e limpar falam com o agente na hora: sem ele, só dariam erro.
+    final online = selectedHost?.online ?? false;
     final probeId = docker.selectedHostKey.replaceFirst('agent-', '');
 
     return Column(
@@ -166,8 +170,10 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
         ],
 
         if (live.status == null)
-          const LoadingStateView(
-            message: 'Aguardando os containers deste host...',
+          const DockerEmptyList(
+            loaded: false,
+            title: 'Nenhum projeto Compose detectado',
+            icon: Icons.description_outlined,
           )
         else if (!live.available)
           NestedPanel(
@@ -211,7 +217,7 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                   return SectionCard(
                     title: project.name,
                     subtitle: project.services.isNotEmpty
-                        ? '${project.services.length} serviço(s)'
+                        ? countNoun(project.services.length, 'serviço')
                         : null,
                     icon: Icons.layers_outlined,
                     iconTone: project.running == project.containers
@@ -262,7 +268,7 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                             icon: const Icon(Icons.system_update_alt, size: 16),
                             label: const Text('Atualizar projeto'),
                           ),
-                        if (canAutomate && !project.protected)
+                        if (canAutomate && online && !project.protected)
                           FilledButton.icon(
                             onPressed: () => showDockerTransferWizard(
                               context,
@@ -286,6 +292,7 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                             label: const Text('Automatizar deploy'),
                           ),
                         if (canAutomate &&
+                            online &&
                             !project.protected &&
                             (project.workingDir?.isNotEmpty ?? false))
                           OutlinedButton.icon(

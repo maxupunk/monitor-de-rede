@@ -3,11 +3,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/vpn/models/vpn_models.dart';
 import 'package:netmonitor_app/features/vpn/providers/vpn_provider.dart';
-import 'package:netmonitor_app/features/vpn/widgets/vpn_firewall_hints_dialog.dart';
-import 'package:netmonitor_app/features/vpn/widgets/vpn_script_viewer.dart';
+import 'package:netmonitor_app/features/vpn/widgets/vpn_peer_actions.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -21,9 +21,11 @@ class DeviceVpnTab extends ConsumerStatefulWidget {
   ConsumerState<DeviceVpnTab> createState() => _DeviceVpnTabState();
 }
 
-class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab> {
+class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab>
+    with VpnPeerActions<DeviceVpnTab> {
   List<VpnMetricSample> _metrics = const <VpnMetricSample>[];
   bool _loadingMetrics = false;
+  String? _metricsError;
 
   @override
   void initState() {
@@ -36,84 +38,41 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab> {
     if (ref.read(vpnProvider).serverState == null) {
       await notifier.fetchServer();
     }
-    if (ref.read(vpnProvider).peers.isEmpty) {
+    if (!mounted) return;
+    if (ref.read(vpnProvider).peerForDevice(widget.deviceId) == null) {
       await notifier.fetchPeers();
     }
+    await _loadMetrics();
+  }
+
+  Future<void> _loadMetrics() async {
     if (!mounted) return;
-    setState(() => _loadingMetrics = true);
-    final metrics = await notifier.fetchDeviceMetrics(widget.deviceId);
-    if (mounted) {
-      setState(() {
-        _metrics = metrics;
-        _loadingMetrics = false;
-      });
-    }
-  }
-
-  Future<void> _openConfig(VpnPeer peer) async {
-    final artifact = await ref.read(vpnProvider.notifier).fetchConfig(peer.id);
-    if (artifact != null && mounted) {
-      await showVpnScriptViewer(
-        context: context,
-        ref: ref,
-        artifact: artifact,
-        peerId: peer.id,
-        deviceName: peer.displayName,
-      );
-    }
-  }
-
-  Future<void> _rotateKeys(VpnPeer peer) async {
-    final confirmed = await showConfirmActionDialog(
-      context: context,
-      title: 'Rotacionar chaves de ${peer.displayName}?',
-      message:
-          'A chave atual será revogada na hora e o dispositivo só volta a conectar após aplicar a nova configuração.',
-      confirmLabel: 'Rotacionar',
-      tone: SemanticTone.warning,
-      icon: Icons.key_outlined,
-    );
-    if (!confirmed || !mounted) return;
-    final artifact = await ref.read(vpnProvider.notifier).rotateKeys(peer.id);
-    if (artifact != null && mounted) {
-      await showVpnScriptViewer(
-        context: context,
-        ref: ref,
-        artifact: artifact,
-        peerId: peer.id,
-        deviceName: peer.displayName,
-      );
+    setState(() {
+      _loadingMetrics = true;
+      _metricsError = null;
+    });
+    try {
+      final metrics = await ref
+          .read(vpnProvider.notifier)
+          .fetchDeviceMetrics(widget.deviceId);
+      if (mounted) setState(() => _metrics = metrics);
+    } catch (err) {
+      if (mounted) {
+        setState(
+          () => _metricsError = describeError(
+            err,
+            fallback: 'Erro ao carregar o histórico de tráfego.',
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loadingMetrics = false);
     }
   }
 
   Future<void> _revoke(VpnPeer peer) async {
-    final confirmed = await showConfirmActionDialog(
-      context: context,
-      title: 'Revogar acesso VPN?',
-      message:
-          'O peer ${peer.displayName} será removido do WireGuard e o IP ${peer.ipAddress} voltará a ficar livre.',
-      confirmLabel: 'Revogar acesso',
-      tone: SemanticTone.error,
-      icon: Icons.delete_outline,
-    );
-    if (!confirmed || !mounted) return;
-    final ok = await ref.read(vpnProvider.notifier).revokePeer(peer.id);
-    if (ok && mounted) {
-      context.go('/vpn/devices');
-    }
-  }
-
-  Future<void> _openFirewallHints(VpnPeer peer) async {
-    final rules = await ref
-        .read(vpnProvider.notifier)
-        .fetchFirewallHints(peer.id);
-    if (rules != null && mounted) {
-      await showVpnFirewallHintsDialog(
-        context: context,
-        deviceName: peer.displayName,
-        rulesContent: rules,
-      );
-    }
+    final revoked = await revokePeerAccess(peer);
+    if (revoked && mounted) context.go('/vpn/devices');
   }
 
   @override
@@ -123,7 +82,11 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab> {
     final canWrite = auth.canWriteIn(ProductArea.vpn);
     final peer = vpn.peerForDevice(widget.deviceId);
 
-    if (vpn.loading && peer == null) {
+    if (peer == null && !vpn.peersLoaded && vpn.error != null) {
+      return ErrorStateView(message: vpn.error!, onRetry: _load);
+    }
+
+    if (peer == null && !vpn.peersLoaded) {
       return const LoadingStateView(
         message: 'Carregando dados do túnel VPN...',
       );
@@ -143,6 +106,7 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab> {
       );
     }
 
+    final busy = busyPeerId != null;
     final rxSamples = _metrics
         .where((s) => s.metricName == 'vpn_rx_bps')
         .toList(growable: false);
@@ -172,6 +136,8 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          const VpnServerHealthNotice(),
+          VpnPeerAddressNotice(peer: peer),
           if (peer.needsFirewallHint) ...<Widget>[
             NestedPanel(
               tone: SemanticTone.warning,
@@ -189,10 +155,13 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab> {
                       'Túnel conectado, mas não responde a ping. Verifique o firewall do equipamento.',
                     ),
                   ),
-                  TextButton(
-                    onPressed: () => _openFirewallHints(peer),
-                    child: const Text('Copiar regras'),
-                  ),
+                  if (canWrite)
+                    TextButton(
+                      onPressed: busy
+                          ? null
+                          : () => openPeerFirewallHints(peer),
+                      child: const Text('Ver regras'),
+                    ),
                 ],
               ),
             ),
@@ -272,14 +241,14 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab> {
                   spacing: 8,
                   runSpacing: 8,
                   children: <Widget>[
-                    FilledButton.tonalIcon(
-                      onPressed: () => _openConfig(peer),
-                      icon: const Icon(Icons.description_outlined, size: 18),
-                      label: const Text('Ver configuração'),
-                    ),
                     if (canWrite) ...<Widget>[
+                      FilledButton.tonalIcon(
+                        onPressed: busy ? null : () => openPeerConfig(peer),
+                        icon: const Icon(Icons.description_outlined, size: 18),
+                        label: const Text('Ver configuração'),
+                      ),
                       OutlinedButton.icon(
-                        onPressed: () => _rotateKeys(peer),
+                        onPressed: busy ? null : () => rotatePeerKeys(peer),
                         icon: const Icon(Icons.key_outlined, size: 18),
                         label: const Text('Rotacionar chaves'),
                       ),
@@ -288,7 +257,7 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab> {
                           foregroundColor: context.colorScheme.error,
                           side: BorderSide(color: context.colorScheme.error),
                         ),
-                        onPressed: () => _revoke(peer),
+                        onPressed: busy ? null : () => _revoke(peer),
                         icon: const Icon(Icons.delete_outline, size: 18),
                         label: const Text('Revogar acesso'),
                       ),
@@ -307,6 +276,8 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab> {
                 ? const LoadingStateView(
                     message: 'Carregando histórico de tráfego...',
                   )
+                : _metricsError != null
+                ? ErrorStateView(message: _metricsError!, onRetry: _loadMetrics)
                 : MetricLineChart(
                     height: 220,
                     emptyText: 'Ainda sem amostras de tráfego para este túnel.',

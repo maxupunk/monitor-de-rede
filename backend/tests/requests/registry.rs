@@ -5,10 +5,13 @@
 
 use backend::app::App;
 use base64::Engine;
-use loco_rs::testing::prelude::*;
-use netmonitor_core::models::users;
+use loco_rs::{app::AppContext, testing::prelude::*};
+use netmonitor_core::{models::users, shared::transaction::begin_write};
 use netmonitor_servers::deploys::images::ImageStore;
-use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+use netmonitor_servers_registry::{catalog, digest::Digest as ImageDigest, manifest, retention};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, Database, EntityTrait, IntoActiveModel, QueryFilter, Set,
+};
 use serde_json::{json, Value};
 use serial_test::serial;
 use sha2::{Digest, Sha256};
@@ -223,6 +226,77 @@ async fn push_e_pull_pelo_fluxo_do_docker() {
             .retag(&ctx, "loja/api", "nao-existe", &["main".to_string()])
             .await
             .is_err());
+    })
+    .await;
+}
+
+/// Uma camada enviada há dias, que só uma versão já vencida citava.
+async fn old_layer(ctx: &AppContext, repository_id: i64, digest: &ImageDigest) {
+    use netmonitor_core::models::registry_repository_blobs as links;
+    catalog::link_blob(&ctx.db, repository_id, digest, 10)
+        .await
+        .expect("vínculo");
+    let link = links::Entity::find()
+        .filter(links::Column::Digest.eq(digest.as_str()))
+        .one(&ctx.db)
+        .await
+        .expect("consulta")
+        .expect("vínculo");
+    let mut link: links::ActiveModel = link.into();
+    link.created_at = Set((chrono::Utc::now() - chrono::Duration::days(3)).into());
+    link.update(&ctx.db).await.expect("antigo");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_coleta_poupa_a_camada_que_um_envio_esta_reaproveitando() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let repo = catalog::ensure_repository(&ctx.db, "loja/api", None)
+            .await
+            .expect("repositório");
+        let layer = ImageDigest::of(b"camada-de-base");
+        let unused = ImageDigest::of(b"camada-sem-uso");
+        let resent = ImageDigest::of(b"camada-reenviada");
+        for digest in [&layer, &unused, &resent] {
+            old_layer(&ctx, repo.id, digest).await;
+        }
+        // O `docker push` mandou esta de novo; o manifest ainda vem.
+        catalog::link_blob(&ctx.db, repo.id, &resent, 10)
+            .await
+            .expect("reenvio");
+
+        // Um manifest que cita a camada antiga entra junto com a coleta.
+        let content = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": layer.to_string(), "size": 10},
+            "layers": []
+        })
+        .to_string();
+        let parsed = manifest::parse(content.as_bytes(), None).expect("manifest");
+        // Conexão própria: o pool da suíte tem uma só, e a coleta nem começaria.
+        let pusher = Database::connect(ctx.config.database.uri.clone())
+            .await
+            .expect("conexão do envio");
+        let txn = begin_write(&pusher).await.expect("envio");
+        catalog::lock_repository(&txn, repo.id).await.expect("trava");
+        catalog::put_manifest(&txn, repo.id, &content, &parsed, &catalog::Push::default())
+            .await
+            .expect("manifest");
+        let collecting = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move { retention::collect(&ctx).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        txn.commit().await.expect("envio confirmado");
+        collecting.await.expect("tarefa").expect("coleta");
+
+        for (digest, kept) in [(&layer, true), (&unused, false), (&resent, true)] {
+            let linked = catalog::linked_blob(&ctx.db, repo.id, digest)
+                .await
+                .expect("consulta");
+            assert_eq!(linked.is_some(), kept, "{digest}");
+        }
     })
     .await;
 }

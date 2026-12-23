@@ -32,7 +32,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures::TryStreamExt;
 use sqlx::{
-    mysql::{MySqlConnectOptions, MySqlRow, MySqlSslMode},
+    mysql::{MySqlConnectOptions, MySqlDatabaseError, MySqlRow, MySqlSslMode},
     AssertSqlSafe, Connection, MySqlConnection, Row,
 };
 
@@ -90,6 +90,30 @@ async fn exec(conn: &mut MySqlConnection, sql: &str) -> Result<u64, DatabaseErro
         .await
         .map(|done| done.rows_affected())
         .map_err(|error| DatabaseError::query(&error))
+}
+
+/// Apaga o banco que vai ser substituído.
+///
+/// O servidor confere o privilégio e pega a trava de todas as tabelas antes de
+/// apagar a primeira: recusado por um desses motivos, o banco está inteiro.
+/// Devolvê-lo da cópia de segurança desfaria o que a aplicação gravou desde ela.
+async fn drop_for_replace(conn: &mut MySqlConnection, quoted: &str) -> Result<(), DatabaseError> {
+    let sql = format!("DROP DATABASE {quoted}");
+    let Err(error) = sqlx::raw_sql(AssertSqlSafe(sql)).execute(conn).await else {
+        return Ok(());
+    };
+    let refused = error
+        .as_database_error()
+        .and_then(|db| db.try_downcast_ref::<MySqlDatabaseError>())
+        .is_some_and(|db| is_refused_up_front(db.number()));
+    let error = DatabaseError::query(&error);
+    Err(if refused { error.untouched() } else { error })
+}
+
+/// Sem privilégio (1044, 1227), trava que não veio no prazo (1205) ou servidor
+/// só de leitura (1290, 1792, 1836).
+const fn is_refused_up_front(code: u16) -> bool {
+    matches!(code, 1044 | 1205 | 1227 | 1290 | 1792 | 1836)
 }
 
 /// Ajuste que só um dos dois servidores conhece: a recusa não importa.
@@ -222,7 +246,9 @@ impl Driver for MysqlDriver {
         let mut admin = connect(target, None).await?;
         // Uma transação esquecida aberta seguraria o `DROP DATABASE` pelo prazo
         // padrão do servidor, que é de um ano.
-        exec(&mut admin, "SET SESSION lock_wait_timeout = 120").await?;
+        exec(&mut admin, "SET SESSION lock_wait_timeout = 120")
+            .await
+            .map_err(DatabaseError::untouched)?;
         // Aberta antes de mexer em qualquer coisa: depois do `DROP DATABASE`,
         // não conseguir conectar deixaria o banco vazio.
         let mut session = MysqlSession {
@@ -232,7 +258,7 @@ impl Driver for MysqlDriver {
             .bind(name)
             .fetch_optional(&mut admin)
             .await
-            .map_err(|error| DatabaseError::query(&error))?
+            .map_err(|error| DatabaseError::query(&error).untouched())?
             .is_some();
         match (mode, exists) {
             (RestoreMode::NewDatabase, true) => {
@@ -256,10 +282,10 @@ impl Driver for MysqlDriver {
                 .bind(name)
                 .fetch_one(&mut admin)
                 .await
-                .map_err(|error| DatabaseError::query(&error))?;
-                let charset = required_text(&row, 0)?;
-                let collation = required_text(&row, 1)?;
-                exec(&mut admin, &format!("DROP DATABASE {quoted}")).await?;
+                .map_err(|error| DatabaseError::query(&error).untouched())?;
+                let charset = required_text(&row, 0).map_err(DatabaseError::untouched)?;
+                let collation = required_text(&row, 1).map_err(DatabaseError::untouched)?;
+                drop_for_replace(&mut admin, &quoted).await?;
                 exec(
                     &mut admin,
                     &format!(
@@ -933,6 +959,20 @@ mod tests {
             "FLOAT perderia algarismos"
         );
         assert!(value_expression("`b`", "bit").unwrap().contains("HEX(`b`)"));
+    }
+
+    #[test]
+    fn drop_recusado_nao_pede_para_devolver_o_conteudo() {
+        for code in [1044, 1205, 1227, 1290, 1836] {
+            assert!(is_refused_up_front(code), "{code}");
+        }
+        // Pasta do banco com arquivo estranho: as tabelas já saíram.
+        assert!(!is_refused_up_front(1010));
+
+        let error = DatabaseError::Dropped("reset".into()).untouched();
+        assert!(error.before_changes());
+        assert!(error.is_transient(), "a causa ainda decide a repetição");
+        assert!(!DatabaseError::Query("x".into()).untouched().is_transient());
     }
 
     #[test]

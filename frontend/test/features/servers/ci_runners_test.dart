@@ -233,6 +233,13 @@ class _FakeDeploysNotifier extends DeploysNotifier {
   }
 }
 
+class _DeploysOffline extends _FakeDeploysNotifier {
+  _DeploysOffline() : super(const <DeployGithubConnectionView>[]);
+
+  @override
+  DeploysState build() => const DeploysState(error: 'A central não respondeu.');
+}
+
 class _FakeCiRunnersNotifier extends CiRunnersNotifier {
   _FakeCiRunnersNotifier({
     this.initialPools = const <RunnerPoolView>[],
@@ -251,6 +258,8 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
       <(int, RunnerHostLimitsInput)>[];
   final List<int> fetchedDiagnosticsIds = <int>[];
   int readinessCalls = 0;
+  bool readinessFails = false;
+  final List<int> stopped = <int>[];
   final List<bool> readinessAcknowledged = <bool>[];
 
   @override
@@ -296,6 +305,7 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
   @override
   Future<RunnerReadinessView> checkReadiness(RunnerPoolInput input) async {
     readinessCalls++;
+    if (readinessFails) throw const NetworkException();
     readinessAcknowledged.add(input.acknowledgePublic);
     final result = readinessResult;
     if (result != null) {
@@ -320,6 +330,10 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
       ],
     );
   }
+
+  @override
+  Future<void> stopRunner(int poolId, int runnerId) async =>
+      stopped.add(runnerId);
 
   @override
   Future<RunnerPoolView> createPool(RunnerPoolInput input) async {
@@ -635,6 +649,51 @@ void main() {
       },
     );
 
+    testWidgets('sem a lista de conexões não manda conectar de novo', (
+      tester,
+    ) async {
+      await pumpPage(
+        tester,
+        connections: const <DeployGithubConnectionView>[],
+        deploysNotifier: _DeploysOffline(),
+      );
+      expect(find.text('A central não respondeu.'), findsOneWidget);
+      expect(find.text('Tentar novamente'), findsOneWidget);
+      expect(find.text('Conectar GitHub App'), findsNothing);
+    });
+
+    testWidgets('parar um runner com job pede confirmação', (tester) async {
+      final runners = _FakeCiRunnersNotifier(
+        initialPools: <RunnerPoolView>[
+          RunnerPoolView.fromJson(_poolJson(busy: 1, idle: 0)),
+        ],
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[ciRunnersProvider.overrideWith(() => runners)],
+          child: MaterialApp(
+            theme: AppTheme.light(),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: RunnerPoolCard(
+                  pool: runners.initialPools.single,
+                  canAdmin: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.ensureVisible(find.byTooltip('Parar runner'));
+      await tester.tap(find.byTooltip('Parar runner'));
+      await tester.pumpAndSettle();
+      expect(runners.stopped, isEmpty);
+      expect(find.textContaining('test-frontend'), findsWidgets);
+      await tester.tap(find.text('Parar runner'));
+      await tester.pumpAndSettle();
+      expect(runners.stopped, <int>[7]);
+    });
+
     testWidgets('3) conexão pronta sem pools mostra 3 passos e CTA', (
       tester,
     ) async {
@@ -656,14 +715,14 @@ void main() {
       required RunnerReadinessView readiness,
       int initialStep = 3,
       List<AgentView>? agents,
+      bool readinessFails = false,
     }) async {
       tester.view.physicalSize = const Size(900, 1100);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
 
-      final runnersNotifier = _FakeCiRunnersNotifier(
-        readinessResult: readiness,
-      );
+      final runnersNotifier = _FakeCiRunnersNotifier(readinessResult: readiness)
+        ..readinessFails = readinessFails;
       await tester.pumpWidget(
         ProviderScope(
           overrides: <Override>[
@@ -695,6 +754,25 @@ void main() {
       await tester.pumpAndSettle();
       return runnersNotifier;
     }
+
+    testWidgets('a conferência que falhou pode ser refeita ali mesmo', (
+      tester,
+    ) async {
+      final notifier = await pumpWizard(
+        tester,
+        readiness: const RunnerReadinessView(
+          canCreate: true,
+          repositoryPublic: false,
+          checks: <RunnerReadinessCheck>[],
+        ),
+        readinessFails: true,
+      );
+      expect(_findCreatePoolButton(tester).onPressed, isNull);
+      notifier.readinessFails = false;
+      await tester.tap(find.text('Conferir novamente'));
+      await tester.pumpAndSettle();
+      expect(_findCreatePoolButton(tester).onPressed, isNotNull);
+    });
 
     testWidgets('desabilita Criar pool quando há erro na conferência', (
       tester,

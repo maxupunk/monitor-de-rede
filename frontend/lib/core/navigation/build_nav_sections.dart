@@ -16,7 +16,12 @@ bool _isVisible(NavItemSpec spec, ProductArea area, NavContext ctx) {
   return _isAreaOn(area, ctx);
 }
 
-NavItem _toNavItem(NavItemSpec spec, ProductArea area) {
+bool _canUse(NavLeafSpec spec, NavContext ctx) =>
+    spec.writeArea == null ||
+    ctx.writableAreas == null ||
+    ctx.writableAreas!.contains(spec.writeArea);
+
+NavItem _toNavItem(NavItemSpec spec, ProductArea area, NavContext ctx) {
   final children = spec.children;
   if (children == null) {
     return NavItem(
@@ -34,6 +39,7 @@ NavItem _toNavItem(NavItemSpec spec, ProductArea area) {
     to: spec.to,
     action: spec.action,
     children: children
+        .where((child) => _canUse(child, ctx))
         .map(
           (child) => NavLeaf(
             title: child.title,
@@ -139,7 +145,7 @@ List<NavSection> buildBaseSections(NavContext ctx, List<NavEntry> entries) {
     for (final entry in matching) {
       final spec = entry.resolve(ctx);
       if (spec == null || !_isVisible(spec, entry.area, ctx)) continue;
-      final item = _toNavItem(spec, entry.area);
+      final item = _toNavItem(spec, entry.area, ctx);
       if (item.children != null && item.children!.isEmpty) continue;
       items.add(item);
     }

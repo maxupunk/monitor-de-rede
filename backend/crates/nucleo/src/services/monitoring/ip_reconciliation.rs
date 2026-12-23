@@ -16,8 +16,8 @@ use chrono::Utc;
 use loco_rs::app::AppContext;
 use netmonitor_core::memory::IdKeyedMemory;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, QueryTrait, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, Set,
 };
 
 use crate::{
@@ -25,6 +25,7 @@ use crate::{
         alert_events, device_interfaces, devices, discovery_results, discovery_runs, monitors,
     },
     services::{
+        devices::tunnel_address,
         events::EventBus,
         monitoring::{
             contracts::{CheckResult, MonitorStatus},
@@ -225,6 +226,32 @@ fn watches_device_address(monitor: &monitors::Model, device_ip: &str) -> bool {
         == Some(device_ip)
 }
 
+/// O dispositivo do monitor e o endereço cadastrado, quando a troca automática
+/// se aplica a ele.
+///
+/// Peer da VPN fica de fora: o IP cadastrado é o do túnel. O equipamento levado
+/// à rede da central apareceria na tabela ARP com o endereço local, e gravá-lo
+/// tiraria o dispositivo da VPN para sempre.
+async fn reconcilable_device(
+    db: &sea_orm::DatabaseConnection,
+    monitor: &monitors::Model,
+    device_id: i64,
+) -> AppResult<Option<(devices::Model, String)>> {
+    let Some(device) = devices::Entity::find_by_id(device_id).one(db).await? else {
+        return Ok(None);
+    };
+    if tunnel_address::is_vpn_peer(db, device.id).await? {
+        return Ok(None);
+    }
+    let Some(current_ip) = device.ip_address.clone().filter(|ip| !ip.is_empty()) else {
+        return Ok(None);
+    };
+    if !watches_device_address(monitor, &current_ip) {
+        return Ok(None);
+    }
+    Ok(Some((device, current_ip)))
+}
+
 /// `true` quando a tabela ARP, lida depois do ping, diz que quem responde em
 /// `ip` tem um dos MACs do dispositivo.
 ///
@@ -240,6 +267,58 @@ fn answers_with_known_mac(neighbors: &[NeighborEntry], ip: &str, known_macs: &[S
         && seen.all(|entry| {
             normalize_mac(&entry.mac_address).is_some_and(|mac| known_macs.contains(&mac))
         })
+}
+
+/// O alvo `value` no endereço novo, se ele era o antigo — sozinho ou como o
+/// host de uma URL (`http://192.0.2.10:8080/status`).
+fn retarget(value: &str, old_ip: &str, new_ip: &str) -> Option<String> {
+    if value == old_ip {
+        return Some(new_ip.to_owned());
+    }
+    let mut url = reqwest::Url::parse(value).ok()?;
+    let address = |text: &str| text.parse::<std::net::IpAddr>().ok();
+    if address(url.host_str()?.trim_matches(['[', ']']))? != address(old_ip)? {
+        return None;
+    }
+    url.set_ip_host(address(new_ip)?).ok()?;
+    Some(url.into())
+}
+
+/// Troca o endereço antigo pelo novo nos monitores que apontavam para ele. O
+/// resto da configuração (porta, pacotes, tempos) e o alvo que é outro ficam.
+///
+/// # Errors
+///
+/// Erro do banco.
+pub async fn retarget_monitors<C: ConnectionTrait>(
+    db: &C,
+    device_id: i64,
+    old_ip: &str,
+    new_ip: &str,
+) -> AppResult<()> {
+    let rows = monitors::Entity::find()
+        .filter(monitors::Column::DeviceId.eq(device_id))
+        .all(db)
+        .await?;
+    for row in rows {
+        let mut configuration = row.configuration.clone();
+        let Some(fields) = configuration.as_object_mut() else {
+            continue;
+        };
+        let mut changed = false;
+        for value in fields.values_mut() {
+            if let Some(moved) = value.as_str().and_then(|v| retarget(v, old_ip, new_ip)) {
+                *value = serde_json::json!(moved);
+                changed = true;
+            }
+        }
+        if changed {
+            let mut active: monitors::ActiveModel = row.into();
+            active.configuration = Set(configuration);
+            active.update(db).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Tenta reconciliar o endereço IP de um dispositivo quando a checagem de alcance falha.
@@ -271,18 +350,9 @@ pub async fn try_reconcile_device_ip_on_failure(
     }
 
     // 3. Carrega o dispositivo
-    let Some(device) = devices::Entity::find_by_id(device_id).one(&ctx.db).await? else {
+    let Some((device, current_ip)) = reconcilable_device(&ctx.db, monitor, device_id).await? else {
         return Ok(None);
     };
-
-    let current_ip = match device.ip_address.as_deref().filter(|s| !s.is_empty()) {
-        Some(ip) => ip.to_string(),
-        None => return Ok(None),
-    };
-
-    if !watches_device_address(monitor, &current_ip) {
-        return Ok(None);
-    }
 
     // 4. Carrega os MACs conhecidos do dispositivo
     let known_macs = get_device_mac_addresses(&ctx.db, device_id).await?;
@@ -432,48 +502,7 @@ pub async fn try_reconcile_device_ip_on_failure(
     .insert(&txn)
     .await?;
 
-    // Sincroniza a configuração do monitor atual com o novo IP
-    let mut mon_active: monitors::ActiveModel = monitor.clone().into();
-    let mut new_config = monitor.configuration.clone();
-    if let serde_json::Value::Object(ref mut map) = new_config {
-        map.insert("host".into(), serde_json::Value::String(new_ip.clone()));
-    }
-    mon_active.configuration = Set(new_config);
-    mon_active.updated_at = Set(now.into());
-    mon_active.update(&txn).await?;
-
-    // Sincroniza outros monitores associados a este dispositivo
-    let other_monitors = monitors::Entity::find()
-        .filter(monitors::Column::DeviceId.eq(device.id))
-        .all(&txn)
-        .await?;
-    for mon in other_monitors {
-        if mon.id == monitor.id {
-            continue;
-        }
-        let mut mon_config = mon.configuration.clone();
-        let mut modified = false;
-        if let serde_json::Value::Object(ref mut map) = mon_config {
-            if let Some(host_val) = map.get_mut("host") {
-                if host_val.as_str() == Some(&current_ip) {
-                    *host_val = serde_json::Value::String(new_ip.clone());
-                    modified = true;
-                }
-            }
-            if let Some(ip_val) = map.get_mut("ip") {
-                if ip_val.as_str() == Some(&current_ip) {
-                    *ip_val = serde_json::Value::String(new_ip.clone());
-                    modified = true;
-                }
-            }
-        }
-        if modified {
-            let mut act: monitors::ActiveModel = mon.into();
-            act.configuration = Set(mon_config);
-            act.updated_at = Set(now.into());
-            act.update(&txn).await?;
-        }
-    }
+    retarget_monitors(&txn, device.id, &current_ip, &new_ip).await?;
     txn.commit().await?;
 
     // 10. Notifica a aplicação em tempo real via SSE
@@ -570,10 +599,9 @@ mod tests {
         ]));
     }
 
-    #[test]
-    fn monitor_de_outro_alvo_nao_troca_o_ip_do_dispositivo() {
+    fn monitor(host: &str) -> monitors::Model {
         let agora = Utc::now();
-        let monitor = |host: &str| monitors::Model {
+        monitors::Model {
             id: 1,
             device_id: Some(1),
             interface_id: None,
@@ -590,7 +618,34 @@ mod tests {
             status: "up".into(),
             created_at: agora.into(),
             updated_at: agora.into(),
+        }
+    }
+
+    /// O roteador da filial levado à bancada responde na rede local com o
+    /// mesmo MAC: o cadastro não pode trocar o IP do túnel pelo da bancada.
+    #[tokio::test]
+    async fn peer_da_vpn_nunca_tem_o_ip_trocado_pela_tabela_arp() {
+        use crate::services::devices::tunnel_address::tests::{
+            banco, dispositivo, servidor, vincula,
         };
+        let db = banco().await;
+        let server_id = servidor(&db).await;
+        let comum = dispositivo(&db, "Switch", "192.0.2.10").await;
+        let peer = dispositivo(&db, "Filial", "10.8.0.5").await;
+        vincula(&db, server_id, peer).await;
+
+        assert!(reconcilable_device(&db, &monitor("192.0.2.10"), comum)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(reconcilable_device(&db, &monitor("10.8.0.5"), peer)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn monitor_de_outro_alvo_nao_troca_o_ip_do_dispositivo() {
         assert!(watches_device_address(&monitor("192.0.2.1"), "192.0.2.1"));
         assert!(!watches_device_address(&monitor("192.0.2.53"), "192.0.2.1"));
     }

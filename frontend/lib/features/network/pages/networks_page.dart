@@ -236,9 +236,9 @@ class _NetworksPageState extends ConsumerState<NetworksPage> {
               ],
               if (state.loading && state.items.isEmpty)
                 const LoadingStateView(message: 'Carregando redes IP...')
-              else if (state.error != null && state.items.isEmpty)
+              else if (state.loadError != null && state.items.isEmpty)
                 ErrorStateView(
-                  message: state.error!,
+                  message: state.loadError!,
                   onRetry: () =>
                       ref.read(networksProvider.notifier).fetchNetworks(),
                 )
@@ -562,13 +562,21 @@ class _NetworkFormBodyState extends ConsumerState<_NetworkFormBody> {
               labelText: 'Gateway padrão',
               hintText: '192.168.1.1',
             ),
-            validator: FormValidators.ipv4(),
+            validator: (value) {
+              final text = value?.trim() ?? '';
+              return text.isEmpty || isIpLiteral(text)
+                  ? null
+                  : 'Informe um endereço IP válido (ex.: 192.168.1.1).';
+            },
           ),
           const SizedBox(height: 12),
           ResponsiveFieldRow(
             breakpoint: 480,
             children: <Widget>[
               AppDropdownFormField<int?>(
+                // As listas chegam depois do primeiro desenho; a chave refaz o
+                // campo com o valor gravado.
+                key: ValueKey<String>('network-site-$_siteId-${sites.length}'),
                 initialValue: sites.any((s) => s.id == _siteId)
                     ? _siteId
                     : null,
@@ -587,6 +595,9 @@ class _NetworkFormBodyState extends ConsumerState<_NetworkFormBody> {
                 onChanged: (v) => setState(() => _siteId = v),
               ),
               AppDropdownFormField<int?>(
+                key: ValueKey<String>(
+                  'network-probe-$_probeId-${probes.length}',
+                ),
                 initialValue: probes.any((p) => p.id == _probeId)
                     ? _probeId
                     : null,

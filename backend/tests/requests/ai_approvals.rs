@@ -255,3 +255,161 @@ async fn pedido_cancelado_nao_roda_pelo_card_de_outra_aba() {
     })
     .await;
 }
+
+/// Depois de um reinício o balcão não conhece o cartão: ele ainda vale, mas
+/// uma vez só — duas abas não rodam a mesma ação duas vezes.
+#[tokio::test]
+#[serial]
+async fn cartao_sem_pendencia_nao_roda_duas_vezes() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |request, ctx| async move {
+        ligar_assistente(&ctx).await;
+        let sessao = prepare_data::init_operator(&ctx).await;
+        let (h, v) = prepare_data::auth_header(&sessao.token);
+        let rule = regra(&ctx).await;
+        let confirmar = |enabled: bool| {
+            request
+                .post("/api/ai/tools/execute")
+                .add_header(h.clone(), v.clone())
+                .json(&json!({
+                    "name": "toggle_alert_rule",
+                    "arguments": { "rule_id": rule.id, "enabled": enabled },
+                    "callId": "call_0",
+                }))
+        };
+        assert_eq!(confirmar(false).await.status_code(), 200);
+        assert_eq!(
+            confirmar(false).await.status_code(),
+            409,
+            "o mesmo cartão em outra aba"
+        );
+        assert_eq!(
+            confirmar(true).await.status_code(),
+            200,
+            "outro cartão com o id repetido pelo provedor"
+        );
+        assert!(ativa(&ctx, rule.id).await);
+    })
+    .await;
+}
+
+/// Confirmar com o assistente desligado não gasta o pedido.
+#[tokio::test]
+#[serial]
+async fn assistente_desligado_nao_consome_a_pendencia() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |request, ctx| async move {
+        let sessao = prepare_data::init_operator(&ctx).await;
+        let (h, v) = prepare_data::auth_header(&sessao.token);
+        let rule = regra(&ctx).await;
+        pedir(
+            &ctx,
+            "chamada-3",
+            sessao.user.id,
+            json!({ "rule_id": rule.id, "enabled": false }),
+        );
+        let confirmar = || {
+            request
+                .post("/api/ai/approvals/chamada-3/confirm")
+                .add_header(h.clone(), v.clone())
+        };
+        assert_eq!(confirmar().await.status_code(), 422);
+        assert!(ativa(&ctx, rule.id).await);
+
+        ligar_assistente(&ctx).await;
+        let feito = confirmar().await;
+        assert_eq!(feito.status_code(), 200, "{}", feito.text());
+        assert!(!ativa(&ctx, rule.id).await);
+    })
+    .await;
+}
+
+/// Rodar pelo chat a tarefa que o administrador agendou segue a regra da tela:
+/// mexer em container é só dele, mesmo que a tarefa já exista.
+#[tokio::test]
+#[serial]
+async fn operador_nao_roda_pelo_chat_a_tarefa_de_container_do_administrador() {
+    use netmonitor_core::{
+        audit::AuditActor,
+        models::_entities::{scheduled_task_runs, scheduled_tasks},
+        roles::Role,
+    };
+
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let dono = prepare_data::create_user(&ctx, "dono", "dono@teste.local", "Secret-1234").await;
+        let operador = prepare_data::session_with_role(&mut request, &ctx, Role::Operator).await;
+        let tarefa = scheduled_tasks::ActiveModel {
+            name: Set("Reiniciar web".into()),
+            tool: Set("docker_container_action".into()),
+            arguments: Set(json!({ "container": "web", "action": "restart" })),
+            cron: Set("0 4 * * *".into()),
+            enabled: Set(true),
+            origin: Set("ui".into()),
+            user_id: Set(Some(dono.id)),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+
+        let saida = ToolRegistry::new(AUTOMATICO)
+            .execute_confirmed(
+                &ctx,
+                "run_scheduled_task",
+                ToolArgs::from_value(json!({ "task_id": tarefa.id })).with_actor(AuditActor {
+                    user_id: Some(operador.id),
+                    ..AuditActor::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .data;
+        assert!(
+            saida["error"].as_str().unwrap().contains("administrador"),
+            "{saida}"
+        );
+        let execucoes = scheduled_task_runs::Entity::find()
+            .all(&ctx.db)
+            .await
+            .unwrap();
+        assert!(execucoes.is_empty(), "nada começou");
+    })
+    .await;
+}
+
+/// Cartão antigo com o id de um pedido novo (provedor que repete `call_0`):
+/// nada roda, e o pedido pendente continua valendo.
+#[tokio::test]
+#[serial]
+async fn cartao_diferente_da_proposta_pendente_e_recusado() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |request, ctx| async move {
+        ligar_assistente(&ctx).await;
+        let sessao = prepare_data::init_operator(&ctx).await;
+        let (h, v) = prepare_data::auth_header(&sessao.token);
+        let rule = regra(&ctx).await;
+        pedir(
+            &ctx,
+            "call_0",
+            sessao.user.id,
+            json!({ "rule_id": rule.id, "enabled": false }),
+        );
+        let confirmar = |name: &str, enabled: bool| {
+            request
+                .post("/api/ai/tools/execute")
+                .add_header(h.clone(), v.clone())
+                .json(&json!({
+                    "name": name,
+                    "arguments": { "rule_id": rule.id, "enabled": enabled },
+                    "callId": "call_0",
+                }))
+        };
+        for (name, enabled) in [("toggle_alert_rule", true), ("delete_alert_rule", false)] {
+            let recusado = confirmar(name, enabled).await;
+            assert_eq!(recusado.status_code(), 409, "{}", recusado.text());
+        }
+        assert!(ativa(&ctx, rule.id).await, "nada rodou");
+
+        let certo = confirmar("toggle_alert_rule", false).await;
+        assert_eq!(certo.status_code(), 200, "{}", certo.text());
+        assert!(!ativa(&ctx, rule.id).await);
+    })
+    .await;
+}
