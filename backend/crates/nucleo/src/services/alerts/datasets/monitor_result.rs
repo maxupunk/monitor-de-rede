@@ -104,7 +104,13 @@ pub fn build(
     let uptime_percent = if icmp_filtered {
         None
     } else {
-        status.map(|value| if value == "up" { 100.0 } else { 0.0 })
+        // Só `up` e `down` medem disponibilidade, como na baseline: `warning` e
+        // `unknown` não são queda.
+        match status {
+            Some("up") => Some(100.0),
+            Some("down") => Some(0.0),
+            _ => None,
+        }
     };
 
     let enriched = baseline::with_current_value(baseline, latency_ms, packet_loss, uptime_percent);
@@ -310,5 +316,24 @@ mod tests {
         assert_eq!(facts[fields::UPTIME_STDDEV_PERCENT], json!(0.5));
         assert_eq!(facts[fields::UPTIME_DEVIATION_PERCENT], json!(0.0));
         assert_eq!(facts[fields::UPTIME_Z_SCORE], json!(0.0));
+    }
+
+    #[test]
+    fn so_queda_conta_como_zero_de_disponibilidade() {
+        let baseline = baseline::MonitorBaseline {
+            uptime_baseline_percent: Some(99.0),
+            uptime_stddev_percent: Some(1.0),
+            ..Default::default()
+        };
+        let desvio = |status| {
+            let mut result = resultado(vec![], json!({}));
+            result.status = status;
+            build("ping", &result, &baseline)
+                .get(fields::UPTIME_DEVIATION_PERCENT)
+                .cloned()
+        };
+        assert!(desvio(MonitorStatus::Down).is_some());
+        assert_eq!(desvio(MonitorStatus::Warning), None);
+        assert_eq!(desvio(MonitorStatus::Unknown), None);
     }
 }

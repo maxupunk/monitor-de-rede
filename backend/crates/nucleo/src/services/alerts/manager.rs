@@ -5,6 +5,8 @@
 //! cadastradas — acrescentar um novo tipo de observação não exige tocar aqui,
 //! basta publicar um dataset com os campos correspondentes.
 
+use std::collections::HashSet;
+
 use chrono::Utc;
 use loco_rs::app::AppContext;
 use sea_orm::{
@@ -47,7 +49,9 @@ use crate::{
 pub async fn evaluate(ctx: &AppContext, context: &AlertEvaluationContext) -> AppResult<()> {
     let rules = repository::find_enabled_for_scope(&ctx.db, context.scope).await?;
     let tolerance = AlertMemory::from_context(ctx).tolerance().clone();
-    let mut has_triggered_rule = false;
+    // As regras que veem problema agora: só o alerta das outras pode fechar. Uma
+    // latência alta não segura aberto o alerta da queda que já passou.
+    let mut matched = HashSet::new();
 
     for rule in rules {
         let Some(condition) = AlertRuleCondition::from_json(&rule.condition) else {
@@ -63,21 +67,27 @@ pub async fn evaluate(ctx: &AppContext, context: &AlertEvaluationContext) -> App
             continue;
         }
 
-        has_triggered_rule = true;
-        if has_sustained_condition(ctx, &tolerance, &rule, &condition, context).await? {
+        matched.insert(rule.id);
+        // A tolerância decide quando **abrir**. Com o alerta já aberto, a
+        // condição batendo é problema desde a primeira leitura — senão uma
+        // queda curta passaria por estabilidade e o alerta fecharia mentindo.
+        if has_sustained_condition(ctx, &tolerance, &rule, &condition, context).await?
+            || find_open_event(&ctx.db, rule.id, &context.scope_key)
+                .await?
+                .is_some()
+        {
             trigger_alert(ctx, &rule, &condition, context).await?;
         }
     }
 
-    if !has_triggered_rule {
-        if context.recovered {
-            recovery::resolve_scope(ctx, &context.scope_key, recovery::DEFAULT_REASON).await?;
-        } else if context.degraded {
-            // `warning` não dispara regra (o evaluator não bateu), mas conta
-            // como problema para a janela dos eventos abertos do escopo.
-            let kind = problem_kind::classify(None, &context.dataset);
-            recovery::note_degraded_scope(ctx, &context.scope_key, kind).await?;
-        }
+    if context.recovered {
+        recovery::resolve_scope(ctx, &context.scope_key, recovery::DEFAULT_REASON, &matched)
+            .await?;
+    } else if context.degraded {
+        // `warning` não dispara regra (o evaluator não bateu), mas conta como
+        // problema para a janela dos eventos abertos do escopo.
+        let kind = problem_kind::classify(None, &context.dataset);
+        recovery::note_degraded_scope(ctx, &context.scope_key, kind, &matched).await?;
     }
     Ok(())
 }
@@ -465,8 +475,12 @@ async fn update_open_event_in_txn<C: sea_orm::ConnectionTrait>(
                 active.updated_at = Set(now.into());
             }
             active.data = Set(Some(Value::Object(data)));
+            let silence_ended = silence::expired(open, now);
+            if silence_ended {
+                active.status = Set(AlertStatus::Active.as_str().into());
+            }
             let saved = active.update(txn).await?;
-            Ok(refreshed.then_some(OpenEventEffect::Updated(saved)))
+            Ok((refreshed || silence_ended).then_some(OpenEventEffect::Updated(saved)))
         }
         // Com a condição batendo a máquina só devolve os três ramos acima.
         _ => Ok(None),

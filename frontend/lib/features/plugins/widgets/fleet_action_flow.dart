@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/core/utils/plugin_presentation.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugin_apps_provider.dart';
@@ -224,6 +225,22 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
     }
   }
 
+  /// Uma ação do rodapé por vez, com a falha à vista.
+  Future<void> _guarded(Future<void> Function() op) async {
+    if (_submitting) return;
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      await op();
+    } catch (err) {
+      if (mounted) setState(() => _error = describeError(err));
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
   Future<void> _applyFollowUp(FleetFollowUp followUp) async {
     setState(() {
       _submitting = true;
@@ -336,10 +353,13 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
                       OutlinedButton.icon(
                         onPressed: reading
                             ? null
-                            : () => refreshPluginFleetStatus(
-                                ref,
-                                pluginId,
-                                liveFleet,
+                            : () => runPluginFleetOp(
+                                context,
+                                () => refreshPluginFleetStatus(
+                                  ref,
+                                  pluginId,
+                                  liveFleet,
+                                ),
                               ),
                         icon: const Icon(Icons.sync, size: 18),
                         label: Text(reading ? 'Lendo…' : 'Ler agora'),
@@ -527,11 +547,20 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          if (previewBatch == null || previewBatch.isRunning)
-            const LoadingStateView(
-              message: 'Calculando prévia das alterações via SSE...',
-            )
-          else ...<Widget>[
+          if (_error != null) ...<Widget>[
+            NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+            const SizedBox(height: 10),
+          ],
+          if (previewBatch == null || previewBatch.isRunning) ...<Widget>[
+            const LoadingStateView(message: 'Calculando o que vai mudar...'),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () => setState(() => _step = _FlowStep.form),
+                child: const Text('Voltar'),
+              ),
+            ),
+          ] else ...<Widget>[
             for (final d in previewBatch.devices) ...<Widget>[
               NestedPanel(
                 child: Column(
@@ -569,6 +598,16 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
               ),
               const SizedBox(height: 8),
             ],
+            if (succeededIds.isNotEmpty &&
+                succeededIds.length < previewBatch.devices.length) ...<Widget>[
+              NestedPanel(
+                tone: SemanticTone.warning,
+                child: Text(
+                  '${countNoun(previewBatch.devices.length - succeededIds.length, 'equipamento não respondeu e fica', 'equipamentos não responderam e ficam')} de fora desta alteração.',
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
             if (unchanged) ...<Widget>[
               const NestedPanel(
                 tone: SemanticTone.success,
@@ -585,7 +624,10 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
               runSpacing: 8,
               children: <Widget>[
                 TextButton(
-                  onPressed: () => setState(() => _step = _FlowStep.form),
+                  onPressed: () => setState(() {
+                    _step = _FlowStep.form;
+                    _error = null;
+                  }),
                   child: const Text('Voltar'),
                 ),
                 FilledButton.icon(
@@ -614,6 +656,9 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
     final doneCount = (batch?.devices ?? const <BatchDevice>[])
         .where((d) => d.status != 'running' && d.status != 'pending')
         .length;
+    final okCount = (batch?.devices ?? const <BatchDevice>[])
+        .where((d) => d.status == 'succeeded')
+        .length;
     final total = batch?.devices.length ?? _selectedDevices.length;
     // Terminado é cheio, mesmo sem equipamento no lote; sem saber o total,
     // a barra fica indeterminada só enquanto o lote roda.
@@ -630,7 +675,9 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
         Text(
           batch == null
               ? 'Iniciando lote...'
-              : '${batchStatusPresentation(batch.status).label} · $doneCount/$total equipamento(s)',
+              : batch.isRunning
+              ? '${batchStatusPresentation(batch.status).label} · $doneCount de $total prontos'
+              : '${batchStatusPresentation(batch.status).label} · deu certo em $okCount de ${countNoun(total, 'equipamento', 'equipamentos')}',
           style: context.textTheme.bodySmall?.copyWith(
             fontWeight: FontWeight.w700,
           ),
@@ -689,10 +736,14 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
               order: widget.fleetAction.order,
             ),
           ],
-          if (_error != null) ...<Widget>[
+          if (batch.error != null) ...<Widget>[
             const SizedBox(height: 8),
-            NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+            NestedPanel(tone: SemanticTone.error, child: Text(batch.error!)),
           ],
+        ],
+        if (_error != null) ...<Widget>[
+          const SizedBox(height: 8),
+          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
         ],
         const SizedBox(height: 12),
         Wrap(
@@ -702,8 +753,13 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
           children: <Widget>[
             if (batch != null && batch.isRunning)
               OutlinedButton(
-                onPressed: () =>
-                    ref.read(pluginAppsProvider.notifier).cancelBatch(batch.id),
+                onPressed: _submitting
+                    ? null
+                    : () => _guarded(
+                        () => ref
+                            .read(pluginAppsProvider.notifier)
+                            .cancelBatch(batch.id),
+                      ),
                 child: const Text('Cancelar lote'),
               ),
             if (batch != null && !batch.isRunning)
@@ -725,8 +781,13 @@ class _FleetActionFlowBodyState extends ConsumerState<_FleetActionFlowBody> {
                 !batch.isRunning &&
                 batch.hasPatch) ...<Widget>[
               FilledButton.tonal(
-                onPressed: () =>
-                    ref.read(pluginAppsProvider.notifier).applyPatch(batch),
+                onPressed: _submitting
+                    ? null
+                    : () => _guarded(
+                        () => ref
+                            .read(pluginAppsProvider.notifier)
+                            .applyPatch(batch),
+                      ),
                 child: const Text('Aceitar sugestão'),
               ),
               const SizedBox(width: 8),

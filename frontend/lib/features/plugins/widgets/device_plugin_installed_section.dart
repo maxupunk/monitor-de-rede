@@ -275,6 +275,10 @@ class DevicePluginInstalledSection extends ConsumerWidget {
                 ),
               ),
               const SizedBox(height: 8),
+              if (!isAdmin) ...<Widget>[
+                const Text('Só um administrador executa ações de plugin.'),
+                const SizedBox(height: 8),
+              ],
               SymmetricalActionBar(
                 children: plugin.actions
                     .map((action) {
@@ -292,9 +296,9 @@ class DevicePluginInstalledSection extends ConsumerWidget {
                             vertical: 10,
                           ),
                         ),
-                        onPressed: (isWrite || action.reveals) && !isAdmin
-                            ? null
-                            : () => onRunAction(plugin, action),
+                        onPressed: isAdmin
+                            ? () => onRunAction(plugin, action)
+                            : null,
                         icon: Icon(
                           action.reveals
                               ? Icons.vpn_key_outlined
@@ -338,11 +342,13 @@ class DevicePluginInstalledSection extends ConsumerWidget {
                         ),
                       ],
                     ),
-                    if (!activeRun!.isFinished)
+                    if (isAdmin && !activeRun!.isFinished)
                       TextButton(
-                        onPressed: () => ref
-                            .read(pluginsProvider.notifier)
-                            .cancelRun(activeRun!.id),
+                        onPressed: () => runPluginOp(
+                          () => ref
+                              .read(pluginsProvider.notifier)
+                              .cancelRun(activeRun!.id),
+                        ),
                         child: const Text('Parar'),
                       ),
                   ],
@@ -386,8 +392,8 @@ class DevicePluginInstalledSection extends ConsumerWidget {
                   Align(
                     alignment: Alignment.centerRight,
                     child: FilledButton.icon(
-                      onPressed: () => runPluginOp(
-                        () => ref
+                      onPressed: () => runPluginOp(() async {
+                        final saved = await ref
                             .read(pluginsProvider.notifier)
                             .saveDeviceSettings(
                               deviceId,
@@ -397,9 +403,9 @@ class DevicePluginInstalledSection extends ConsumerWidget {
                                 draft,
                                 omitEmpty: false,
                               ),
-                            ),
-                        successMessage: 'Ajustes do equipamento salvos.',
-                      ),
+                            );
+                        onDraftChanged(saved);
+                      }, successMessage: 'Ajustes do equipamento salvos.'),
                       icon: const Icon(Icons.save_outlined, size: 18),
                       label: const Text('Salvar ajustes'),
                     ),

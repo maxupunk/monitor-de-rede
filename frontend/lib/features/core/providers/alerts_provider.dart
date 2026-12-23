@@ -4,7 +4,11 @@ import 'package:netmonitor_app/core/models/pagination.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
+import 'package:netmonitor_app/core/utils/latest_request.dart';
 import 'package:netmonitor_app/features/core/models/alert_models.dart';
+
+/// Marca "não mexer" do `copyWith`: nulo é um valor (a busca deu certo).
+const Object _keep = Object();
 
 @immutable
 class AlertsState {
@@ -17,9 +21,17 @@ class AlertsState {
     this.historyMeta,
     this.rcaSummary,
     this.loading = false,
+    this.loaded = false,
+    this.listError,
+    this.rulesLoading = false,
+    this.rulesLoaded = false,
+    this.rulesError,
     this.catalogLoading = false,
+    this.catalogError,
     this.rcaLoading = false,
     this.historyLoading = false,
+    this.historyLoaded = false,
+    this.historyError,
     this.error,
   });
 
@@ -31,9 +43,24 @@ class AlertsState {
   final PaginationMeta? historyMeta;
   final RootCauseAnalysisSummary? rcaSummary;
   final bool loading;
+
+  /// A lista de alertas já foi lida ao menos uma vez. Antes disso, vazio não
+  /// quer dizer "sem alertas".
+  final bool loaded;
+
+  /// Cada busca tem o seu erro: a de regras não apaga a falha da de alertas.
+  final String? listError;
+  final bool rulesLoading;
+  final bool rulesLoaded;
+  final String? rulesError;
   final bool catalogLoading;
+  final String? catalogError;
   final bool rcaLoading;
   final bool historyLoading;
+  final bool historyLoaded;
+  final String? historyError;
+
+  /// Falha da última ação (silenciar, salvar regra...).
   final String? error;
 
   List<AlertEvent> get activeAlerts =>
@@ -55,9 +82,17 @@ class AlertsState {
     PaginationMeta? historyMeta,
     RootCauseAnalysisSummary? rcaSummary,
     bool? loading,
+    bool? loaded,
+    Object? listError = _keep,
+    bool? rulesLoading,
+    bool? rulesLoaded,
+    Object? rulesError = _keep,
     bool? catalogLoading,
+    Object? catalogError = _keep,
     bool? rcaLoading,
     bool? historyLoading,
+    bool? historyLoaded,
+    Object? historyError = _keep,
     String? error,
     bool clearError = false,
   }) {
@@ -70,34 +105,95 @@ class AlertsState {
       historyMeta: historyMeta ?? this.historyMeta,
       rcaSummary: rcaSummary ?? this.rcaSummary,
       loading: loading ?? this.loading,
+      loaded: loaded ?? this.loaded,
+      listError: identical(listError, _keep)
+          ? this.listError
+          : listError as String?,
+      rulesLoading: rulesLoading ?? this.rulesLoading,
+      rulesLoaded: rulesLoaded ?? this.rulesLoaded,
+      rulesError: identical(rulesError, _keep)
+          ? this.rulesError
+          : rulesError as String?,
       catalogLoading: catalogLoading ?? this.catalogLoading,
+      catalogError: identical(catalogError, _keep)
+          ? this.catalogError
+          : catalogError as String?,
       rcaLoading: rcaLoading ?? this.rcaLoading,
       historyLoading: historyLoading ?? this.historyLoading,
+      historyLoaded: historyLoaded ?? this.historyLoaded,
+      historyError: identical(historyError, _keep)
+          ? this.historyError
+          : historyError as String?,
       error: clearError ? null : (error ?? this.error),
     );
   }
 }
 
 class AlertsNotifier extends Notifier<AlertsState> {
+  final LatestRequest _listRequest = LatestRequest();
+  final LatestRequest _rulesRequest = LatestRequest();
+  final LatestRequest _historyRequest = LatestRequest();
+
+  /// Alertas que mudaram com a lista em voo: a resposta foi lida antes da
+  /// mudança e não pode desfazê-la.
+  final Set<int> _changedDuringFetch = <int>{};
+
+  /// O recorte da última busca de regras, para refazê-la na reconexão.
+  Map<String, dynamic> _rulesQuery = const <String, dynamic>{};
+
   @override
   AlertsState build() => const AlertsState();
 
   Future<void> fetchActiveAlerts() async {
-    state = state.copyWith(loading: true, clearError: true);
+    final ticket = _listRequest.begin();
+    _changedDuringFetch.clear();
+    state = state.copyWith(loading: true);
     try {
       final raw = await ref.read(apiClientProvider).get<dynamic>('/alerts');
-      final paginated = PaginatedResult<AlertEvent>.fromDynamic(
+      if (!_listRequest.isCurrent(ticket)) return;
+      final fetched = PaginatedResult<AlertEvent>.fromDynamic(
         raw,
         AlertEvent.fromJson,
+      ).data;
+      final changed = <int, AlertEvent>{
+        for (final a in state.alertEvents)
+          if (_changedDuringFetch.contains(a.id)) a.id: a,
+      };
+      final ids = fetched.map((a) => a.id).toSet();
+      state = state.copyWith(
+        alertEvents: <AlertEvent>[
+          ...changed.values.where((a) => !ids.contains(a.id)),
+          ...fetched.map((a) => changed[a.id] ?? a),
+        ],
+        loading: false,
+        loaded: true,
+        listError: null,
       );
-      state = state.copyWith(alertEvents: paginated.data, loading: false);
     } catch (err) {
-      state = state.copyWith(loading: false, error: describeError(err));
+      if (!_listRequest.isCurrent(ticket)) return;
+      state = state.copyWith(loading: false, listError: describeError(err));
     }
   }
 
+  /// Depois de uma queda do SSE, refaz só o que alguma tela já tinha aberto:
+  /// o que mudou no intervalo não será reenviado.
+  Future<void> refreshLoaded() async {
+    await Future.wait<void>(<Future<void>>[
+      if (state.loaded || state.listError != null) fetchActiveAlerts(),
+      if (state.rulesLoaded) _loadRules(),
+      if (state.rcaSummary != null) fetchRootCauseAnalysis(),
+      if (state.historyLoaded) fetchHistory(),
+    ]);
+  }
+
+  /// A causa raiz é calculada na central: muda quando um alerta abre ou fecha.
+  Future<void> refreshRootCauseIfLoaded() async {
+    if (state.rcaSummary != null) await fetchRootCauseAnalysis();
+  }
+
   Future<void> fetchHistory({int page = 1, bool append = false}) async {
-    state = state.copyWith(historyLoading: true, clearError: true);
+    final ticket = _historyRequest.begin();
+    state = state.copyWith(historyLoading: true, historyError: null);
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -110,15 +206,21 @@ class AlertsNotifier extends Notifier<AlertsState> {
         AlertEvent.fromJson,
         fallbackPerPage: 30,
       );
+      if (!_historyRequest.isCurrent(ticket)) return;
       state = state.copyWith(
         historyItems: append
-            ? <AlertEvent>[...state.historyItems, ...paginated.data]
+            ? appendPage(state.historyItems, paginated.data, (a) => a.id)
             : paginated.data,
         historyMeta: raw is Map && raw['meta'] is Map ? paginated.meta : null,
         historyLoading: false,
+        historyLoaded: true,
       );
     } catch (err) {
-      state = state.copyWith(historyLoading: false, error: describeError(err));
+      if (!_historyRequest.isCurrent(ticket)) return;
+      state = state.copyWith(
+        historyLoading: false,
+        historyError: describeError(err),
+      );
     }
   }
 
@@ -137,40 +239,34 @@ class AlertsNotifier extends Notifier<AlertsState> {
     }
   }
 
-  Future<AlertCorrelation?> fetchCorrelation(int alertId) async {
-    try {
-      final raw = await ref
-          .read(apiClientProvider)
-          .get<Map<String, dynamic>>('/alerts/$alertId/correlation');
-      return AlertCorrelation.fromJson(raw);
-    } catch (_) {
-      return null;
-    }
+  /// A falha sobe para a folha: nulo ali diria "sem correlação".
+  Future<AlertCorrelation> fetchCorrelation(int alertId) async {
+    final raw = await ref
+        .read(apiClientProvider)
+        .get<Map<String, dynamic>>('/alerts/$alertId/correlation');
+    return AlertCorrelation.fromJson(raw);
   }
 
+  /// A falha sobe para o card: lista vazia diria "nenhuma oscilação".
   Future<List<ScopeInstability>> fetchInstability({
     String? scopeKey,
     int hours = 24,
-    int? limit,
   }) async {
-    try {
-      final raw = await ref
-          .read(apiClientProvider)
-          .get<dynamic>(
-            '/alerts/instability',
-            queryParameters: <String, dynamic>{
-              'scopeKey': ?scopeKey,
-              'hours': hours,
-              'limit': ?limit,
-            },
-          );
-      return asJsonList<ScopeInstability>(raw, ScopeInstability.fromJson);
-    } catch (_) {
-      return const <ScopeInstability>[];
-    }
+    final raw = await ref
+        .read(apiClientProvider)
+        .get<dynamic>(
+          '/alerts/instability',
+          queryParameters: <String, dynamic>{
+            'scopeKey': ?scopeKey,
+            'hours': hours,
+          },
+        );
+    return asJsonList<ScopeInstability>(raw, ScopeInstability.fromJson);
   }
 
-  Future<String?> acknowledgeAlert(int alertId) async {
+  /// A central repete a checagem antes de reconhecer: o alerta pode voltar
+  /// resolvido, e a resposta pode levar alguns segundos.
+  Future<({bool ok, String? message})> acknowledgeAlert(int alertId) async {
     try {
       final res = await ref
           .read(apiClientProvider)
@@ -183,10 +279,9 @@ class AlertsNotifier extends Notifier<AlertsState> {
           status: res['resolved'] == true ? 'resolved' : 'acknowledged',
         );
       }
-      return res['message'] as String?;
+      return (ok: true, message: res['message'] as String?);
     } catch (err) {
-      state = state.copyWith(error: describeError(err));
-      return null;
+      return (ok: false, message: describeActionError(err));
     }
   }
 
@@ -234,7 +329,6 @@ class AlertsNotifier extends Notifier<AlertsState> {
 
   Future<({bool ok, int resolvedCount, String? message})>
   verifyAllAlerts() async {
-    state = state.copyWith(loading: true);
     try {
       final res = await ref
           .read(apiClientProvider)
@@ -246,24 +340,47 @@ class AlertsNotifier extends Notifier<AlertsState> {
         message: res['message'] as String?,
       );
     } catch (err) {
-      final msg = describeError(err);
-      state = state.copyWith(loading: false, error: msg);
-      return (ok: false, resolvedCount: 0, message: msg);
+      return (ok: false, resolvedCount: 0, message: describeActionError(err));
     }
   }
 
   Future<bool> silenceAlert(int alertId, int durationMinutes) async {
     try {
-      await ref
+      final res = await ref
           .read(apiClientProvider)
-          .post<dynamic>(
+          .post<Map<String, dynamic>>(
             '/alerts/$alertId/silence',
             data: <String, dynamic>{
               'minutes': durationMinutes,
               'durationMinutes': durationMinutes,
             },
           );
-      patchAlertEvent(alertId, status: 'silenced');
+      if (res['event'] is Map) {
+        upsertAlertEvent(AlertEvent.fromJson(asJsonMap(res['event'])));
+      } else {
+        patchAlertEvent(
+          alertId,
+          status: 'silenced',
+          silencedUntil: DateTime.now()
+              .toUtc()
+              .add(Duration(minutes: durationMinutes))
+              .toIso8601String(),
+        );
+      }
+      return true;
+    } catch (err) {
+      state = state.copyWith(error: describeError(err));
+      return false;
+    }
+  }
+
+  /// Encerra o silêncio antes do prazo: o alerta volta a avisar.
+  Future<bool> unsilenceAlert(int alertId) async {
+    try {
+      final res = await ref
+          .read(apiClientProvider)
+          .delete<Map<String, dynamic>>('/alerts/$alertId/silence');
+      upsertAlertEvent(AlertEvent.fromJson(asJsonMap(res['event'])));
       return true;
     } catch (err) {
       state = state.copyWith(error: describeError(err));
@@ -276,28 +393,60 @@ class AlertsNotifier extends Notifier<AlertsState> {
     int? deviceId,
     int? monitorId,
     bool includeGlobal = false,
-  }) async {
-    state = state.copyWith(loading: true, clearError: true);
+  }) {
+    _rulesQuery = <String, dynamic>{
+      'siteId': ?siteId,
+      'deviceId': ?deviceId,
+      'monitorId': ?monitorId,
+      if (includeGlobal) 'includeGlobal': 'true',
+    };
+    return _loadRules();
+  }
+
+  Future<List<AlertRule>> _loadRules() async {
+    final ticket = _rulesRequest.begin();
+    state = state.copyWith(rulesLoading: true, rulesError: null);
     try {
-      final params = <String, dynamic>{
-        'siteId': ?siteId,
-        'deviceId': ?deviceId,
-        'monitorId': ?monitorId,
-        if (includeGlobal) 'includeGlobal': 'true',
-      };
       final raw = await ref
           .read(apiClientProvider)
           .get<dynamic>(
             '/alert-rules',
-            queryParameters: params.isEmpty ? null : params,
+            queryParameters: _rulesQuery.isEmpty ? null : _rulesQuery,
           );
       final rules = asJsonList<AlertRule>(raw, AlertRule.fromJson);
-      state = state.copyWith(alertRules: rules, loading: false);
+      if (_rulesRequest.isCurrent(ticket)) {
+        state = state.copyWith(
+          alertRules: rules,
+          rulesLoading: false,
+          rulesLoaded: true,
+        );
+      }
       return rules;
     } catch (err) {
-      state = state.copyWith(loading: false, error: describeError(err));
+      if (_rulesRequest.isCurrent(ticket)) {
+        state = state.copyWith(
+          rulesLoading: false,
+          rulesError: describeError(err),
+        );
+      }
       return const <AlertRule>[];
     }
+  }
+
+  /// Aplica `alert_rule:created|updated`. O evento pode não trazer o escopo:
+  /// a regra conhecida o mantém, e a desconhecida é buscada na central.
+  /// `true` quando é preciso recarregar.
+  bool applyRealtimeRule(Map<String, dynamic> data) {
+    final id = parseIntOrNull(data['id']);
+    if (id == null || !state.rulesLoaded) return false;
+    final index = state.alertRules.indexWhere((r) => r.id == id);
+    if (index == -1) return true;
+    upsertAlertRule(state.alertRules[index].mergeRealtime(data));
+    return !data.containsKey('deviceId');
+  }
+
+  Future<void> refreshRulesIfLoaded() async {
+    if (state.rulesLoaded) await _loadRules();
   }
 
   Future<void> fetchRuleCatalog({
@@ -305,7 +454,7 @@ class AlertsNotifier extends Notifier<AlertsState> {
     int? deviceId,
     int? monitorId,
   }) async {
-    state = state.copyWith(catalogLoading: true, clearError: true);
+    state = state.copyWith(catalogLoading: true, catalogError: null);
     try {
       final params = <String, dynamic>{
         'siteId': ?siteId,
@@ -327,17 +476,20 @@ class AlertsNotifier extends Notifier<AlertsState> {
         catalogLoading: false,
       );
     } catch (err) {
-      state = state.copyWith(catalogLoading: false, error: describeError(err));
+      state = state.copyWith(
+        catalogLoading: false,
+        catalogError: describeError(err),
+      );
     }
   }
 
-  Future<int> applyCatalogRules(
+  Future<({bool ok, int created, int skipped, String? message})>
+  applyCatalogRules(
     List<String> keys, {
     int? siteId,
     int? deviceId,
     int? monitorId,
   }) async {
-    state = state.copyWith(catalogLoading: true, clearError: true);
     try {
       final res = await ref
           .read(apiClientProvider)
@@ -359,10 +511,19 @@ class AlertsNotifier extends Notifier<AlertsState> {
         deviceId: deviceId,
         monitorId: monitorId,
       );
-      return created.length;
+      return (
+        ok: true,
+        created: created.length,
+        skipped: res['skipped'] is List ? (res['skipped'] as List).length : 0,
+        message: null,
+      );
     } catch (err) {
-      state = state.copyWith(catalogLoading: false, error: describeError(err));
-      return 0;
+      return (
+        ok: false,
+        created: 0,
+        skipped: 0,
+        message: describeActionError(err),
+      );
     }
   }
 
@@ -403,16 +564,41 @@ class AlertsNotifier extends Notifier<AlertsState> {
     }
   }
 
+  /// Aplica `alert:triggered|updated` sobre o que já se sabe do alerta.
+  void applyRealtimeAlert(Map<String, dynamic> data, {String? receivedAt}) {
+    final id = parseIntOrNull(data['id'] ?? data['alertEventId']);
+    if (id == null) return;
+    final known = state.alertEvents
+        .where((a) => a.id == id)
+        .followedBy(state.historyItems.where((a) => a.id == id))
+        .firstOrNull;
+    upsertAlertEvent(
+      known?.mergeRealtime(data) ??
+          AlertEvent.fromJson(<String, dynamic>{
+            ...data,
+            'createdAt': data['createdAt'] ?? data['startedAt'] ?? receivedAt,
+          }),
+    );
+  }
+
+  /// Muda o alerta em todas as listas da tela (recentes e histórico).
+  void _change(int id, AlertEvent Function(AlertEvent alert) change) {
+    _changedDuringFetch.add(id);
+    List<AlertEvent> apply(List<AlertEvent> list) =>
+        list.map((a) => a.id == id ? change(a) : a).toList(growable: false);
+    state = state.copyWith(
+      alertEvents: apply(state.alertEvents),
+      historyItems: apply(state.historyItems),
+    );
+  }
+
   void upsertAlertEvent(AlertEvent event) {
+    _change(event.id, (_) => event);
     final index = state.alertEvents.indexWhere((a) => a.id == event.id);
     if (index == -1) {
       state = state.copyWith(
         alertEvents: <AlertEvent>[event, ...state.alertEvents],
       );
-    } else {
-      final copy = List<AlertEvent>.from(state.alertEvents);
-      copy[index] = event;
-      state = state.copyWith(alertEvents: copy);
     }
   }
 
@@ -422,51 +608,28 @@ class AlertsNotifier extends Notifier<AlertsState> {
     String? resolvedAt,
     String? silencedUntil,
   }) {
-    state = state.copyWith(
-      alertEvents: state.alertEvents
-          .map(
-            (a) => a.id == id
-                ? a.copyWith(
-                    status: status ?? a.status,
-                    resolvedAt: resolvedAt ?? a.resolvedAt,
-                    silencedUntil: silencedUntil ?? a.silencedUntil,
-                  )
-                : a,
-          )
-          .toList(growable: false),
+    _change(
+      id,
+      (a) => a.copyWith(
+        status: status,
+        resolvedAt: resolvedAt,
+        silencedUntil: silencedUntil,
+      ),
     );
   }
 
-  void applyAiSummary(int id, Map<String, dynamic> summary) {
-    state = state.copyWith(
-      alertEvents: state.alertEvents
-          .map(
-            (a) => a.id == id
-                ? a.copyWith(
-                    data: <String, dynamic>{...?a.data, 'aiSummary': summary},
-                  )
-                : a,
-          )
-          .toList(growable: false),
-    );
-  }
+  void applyAiSummary(int id, Map<String, dynamic> summary) => _change(
+    id,
+    (a) =>
+        a.copyWith(data: <String, dynamic>{...?a.data, 'aiSummary': summary}),
+  );
 
-  void applyDeciderTriage(int id, Map<String, dynamic> triage) {
-    state = state.copyWith(
-      alertEvents: state.alertEvents
-          .map(
-            (a) => a.id == id
-                ? a.copyWith(
-                    data: <String, dynamic>{
-                      ...?a.data,
-                      'deciderTriage': triage,
-                    },
-                  )
-                : a,
-          )
-          .toList(growable: false),
-    );
-  }
+  void applyDeciderTriage(int id, Map<String, dynamic> triage) => _change(
+    id,
+    (a) => a.copyWith(
+      data: <String, dynamic>{...?a.data, 'deciderTriage': triage},
+    ),
+  );
 
   void upsertAlertRule(AlertRule rule) {
     final index = state.alertRules.indexWhere((r) => r.id == rule.id);

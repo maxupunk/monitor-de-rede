@@ -214,13 +214,18 @@ class VpnRepository {
 
   Future<List<VpnMetricSample>> fetchDeviceVpnMetrics(int deviceId) async {
     try {
-      final raw = await _api.get<dynamic>('/devices/$deviceId/metrics');
+      final raw = await _api.get<dynamic>(
+        '/devices/$deviceId/metrics',
+        queryParameters: const <String, dynamic>{
+          'name': 'vpn_rx_bps,vpn_tx_bps',
+        },
+      );
       final samples = <VpnMetricSample>[];
-      for (final item in asJsonMapList(raw)) {
+      for (final item in asJsonMapList(raw is Map ? raw['data'] : raw)) {
         final name = (item['metricName'] ?? item['name'])?.toString() ?? '';
         if (name != 'vpn_rx_bps' && name != 'vpn_tx_bps') continue;
-        final val = parseDoubleOrNull(item['value']);
-        final ts = parseDateOrNull(item['recordedAt'] ?? item['createdAt']);
+        final val = parseDoubleOrNull(item['metricValue']);
+        final ts = parseDateOrNull(item['recordedAt']);
         if (val != null && ts != null) {
           samples.add(
             VpnMetricSample(metricName: name, value: val, recordedAt: ts),

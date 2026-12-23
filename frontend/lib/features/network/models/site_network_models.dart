@@ -53,7 +53,7 @@ class NetworkModel {
     this.probeId,
     this.gateway,
     this.vlanId,
-    this.description,
+    this.dnsServers,
     this.scanEnabled = false,
     this.scanInterval,
     this.lastScanAt,
@@ -72,7 +72,9 @@ class NetworkModel {
   final String cidr;
   final String? gateway;
   final int? vlanId;
-  final String? description;
+
+  /// Como veio do servidor; a tela não edita, só devolve ao salvar.
+  final Object? dnsServers;
   final bool scanEnabled;
   final int? scanInterval;
   final String? lastScanAt;
@@ -92,7 +94,7 @@ class NetworkModel {
       cidr: (json['cidr'] as String?) ?? '',
       gateway: json['gateway'] as String?,
       vlanId: parseIntOrNull(json['vlan'] ?? json['vlanId']),
-      description: json['description'] as String?,
+      dnsServers: json['dnsServers'],
       scanEnabled: json['scanEnabled'] == true,
       scanInterval: parseIntOrNull(json['scanInterval']),
       lastScanAt: (json['lastScanAt'] ?? json['lastScannedAt']) as String?,
@@ -160,6 +162,9 @@ class ProbeModel {
   final String status;
   final String? lastHeartbeatAt;
   final String? createdAt;
+
+  /// Ocupada também está de pé: só está medindo agora.
+  bool get isOnline => status == 'online' || status == 'busy';
 
   bool get isVpnProbe =>
       probeType == 'vpn_probe' || name.toLowerCase().contains('vpn');
@@ -374,6 +379,13 @@ class NetworkConflictModel {
   final String description;
   final String detectedAt;
 
+  String get typeLabel => switch (conflictType) {
+    'ipCollision' => 'IP repetido',
+    'macDuplicated' => 'MAC repetido',
+    'deviceMacMismatch' => 'MAC trocado',
+    _ => 'Conflito',
+  };
+
   factory NetworkConflictModel.fromJson(Map<String, dynamic> json) {
     return NetworkConflictModel(
       id: (json['id'] ?? '').toString(),
@@ -437,6 +449,15 @@ class ScanSessionState {
   final String? finishedAt;
 
   bool get isActive => status == 'running' || status == 'pending';
+
+  /// O que a varredura está fazendo agora, em texto de tela.
+  String get phaseLabel => switch (phase) {
+    'idle' => 'preparando',
+    'sweep' => 'procurando equipamentos',
+    'identify' => 'identificando equipamentos',
+    'probe' || 'ports' => 'conferindo portas e serviços',
+    _ => 'em andamento',
+  };
 
   double get progressPercent {
     if (status == 'completed') return 100;

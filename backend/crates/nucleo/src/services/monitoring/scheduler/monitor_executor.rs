@@ -44,43 +44,12 @@ pub async fn execute_one(ctx: &AppContext, monitor: &monitors::Model) -> AppResu
     let execution_configuration = ping_diagnostics::prepare_configuration(ctx, monitor).await?;
 
     if let Some(probe_id) = monitor.probe_id {
-        let probe = probes::Entity::find_by_id(probe_id).one(&ctx.db).await?;
-        if is_probe_alive(probe.as_ref()) {
-            let task = ProbeTask {
-                id: dispatcher::task_id(monitor.id, Utc::now()),
-                monitor_id: monitor.id,
-                task_type: monitor.r#type.clone(),
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                timeout_ms: timeout_ms as i32,
-                payload: execution_configuration.clone(),
-            };
-            dispatcher::dispatch_task(&ctx.db, probe_id, &task).await?;
-            return Ok(());
+        if let Some(result) =
+            measure_on_probe(ctx, monitor, probe_id, &execution_configuration, timeout_ms).await?
+        {
+            process_result(ctx, monitor.id, &result, monitor.probe_id).await?;
         }
-
-        // Probe offline: tenta a rota local antes de desistir. Se o servidor
-        // tiver rota até o alvo, a checagem acontece em vez de congelar em
-        // UNKNOWN. **Não remover** — diretriz do AGENTS.md §6.
-        let local = run_monitor(
-            ctx,
-            &monitor.r#type,
-            &execution_configuration,
-            RunOptions {
-                timeout_ms: Some(timeout_ms),
-            },
-        )
-        .await;
-        if let Ok(result) = local {
-            if result.success {
-                process_result(ctx, monitor.id, &result, monitor.probe_id).await?;
-                return Ok(());
-            }
-        }
-
-        let label = probe
-            .map(|probe| probe.name)
-            .unwrap_or_else(|| format!("#{probe_id}"));
-        return report_probe_unavailable(ctx, monitor, &label).await;
+        return Ok(());
     }
 
     let mut result =
@@ -115,6 +84,66 @@ pub async fn execute_one(ctx: &AppContext, monitor: &monitors::Model) -> AppResu
 
     process_result(ctx, monitor.id, &result, monitor.probe_id).await?;
     Ok(())
+}
+
+/// Tipos que medem o próprio host onde rodam.
+///
+/// Medi-los na central com o agente fora do ar gravaria a CPU, o disco ou o
+/// container **da central** como se fossem os do servidor remoto.
+fn measures_own_host(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("host_resources") || kind.eq_ignore_ascii_case("container")
+}
+
+/// A checagem de um monitor que pertence a um probe.
+///
+/// `None`: o probe está vivo e recebeu a tarefa — o resultado chega depois,
+/// por `receive_batch_results`. `Some`: o probe está fora do ar, e o resultado
+/// é o da rota local (quando ela alcança o alvo) ou `unknown`.
+pub async fn measure_on_probe(
+    ctx: &AppContext,
+    monitor: &monitors::Model,
+    probe_id: i64,
+    configuration: &serde_json::Value,
+    timeout_ms: u64,
+) -> AppResult<Option<CheckResult>> {
+    let probe = probes::Entity::find_by_id(probe_id).one(&ctx.db).await?;
+    if is_probe_alive(probe.as_ref()) {
+        let task = ProbeTask {
+            id: dispatcher::task_id(monitor.id, Utc::now()),
+            monitor_id: monitor.id,
+            task_type: monitor.r#type.clone(),
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            timeout_ms: timeout_ms as i32,
+            payload: configuration.clone(),
+        };
+        dispatcher::dispatch_task(&ctx.db, probe_id, &task).await?;
+        return Ok(None);
+    }
+
+    // Probe offline: tenta a rota local antes de desistir. Se o servidor
+    // tiver rota até o alvo, a checagem acontece em vez de congelar em
+    // UNKNOWN. **Não remover** — diretriz do AGENTS.md §6.
+    if !measures_own_host(&monitor.r#type) {
+        let local = run_monitor(
+            ctx,
+            &monitor.r#type,
+            configuration,
+            RunOptions {
+                timeout_ms: Some(timeout_ms),
+            },
+        )
+        .await;
+        if let Ok(result) = local {
+            if result.success {
+                return Ok(Some(result));
+            }
+        }
+    }
+
+    let label = probe
+        .map(|probe| probe.name)
+        .unwrap_or_else(|| format!("#{probe_id}"));
+    Ok(Some(probe_unavailable_result(monitor, &label)))
 }
 
 /// Executa a checagem local honrando `monitors.retry_count`.
@@ -175,19 +204,15 @@ async fn run_local_once(
     }
 }
 
-/// Registra a impossibilidade de medir como resultado `unknown`.
-pub async fn report_probe_unavailable(
-    ctx: &AppContext,
-    monitor: &monitors::Model,
-    probe_label: &str,
-) -> AppResult<()> {
+/// A impossibilidade de medir, como resultado `unknown`.
+fn probe_unavailable_result(monitor: &monitors::Model, probe_label: &str) -> CheckResult {
     tracing::warn!(
         monitor_id = monitor.id,
         probe = probe_label,
         "monitor não executado: probe sem heartbeat"
     );
     let now = Utc::now();
-    let result = CheckResult {
+    CheckResult {
         success: false,
         status: MonitorStatus::Unknown,
         started_at: now,
@@ -198,9 +223,7 @@ pub async fn report_probe_unavailable(
         )),
         metrics: Vec::new(),
         data: serde_json::json!({ "probeId": monitor.probe_id, "reason": "probe_offline" }),
-    };
-    process_result(ctx, monitor.id, &result, monitor.probe_id).await?;
-    Ok(())
+    }
 }
 
 #[must_use]
@@ -227,6 +250,15 @@ mod tests {
     #[test]
     fn indisponibilidade_local_nao_vira_down() {
         assert_eq!(unavailable_result("x").status, MonitorStatus::Unknown);
+    }
+
+    #[test]
+    fn so_os_tipos_que_medem_o_proprio_host_ficam_fora_da_rota_local() {
+        assert!(measures_own_host("host_resources"));
+        assert!(measures_own_host("Container"));
+        for kind in ["ping", "tcp", "http", "https", "dns", "snmp"] {
+            assert!(!measures_own_host(kind), "{kind} mantém a rota local");
+        }
     }
 
     #[test]

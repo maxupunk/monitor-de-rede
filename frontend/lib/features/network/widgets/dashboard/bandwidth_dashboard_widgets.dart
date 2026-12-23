@@ -32,7 +32,10 @@ class _EtherBandwidthWidgetState extends ConsumerState<EtherBandwidthWidget> {
   void initState() {
     super.initState();
     _deviceId = parseIntOrNull(widget.config['deviceId']);
-    _interfaceName = widget.config['interfaceName'] as String?;
+    final configured = (widget.config['interfaceName'] as String?)?.trim();
+    _interfaceName = configured == null || configured.isEmpty
+        ? null
+        : configured;
     Future<void>.microtask(_load);
     _unsub = ref.read(sseServiceProvider.notifier).onEvent(const <String>[
       'metric:recorded',
@@ -58,35 +61,27 @@ class _EtherBandwidthWidgetState extends ConsumerState<EtherBandwidthWidget> {
         _deviceId = snmpDev?.id;
       }
       if (_deviceId != null) {
-        final metrics = await devicesNotifier.fetchDeviceMetrics(_deviceId!);
+        final metrics = await devicesNotifier.fetchDeviceMetrics(
+          _deviceId!,
+          names: const <String>['inBps', 'outBps'],
+        );
+        // Sem interface escolhida, fica com uma só: misturar portas no mesmo
+        // traço não mostra o tráfego de nenhuma.
+        _interfaceName ??= metrics
+            .map((m) => m.interfaceName)
+            .nonNulls
+            .firstOrNull;
         _inPoints.clear();
         _outPoints.clear();
-        for (final m in metrics) {
-          if (_interfaceName != null &&
-              m.interfaceName != null &&
-              m.interfaceName != _interfaceName) {
-            continue;
-          }
-          if (m.metricName == 'inBps' || m.metricName == 'interface_in_bps') {
-            _inPoints.add(
-              MetricSeriesPoint(
-                x: _inPoints.length.toDouble(),
-                y: m.metricValue,
-              ),
-            );
-          } else if (m.metricName == 'outBps' ||
-              m.metricName == 'interface_out_bps') {
-            _outPoints.add(
-              MetricSeriesPoint(
-                x: _outPoints.length.toDouble(),
-                y: m.metricValue,
-              ),
-            );
-          }
+        _inSeq = 0;
+        _outSeq = 0;
+        // A central manda a mais nova primeiro; o gráfico vai no sentido do tempo.
+        for (final m in metrics.reversed) {
+          if (m.interfaceName != _interfaceName) continue;
+          if (m.metricName == 'inBps') _appendIn(m.metricValue);
+          if (m.metricName == 'outBps') _appendOut(m.metricValue);
         }
       }
-      _inSeq = _inPoints.length;
-      _outSeq = _outPoints.length;
     } catch (_) {}
     if (mounted) setState(() => _loading = false);
   }
@@ -127,7 +122,7 @@ class _EtherBandwidthWidgetState extends ConsumerState<EtherBandwidthWidget> {
     // Eventos `interface:traffic` trazem os contadores sob `data['interfaces']`.
     final ifaces = asJsonMapList(data['interfaces']);
     if (ifaces.isNotEmpty) {
-      final wantedName = (widget.config['interfaceName'] as String?)?.trim();
+      final wantedName = _interfaceName?.trim();
       final chosen = wantedName != null && wantedName.isNotEmpty
           ? ifaces
                 .where(

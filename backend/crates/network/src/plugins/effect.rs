@@ -44,7 +44,7 @@ const WRITE_COMMANDS: &[&str] = &[
     r"apk\s+(add|del|upgrade|update)",
     r"(apt|apt-get|yum|dnf)\s+(install|remove|purge|upgrade|update|autoremove)",
     // OpenWrt / UCI
-    r"uci\s+(set|add|add_list|del|del_list|delete|rename|reorder|commit|revert|import|batch)",
+    r"uci\s+(?:-\S+\s+(?:/\S*\s+)?)*(set|add|add_list|del|del_list|delete|rename|reorder|commit|revert|import|batch)",
     // hostapd pelo ubus: desconectar e mandar um aparelho para outro AP
     r"ubus\s+call\s+\S+\s+(del_client|bss_transition_request|wnm_disassoc_imminent)",
     r"sysupgrade",
@@ -79,9 +79,10 @@ fn write_patterns() -> &'static [Regex] {
             .iter()
             .map(|pattern| {
                 // Início de comando: começo da linha ou depois de `;`, `&&`,
-                // `||`, `|`, `(` e `sudo`/`xargs`/`nohup`.
+                // `||`, `|`, `(`, `{`, `then`/`do`/`else` e
+                // `sudo`/`xargs`/`nohup`.
                 Regex::new(&format!(
-                    r"(?:^|[;&|(`]\s*|\$\(\s*|\bsudo\s+|\bxargs\s+|\bnohup\s+)(?:{pattern})\b"
+                    r"(?:^|[;&|(`]\s*|\$\(\s*|\{{\s+|\b(?:then|do|else)\s+|\bsudo\s+|\bxargs\s+|\bnohup\s+)(?:{pattern})\b"
                 ))
                 .expect("padrão de comando de escrita válido")
             })
@@ -153,6 +154,9 @@ mod tests {
             "/tool bandwidth-server print",
             "grep -c processor /proc/cpuinfo",
             "concatena firmware",
+            "uci -q get wireless.radio0.channel",
+            "uci -q show network",
+            "for f in a b; do cat $f; done",
         ] {
             assert_eq!(classify_command(command), Effect::Read, "{command}");
         }
@@ -180,6 +184,11 @@ mod tests {
             "/user remove nm-test-a1",
             "ubus call hostapd.phy0-ap0 del_client '{\"addr\":\"aa:bb:cc:dd:ee:01\"}'",
             "ubus call hostapd.phy1-ap0 bss_transition_request '{}'",
+            "uci -q delete wireless.x",
+            "uci -c /etc/config set network.lan.ipaddr=10.0.0.1",
+            "if true; then reboot; fi",
+            "for i in 1 2; do uci commit; done",
+            "test -f /x && { rm /x; }",
         ] {
             assert_eq!(classify_command(command), Effect::Write, "{command}");
         }

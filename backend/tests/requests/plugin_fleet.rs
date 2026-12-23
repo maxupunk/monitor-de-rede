@@ -576,3 +576,310 @@ async fn operacoes_de_plugin_e_frota_publicam_plugin_apps_changed_no_sse_e_outbo
     })
     .await;
 }
+
+/// Instala o plugin nos equipamentos dados.
+async fn install(request: &loco_rs::TestServer, id: i64, devices: &[&devices::Model]) {
+    for ap in devices {
+        request
+            .post(&format!("/api/devices/{}/plugins/{id}/install", ap.id))
+            .await
+            .assert_status_success();
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn mascara_no_lugar_da_senha_e_recusada_antes_do_equipamento() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        admin(&mut request, &ctx).await;
+        let (sala, _) = two_aps(&request, &ctx).await;
+        let mut package = package_with_params();
+        package["manifest"]["surfaces"] = json!(["device", "fleet"]);
+        package["manifest"]["actions"][1]["params"]["properties"]["pin"]["pattern"] = json!(".*");
+        let id = active_plugin(&request, package).await;
+        install(&request, id, &[&sala]).await;
+
+        let avulsa = request
+            .post(&format!(
+                "/api/devices/{}/plugins/{id}/actions/marcar",
+                sala.id
+            ))
+            .json(&json!({ "params": { "pin": "********" } }))
+            .await;
+        avulsa.assert_status_not_ok();
+        assert!(avulsa.text().contains("pin"), "{}", avulsa.text());
+
+        for body in [
+            json!({ "params": { "pin": "********" } }),
+            json!({ "deviceParams": { sala.id.to_string(): { "pin": "********" } } }),
+        ] {
+            request
+                .post(&format!("/api/plugins/{id}/fleet/actions/marcar_todos"))
+                .json(&body)
+                .await
+                .assert_status_not_ok();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn ajuste_sugerido_que_falha_num_equipamento_nao_fica_pela_metade() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        admin(&mut request, &ctx).await;
+        let (sala, deposito) = two_aps(&request, &ctx).await;
+        let mut package = package();
+        package["manifest"]["settings"]["device"]["properties"]["slot"]["pattern"] =
+            json!("(ok-2)?");
+        let id = active_plugin(&request, package).await;
+        install(&request, id, &[&sala, &deposito]).await;
+        let iniciado = json_of(
+            &request
+                .post(&format!("/api/plugins/{id}/fleet/actions/total"))
+                .json(&json!({}))
+                .await
+                .text(),
+        );
+        let lote = finished_batch(&request, iniciado["batchId"].as_i64().unwrap()).await;
+        assert_eq!(lote["hasPatch"], true, "{lote}");
+        request
+            .post(&format!("/api/plugin-batches/{}/apply-patch", lote["id"]))
+            .await
+            .assert_status_not_ok();
+        let frota = json_of(
+            &request
+                .get(&format!("/api/plugins/{id}/fleet"))
+                .await
+                .text(),
+        );
+        for membro in frota["members"].as_array().unwrap() {
+            assert_eq!(membro["settings"]["slot"], "", "{membro}");
+        }
+    })
+    .await;
+}
+
+/// O processo caiu com um lote e uma execução em andamento.
+#[tokio::test]
+#[serial]
+async fn lote_e_execucao_presos_por_um_reinicio_sao_encerrados() {
+    use netmonitor_core::models::{plugin_batches, plugin_runs};
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        admin(&mut request, &ctx).await;
+        let (sala, _) = two_aps(&request, &ctx).await;
+        let id = active_plugin(&request, package()).await;
+        install(&request, id, &[&sala]).await;
+        let antes = chrono::Utc::now() - chrono::Duration::hours(2);
+        let presa = |quando: chrono::DateTime<chrono::Utc>| plugin_runs::ActiveModel {
+            plugin_id: Set(Some(id)),
+            device_id: Set(sala.id),
+            action: Set("status".into()),
+            origin: Set("user".into()),
+            status: Set("running".into()),
+            transcript: Set(json!([])),
+            created_at: Set(quando.into()),
+            updated_at: Set(quando.into()),
+            ..Default::default()
+        };
+        let preso = |quando: chrono::DateTime<chrono::Utc>| plugin_batches::ActiveModel {
+            plugin_id: Set(id),
+            action: Set("total".into()),
+            status: Set("running".into()),
+            devices: Set(json!([
+                { "deviceId": sala.id, "deviceName": "AP Sala", "status": "succeeded" },
+                { "deviceId": 9998, "deviceName": "AP B", "status": "running" },
+                { "deviceId": 9999, "deviceName": "AP C", "status": "pending" }
+            ])),
+            created_at: Set(quando.into()),
+            updated_at: Set(quando.into()),
+            ..Default::default()
+        };
+        let velha = presa(antes).insert(&ctx.db).await.unwrap();
+        let nova = presa(chrono::Utc::now()).insert(&ctx.db).await.unwrap();
+        let lote_velho = preso(antes).insert(&ctx.db).await.unwrap();
+        let lote_novo = preso(chrono::Utc::now()).insert(&ctx.db).await.unwrap();
+
+        // Antiga: a leitura já mostra o fim, com o motivo.
+        let vista = json_of(
+            &request
+                .get(&format!("/api/plugin-runs/{}", velha.id))
+                .await
+                .text(),
+        );
+        assert_eq!(vista["status"], "failed", "{vista}");
+        assert!(
+            vista["error"].as_str().unwrap().contains("reinici"),
+            "{vista}"
+        );
+        let lote = json_of(
+            &request
+                .get(&format!("/api/plugin-batches/{}", lote_velho.id))
+                .await
+                .text(),
+        );
+        assert_eq!(lote["status"], "partial", "{lote}");
+        assert_eq!(lote["devices"][0]["status"], "succeeded");
+        assert_eq!(lote["devices"][1]["status"], "failed");
+        assert_eq!(lote["devices"][2]["status"], "skipped");
+
+        // Recente: pode ser de outro processo; a leitura não mexe, e o
+        // operador que manda parar encerra.
+        let vista = json_of(
+            &request
+                .get(&format!("/api/plugin-runs/{}", nova.id))
+                .await
+                .text(),
+        );
+        assert_eq!(vista["status"], "running");
+        request
+            .post(&format!("/api/plugin-runs/{}/cancel", nova.id))
+            .await
+            .assert_status_success();
+        let vista = json_of(
+            &request
+                .get(&format!("/api/plugin-runs/{}", nova.id))
+                .await
+                .text(),
+        );
+        assert_eq!(vista["status"], "cancelled");
+        request
+            .post(&format!("/api/plugin-batches/{}/cancel", lote_novo.id))
+            .await
+            .assert_status_success();
+        let frota = json_of(
+            &request
+                .get(&format!("/api/plugins/{id}/fleet"))
+                .await
+                .text(),
+        );
+        for lote in frota["batches"].as_array().unwrap() {
+            assert_ne!(lote["status"], "running", "{lote}");
+        }
+        // Já encerrada: não há o que parar.
+        request
+            .post(&format!("/api/plugin-runs/{}/cancel", nova.id))
+            .await
+            .assert_status_not_found();
+    })
+    .await;
+}
+
+/// Duas alterações no mesmo equipamento: a segunda espera a primeira.
+#[tokio::test]
+#[serial]
+async fn alteracoes_no_mesmo_equipamento_nao_se_misturam() {
+    use axum::routing::post;
+    use std::sync::{Arc, Mutex};
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        admin(&mut request, &ctx).await;
+        let ordem = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let passo = |nome: &'static str| {
+            let ordem = ordem.clone();
+            post(move || async move {
+                ordem.lock().unwrap().push(nome);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                "ok"
+            })
+        };
+        let app = Router::new()
+            .route("/inicio", passo("inicio"))
+            .route("/fim", passo("fim"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let porta = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let ap = device(&ctx, "AP").await;
+        request
+            .put(&format!("/api/devices/{}/credentials", ap.id))
+            .json(&json!({ "kind": "http", "username": "admin", "storage": "ask",
+                           "secret": "s3nh4", "port": porta }))
+            .await
+            .assert_status_success();
+        let mut package = package();
+        package["manifest"]["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "id": "alterar", "title": "Alterar", "effect": "write", "output": "kv" }));
+        package["script"] = json!(format!(
+            "{}\nfn alterar(device, params) {{ device.http(#{{ method: \"POST\", path: \"/inicio\" }}); device.http(#{{ method: \"POST\", path: \"/fim\" }}); #{{ ok: true }} }}",
+            package["script"].as_str().unwrap()
+        ));
+        package["usage"] = json!("## Detectar\nVersão.\n## Estado\nClientes.\n## Alterar\nMuda.");
+        package["tests"]["unit"].as_array_mut().unwrap().push(json!({
+            "action": "alterar",
+            "fixtures": [ { "http": "POST /inicio", "body": "ok" }, { "http": "POST /fim", "body": "ok" } ],
+            "expect": { "ok": true }
+        }));
+        let id = active_plugin(&request, package).await;
+        install(&request, id, &[&ap]).await;
+        let mut execucoes = Vec::new();
+        for _ in 0..2 {
+            let disparo = request
+                .post(&format!("/api/devices/{}/plugins/{id}/actions/alterar", ap.id))
+                .json(&json!({ "confirmWrite": true }))
+                .await;
+            disparo.assert_status_success();
+            execucoes.push(json_of(&disparo.text())["runId"].as_i64().unwrap());
+        }
+        for run_id in execucoes {
+            for _ in 0..200 {
+                let run = json_of(&request.get(&format!("/api/plugin-runs/{run_id}")).await.text());
+                if run["finishedAt"].is_string() {
+                    assert_eq!(run["status"], "succeeded", "{run}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        assert_eq!(
+            *ordem.lock().unwrap(),
+            ["inicio", "fim", "inicio", "fim"]
+        );
+    })
+    .await;
+}
+
+/// Equipamento desligado não prova que o plugin é incompatível.
+#[tokio::test]
+#[serial]
+async fn validacao_sem_alcancar_o_equipamento_nao_grava_incompatibilidade() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        admin(&mut request, &ctx).await;
+        let ap = device(&ctx, "AP desligado").await;
+        let fechada = {
+            let livre = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            livre.local_addr().unwrap().port()
+        };
+        request
+            .put(&format!("/api/devices/{}/credentials", ap.id))
+            .json(
+                &json!({ "kind": "http", "username": "admin", "storage": "ask",
+                           "secret": "s3nh4", "port": fechada }),
+            )
+            .await
+            .assert_status_success();
+        let id = active_plugin(&request, package()).await;
+        install(&request, id, &[&ap]).await;
+        let disparo = request
+            .post(&format!("/api/devices/{}/plugins/{id}/validate", ap.id))
+            .await;
+        disparo.assert_status_success();
+        let run_id = json_of(&disparo.text())["runId"].as_i64().unwrap();
+        for _ in 0..200 {
+            let run = json_of(
+                &request
+                    .get(&format!("/api/plugin-runs/{run_id}"))
+                    .await
+                    .text(),
+            );
+            if run["finishedAt"].is_string() {
+                assert_eq!(run["status"], "failed", "{run}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let detalhe = json_of(&request.get(&format!("/api/plugins/{id}")).await.text());
+        assert_eq!(detalhe["package"]["compatibility"], json!([]), "{detalhe}");
+    })
+    .await;
+}

@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/latest_request.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/models/topology_models.dart';
 import 'package:netmonitor_app/features/network/topology/engine/topology_layouts.dart';
@@ -23,6 +24,7 @@ class TopologyState {
     this.savingLayout = false,
     this.remoteLayoutRevision = 0,
     this.error,
+    this.layoutError,
     this.actionError,
   });
 
@@ -40,6 +42,10 @@ class TopologyState {
   final bool savingLayout;
   final int remoteLayoutRevision;
   final String? error;
+
+  /// As posições salvas não puderam ser lidas: o que está na tela pode não ser
+  /// o que foi guardado.
+  final String? layoutError;
   final String? actionError;
 
   TopologyState copyWith({
@@ -60,6 +66,8 @@ class TopologyState {
     int? remoteLayoutRevision,
     String? error,
     bool clearError = false,
+    String? layoutError,
+    bool clearLayoutError = false,
     String? actionError,
     bool clearActionError = false,
   }) {
@@ -80,6 +88,7 @@ class TopologyState {
       savingLayout: savingLayout ?? this.savingLayout,
       remoteLayoutRevision: remoteLayoutRevision ?? this.remoteLayoutRevision,
       error: clearError ? null : (error ?? this.error),
+      layoutError: clearLayoutError ? null : (layoutError ?? this.layoutError),
       actionError: clearActionError ? null : (actionError ?? this.actionError),
     );
   }
@@ -88,6 +97,14 @@ class TopologyState {
 class TopologyNotifier extends Notifier<TopologyState> {
   final Map<int, TopologyPosition> _unsavedPositions =
       <int, TopologyPosition>{};
+  final LatestRequest _graphRequest = LatestRequest();
+  final LatestRequest _pathRequest = LatestRequest();
+
+  /// Até quando o próximo `topology:layout_updated` é o eco do salvamento que
+  /// esta tela acabou de fazer, e não a mudança de outra pessoa.
+  DateTime? _ownLayoutEchoUntil;
+
+  static const Duration _ownLayoutEchoWindow = Duration(seconds: 10);
 
   @override
   TopologyState build() => const TopologyState();
@@ -103,6 +120,10 @@ class TopologyNotifier extends Notifier<TopologyState> {
     if (!preserveUnsavedPositions || siteChanged) {
       _unsavedPositions.clear();
     }
+    final ticket = _graphRequest.begin();
+    final knownPositions = siteChanged || !state.loaded
+        ? const <int, TopologyPosition>{}
+        : state.positions;
     state = state.copyWith(
       siteId: targetSite,
       clearSiteId: updateSiteFilter && siteId == null,
@@ -115,12 +136,17 @@ class TopologyNotifier extends Notifier<TopologyState> {
       final query = targetSite != null
           ? <String, dynamic>{'siteId': targetSite}
           : null;
+      String? layoutError;
       final results = await Future.wait<Object?>(<Future<Object?>>[
         api.get<dynamic>('/topology', queryParameters: query),
-        api
-            .get<dynamic>('/topology/layout', queryParameters: query)
-            .catchError((_) => null),
+        api.get<dynamic>('/topology/layout', queryParameters: query).catchError(
+          (Object err) {
+            layoutError = describeError(err);
+            return null;
+          },
+        ),
       ]);
+      if (!_graphRequest.isCurrent(ticket)) return;
 
       final graphMap = asJsonMap(results[0]);
       final parsedNodes = asJsonMapList(
@@ -130,7 +156,10 @@ class TopologyNotifier extends Notifier<TopologyState> {
         graphMap['edges'],
       ).map(TopologyEdgeModel.fromJson).toList(growable: false);
 
-      final savedPositions = <int, TopologyPosition>{};
+      // Sem o layout salvo, a tela fica como estava em vez de embaralhar.
+      final savedPositions = <int, TopologyPosition>{
+        if (layoutError != null) ...knownPositions,
+      };
       if (results[1] is Map) {
         for (final item in asJsonMapList(asJsonMap(results[1])['nodes'])) {
           final id = parseIntOrNull(item['deviceId'] ?? item['id']);
@@ -164,20 +193,24 @@ class TopologyNotifier extends Notifier<TopologyState> {
         positions: computed,
         loading: false,
         loaded: true,
+        layoutError: layoutError,
+        clearLayoutError: layoutError == null,
       );
 
       // Carrega ações de plugin para nós visíveis em background.
       if (parsedNodes.isNotEmpty) {
         _fetchPluginActions(
+          ticket,
           parsedNodes.map((n) => n.id).toList(growable: false),
         );
       }
     } catch (err) {
+      if (!_graphRequest.isCurrent(ticket)) return;
       state = state.copyWith(loading: false, error: describeError(err));
     }
   }
 
-  Future<void> _fetchPluginActions(List<int> deviceIds) async {
+  Future<void> _fetchPluginActions(int ticket, List<int> deviceIds) async {
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -197,6 +230,7 @@ class TopologyNotifier extends Notifier<TopologyState> {
           ).map(TopologyPluginActionModel.fromJson).toList(growable: false);
         }
       });
+      if (!_graphRequest.isCurrent(ticket)) return;
       state = state.copyWith(pluginActions: out);
     } catch (_) {}
   }
@@ -253,6 +287,7 @@ class TopologyNotifier extends Notifier<TopologyState> {
         ? <int, TopologyPosition>{...state.positions, ...overridePositions}
         : state.positions;
     final targets = onlyNodeIds ?? mergedPositions.keys.toList(growable: false);
+    final sentUnsaved = Map<int, TopologyPosition>.of(_unsavedPositions);
     final changes = <Map<String, dynamic>>[];
     for (final id in targets) {
       final pos = mergedPositions[id];
@@ -261,12 +296,26 @@ class TopologyNotifier extends Notifier<TopologyState> {
       }
     }
     if (changes.isEmpty) return true;
+    // Gravar tudo sem ter lido o layout salvo trocaria o desenho guardado pelo
+    // que o motor calculou.
+    if (onlyNodeIds == null && state.layoutError != null) {
+      state = state.copyWith(
+        actionError:
+            'As posições salvas não puderam ser lidas. Atualize o mapa antes '
+            'de salvar o layout inteiro.',
+      );
+      return false;
+    }
     state = state.copyWith(
       positions: mergedPositions,
       savingLayout: true,
       clearActionError: true,
     );
     final api = ref.read(apiClientProvider);
+    void forgetSaved(Iterable<int> ids) => _unsavedPositions.removeWhere(
+      (id, pos) => ids.contains(id) && identical(pos, sentUnsaved[id]),
+    );
+    _ownLayoutEchoUntil = DateTime.now().add(_ownLayoutEchoWindow);
     try {
       await api.patch<dynamic>(
         '/topology/layout',
@@ -275,34 +324,53 @@ class TopologyNotifier extends Notifier<TopologyState> {
             : null,
         data: <String, dynamic>{'nodes': changes},
       );
-      clearUnsavedPositions(nodeIds: targets);
+      forgetSaved(targets);
       state = state.copyWith(savingLayout: false);
       return true;
-    } on ApiException catch (err) {
-      if (err.statusCode == 404 || err.statusCode == 405) {
-        final allNodes = mergedPositions.entries
-            .map(
-              (e) => <String, dynamic>{
+    } catch (err) {
+      final unsupported =
+          err is ApiException &&
+          (err.statusCode == 404 || err.statusCode == 405);
+      if (unsupported && state.layoutError == null) {
+        return _replaceLayout(api, mergedPositions, forgetSaved);
+      }
+      _ownLayoutEchoUntil = null;
+      state = state.copyWith(
+        savingLayout: false,
+        actionError: describeError(err),
+      );
+      return false;
+    }
+  }
+
+  /// Central sem o salvamento parcial: grava o layout inteiro.
+  Future<bool> _replaceLayout(
+    ApiClient api,
+    Map<int, TopologyPosition> positions,
+    void Function(Iterable<int> ids) forgetSaved,
+  ) async {
+    try {
+      await api.put<dynamic>(
+        '/topology/layout',
+        queryParameters: state.siteId != null
+            ? <String, dynamic>{'siteId': state.siteId}
+            : null,
+        data: <String, dynamic>{
+          'nodes': <Map<String, dynamic>>[
+            for (final e in positions.entries)
+              <String, dynamic>{
                 'deviceId': e.key,
                 'x': e.value.x,
                 'y': e.value.y,
               },
-            )
-            .toList(growable: false);
-        await api.put<dynamic>(
-          '/topology/layout',
-          queryParameters: state.siteId != null
-              ? <String, dynamic>{'siteId': state.siteId}
-              : null,
-          data: <String, dynamic>{'nodes': allNodes},
-        );
-        clearUnsavedPositions();
-        state = state.copyWith(savingLayout: false);
-        return true;
-      }
-      state = state.copyWith(savingLayout: false, actionError: err.message);
-      return false;
+          ],
+        },
+      );
+      forgetSaved(positions.keys);
+      state = state.copyWith(savingLayout: false);
+      return true;
     } catch (err) {
+      _ownLayoutEchoUntil = null;
       state = state.copyWith(
         savingLayout: false,
         actionError: describeError(err),
@@ -387,6 +455,7 @@ class TopologyNotifier extends Notifier<TopologyState> {
   }
 
   Future<TopologyPathModel?> fetchPath(int fromId, int toId) async {
+    final ticket = _pathRequest.begin();
     state = state.copyWith(clearActionError: true);
     try {
       final raw = await ref
@@ -396,6 +465,7 @@ class TopologyNotifier extends Notifier<TopologyState> {
             queryParameters: <String, dynamic>{'from': fromId, 'to': toId},
           );
       final parsed = TopologyPathModel.fromJson(asJsonMap(raw));
+      if (!_pathRequest.isCurrent(ticket)) return null;
       state = state.copyWith(highlightedPath: parsed);
       return parsed;
     } catch (err) {
@@ -405,10 +475,35 @@ class TopologyNotifier extends Notifier<TopologyState> {
   }
 
   void clearHighlightedPath() {
+    _pathRequest.invalidate();
     state = state.copyWith(clearHighlightedPath: true);
   }
 
   // ── SSE Realtime Handlers ─────────────────────────────────────────────────
+
+  /// Recalcula a situação dos enlaces que [changed] aponta, com o estado atual
+  /// dos equipamentos das duas pontas.
+  List<TopologyEdgeModel> _settleEdges(
+    List<TopologyEdgeModel> edges,
+    List<TopologyNodeModel> nodes,
+    bool Function(int index, TopologyEdgeModel edge) changed, {
+    bool clearTrafficOnDown = false,
+  }) {
+    final statusById = <int, String>{for (final n in nodes) n.id: n.status};
+    return <TopologyEdgeModel>[
+      for (final (i, edge) in edges.indexed)
+        changed(i, edge)
+            ? edge.withEndpointStatuses(
+                sourceDeviceStatus: statusById[edge.sourceDeviceId],
+                targetDeviceStatus: statusById[edge.targetDeviceId],
+                clearTrafficOnDown: clearTrafficOnDown,
+              )
+            : edge,
+    ];
+  }
+
+  bool _isUpdated(int index, TopologyEdgeModel edge) =>
+      !identical(edge, state.edges[index]);
 
   void applyRealtimeStatus(Map<String, dynamic> data) {
     final id = parseIntOrNull(data['id'] ?? data['deviceId']);
@@ -421,7 +516,17 @@ class TopologyNotifier extends Notifier<TopologyState> {
       ipAddress: data['ipAddress'] as String?,
     );
     final next = List<TopologyNodeModel>.from(state.nodes)..[idx] = updated;
-    state = state.copyWith(nodes: List<TopologyNodeModel>.unmodifiable(next));
+    state = state.copyWith(
+      nodes: List<TopologyNodeModel>.unmodifiable(next),
+      edges: updated.status == state.nodes[idx].status
+          ? null
+          : _settleEdges(
+              state.edges,
+              next,
+              (_, e) => e.sourceDeviceId == id || e.targetDeviceId == id,
+              clearTrafficOnDown: true,
+            ),
+    );
   }
 
   void applyRealtimeHealth(Map<String, dynamic> data) {
@@ -559,7 +664,9 @@ class TopologyNotifier extends Notifier<TopologyState> {
     if (nextNodes != null || edgesChanged) {
       state = state.copyWith(
         nodes: nextNodes,
-        edges: edgesChanged ? nextEdges : null,
+        edges: edgesChanged
+            ? _settleEdges(nextEdges!, state.nodes, _isUpdated)
+            : null,
       );
     }
   }
@@ -652,7 +759,9 @@ class TopologyNotifier extends Notifier<TopologyState> {
         .toList(growable: false);
 
     if (changed) {
-      state = state.copyWith(edges: nextEdges);
+      state = state.copyWith(
+        edges: _settleEdges(nextEdges, state.nodes, _isUpdated),
+      );
     }
   }
 
@@ -683,12 +792,26 @@ class TopologyNotifier extends Notifier<TopologyState> {
           return edge;
         })
         .toList(growable: false);
-    if (changed) state = state.copyWith(edges: nextEdges);
+    if (changed) {
+      state = state.copyWith(
+        edges: _settleEdges(
+          nextEdges,
+          state.nodes,
+          _isUpdated,
+          clearTrafficOnDown: true,
+        ),
+      );
+    }
   }
 
   void applyLayoutUpdated(Map<String, dynamic> data) {
     final eventSite = parseIntOrNull(data['siteId']);
     if (eventSite != state.siteId) return;
+    final echoUntil = _ownLayoutEchoUntil;
+    if (echoUntil != null) {
+      _ownLayoutEchoUntil = null;
+      if (DateTime.now().isBefore(echoUntil)) return;
+    }
     state = state.copyWith(
       remoteLayoutRevision: state.remoteLayoutRevision + 1,
     );

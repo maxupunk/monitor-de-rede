@@ -116,7 +116,7 @@ class _FakeDiagnosticsService extends DiagnosticsService {
       sent: 4,
       samples: 4,
       lossPct: 0,
-      small: QuickPingRtt(minMs: 1.2, avgMs: 2.1, maxMs: 3.4),
+      small: QuickPingRtt(minMs: 1.2, p50Ms: 2.1, p95Ms: 3.4),
       jitterMs: 0.4,
       capacityNote: 'Link saudável',
       verdict: 'Latência estável sem perda de pacotes.',

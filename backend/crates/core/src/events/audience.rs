@@ -27,6 +27,17 @@ impl EventAudience {
         }
     }
 
+    /// Troca o acesso pelo do banco — para quem pode ter perdido um
+    /// `user:access_updated` no caminho.
+    pub fn set_access(&mut self, access: AreaAccess) {
+        self.access = access;
+    }
+
+    #[must_use]
+    pub const fn user_id(&self) -> Option<i64> {
+        self.user_id
+    }
+
     /// O evento pode ir a esta conexão? Atualiza o acesso quando o evento é a
     /// mudança de acesso deste usuário.
     pub fn admits(&mut self, event: &DomainEvent) -> bool {

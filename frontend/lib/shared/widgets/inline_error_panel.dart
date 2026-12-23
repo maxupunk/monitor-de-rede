@@ -1,5 +1,5 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:netmonitor_app/shared/widgets/widgets.dart';
+import 'package:netmonitor_app/shared/widgets/nested_panel.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// Falha de uma parte da tela, com "Tentar novamente", sem esconder o resto.

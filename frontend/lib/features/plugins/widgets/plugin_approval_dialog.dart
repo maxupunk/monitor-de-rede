@@ -44,7 +44,11 @@ class _PluginApprovalOverlayState extends ConsumerState<PluginApprovalOverlay> {
   Widget build(BuildContext context) {
     final state = ref.watch(pluginsProvider);
     final req = state.nextApproval;
-    if (req == null) return const SizedBox.shrink();
+    // Só o administrador responde: aos outros o servidor recusaria, e o
+    // aviso cobriria a tela sem saída.
+    if (req == null || !ref.watch(authProvider).canManagePlugins) {
+      return const SizedBox.shrink();
+    }
 
     final scheme = context.colorScheme;
     final semantics = context.semanticColors;
@@ -160,14 +164,19 @@ class _PluginApprovalOverlayState extends ConsumerState<PluginApprovalOverlay> {
                                 : scheme.outlineVariant,
                           ),
                         ),
-                        child: SelectableText(
-                          req.summary,
-                          style: TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 12.5,
-                            color: isWrite
-                                ? semantics.onError
-                                : scheme.onSurface,
+                        constraints: BoxConstraints(
+                          maxHeight: MediaQuery.sizeOf(context).height * 0.3,
+                        ),
+                        child: SingleChildScrollView(
+                          child: SelectableText(
+                            req.summary,
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 12.5,
+                              color: isWrite
+                                  ? semantics.onError
+                                  : scheme.onSurface,
+                            ),
                           ),
                         ),
                       ),

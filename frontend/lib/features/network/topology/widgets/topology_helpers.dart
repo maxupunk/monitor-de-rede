@@ -6,7 +6,7 @@ import 'package:netmonitor_app/features/network/models/topology_models.dart';
 import 'package:netmonitor_app/features/network/models/wifi_models.dart';
 import 'package:netmonitor_app/features/network/topology/canvas/topology_canvas.dart';
 import 'package:netmonitor_app/features/network/topology/engine/topology_engine.dart';
-import 'package:netmonitor_app/theme/app_theme.dart';
+import 'package:netmonitor_app/features/network/widgets/link_tests/link_test_telemetry_cards.dart';
 
 /// Mapa `deviceId -> macAddress` para enriquecer a busca da topologia.
 Map<int, String> buildTopologyMacIndex(List<DeviceModel> devices) {
@@ -65,13 +65,8 @@ Map<int, TopologyLinkTestEdgeOverlay> buildTopologyLinkTestOverlays({
             : null);
     final label = test.isActive
         ? (bps != null ? 'Testando · ${formatBps(bps)}' : 'Testando...')
-        : (bps != null ? formatBps(bps) : test.status);
-    final tone = switch (test.status) {
-      'completed' => SemanticTone.success,
-      'failed' => SemanticTone.error,
-      'cancelled' => SemanticTone.warning,
-      _ => SemanticTone.primary,
-    };
+        : (bps != null ? formatBps(bps) : linkTestStatusLabel(test.status));
+    final tone = linkTestTone(test.status);
 
     overlays[linkId] = TopologyLinkTestEdgeOverlay(
       label: label,

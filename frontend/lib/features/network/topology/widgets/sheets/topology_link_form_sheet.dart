@@ -20,6 +20,7 @@ Future<void> showTopologyLinkFormSheet({
   Map<int, String>? macByNodeId,
   ValueChanged<int?>? onPickOnMap,
   required Future<bool> Function(Map<String, dynamic> payload) onSubmit,
+  String? Function()? readError,
 }) {
   final isEditing = existingEdge != null;
   return showAdaptiveFormSheet<void>(
@@ -49,6 +50,7 @@ Future<void> showTopologyLinkFormSheet({
         }
         return ok;
       },
+      readError: readError,
     ),
   );
 }
@@ -63,6 +65,7 @@ class _TopologyLinkFormSheetBody extends ConsumerStatefulWidget {
     this.onPickOnMap,
     required this.onCancel,
     required this.onSubmit,
+    this.readError,
   });
 
   final List<TopologyNodeModel> nodes;
@@ -73,6 +76,9 @@ class _TopologyLinkFormSheetBody extends ConsumerStatefulWidget {
   final ValueChanged<int?>? onPickOnMap;
   final VoidCallback onCancel;
   final Future<bool> Function(Map<String, dynamic> payload) onSubmit;
+
+  /// Motivo da recusa, lido depois de um [onSubmit] que falhou.
+  final String? Function()? readError;
 
   @override
   ConsumerState<_TopologyLinkFormSheetBody> createState() =>
@@ -98,6 +104,7 @@ class _TopologyLinkFormSheetBodyState
   bool _userPickedLinkType = false;
   bool _autoSuggestedLinkType = false;
   bool _saving = false;
+  String? _submitError;
 
   bool get _isEditing => widget.existingEdge != null;
 
@@ -241,7 +248,10 @@ class _TopologyLinkFormSheetBodyState
         !_saving &&
         (_isEditing || (_srcId != null && _tgtId != null && _srcId != _tgtId));
     if (!canSave) return;
-    setState(() => _saving = true);
+    setState(() {
+      _saving = true;
+      _submitError = null;
+    });
     final payload = _isEditing
         ? <String, dynamic>{
             'sourceInterfaceId': _srcInterfaceId,
@@ -257,7 +267,11 @@ class _TopologyLinkFormSheetBodyState
           };
     final ok = await widget.onSubmit(payload);
     if (mounted && !ok) {
-      setState(() => _saving = false);
+      setState(() {
+        _saving = false;
+        _submitError =
+            widget.readError?.call() ?? 'Não foi possível salvar o enlace.';
+      });
     }
   }
 
@@ -427,6 +441,10 @@ class _TopologyLinkFormSheetBodyState
                   _autoSuggestedLinkType = false;
                 }),
         ),
+        if (_submitError != null) ...<Widget>[
+          const SizedBox(height: 12),
+          NestedPanel(tone: SemanticTone.error, child: Text(_submitError!)),
+        ],
         const SizedBox(height: 16),
         SymmetricalActionBar(
           children: <Widget>[
@@ -911,7 +929,12 @@ class _TopologyInterfacePickerField extends ConsumerWidget {
           ],
         ),
       ),
-      error: (_, _) => const SizedBox.shrink(),
+      error: (_, _) => InlineErrorPanel(
+        message:
+            '$label: Não foi possível listar as portas. O enlace pode ser '
+            'salvo sem escolher a porta.',
+        onRetry: () => ref.invalidate(topologyNodeInterfacesProvider(deviceId)),
+      ),
       data: (list) {
         if (list.isEmpty && fallbackInterfaceName == null) {
           return const SizedBox.shrink();

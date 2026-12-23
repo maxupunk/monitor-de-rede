@@ -36,6 +36,9 @@ class PluginAppPage extends ConsumerStatefulWidget {
 class _PluginAppPageState extends ConsumerState<PluginAppPage> {
   Map<String, dynamic> _fleetSettingsDraft = <String, dynamic>{};
   bool _hydratedSettings = false;
+
+  /// O operador já mexeu na configuração: uma recarga não a sobrescreve.
+  bool _editedSettings = false;
   PluginDetail? _detailForAbout;
   PluginAppsNotifier? _appsNotifier;
 
@@ -52,6 +55,7 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
     if (oldWidget.pluginId != widget.pluginId) {
       _appsNotifier?.forgetLaunched(oldWidget.pluginId);
       _hydratedSettings = false;
+      _editedSettings = false;
       _detailForAbout = null;
       WidgetsBinding.instance.addPostFrameCallback((_) => _load());
     }
@@ -68,12 +72,14 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
     if (!mounted) return;
     final fleet = ref.read(pluginAppsProvider).fleets[widget.pluginId];
     if (fleet == null) return;
-    setState(() {
-      _fleetSettingsDraft = Map<String, dynamic>.from(
-        fleet.settings ?? pluginSchemaDefaults(fleet.plugin.settings?.fleet),
-      );
-      _hydratedSettings = true;
-    });
+    if (!_editedSettings) {
+      setState(() {
+        _fleetSettingsDraft = Map<String, dynamic>.from(
+          fleet.settings ?? pluginSchemaDefaults(fleet.plugin.settings?.fleet),
+        );
+        _hydratedSettings = true;
+      });
+    }
     maybeAutoReadPluginFleetStatus(ref, widget.pluginId, fleet);
     _loadAbout();
   }
@@ -93,7 +99,7 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
   }) => runPluginFleetOp(context, op, successMessage: successMessage);
 
   Future<void> _refreshFleetStatus(FleetView fleet) =>
-      refreshPluginFleetStatus(ref, widget.pluginId, fleet);
+      _runFleetOp(() => refreshPluginFleetStatus(ref, widget.pluginId, fleet));
 
   @override
   Widget build(BuildContext context) {
@@ -184,6 +190,13 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
                     statusAction,
                     isAdmin,
                   ),
+                if (fleetError != null) ...<Widget>[
+                  const SizedBox(height: 10),
+                  NestedPanel(
+                    tone: SemanticTone.error,
+                    child: Text(fleetError),
+                  ),
+                ],
                 if (plugin.status != 'active') ...<Widget>[
                   const SizedBox(height: 10),
                   NestedPanel(
@@ -368,7 +381,12 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
               backgroundColor: context.semanticColors.plugin,
               foregroundColor: context.semanticColors.onPlugin,
             ),
-            onPressed: () => _refreshFleetStatus(fleet),
+            onPressed:
+                ref
+                    .watch(pluginAppsProvider)
+                    .hasRunningBatch(widget.pluginId, statusAction)
+                ? null
+                : () => _refreshFleetStatus(fleet),
             icon: const Icon(Icons.refresh, size: 19),
           ),
         if (hasOverflowActions)
@@ -505,7 +523,12 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
                   backgroundColor: context.semanticColors.plugin,
                   foregroundColor: context.semanticColors.onPlugin,
                 ),
-                onPressed: () => _refreshFleetStatus(fleet),
+                onPressed:
+                    ref
+                        .watch(pluginAppsProvider)
+                        .hasRunningBatch(widget.pluginId, statusAction)
+                    ? null
+                    : () => _refreshFleetStatus(fleet),
                 icon: const Icon(Icons.refresh, size: 18),
                 label: const Text('Atualizar'),
               ),
@@ -544,15 +567,18 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
               schema: fleet.plugin.settings?.fleet,
               values: _fleetSettingsDraft,
               readOnly: !isAdmin,
-              onChanged: (next) => setState(() => _fleetSettingsDraft = next),
+              onChanged: (next) => setState(() {
+                _fleetSettingsDraft = next;
+                _editedSettings = true;
+              }),
             ),
             if (isAdmin) ...<Widget>[
               const SizedBox(height: 14),
               Align(
                 alignment: Alignment.centerRight,
                 child: FilledButton.icon(
-                  onPressed: () => _runFleetOp(
-                    () => ref
+                  onPressed: () => _runFleetOp(() async {
+                    final saved = await ref
                         .read(pluginAppsProvider.notifier)
                         .saveFleetSettings(
                           widget.pluginId,
@@ -561,9 +587,13 @@ class _PluginAppPageState extends ConsumerState<PluginAppPage> {
                             _fleetSettingsDraft,
                             omitEmpty: false,
                           ),
-                        ),
-                    successMessage: 'Configuração da frota salva.',
-                  ),
+                        );
+                    if (!mounted) return;
+                    setState(() {
+                      _fleetSettingsDraft = saved;
+                      _editedSettings = false;
+                    });
+                  }, successMessage: 'Configuração da frota salva.'),
                   icon: const Icon(Icons.save_outlined, size: 18),
                   label: const Text('Salvar configuração'),
                 ),

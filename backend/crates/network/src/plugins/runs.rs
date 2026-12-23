@@ -36,12 +36,17 @@ use super::{
     package::{CompatEntry, PluginPackage},
     params,
     runtime::{
-        self, DeviceInfo, ExecutionContext, Extras, LibraryPlugin, Limits, Observer,
-        ProgressObserver, ProgressSample, TranscriptEntry,
+        self, DeviceInfo, ExecutionContext, ExecutionOutcome, Extras, LibraryPlugin, Limits,
+        Observer, ProgressObserver, ProgressSample, TranscriptEntry,
     },
     service::{self, status},
     settings, testing,
-    transport::{agent::AgentTransport, local::LocalTransport, DeviceTransport},
+    transport::{
+        agent::AgentTransport,
+        local::{LocalTransport, CONNECTION_LOST},
+        shell::SEM_ACESSO,
+        DeviceTransport,
+    },
 };
 use crate::{central::Central, dtos::plugins::PluginRunView, package_mirror::MirrorAccess};
 use netmonitor_core::{
@@ -227,6 +232,170 @@ pub fn cancel(run_id: i64) -> bool {
         .is_some()
 }
 
+/// O que ficou "rodando" depois de o servidor reiniciar no meio.
+pub(super) const INTERRUPTED: &str =
+    "O servidor foi reiniciado durante a execução. Confira como o equipamento ficou antes de repetir.";
+
+/// Idade a partir da qual uma execução "rodando" que não é deste processo é
+/// dada como perdida: mais que o teto de uma execução. Uma mais nova pode ser
+/// de outro processo da central.
+const LOST_AFTER_MINUTES: i64 = 30;
+
+pub(super) fn is_lost(
+    last_sign: sea_orm::prelude::DateTimeWithTimeZone,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    now.signed_duration_since(last_sign) > chrono::Duration::minutes(LOST_AFTER_MINUTES)
+}
+
+/// Encerra a linha de uma execução que ninguém mais acompanha — só se ela
+/// ainda estiver "rodando": o desfecho de verdade, gravado agora há pouco,
+/// vale mais. Se ela rodar em outro processo, o de lá sobrescreve este.
+async fn settle<C: ConnectionTrait>(
+    db: &C,
+    run: plugin_runs::Model,
+    status: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AppResult<plugin_runs::Model> {
+    plugin_runs::Entity::update_many()
+        .set(plugin_runs::ActiveModel {
+            status: Set(status.to_owned()),
+            error: Set(Some(INTERRUPTED.to_owned())),
+            finished_at: Set(Some(now.into())),
+            updated_at: Set(now.into()),
+            ..Default::default()
+        })
+        .filter(plugin_runs::Column::Id.eq(run.id))
+        .filter(plugin_runs::Column::Status.eq("running"))
+        .exec(db)
+        .await?;
+    plugin_runs::Entity::find_by_id(run.id)
+        .one(db)
+        .await?
+        .ok_or_else(|| AppError::not_found("Execução não encontrada."))
+}
+
+async fn settle_if_lost<C: ConnectionTrait>(
+    db: &C,
+    run: plugin_runs::Model,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AppResult<plugin_runs::Model> {
+    if run.status == "running"
+        && is_lost(run.updated_at, now)
+        && !lock_cancellations().contains_key(&run.id)
+    {
+        return settle(db, run, "failed", now).await;
+    }
+    Ok(run)
+}
+
+/// O pedido de parar vindo da tela: cancela a execução em andamento ou
+/// encerra a que um reinício deixou "rodando". `false` quando ela já acabou.
+///
+/// # Errors
+///
+/// Execução inexistente ou erro do banco.
+pub async fn request_cancel(
+    ctx: &AppContext,
+    run_id: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AppResult<bool> {
+    if cancel(run_id) {
+        return Ok(true);
+    }
+    let run = plugin_runs::Entity::find_by_id(run_id)
+        .one(&ctx.db)
+        .await?
+        .ok_or_else(|| AppError::not_found("Execução não encontrada."))?;
+    if run.status != "running" {
+        return Ok(false);
+    }
+    let settled = settle(&ctx.db, run, "cancelled", now).await?;
+    if let Ok(bus) = EventBus::from_context(ctx) {
+        bus.publish_ephemeral(RUN_FINISHED_EVENT, json!({ "run": view(&settled, None) }));
+    }
+    Ok(true)
+}
+
+/// A vez de alterar um equipamento.
+type DeviceTurn = Arc<tokio::sync::Mutex<()>>;
+
+fn device_turn(device_id: i64) -> DeviceTurn {
+    static TURNS: OnceLock<Mutex<HashMap<i64, DeviceTurn>>> = OnceLock::new();
+    let mut turns = TURNS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+    turns.entry(device_id).or_default().clone()
+}
+
+/// Espera a vez de alterar o equipamento: duas alterações juntas misturariam
+/// os comandos (o `uci commit` de uma gravaria a metade da outra). Leitura não
+/// espera. `Err` quando a execução é cancelada na fila.
+async fn wait_turn(
+    device_id: i64,
+    effect: Effect,
+    cancel: &CancellationToken,
+    observer: &Observer,
+) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
+    if effect != Effect::Write {
+        return Ok(None);
+    }
+    let turn = device_turn(device_id);
+    if let Ok(guard) = turn.clone().try_lock_owned() {
+        return Ok(Some(guard));
+    }
+    observer(&TranscriptEntry {
+        seq: 0,
+        kind: format!("{}wait", runtime::STEP_PREFIX),
+        request: "Esperando outra alteração neste equipamento terminar".into(),
+        effect: None,
+        status: None,
+        output: String::new(),
+        duration_ms: 0,
+        origin: "central".into(),
+        at: chrono::Utc::now().to_rfc3339(),
+    });
+    tokio::select! {
+        guard = turn.lock_owned() => Ok(Some(guard)),
+        () = cancel.cancelled() => Err(runtime::CANCELLED.into()),
+    }
+}
+
+const HALF_APPLIED: &str = "A ação já tinha começado a alterar o equipamento: confira como ele \
+                            ficou antes de repetir.";
+
+/// A ação foi cortada (cancelada, sem tempo, conexão caída, acesso negado)
+/// depois de mandar alterações? O erro que o próprio plugin levanta não conta:
+/// quem o escreveu já tratou a volta.
+fn left_half_applied(transcript: &[TranscriptEntry], error: &str, cancelled: bool) -> bool {
+    let unreachable =
+        |entry: &TranscriptEntry| entry.kind == "error" && entry.output.contains(SEM_ACESSO);
+    let sent = transcript.iter().any(|entry| {
+        entry.effect == Some(Effect::Write) && entry.kind != "denied" && !unreachable(entry)
+    });
+    let cut = cancelled
+        || error.contains(runtime::OUT_OF_TIME)
+        || transcript
+            .iter()
+            .rev()
+            .find(|entry| entry.kind != "log")
+            .is_some_and(|last| {
+                matches!(last.kind.as_str(), "error" | "denied")
+                    || (last.kind == "ssh" && last.status == Some(i64::from(CONNECTION_LOST)))
+            });
+    sent && cut
+}
+
+fn explain_cut(transcript: &[TranscriptEntry], error: String, cancelled: bool) -> String {
+    if left_half_applied(transcript, &error, cancelled) {
+        format!("{}. {HALF_APPLIED}", error.trim_end_matches('.'))
+    } else {
+        error
+    }
+}
+
 pub(super) async fn transport_for(
     ctx: &AppContext,
     via_probe_id: Option<i64>,
@@ -296,6 +465,8 @@ pub async fn prepare(ctx: &AppContext, spec: RunSpec) -> AppResult<Prepared> {
         }
         spec.params = params::validate(action.params.as_ref(), &spec.params)
             .map_err(|errors| AppError::validation(errors.join("; ")))?;
+        params::reject_masked(action.params.as_ref(), &spec.params)
+            .map_err(AppError::validation)?;
         secret_params = params::secret_values(action.params.as_ref(), &spec.params);
         stored_params = params::mask_secrets(action.params.as_ref(), &spec.params);
     }
@@ -619,13 +790,23 @@ pub async fn run(ctx: &AppContext, prepared: Prepared) -> AppResult<plugin_runs:
         validate_suite(ctx, &prepared, gate, observer).await
     } else {
         let action = action_of(&prepared.package, &prepared.spec.action)?.clone();
-        let outcome = runtime::execute(
-            &prepared.package.script,
-            &action.id,
-            prepared.spec.params.clone(),
-            prepared.context(action.effect, gate, observer),
-        )
-        .await;
+        let device_id = prepared.spec.device.id;
+        let outcome = match wait_turn(device_id, action.effect, &prepared.cancel, &observer.0).await
+        {
+            Ok(_turn) => {
+                runtime::execute(
+                    &prepared.package.script,
+                    &action.id,
+                    prepared.spec.params.clone(),
+                    prepared.context(action.effect, gate, observer),
+                )
+                .await
+            }
+            Err(cancelled) => ExecutionOutcome {
+                output: Err(cancelled),
+                transcript: Vec::new(),
+            },
+        };
         if action.id == DETECT_ACTION {
             if let Ok(output) = &outcome.output {
                 remember_detection(
@@ -652,7 +833,7 @@ pub async fn run(ctx: &AppContext, prepared: Prepared) -> AppResult<plugin_runs:
         }
         Err(error) => {
             active.status = Set(if cancelled { "cancelled" } else { "failed" }.to_owned());
-            active.error = Set(Some(error));
+            active.error = Set(Some(explain_cut(&transcript, error, cancelled)));
         }
     }
     let finished = active.update(&ctx.db).await?;
@@ -739,6 +920,9 @@ async fn validate_suite(
     let mut transcript = Vec::new();
     let mut cases = Vec::new();
     let mut detected: Option<Value> = None;
+    // Equipamento fora do ar, senha errada ou acesso negado não dizem nada
+    // sobre o plugin funcionar nele.
+    let mut inconclusive = false;
     for test in &package.tests.functional {
         let Some(action) = package.manifest.action(&test.action) else {
             cases.push(
@@ -765,6 +949,16 @@ async fn validate_suite(
                 continue;
             }
         };
+        let turn = wait_turn(
+            prepared.spec.device.id,
+            action.effect,
+            &prepared.cancel,
+            &observer.0,
+        )
+        .await;
+        if turn.is_err() {
+            break;
+        }
         let outcome = runtime::execute(
             &package.script,
             &action.id,
@@ -772,6 +966,12 @@ async fn validate_suite(
             prepared.context(action.effect, gate.clone(), observer.clone()),
         )
         .await;
+        drop(turn);
+        inconclusive |= outcome.output.is_err()
+            && outcome
+                .transcript
+                .iter()
+                .any(|entry| matches!(entry.kind.as_str(), "error" | "denied"));
         transcript.extend(outcome.transcript);
         let verdict = outcome.output.and_then(|output| {
             if action.id == DETECT_ACTION {
@@ -797,6 +997,9 @@ async fn validate_suite(
         )
         .await;
     }
+    if prepared.cancel.is_cancelled() {
+        return (Err(runtime::CANCELLED.into()), transcript);
+    }
     let passed = cases
         .iter()
         .all(|case| case.get("passed").and_then(Value::as_bool) == Some(true));
@@ -819,9 +1022,12 @@ async fn validate_suite(
         plugin_version: package.manifest.version.clone(),
         run_id: Some(prepared.run.id),
     };
-    if let Err(error) = service::record_compatibility(&ctx.db, prepared.spec.plugin.id, entry).await
-    {
-        tracing::warn!(%error, "não foi possível gravar a compatibilidade");
+    if passed || !inconclusive {
+        if let Err(error) =
+            service::record_compatibility(&ctx.db, prepared.spec.plugin.id, entry).await
+        {
+            tracing::warn!(%error, "não foi possível gravar a compatibilidade");
+        }
     }
     let output = json!({ "passed": passed, "cases": cases });
     if passed {
@@ -968,26 +1174,30 @@ pub async fn run_ad_hoc(ctx: &AppContext, spec: AdHocSpec) -> AppResult<plugin_r
     let cancel = CancellationToken::new();
     lock_cancellations().insert(run.id, cancel.clone());
     let _cancel_guard = CancellationGuard(run.id);
-    let outcome = runtime::execute(
-        AD_HOC_SCRIPT,
-        "access",
-        spec.request.params(),
-        ExecutionContext {
-            extras: Extras::default(),
-            device: device_info(&spec.device),
-            transports: vec![transport_kind],
-            action_effect: effect,
-            reason: spec.reason.clone(),
-            credentials: resolved.credentials,
-            transport,
-            gate: Arc::new(AllowAll),
-            cancel: cancel.clone(),
-            observer: Some(shared.observer()),
-            progress: None,
-            limits: Limits::default(),
+    let observer = shared.observer();
+    let context = ExecutionContext {
+        extras: Extras::default(),
+        device: device_info(&spec.device),
+        transports: vec![transport_kind],
+        action_effect: effect,
+        reason: spec.reason.clone(),
+        credentials: resolved.credentials,
+        transport,
+        gate: Arc::new(AllowAll),
+        cancel: cancel.clone(),
+        observer: Some(observer.clone()),
+        progress: None,
+        limits: Limits::default(),
+    };
+    let outcome = match wait_turn(spec.device.id, effect, &cancel, &observer).await {
+        Ok(_turn) => {
+            runtime::execute(AD_HOC_SCRIPT, "access", spec.request.params(), context).await
+        }
+        Err(cancelled) => ExecutionOutcome {
+            output: Err(cancelled),
+            transcript: Vec::new(),
         },
-    )
-    .await;
+    };
     lock_cancellations().remove(&run.id);
 
     let mut active: plugin_runs::ActiveModel = run.into();
@@ -1006,7 +1216,11 @@ pub async fn run_ad_hoc(ctx: &AppContext, spec: AdHocSpec) -> AppResult<plugin_r
                 "failed"
             };
             active.status = Set(status.to_owned());
-            active.error = Set(Some(error));
+            active.error = Set(Some(explain_cut(
+                &outcome.transcript,
+                error,
+                cancel.is_cancelled(),
+            )));
         }
     }
     let finished = active.update(&ctx.db).await?;
@@ -1045,12 +1259,17 @@ pub async fn recent<C: ConnectionTrait>(
     device_id: i64,
     limit: u64,
 ) -> AppResult<Vec<PluginRunView>> {
-    let runs = plugin_runs::Entity::find()
+    let now = chrono::Utc::now();
+    let mut runs = Vec::new();
+    for run in plugin_runs::Entity::find()
         .filter(plugin_runs::Column::DeviceId.eq(device_id))
         .order_by_desc(plugin_runs::Column::Id)
         .limit(limit)
         .all(db)
-        .await?;
+        .await?
+    {
+        runs.push(settle_if_lost(db, run, now).await?);
+    }
     let plugin_ids: Vec<i64> = runs
         .iter()
         .filter_map(|run| run.plugin_id)
@@ -1092,6 +1311,7 @@ pub async fn find_view<C: ConnectionTrait>(db: &C, run_id: i64) -> AppResult<Plu
         .one(db)
         .await?
         .ok_or_else(|| AppError::not_found("Execução não encontrada."))?;
+    let run = settle_if_lost(db, run, chrono::Utc::now()).await?;
     let name = match run.plugin_id {
         Some(id) => plugins::Entity::find_by_id(id)
             .one(db)
@@ -1167,5 +1387,57 @@ mod tests {
             Approval::PerCall
         );
         assert_eq!(Origin::LinkTest.as_str(), "link_test");
+    }
+
+    fn entry(kind: &str, effect: Effect, status: Option<i64>, output: &str) -> TranscriptEntry {
+        TranscriptEntry {
+            seq: 0,
+            kind: kind.into(),
+            request: "uci set x".into(),
+            effect: Some(effect),
+            status,
+            output: output.into(),
+            duration_ms: 0,
+            origin: "central".into(),
+            at: String::new(),
+        }
+    }
+
+    #[test]
+    fn corte_depois_de_alterar_avisa_que_ficou_pela_metade() {
+        let wrote = entry("ssh", Effect::Write, Some(0), "");
+        let read = entry("ssh", Effect::Read, Some(0), "");
+        let fell = entry(
+            "error",
+            Effect::Write,
+            None,
+            "O equipamento não respondeu em 30 s.",
+        );
+        let lost = entry("ssh", Effect::Write, Some(255), "");
+        let out = entry(
+            "error",
+            Effect::Write,
+            None,
+            &format!("{SEM_ACESSO}: recusou"),
+        );
+        let warned = |entries: &[&TranscriptEntry], error: &str, cancelled| {
+            let entries: Vec<_> = entries.iter().map(|entry| (*entry).clone()).collect();
+            explain_cut(&entries, error.into(), cancelled).contains("confira como ele")
+        };
+        assert!(warned(&[&wrote], runtime::CANCELLED, true));
+        assert!(warned(&[&wrote], runtime::OUT_OF_TIME, false));
+        assert!(warned(&[&wrote, &out], "caiu", false));
+        assert!(
+            warned(&[&fell], "não respondeu", false),
+            "pode ter sido aplicado"
+        );
+        assert!(warned(&[&lost], "saiu com 255", false));
+
+        assert!(!warned(&[&read], runtime::CANCELLED, true), "só leu");
+        assert!(!warned(&[&out], "fora do ar", false), "nem chegou lá");
+        assert!(
+            !warned(&[&wrote], "a senha é curta", false),
+            "erro do plugin"
+        );
     }
 }

@@ -8,7 +8,6 @@ import 'package:netmonitor_app/features/servers/models/registry_models.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/registry_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
-import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/features/servers/widgets/registry/registry_repository_sheets.dart';
 import 'package:netmonitor_app/features/servers/widgets/registry/registry_vulnerability_alerts_card.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';

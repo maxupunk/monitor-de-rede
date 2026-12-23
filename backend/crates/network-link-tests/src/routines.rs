@@ -13,7 +13,9 @@ use netmonitor_core::{
 };
 use sea_orm::DatabaseConnection;
 
-use crate::{repository as link_test_repository, schedules as link_test_schedules, LinkTestEnv};
+use crate::{
+    janitor, repository as link_test_repository, schedules as link_test_schedules, LinkTestEnv,
+};
 
 /// Cadência da conferência dos agendamentos de teste de enlace.
 pub const LINK_TEST_SCHEDULES_INTERVAL_SECONDS: i64 = 60;
@@ -82,6 +84,53 @@ impl Routine for LinkTestSchedules {
     }
 }
 
+/// Refaz as limpezas que falharam ([`janitor::retry_cleanups`]): sem isto, o
+/// equipamento que estava fora do ar na hora do `stop` ficava com o servidor
+/// de teste de pé até a central reiniciar.
+pub struct LinkTestCleanups;
+
+#[async_trait]
+impl Routine for LinkTestCleanups {
+    fn name(&self) -> &'static str {
+        "limpezas_de_enlace"
+    }
+
+    fn area(&self) -> Area {
+        Area::Network
+    }
+
+    async fn run(&self, ctx: &AppContext, cycle: Cycle) -> AppResult<()> {
+        if !is_due(
+            "link_test_cleanups",
+            janitor::CLEANUP_RETRY_MINUTES * 60,
+            cycle.now,
+        ) || !areas::is_enabled(&ctx.db, Area::Network).await?
+        {
+            return Ok(());
+        }
+        let Ok(turn) = RunGuard::acquire(
+            "link_test_cleanups",
+            0,
+            "limpeza de testes de enlace em andamento",
+        ) else {
+            return Ok(());
+        };
+        let env = LinkTestEnv::from_context(ctx);
+        let pass = async move {
+            let _turn = turn;
+            if let Err(error) = janitor::retry_cleanups(&env).await {
+                tracing::warn!(%error, "falha ao refazer limpezas de teste de enlace");
+            }
+        };
+        if cycle.detached {
+            tokio::spawn(pass);
+        } else {
+            pass.await;
+        }
+        Ok(())
+    }
+}
+
 /// O histórico dos testes de enlace. Teste em curso não tem `finished_at` e
 /// nunca envelhece.
 pub struct LinkTestRetention;
@@ -108,7 +157,7 @@ impl RetentionJob for LinkTestRetention {
 /// As rotinas deste submódulo.
 #[must_use]
 pub fn routines() -> Vec<Arc<dyn Routine>> {
-    vec![Arc::new(LinkTestSchedules)]
+    vec![Arc::new(LinkTestSchedules), Arc::new(LinkTestCleanups)]
 }
 
 /// A retenção deste submódulo.

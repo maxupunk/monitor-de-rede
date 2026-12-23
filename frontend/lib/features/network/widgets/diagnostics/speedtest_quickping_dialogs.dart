@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,6 +6,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/network/models/diagnostics_models.dart';
 import 'package:netmonitor_app/features/network/providers/diagnostics_provider.dart';
+import 'package:netmonitor_app/features/network/widgets/diagnostics/diagnostic_run.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -17,7 +16,7 @@ Future<void> showSpeedTestDialog(BuildContext context) {
   return showAdaptiveFormSheet<void>(
     context: context,
     title: 'Velocidade do navegador',
-    subtitle: 'Teste WAN (CDN) via NDJSON ou LAN (Cliente ↔ Servidor)',
+    subtitle: 'Da central até a internet, ou deste aparelho até a central',
     maxWidth: 620,
     builder: (_) => const _SpeedTestBody(),
   );
@@ -30,76 +29,63 @@ class _SpeedTestBody extends ConsumerStatefulWidget {
   ConsumerState<_SpeedTestBody> createState() => _SpeedTestBodyState();
 }
 
-class _SpeedTestBodyState extends ConsumerState<_SpeedTestBody> {
+class _SpeedTestBodyState extends ConsumerState<_SpeedTestBody>
+    with DiagnosticRun {
   String _scope = 'wan';
   String _mode = 'medium';
-  bool _running = false;
-  String? _error;
   SpeedTestProgress? _progress;
   SpeedTestResult? _result;
-  VoidCallback? _cancelWan;
-  CancelToken? _cancelLan;
 
-  @override
-  void dispose() {
-    _cancelWan?.call();
-    _cancelLan?.cancel();
-    super.dispose();
+  void _clearResult() {
+    clearRun();
+    _progress = null;
+    _result = null;
   }
 
   Future<void> _start() async {
-    setState(() {
-      _running = true;
-      _error = null;
-      _progress = null;
-      _result = null;
-    });
+    _clearResult();
     final service = ref.read(diagnosticsServiceProvider);
-    try {
+    await guardRun(() async {
       if (_scope == 'wan') {
-        final stream = service.streamWanSpeedTest(
-          mode: _mode,
-          onCancelAvailable: (c) => _cancelWan = c,
-        );
-        await for (final evt in stream) {
-          if (!mounted) break;
-          final type = evt['type'] as String?;
-          if (type == 'progress') {
-            setState(() => _progress = SpeedTestProgress.fromJson(evt));
-          } else if (type == 'complete' && evt['result'] is Map) {
-            setState(
-              () =>
-                  _result = SpeedTestResult.fromJson(asJsonMap(evt['result'])),
-            );
-          } else if (type == 'error') {
-            setState(
-              () => _error =
-                  (evt['message'] as String?) ?? 'Erro no teste de velocidade.',
-            );
-          }
-        }
-      } else {
-        final token = CancelToken();
-        _cancelLan = token;
-        final res = await service.runLanSpeedTest(
-          mode: _mode,
-          cancelToken: token,
-          onProgress: (p) {
-            if (mounted) setState(() => _progress = p);
+        return readEvents(
+          service.streamWanSpeedTest(
+            mode: _mode,
+            onCancelAvailable: onCancelAvailable,
+          ),
+          finalType: 'complete',
+          onEvent: (type, event) {
+            if (type == 'progress') {
+              // O aviso de fim chega sem valores: o que foi medido continua.
+              if (event['phase'] != 'done') {
+                _progress = SpeedTestProgress.fromJson(event);
+              }
+            } else if (type == 'complete' && event['result'] is Map) {
+              _result = SpeedTestResult.fromJson(asJsonMap(event['result']));
+            }
           },
         );
-        if (mounted) setState(() => _result = res);
       }
-    } catch (err) {
-      if (mounted && err is! DioException) {
-        setState(() => _error = describeError(err));
-      }
-    } finally {
-      _cancelWan = null;
-      _cancelLan = null;
-      if (mounted) setState(() => _running = false);
-    }
+      final token = CancelToken();
+      onCancelAvailable(token.cancel);
+      final result = await service.runLanSpeedTest(
+        mode: _mode,
+        cancelToken: token,
+        onProgress: (p) {
+          if (mounted) setState(() => _progress = p);
+        },
+      );
+      if (mounted) setState(() => _result = result);
+      return true;
+    });
   }
+
+  static String _phaseLabel(String phase) => switch (phase) {
+    'ping' || 'latency' => 'Medindo latência',
+    'download' => 'Medindo recebimento (download)',
+    'upload' => 'Medindo envio (upload)',
+    'complete' || 'done' => 'Concluído',
+    _ => 'Preparando',
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -129,9 +115,12 @@ class _SpeedTestBodyState extends ConsumerState<_SpeedTestBody> {
                 ),
               ],
               selected: <String>{_scope},
-              onSelectionChanged: _running
+              onSelectionChanged: running
                   ? null
-                  : (s) => setState(() => _scope = s.first),
+                  : (s) => setState(() {
+                      _scope = s.first;
+                      _clearResult();
+                    }),
             );
           },
         ),
@@ -162,9 +151,18 @@ class _SpeedTestBodyState extends ConsumerState<_SpeedTestBody> {
               ),
             ),
           ],
-          onChanged: _running
+          onChanged: running
               ? null
               : (v) => setState(() => _mode = v ?? 'medium'),
+        ),
+        const SizedBox(height: 10),
+        NestedPanel(
+          tone: SemanticTone.warning,
+          child: Text(
+            _scope == 'wan'
+                ? 'O teste usa a internet da central ao máximo por alguns segundos: chamadas e downloads podem ficar lentos enquanto ele roda.'
+                : 'O teste ocupa a rede entre este aparelho e a central por alguns segundos.',
+          ),
         ),
         const SizedBox(height: 12),
         Wrap(
@@ -172,37 +170,31 @@ class _SpeedTestBodyState extends ConsumerState<_SpeedTestBody> {
           runSpacing: 8,
           children: <Widget>[
             FilledButton.icon(
-              onPressed: _running ? null : _start,
+              onPressed: running ? null : _start,
               icon: const Icon(Icons.speed),
-              label: Text(_running ? 'Medindo...' : 'Iniciar teste'),
+              label: Text(running ? 'Medindo...' : 'Iniciar teste'),
             ),
-            if (_running)
+            if (running)
               OutlinedButton.icon(
-                onPressed: () {
-                  _cancelWan?.call();
-                  _cancelLan?.cancel();
-                },
+                onPressed: stopRun,
                 icon: const Icon(Icons.stop),
                 label: const Text('Cancelar'),
               ),
           ],
         ),
-        if (_progress != null) ...<Widget>[
+        if (_progress != null && running) ...<Widget>[
           const SizedBox(height: 14),
           LinearProgressIndicator(
             value: (_progress!.progressPct / 100.0).clamp(0.0, 1.0),
           ),
           const SizedBox(height: 6),
           Text(
-            'Fase: ${_progress!.phase.toUpperCase()} (${formatPercent(_progress!.progressPct, digits: 0)})'
+            '${_phaseLabel(_progress!.phase)} (${formatPercent(_progress!.progressPct, digits: 0)})'
             '${_progress!.serverName != null ? ' · ${_progress!.serverName}' : ''}',
             style: context.textTheme.bodySmall,
           ),
         ],
-        if (_error != null) ...<Widget>[
-          const SizedBox(height: 12),
-          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
-        ],
+        ...runNotices(),
         if (dl != null || ul != null || ping != null) ...<Widget>[
           const SizedBox(height: 14),
           ResponsiveGrid(
@@ -317,7 +309,11 @@ class _QuickPingBodyState extends ConsumerState<_QuickPingBody> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         NestedPanel(
-          tone: r.lossPct == 0 ? SemanticTone.success : SemanticTone.warning,
+          tone: switch (r.lossPct) {
+            0 => SemanticTone.success,
+            >= 100 => SemanticTone.error,
+            _ => SemanticTone.warning,
+          },
           child: Text(
             r.verdict,
             style: context.textTheme.bodyMedium?.copyWith(
@@ -334,17 +330,19 @@ class _QuickPingBodyState extends ConsumerState<_QuickPingBody> {
         ),
         if (r.small != null)
           KeyValueRow(
-            label: 'RTT (pacotes pequenos)',
+            label: 'Pacotes pequenos (mínimo / mediana / p95)',
             value:
-                '${formatLatency(r.small!.minMs)} / ${formatLatency(r.small!.avgMs)} / ${formatLatency(r.small!.maxMs)}',
+                '${formatLatency(r.small!.minMs)} / ${formatLatency(r.small!.p50Ms)} / ${formatLatency(r.small!.p95Ms)}',
           ),
         if (r.large != null)
           KeyValueRow(
-            label: 'RTT (pacotes grandes)',
+            label: 'Pacotes grandes (mínimo / mediana / p95)',
             value:
-                '${formatLatency(r.large!.minMs)} / ${formatLatency(r.large!.avgMs)} / ${formatLatency(r.large!.maxMs)}',
+                '${formatLatency(r.large!.minMs)} / ${formatLatency(r.large!.p50Ms)} / ${formatLatency(r.large!.p95Ms)}',
           ),
         KeyValueRow(label: 'Jitter', value: formatLatency(r.jitterMs)),
+        if (r.queueingLabel != null)
+          KeyValueRow(label: 'Fila no caminho', value: r.queueingLabel!),
         if (r.capacityLabel != null)
           KeyValueRow(label: 'Capacidade estimada', value: r.capacityLabel!),
         if (r.capacityNote.isNotEmpty) ...<Widget>[

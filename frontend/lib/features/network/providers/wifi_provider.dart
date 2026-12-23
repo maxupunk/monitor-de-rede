@@ -78,6 +78,11 @@ class WifiClientsState {
     return out;
   }
 
+  /// Os APs cuja última leitura falhou (sem estações: o que há neles é
+  /// desconhecido, não vazio).
+  List<WifiDeviceSnapshotModel> get failedDevices =>
+      devices.where((d) => d.status == 'failed').toList(growable: false);
+
   bool get isReading => devices.any((d) => d.status == 'reading');
 
   Map<String, WifiWatchedClientModel> get watchedByMac =>
@@ -266,7 +271,7 @@ class WifiClientsNotifier extends Notifier<WifiClientsState> {
         error: null,
       );
     } catch (err) {
-      return (value: null, error: describeError(err));
+      return (value: null, error: describeActionError(err));
     }
   }
 
@@ -292,7 +297,7 @@ class WifiClientsNotifier extends Notifier<WifiClientsState> {
         error: null,
       );
     } catch (err) {
-      return (value: null, error: describeError(err));
+      return (value: null, error: describeActionError(err));
     }
   }
 
@@ -304,7 +309,7 @@ class WifiClientsNotifier extends Notifier<WifiClientsState> {
           .delete<dynamic>('/wifi/calibrations/${Uri.encodeComponent(mac)}');
       return (value: true, error: null);
     } catch (err) {
-      return (value: null, error: describeError(err));
+      return (value: null, error: describeActionError(err));
     }
   }
 
@@ -333,7 +338,9 @@ class WifiClientsNotifier extends Notifier<WifiClientsState> {
       state = state.copyWith(
         roamHistory: <String, WifiRoamHistoryState>{
           ...state.roamHistory,
-          mac: WifiRoamHistoryState(events: events),
+          mac: WifiRoamHistoryState(
+            events: _mergeRoams(state.roamHistory[mac]?.events, events),
+          ),
         },
       );
     } catch (err) {
@@ -341,7 +348,8 @@ class WifiClientsNotifier extends Notifier<WifiClientsState> {
         roamHistory: <String, WifiRoamHistoryState>{
           ...state.roamHistory,
           mac: WifiRoamHistoryState(
-            events: prev?.events ?? const <WifiRoamEventModel>[],
+            events:
+                state.roamHistory[mac]?.events ?? const <WifiRoamEventModel>[],
             error: describeError(err),
           ),
         },
@@ -349,7 +357,19 @@ class WifiClientsNotifier extends Notifier<WifiClientsState> {
     }
   }
 
-  Future<bool> watch(String mac, String name) async {
+  /// O histórico carregado mais as trocas que chegaram pelo SSE durante a carga.
+  static List<WifiRoamEventModel> _mergeRoams(
+    List<WifiRoamEventModel>? live,
+    List<WifiRoamEventModel> loaded,
+  ) {
+    final ids = loaded.map((e) => e.id).toSet();
+    return <WifiRoamEventModel>[
+      ...?live?.where((e) => !ids.contains(e.id)),
+      ...loaded,
+    ]..sort((a, b) => b.id.compareTo(a.id));
+  }
+
+  Future<WifiActionOutcome<bool>> watch(String mac, String name) async {
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -362,14 +382,13 @@ class WifiClientsNotifier extends Notifier<WifiClientsState> {
       final next = <WifiWatchedClientModel>[...others, saved]
         ..sort((a, b) => a.name.compareTo(b.name));
       state = state.copyWith(watched: next);
-      return true;
+      return (value: true, error: null);
     } catch (err) {
-      state = state.copyWith(error: describeError(err));
-      return false;
+      return (value: null, error: describeActionError(err));
     }
   }
 
-  Future<bool> renameWatched(int id, String name) async {
+  Future<WifiActionOutcome<bool>> renameWatched(int id, String name) async {
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -381,23 +400,21 @@ class WifiClientsNotifier extends Notifier<WifiClientsState> {
       final next = state.watched.map((w) => w.id == id ? saved : w).toList()
         ..sort((a, b) => a.name.compareTo(b.name));
       state = state.copyWith(watched: next);
-      return true;
+      return (value: true, error: null);
     } catch (err) {
-      state = state.copyWith(error: describeError(err));
-      return false;
+      return (value: null, error: describeActionError(err));
     }
   }
 
-  Future<bool> unwatch(int id) async {
+  Future<WifiActionOutcome<bool>> unwatch(int id) async {
     try {
       await ref.read(apiClientProvider).delete<dynamic>('/wifi/watched/$id');
       state = state.copyWith(
         watched: state.watched.where((w) => w.id != id).toList(growable: false),
       );
-      return true;
+      return (value: true, error: null);
     } catch (err) {
-      state = state.copyWith(error: describeError(err));
-      return false;
+      return (value: null, error: describeActionError(err));
     }
   }
 

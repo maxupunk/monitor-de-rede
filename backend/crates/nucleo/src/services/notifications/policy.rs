@@ -59,6 +59,31 @@ pub const DEFAULT_DIGEST_WINDOW_SECONDS: i64 = 300;
 /// existe para conter sairia inteira.
 pub const INHIBITION_GRACE_SECONDS: i64 = 120;
 
+/// Por quanto tempo uma mensagem que nenhum canal aceitou é repetida. Depois de
+/// um dia ela já não é aviso: a Central de Alertas é quem conta a história.
+pub const RETRY_WINDOW_HOURS: i64 = 24;
+
+/// Menor e maior espera entre repetições, em segundos.
+const RETRY_MIN_SECONDS: i64 = 60;
+const RETRY_MAX_SECONDS: i64 = 15 * 60;
+
+/// Quando repetir uma mensagem pedida em `created_at` que nenhum canal
+/// aceitou; `None` = prazo esgotado.
+///
+/// A espera é a idade da mensagem, entre um e quinze minutos: dobra a cada
+/// tentativa sem precisar de contador.
+#[must_use]
+pub fn retry_at(created_at: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let age = now - created_at;
+    if age >= Duration::hours(RETRY_WINDOW_HOURS) {
+        return None;
+    }
+    let wait = age
+        .num_seconds()
+        .clamp(RETRY_MIN_SECONDS, RETRY_MAX_SECONDS);
+    Some(now + Duration::seconds(wait))
+}
+
 /// O que a mensagem diz. Persistido em `notification_outbox.kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationKind {
@@ -122,6 +147,8 @@ pub enum SuppressReason {
     Inhibited,
     /// Há uma janela de manutenção agendada para o site ou dispositivo.
     Maintenance,
+    /// Nenhum canal aceitou a mensagem dentro do prazo de repetição.
+    Undelivered,
 }
 
 impl SuppressReason {
@@ -133,6 +160,7 @@ impl SuppressReason {
             Self::Cooldown => "cooldown",
             Self::Inhibited => "inhibited",
             Self::Maintenance => "maintenance",
+            Self::Undelivered => "undelivered",
         }
     }
 }

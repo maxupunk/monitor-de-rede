@@ -131,3 +131,89 @@ async fn inscricao_sem_dono_pode_ser_removida_por_quem_tem_o_endpoint() {
     })
     .await;
 }
+
+/// Um serviço de push local que conta as entregas. A chave pública VAPID serve
+/// de chave do navegador: é um ponto P-256 válido, e ninguém decifra nada aqui.
+async fn navegador_inscrito(
+    ctx: &loco_rs::app::AppContext,
+    user_id: i64,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use netmonitor_core::models::_entities::push_subscriptions;
+    use sea_orm::{ActiveModelTrait, Set};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let entregas = std::sync::Arc::new(AtomicUsize::new(0));
+    let contador = entregas.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let porta = listener.local_addr().unwrap().port();
+    let app = axum::Router::new().route(
+        "/{inscricao}",
+        axum::routing::post(move || async move {
+            contador.fetch_add(1, Ordering::SeqCst);
+            axum::http::StatusCode::CREATED
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let chave = netmonitor_nucleo::services::webpush::get_public_key(&ctx.db)
+        .await
+        .expect("chave");
+    let now = chrono::Utc::now().into();
+    push_subscriptions::ActiveModel {
+        user_id: Set(Some(user_id)),
+        endpoint: Set(format!("http://127.0.0.1:{porta}/{user_id}")),
+        p256dh: Set(chave),
+        auth: Set("AAECAwQFBgcICQoLDA0ODw".into()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&ctx.db)
+    .await
+    .expect("inscrição");
+    entregas
+}
+
+async fn avisar(ctx: &loco_rs::app::AppContext, body: String) {
+    use netmonitor_nucleo::services::notifications::{
+        channels::webpush::WebPushChannel, NotificationChannel, NotificationMessage, Severity,
+    };
+    WebPushChannel::new()
+        .send(
+            ctx,
+            &NotificationMessage {
+                title: "🔔 [10 ALERTAS] Matriz".into(),
+                body,
+                severity: Severity::Critical,
+                metadata: serde_json::json!({ "area": "core" }),
+            },
+        )
+        .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn resumo_grande_demais_para_o_push_chega_cortado() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |request, ctx| async move {
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let entregas = navegador_inscrito(&ctx, session.user.id).await;
+        avisar(&ctx, "Servidor fora do ar há muito tempo. ".repeat(200)).await;
+        assert_eq!(entregas.load(std::sync::atomic::Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn conta_desativada_nao_recebe_mais_alertas() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |request, ctx| async move {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let entregas = navegador_inscrito(&ctx, session.user.id).await;
+        let mut conta = session.user.clone().into_active_model();
+        conta.active = Set(false);
+        conta.update(&ctx.db).await.expect("desativar");
+        avisar(&ctx, "Queda".into()).await;
+        assert_eq!(entregas.load(std::sync::atomic::Ordering::SeqCst), 0);
+    })
+    .await;
+}

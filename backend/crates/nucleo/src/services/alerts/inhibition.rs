@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 
 use crate::{
-    models::{_entities::alert_events as alert_events_entity, alert_events, devices},
+    models::{_entities::alert_events as alert_events_entity, alert_events, devices, monitors},
     services::{alerts::contracts::AlertStatus, shared::errors::AppResult},
 };
 
@@ -44,6 +44,61 @@ const EXPLAINING: [AlertStatus; 4] = [
     AlertStatus::Silenced,
     AlertStatus::Flapping,
 ];
+
+/// Os alertas sem monitor que falam do **caminho** até o filho: o próprio
+/// equipamento, uma porta ou o túnel dele. Um log suspeito, uma imagem
+/// vulnerável ou um aparelho no Wi-Fi do pai não derrubam ninguém.
+const PATH_SCOPES: [&str; 3] = ["device:", "interface:", "vpn_peer:"];
+
+/// Quais destes dispositivos têm um alerta aberto que explica a queda de quem
+/// está atrás deles.
+///
+/// Alerta de monitor só explica se o monitor **não está no ar**: CPU alta no
+/// roteador é problema do roteador, e calar por ela a queda do servidor
+/// esconderia um incidente de verdade.
+async fn explaining_among<C: ConnectionTrait>(
+    db: &C,
+    device_ids: &[i64],
+) -> AppResult<HashSet<i64>> {
+    let mut explaining = HashSet::new();
+    for chunk in device_ids.chunks(400) {
+        let rows: Vec<(Option<i64>, Option<i64>, Option<String>)> = alert_events::Entity::find()
+            .select_only()
+            .column(alert_events_entity::Column::DeviceId)
+            .column(alert_events_entity::Column::MonitorId)
+            .column(alert_events_entity::Column::ScopeKey)
+            .filter(alert_events_entity::Column::DeviceId.is_in(chunk.to_vec()))
+            .filter(alert_events_entity::Column::Status.is_in(EXPLAINING))
+            .into_tuple()
+            .all(db)
+            .await?;
+        let monitor_ids: HashSet<i64> =
+            rows.iter().filter_map(|(_, monitor, _)| *monitor).collect();
+        let up: HashSet<i64> = if monitor_ids.is_empty() {
+            HashSet::new()
+        } else {
+            monitors::Entity::find()
+                .select_only()
+                .column(monitors::Column::Id)
+                .filter(monitors::Column::Id.is_in(monitor_ids))
+                .filter(monitors::Column::Status.eq("up"))
+                .into_tuple::<i64>()
+                .all(db)
+                .await?
+                .into_iter()
+                .collect()
+        };
+        explaining.extend(rows.into_iter().filter_map(|(device, monitor, scope)| {
+            let explains = match monitor {
+                Some(id) => !up.contains(&id),
+                None => scope
+                    .is_none_or(|scope| PATH_SCOPES.iter().any(|prefix| scope.starts_with(prefix))),
+            };
+            device.filter(|_| explains)
+        }));
+    }
+    Ok(explaining)
+}
 
 /// A cadeia de ancestrais declarados, do pai imediato para cima.
 ///
@@ -95,14 +150,7 @@ pub async fn explaining_ancestor<C: ConnectionTrait>(
         return Ok(None);
     }
 
-    let in_alarm: HashSet<i64> = alert_events::Entity::find()
-        .filter(alert_events_entity::Column::DeviceId.is_in(chain.clone()))
-        .filter(alert_events_entity::Column::Status.is_in(EXPLAINING))
-        .all(db)
-        .await?
-        .into_iter()
-        .filter_map(|event| event.device_id)
-        .collect();
+    let in_alarm = explaining_among(db, &chain).await?;
 
     Ok(chain.into_iter().find(|id| in_alarm.contains(id)))
 }
@@ -192,20 +240,7 @@ pub async fn explaining_ancestors<C: ConnectionTrait>(
     }
 
     let ancestor_list: Vec<i64> = all_ancestors.into_iter().collect();
-    let mut in_alarm: HashSet<i64> = HashSet::new();
-    for chunk in ancestor_list.chunks(400) {
-        let rows: Vec<Option<i64>> = alert_events::Entity::find()
-            .select_only()
-            .column(alert_events_entity::Column::DeviceId)
-            .filter(alert_events_entity::Column::DeviceId.is_in(chunk.to_vec()))
-            .filter(alert_events_entity::Column::Status.is_in(EXPLAINING))
-            .into_tuple()
-            .all(db)
-            .await?;
-        for device_id in rows.into_iter().flatten() {
-            in_alarm.insert(device_id);
-        }
-    }
+    let in_alarm = explaining_among(db, &ancestor_list).await?;
 
     let mut result = HashMap::new();
     for (device_id, chain) in chains {

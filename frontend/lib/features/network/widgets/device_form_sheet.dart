@@ -5,6 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/device_presentation.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/form_validators.dart';
+import 'package:netmonitor_app/core/utils/latest_request.dart';
+import 'package:netmonitor_app/core/utils/network_address_utils.dart';
 import 'package:netmonitor_app/features/core/models/log_models.dart';
 import 'package:netmonitor_app/features/core/presentation/widgets/snmp_credential_dropdown.dart';
 import 'package:netmonitor_app/features/core/providers/logs_provider.dart';
@@ -65,7 +67,6 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
   late final TextEditingController _macCtrl;
   late final TextEditingController _vendorCtrl;
   late final TextEditingController _modelCtrl;
-  late final TextEditingController _locationCtrl;
   late final TextEditingController _descCtrl;
   late final TextEditingController _pollIntervalCtrl;
   late final TextEditingController _linkIfaceCtrl;
@@ -125,6 +126,7 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
   Timer? _autoIdentifyDebounce;
   String _lastAutoIdentifyKey = '';
   int _identifyRequestSeq = 0;
+  final LatestRequest _macRequest = LatestRequest();
 
   int? get _effectiveDeviceId => widget.existing?.id ?? _createdDevice?.id;
 
@@ -189,7 +191,6 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
     _modelCtrl = TextEditingController(
       text: d?.model ?? (p['model'] as String?) ?? '',
     );
-    _locationCtrl = TextEditingController(text: d?.location ?? '');
     _descCtrl = TextEditingController(text: d?.description ?? '');
 
     _pollIntervalCtrl = TextEditingController(
@@ -198,7 +199,10 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
     _linkIfaceCtrl = TextEditingController(text: d?.linkInterfaceName ?? '');
 
     _type = d?.type ?? (p['type'] as String?) ?? 'router';
-    if (!deviceTypeOptions.any((e) => e.$1 == _type)) _type = 'other';
+    // Um tipo gravado que esta versão não conhece continua como está.
+    if (d == null && !deviceTypeOptions.any((e) => e.$1 == _type)) {
+      _type = 'other';
+    }
     _siteId = d?.siteId ?? (p['siteId'] as int?);
     _networkId = d?.networkId ?? (p['networkId'] as int?);
     _parentId = d?.parentId;
@@ -215,6 +219,9 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
     Future<void>.microtask(() {
       ref.read(sitesProvider.notifier).fetchSites();
       ref.read(networksProvider.notifier).fetchNetworks();
+      if (ref.read(devicesProvider).items.isEmpty) {
+        ref.read(devicesProvider.notifier).fetchDevices();
+      }
       ref.read(operatingSystemsProvider.notifier).fetchAll();
       ref.read(snmpProfilesProvider.notifier).fetchProfiles();
       if (_macCtrl.text.trim().length >= 6) _lookupMac(_macCtrl.text);
@@ -234,7 +241,6 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
     _macCtrl.dispose();
     _vendorCtrl.dispose();
     _modelCtrl.dispose();
-    _locationCtrl.dispose();
     _descCtrl.dispose();
     _pollIntervalCtrl.dispose();
     _linkIfaceCtrl.dispose();
@@ -280,8 +286,13 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
   }
 
   Future<void> _lookupMac(String mac) async {
+    final ticket = _macRequest.begin();
     final result = await ref.read(vendorsProvider.notifier).lookup(mac);
-    if (!mounted || result == null) return;
+    if (!mounted || !_macRequest.isCurrent(ticket)) return;
+    if (result == null) {
+      setState(() => _macLookup = null);
+      return;
+    }
     setState(() {
       _macLookup = result;
       if (_vendorCtrl.text.trim().isEmpty && result.vendor != null) {
@@ -298,7 +309,7 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
   }
 
   Future<void> _identifyDevice({bool automatic = false}) async {
-    if (automatic && _userPickedOs) return;
+    if (automatic && (_userPickedOs || _identifying)) return;
     final signature = _identifySignature();
     if (automatic && signature == _lastAutoIdentifyKey) return;
     if (automatic) _lastAutoIdentifyKey = signature;
@@ -309,6 +320,7 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
         _autoIdentifying = true;
       } else {
         _identifying = true;
+        _autoIdentifying = false;
         _error = null;
       }
     });
@@ -734,6 +746,18 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
     }
   }
 
+  String? _validateIp(String? value) {
+    final ip = value?.trim() ?? '';
+    return ip.isEmpty || isIpLiteral(ip)
+        ? null
+        : 'Informe um endereço IP válido (ex.: 192.168.0.10).';
+  }
+
+  String? _validatePollInterval(String? value) =>
+      (int.tryParse(value?.trim() ?? '') ?? 0) >= 1
+      ? null
+      : 'Use um número inteiro a partir de 1.';
+
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
     final shouldAutoProvision =
@@ -754,16 +778,20 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
       _syslogProvisionError = null;
     });
 
+    final editing = _effectiveDeviceId != null;
     final payload = <String, dynamic>{
       'name': _nameCtrl.text.trim(),
       'type': _type,
-      if (_ipCtrl.text.trim().isNotEmpty) 'ipAddress': _ipCtrl.text.trim(),
-      if (_macCtrl.text.trim().isNotEmpty) 'macAddress': _macCtrl.text.trim(),
-      if (_vendorCtrl.text.trim().isNotEmpty) 'vendor': _vendorCtrl.text.trim(),
-      if (_modelCtrl.text.trim().isNotEmpty) 'model': _modelCtrl.text.trim(),
-      if (_locationCtrl.text.trim().isNotEmpty)
-        'location': _locationCtrl.text.trim(),
-      if (_descCtrl.text.trim().isNotEmpty)
+      // Na edição, campo ausente quer dizer "não mexi": apagar manda vazio.
+      if (editing || _ipCtrl.text.trim().isNotEmpty)
+        'ipAddress': _ipCtrl.text.trim(),
+      if (editing || _macCtrl.text.trim().isNotEmpty)
+        'macAddress': _macCtrl.text.trim(),
+      if (editing || _vendorCtrl.text.trim().isNotEmpty)
+        'vendor': _vendorCtrl.text.trim(),
+      if (editing || _modelCtrl.text.trim().isNotEmpty)
+        'model': _modelCtrl.text.trim(),
+      if (editing || _descCtrl.text.trim().isNotEmpty)
         'description': _descCtrl.text.trim(),
       'siteId': _siteId,
       'networkId': _networkId,
@@ -775,8 +803,7 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
       if (_snmpEnabled) ...<String, dynamic>{
         // `null` é a credencial padrão: o backend a grava no cadastro.
         'snmpProfileId': _snmpProfileId,
-        'snmpPollIntervalSeconds':
-            int.tryParse(_pollIntervalCtrl.text.trim()) ?? 60,
+        'snmpPollIntervalSeconds': int.parse(_pollIntervalCtrl.text.trim()),
         'linkInterfaceName': _linkIfaceCtrl.text.trim(),
       } else if (_linkIfaceCtrl.text.trim().isNotEmpty)
         'linkInterfaceName': _linkIfaceCtrl.text.trim(),
@@ -896,16 +923,25 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
           ResponsiveFieldRow(
             children: <Widget>[
               AppDropdownFormField<String>(
+                key: ValueKey<String>('device-type-$_type'),
                 initialValue: _type,
                 decoration: const InputDecoration(labelText: 'Tipo'),
-                items: deviceTypeOptions
-                    .map(
-                      (opt) => DropdownMenuItem(
-                        value: opt.$1,
-                        child: Text(opt.$2, overflow: TextOverflow.ellipsis),
-                      ),
-                    )
-                    .toList(growable: false),
+                items:
+                    <(String, String)>[
+                          ...deviceTypeOptions,
+                          if (!deviceTypeOptions.any((o) => o.$1 == _type))
+                            (_type, deviceTypeLabel(_type)),
+                        ]
+                        .map(
+                          (opt) => DropdownMenuItem(
+                            value: opt.$1,
+                            child: Text(
+                              opt.$2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        )
+                        .toList(growable: false),
                 onChanged: (v) {
                   if (v != null) setState(() => _type = v);
                 },
@@ -913,7 +949,7 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
               TextFormField(
                 controller: _ipCtrl,
                 decoration: const InputDecoration(labelText: 'Endereço IP'),
-                validator: FormValidators.ipOrHost(),
+                validator: _validateIp,
                 onChanged: (_) => _scheduleAutoIdentify(),
               ),
             ],
@@ -932,7 +968,12 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
             ),
             onChanged: (val) {
               final hex = val.replaceAll(RegExp(r'[^0-9a-fA-F]'), '');
-              if (hex.length >= 6) _lookupMac(val);
+              if (hex.length >= 6) {
+                _lookupMac(val);
+              } else {
+                _macRequest.invalidate();
+                if (_macLookup != null) setState(() => _macLookup = null);
+              }
             },
           ),
           if (_macLookup != null && _macLookup!.vendor != null) ...<Widget>[
@@ -949,6 +990,8 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
           ResponsiveFieldRow(
             children: <Widget>[
               AppDropdownFormField<int?>(
+                // A lista chega depois do primeiro desenho; a chave refaz o campo.
+                key: ValueKey<String>('device-sites-$_siteId-${sites.length}'),
                 initialValue: sites.any((s) => s.id == _siteId)
                     ? _siteId
                     : null,
@@ -967,6 +1010,10 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
                 onChanged: (v) => setState(() => _siteId = v),
               ),
               AppDropdownFormField<int?>(
+                // A lista chega depois do primeiro desenho; a chave refaz o campo.
+                key: ValueKey<String>(
+                  'device-networks-$_networkId-${networks.length}',
+                ),
                 initialValue: networks.any((n) => n.id == _networkId)
                     ? _networkId
                     : null,
@@ -993,6 +1040,10 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
           ResponsiveFieldRow(
             children: <Widget>[
               AppDropdownFormField<int?>(
+                // A lista chega depois do primeiro desenho; a chave refaz o campo.
+                key: ValueKey<String>(
+                  'device-devices-$_parentId-${devices.length}',
+                ),
                 initialValue: devices.any((d) => d.id == _parentId)
                     ? _parentId
                     : null,
@@ -1013,7 +1064,14 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
                 onChanged: (v) => setState(() => _parentId = v),
               ),
               AppDropdownFormField<String?>(
-                initialValue: _accessMode,
+                initialValue:
+                    const <String>{
+                      'local',
+                      'vpn',
+                      'remote',
+                    }.contains(_accessMode)
+                    ? _accessMode
+                    : null,
                 decoration: const InputDecoration(labelText: 'Modo de acesso'),
                 items: const <DropdownMenuItem<String?>>[
                   DropdownMenuItem<String?>(
@@ -1180,6 +1238,7 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
                         decoration: const InputDecoration(
                           labelText: 'Intervalo (s)',
                         ),
+                        validator: _validatePollInterval,
                       ),
                     ],
                   ),
@@ -1344,11 +1403,6 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
             value: _isMonitored,
             onChanged: (v) => setState(() => _isMonitored = v),
           ),
-          TextFormField(
-            controller: _locationCtrl,
-            decoration: const InputDecoration(labelText: 'Localização física'),
-          ),
-          const SizedBox(height: 10),
           TextFormField(
             controller: _descCtrl,
             maxLines: 2,

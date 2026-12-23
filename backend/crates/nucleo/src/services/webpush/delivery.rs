@@ -5,7 +5,8 @@
 
 use futures::StreamExt;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -66,6 +67,31 @@ async fn with_access<C: ConnectionTrait>(
         .collect())
 }
 
+/// Tira as inscrições de conta desativada: quem perdeu o acesso não continua
+/// recebendo os alertas no navegador em que os ligou.
+async fn without_inactive<C: ConnectionTrait>(
+    db: &C,
+    subscriptions: Vec<push_subscriptions::Model>,
+) -> AppResult<Vec<push_subscriptions::Model>> {
+    let inactive: HashSet<i64> = users::Entity::find()
+        .select_only()
+        .column(users::Column::Id)
+        .filter(users::Column::Active.eq(false))
+        .into_tuple::<i64>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(subscriptions
+        .into_iter()
+        .filter(|subscription| {
+            subscription
+                .user_id
+                .is_none_or(|id| !inactive.contains(&id))
+        })
+        .collect())
+}
+
 /// Envia `payload` às inscrições do público.
 ///
 /// # Errors
@@ -83,9 +109,11 @@ pub async fn deliver<C: ConnectionTrait + TransactionTrait>(
         query = query.filter(push_subscriptions::Column::UserId.eq(user_id));
     }
     let mut subscriptions = query.all(db).await?;
-    if let Audience::WithAccessTo(area) = audience {
-        subscriptions = with_access(db, subscriptions, area).await?;
-    }
+    subscriptions = match audience {
+        Audience::WithAccessTo(area) => with_access(db, subscriptions, area).await?,
+        Audience::Everyone => without_inactive(db, subscriptions).await?,
+        Audience::User(_) => subscriptions,
+    };
     let mut delivery = Delivery {
         subscriptions: subscriptions.len() as u64,
         ..Delivery::default()
@@ -104,7 +132,7 @@ pub async fn deliver<C: ConnectionTrait + TransactionTrait>(
                     auth: subscription.auth,
                 };
                 let result = send_push(&subscription.endpoint, &keys, vapid, payload).await;
-                (subscription.id, subscription.endpoint, result)
+                (subscription.id, result)
             }
         })
         .buffer_unordered(16)
@@ -112,13 +140,12 @@ pub async fn deliver<C: ConnectionTrait + TransactionTrait>(
         .await;
 
     let mut expired = Vec::new();
-    for (subscription_id, endpoint, result) in outcomes {
+    for (subscription_id, result) in outcomes {
         match result {
             Ok(PushOutcome::Success) => delivery.sent += 1,
             Ok(PushOutcome::Expired) => expired.push(subscription_id),
             Err(error) => warn!(
                 subscription_id,
-                endpoint = %endpoint,
                 %error,
                 "Erro ao entregar Web Push"
             ),

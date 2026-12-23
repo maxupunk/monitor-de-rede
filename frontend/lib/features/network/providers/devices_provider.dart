@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/latest_request.dart';
 import 'package:netmonitor_app/core/utils/provider_retry.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/models/diagnostics_models.dart';
@@ -14,11 +15,15 @@ class DevicesState {
   const DevicesState({
     this.items = const <DeviceModel>[],
     this.loading = false,
+    this.loadError,
     this.error,
   });
 
   final List<DeviceModel> items;
   final bool loading;
+
+  /// Falha ao carregar a lista; a de uma ação fica só em [error].
+  final String? loadError;
   final String? error;
 
   int get totalCount => items.length;
@@ -30,10 +35,13 @@ class DevicesState {
   DevicesState copyWith({
     List<DeviceModel>? items,
     bool? loading,
+    String? loadError,
+    bool clearLoadError = false,
     String? error,
     bool clearError = false,
   }) {
     return DevicesState(
+      loadError: clearLoadError ? null : (loadError ?? this.loadError),
       items: items ?? this.items,
       loading: loading ?? this.loading,
       error: clearError ? null : (error ?? this.error),
@@ -45,7 +53,10 @@ class DevicesNotifier extends Notifier<DevicesState> {
   @override
   DevicesState build() => const DevicesState();
 
+  final LatestRequest _listRequest = LatestRequest();
+
   Future<void> fetchDevices({int? siteId, int? networkId}) async {
+    final ticket = _listRequest.begin();
     state = state.copyWith(loading: true, clearError: true);
     try {
       final query = <String, dynamic>{
@@ -61,9 +72,16 @@ class DevicesNotifier extends Notifier<DevicesState> {
       final list = asJsonMapList(
         raw,
       ).map(DeviceModel.fromJson).toList(growable: false);
-      state = state.copyWith(items: list, loading: false);
+      if (!_listRequest.isCurrent(ticket)) return;
+      state = state.copyWith(items: list, loading: false, clearLoadError: true);
     } catch (err) {
-      state = state.copyWith(loading: false, error: describeError(err));
+      if (!_listRequest.isCurrent(ticket)) return;
+      final message = describeError(err);
+      state = state.copyWith(
+        loading: false,
+        loadError: message,
+        error: message,
+      );
     }
   }
 
@@ -78,10 +96,17 @@ class DevicesNotifier extends Notifier<DevicesState> {
     return DeviceInterfaceModel.sortForUplinkSelection(parsed);
   }
 
-  Future<List<DeviceMetricModel>> fetchDeviceMetrics(int deviceId) async {
+  /// As leituras mais novas primeiro, só das métricas pedidas.
+  Future<List<DeviceMetricModel>> fetchDeviceMetrics(
+    int deviceId, {
+    required List<String> names,
+  }) async {
     final raw = await ref
         .read(apiClientProvider)
-        .get<dynamic>('/devices/$deviceId/metrics');
+        .get<dynamic>(
+          '/devices/$deviceId/metrics',
+          queryParameters: <String, dynamic>{'name': names.join(',')},
+        );
     final listRaw = raw is Map ? raw['data'] : raw;
     return asJsonMapList(
       listRaw,
@@ -214,6 +239,20 @@ final topologyNodeInterfacesProvider = FutureProvider.autoDispose
       return ref.read(devicesProvider.notifier).fetchDeviceInterfaces(deviceId);
     }, retry: noProviderRetry);
 
+/// Parte da página do dispositivo que é carregada à parte.
+enum DeviceDetailSection {
+  interfaces('interfaces', 'as interfaces'),
+  monitors('monitors', 'os monitores'),
+  metrics('metrics', 'as métricas'),
+  events('events', 'os eventos'),
+  capabilities('capabilities', 'os recursos do equipamento');
+
+  const DeviceDetailSection(this.path, this.label);
+
+  final String path;
+  final String label;
+}
+
 @immutable
 class DeviceDetailState {
   const DeviceDetailState({
@@ -229,6 +268,8 @@ class DeviceDetailState {
     this.pollingSnmp = false,
     this.scanningSnmp = false,
     this.updatingInterfaceId,
+    this.failedSections = const <DeviceDetailSection>{},
+    this.loadError,
     this.error,
   });
 
@@ -244,6 +285,12 @@ class DeviceDetailState {
   final bool pollingSnmp;
   final bool scanningSnmp;
   final int? updatingInterfaceId;
+
+  /// O que não veio na última carga: a lista mostrada é a anterior (ou vazia).
+  final Set<DeviceDetailSection> failedSections;
+
+  /// Falha ao carregar a página; a de uma ação fica só em [error].
+  final String? loadError;
   final String? error;
 
   DeviceDetailState copyWith({
@@ -260,10 +307,13 @@ class DeviceDetailState {
     bool? scanningSnmp,
     int? updatingInterfaceId,
     bool clearUpdatingInterface = false,
+    String? loadError,
     String? error,
     bool clearError = false,
   }) {
     return DeviceDetailState(
+      failedSections: failedSections,
+      loadError: loadError ?? this.loadError,
       device: device ?? this.device,
       interfaces: interfaces ?? this.interfaces,
       monitors: monitors ?? this.monitors,
@@ -284,103 +334,131 @@ class DeviceDetailState {
 }
 
 class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
-  int _loadToken = 0;
+  final LatestRequest _loadRequest = LatestRequest();
+  int? _openDeviceId;
 
   @override
   DeviceDetailState build() => const DeviceDetailState();
 
+  /// A página ainda é a deste dispositivo? O operador pode ter aberto outro
+  /// enquanto uma ação demorada rodava.
+  bool _isOpen(int deviceId) =>
+      _openDeviceId == null || _openDeviceId == deviceId;
+
   Future<void> loadDeviceDetails(int deviceId) async {
-    final token = ++_loadToken;
-    final switchingDevice = state.device?.id != deviceId;
-    state = switchingDevice
+    final ticket = _loadRequest.begin();
+    _openDeviceId = deviceId;
+    state = state.device?.id != deviceId
         ? const DeviceDetailState(loading: true)
-        : state.copyWith(
-            loading: true,
-            clearError: true,
-            metrics: const <DeviceMetricModel>[],
-          );
+        : state.copyWith(loading: true, clearError: true);
     final api = ref.read(apiClientProvider);
 
-    try {
-      final results = await Future.wait<Object?>(<Future<Object?>>[
-        api.get<dynamic>('/devices/$deviceId').catchError((_) => null),
+    final failed = <DeviceDetailSection>{};
+    final sections = <DeviceDetailSection, Object?>{};
+    Object? deviceRaw;
+    Object? deviceError;
+    await Future.wait<void>(<Future<void>>[
+      api
+          .get<dynamic>('/devices/$deviceId')
+          .then<void>(
+            (raw) => deviceRaw = raw,
+            onError: (Object err) => deviceError = err,
+          ),
+      for (final section in DeviceDetailSection.values)
         api
-            .get<dynamic>('/devices/$deviceId/interfaces')
-            .catchError((_) => null),
-        api.get<dynamic>('/devices/$deviceId/monitors').catchError((_) => null),
-        api.get<dynamic>('/devices/$deviceId/metrics').catchError((_) => null),
-        api.get<dynamic>('/devices/$deviceId/events').catchError((_) => null),
-        api
-            .get<dynamic>('/devices/$deviceId/capabilities')
-            .catchError((_) => null),
-      ]);
-      if (token != _loadToken) return;
+            .get<dynamic>('/devices/$deviceId/${section.path}')
+            .then<void>(
+              (raw) => sections[section] = raw,
+              onError: (Object _) => failed.add(section),
+            ),
+    ]);
+    if (!_loadRequest.isCurrent(ticket)) return;
 
-      final devRaw = results[0];
-      final device = devRaw is Map
-          ? DeviceModel.fromJson(asJsonMap(devRaw))
-          : null;
-      final interfaces = asJsonMapList(
-        results[1],
-      ).map(DeviceInterfaceModel.fromJson).toList(growable: false);
-      final monitors = asJsonMapList(
-        results[2],
-      ).map(DeviceMonitorSummary.fromJson).toList(growable: false);
-      final rawMetrics = results[3] is Map
-          ? (results[3] as Map)['data']
-          : results[3];
+    final err = deviceError;
+    if (err is ApiException && err.statusCode == 404) {
+      state = const DeviceDetailState(error: 'Dispositivo não encontrado.');
+      return;
+    }
+    if (deviceRaw is! Map) {
+      final message = err != null
+          ? describeError(err)
+          : 'O servidor devolveu uma resposta inesperada.';
+      state = state.copyWith(
+        loading: false,
+        error: message,
+        loadError: message,
+      );
+      return;
+    }
+
+    List<T> parse<T>(
+      DeviceDetailSection section,
+      T Function(Map<String, dynamic>) fromJson,
+      List<T> previous,
+    ) {
+      if (failed.contains(section)) return previous;
+      final raw = sections[section];
+      return asJsonMapList(
+        raw is Map ? raw['data'] : raw,
+      ).map(fromJson).toList(growable: false);
+    }
+
+    final monitors = parse(
+      DeviceDetailSection.monitors,
+      DeviceMonitorSummary.fromJson,
+      state.monitors,
+    );
+    final capabilities = sections[DeviceDetailSection.capabilities];
+    state = DeviceDetailState(
+      device: DeviceModel.fromJson(asJsonMap(deviceRaw)),
+      interfaces: parse(
+        DeviceDetailSection.interfaces,
+        DeviceInterfaceModel.fromJson,
+        state.interfaces,
+      ),
+      monitors: monitors,
       // A API devolve a mais recente primeiro; a store guarda em ordem
       // crescente (o SSE acrescenta no fim, o KPI lê a última e o gráfico
       // desenha da esquerda para a direita).
-      final metrics = asJsonMapList(rawMetrics)
-          .map(DeviceMetricModel.fromJson)
-          .toList(growable: false)
-          .reversed
-          .toList(growable: false);
-      final rawEvents = results[4] is Map
-          ? (results[4] as Map)['data']
-          : results[4];
-      final events = asJsonMapList(
-        rawEvents,
-      ).map(DeviceEventModel.fromJson).toList(growable: false);
-      final capRaw = results[5];
-      final capabilities = capRaw is Map
-          ? DeviceCapabilitiesModel.fromJson(asJsonMap(capRaw))
-          : null;
+      metrics: failed.contains(DeviceDetailSection.metrics)
+          ? state.metrics
+          : parse(
+              DeviceDetailSection.metrics,
+              DeviceMetricModel.fromJson,
+              const <DeviceMetricModel>[],
+            ).reversed.toList(growable: false),
+      events: parse(
+        DeviceDetailSection.events,
+        DeviceEventModel.fromJson,
+        state.events,
+      ),
+      capabilities: capabilities is Map
+          ? DeviceCapabilitiesModel.fromJson(asJsonMap(capabilities))
+          : state.capabilities,
+      uptimeByMonitor: state.uptimeByMonitor,
+      scanResult: state.scanResult,
+      pollingSnmp: state.pollingSnmp,
+      scanningSnmp: state.scanningSnmp,
+      updatingInterfaceId: state.updatingInterfaceId,
+      failedSections: failed,
+    );
 
-      state = DeviceDetailState(
-        device: device,
-        interfaces: interfaces,
-        monitors: monitors,
-        metrics: metrics,
-        events: events,
-        capabilities: capabilities,
-        loading: false,
-        error: device == null ? 'Dispositivo não encontrado.' : null,
-      );
-
-      // Carrega uptime 24h dos monitores do dispositivo em paralelo.
-      if (monitors.isNotEmpty) {
-        final uptimes = <int, MonitorUptimeModel>{};
-        await Future.wait(
-          monitors.take(6).map((m) async {
-            try {
-              final raw = await api.get<dynamic>(
-                '/monitors/${m.id}/uptime',
-                queryParameters: const <String, dynamic>{'hours': 24},
-              );
-              uptimes[m.id] = MonitorUptimeModel.fromJson(asJsonMap(raw));
-            } catch (_) {}
-          }),
-        );
-        if (token != _loadToken) return;
-        if (state.device?.id == deviceId) {
-          state = state.copyWith(uptimeByMonitor: uptimes);
-        }
-      }
-    } catch (err) {
-      state = state.copyWith(loading: false, error: describeError(err));
-    }
+    // Carrega uptime 24h dos monitores do dispositivo em paralelo.
+    if (monitors.isEmpty) return;
+    final uptimes = <int, MonitorUptimeModel>{};
+    await Future.wait(
+      monitors.take(6).map((m) async {
+        try {
+          final raw = await api.get<dynamic>(
+            '/monitors/${m.id}/uptime',
+            queryParameters: const <String, dynamic>{'hours': 24},
+          );
+          uptimes[m.id] = MonitorUptimeModel.fromJson(asJsonMap(raw));
+        } catch (_) {}
+      }),
+    );
+    if (!_loadRequest.isCurrent(ticket)) return;
+    state = state.copyWith(uptimeByMonitor: uptimes);
   }
 
   Future<bool> triggerSnmpPoll(int deviceId) async {
@@ -389,13 +467,15 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
       await ref
           .read(apiClientProvider)
           .post<dynamic>('/devices/$deviceId/snmp/poll', timeout: _snmpTimeout);
-      await loadDeviceDetails(deviceId);
+      if (_isOpen(deviceId)) await loadDeviceDetails(deviceId);
       return true;
     } catch (err) {
-      state = state.copyWith(error: describeError(err));
+      if (_isOpen(deviceId)) {
+        state = state.copyWith(error: describeActionError(err));
+      }
       return false;
     } finally {
-      state = state.copyWith(pollingSnmp: false);
+      if (_isOpen(deviceId)) state = state.copyWith(pollingSnmp: false);
     }
   }
 
@@ -406,13 +486,13 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
           .read(apiClientProvider)
           .post<dynamic>('/devices/$deviceId/snmp/scan', timeout: _snmpTimeout);
       final parsed = SnmpScanResultModel.fromJson(asJsonMap(raw));
-      state = state.copyWith(scanResult: parsed);
+      if (_isOpen(deviceId)) state = state.copyWith(scanResult: parsed);
       return parsed;
     } catch (err) {
-      state = state.copyWith(error: describeError(err));
+      if (_isOpen(deviceId)) state = state.copyWith(error: describeError(err));
       return null;
     } finally {
-      state = state.copyWith(scanningSnmp: false);
+      if (_isOpen(deviceId)) state = state.copyWith(scanningSnmp: false);
     }
   }
 
@@ -439,10 +519,12 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
               'clearRemovedHistory': ?clearRemovedHistory,
             },
           );
-      await loadDeviceDetails(deviceId);
+      if (_isOpen(deviceId)) await loadDeviceDetails(deviceId);
       return true;
     } catch (err) {
-      state = state.copyWith(loading: false, error: describeError(err));
+      if (_isOpen(deviceId)) {
+        state = state.copyWith(loading: false, error: describeActionError(err));
+      }
       return false;
     }
   }
@@ -461,13 +543,17 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
             timeout: _snmpTimeout,
             data: <String, dynamic>{'enabled': enabled},
           );
-      await loadDeviceDetails(deviceId);
+      if (_isOpen(deviceId)) await loadDeviceDetails(deviceId);
       return true;
     } catch (err) {
-      state = state.copyWith(error: describeError(err));
+      if (_isOpen(deviceId)) {
+        state = state.copyWith(error: describeActionError(err));
+      }
       return false;
     } finally {
-      state = state.copyWith(clearUpdatingInterface: true);
+      if (_isOpen(deviceId)) {
+        state = state.copyWith(clearUpdatingInterface: true);
+      }
     }
   }
 
@@ -498,7 +584,10 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
           return m.copyWith(
             status: data['status'] as String?,
             latencyMs: parseDoubleOrNull(data['latencyMs']),
+            // Na queda a latência vem nula: a da última resposta não vale mais.
+            clearLatency: data['latencyMs'] == null,
             lastCheckedAt:
+                (data['recordedAt'] as String?) ??
                 (data['finishedAt'] as String?) ??
                 DateTime.now().toIso8601String(),
           );
@@ -707,28 +796,18 @@ class SnmpProfilesNotifier extends Notifier<List<SnmpProfileModel>> {
     } catch (_) {}
   }
 
-  Future<bool> saveProfile(Map<String, dynamic> payload) async {
-    try {
-      await ref
-          .read(apiClientProvider)
-          .post<dynamic>('/snmp/profiles', data: payload);
-      await fetchProfiles();
-      return true;
-    } catch (_) {
-      return false;
-    }
+  Future<void> saveProfile(Map<String, dynamic> payload) async {
+    await ref
+        .read(apiClientProvider)
+        .post<dynamic>('/snmp/profiles', data: payload);
+    await fetchProfiles();
   }
 
-  Future<bool> deleteProfile(String profileId) async {
-    try {
-      await ref
-          .read(apiClientProvider)
-          .delete<dynamic>('/snmp/profiles/${Uri.encodeComponent(profileId)}');
-      await fetchProfiles();
-      return true;
-    } catch (_) {
-      return false;
-    }
+  Future<void> deleteProfile(String profileId) async {
+    await ref
+        .read(apiClientProvider)
+        .delete<dynamic>('/snmp/profiles/${Uri.encodeComponent(profileId)}');
+    await fetchProfiles();
   }
 
   /// Testa um alvo com a credencial `profileId` (ou a padrão, sem ela). Com

@@ -1,10 +1,10 @@
 //! CRUD e acionamento manual dos monitores.
 
 use axum::{extract::Query, http::HeaderMap, http::StatusCode, response::IntoResponse};
-use chrono::Utc;
+use chrono::{Local, Utc};
 use loco_rs::prelude::*;
 use netmonitor_core::monitoring::MonitorGroups;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, NotSet, QueryFilter, QueryOrder, Set};
 
 use crate::{
     dtos::{
@@ -12,7 +12,7 @@ use crate::{
             MonitorRunResponse, MonitorSnmpRunResponse, MonitorStats, MonitorUptimeResponse,
             MonitorWithStats,
         },
-        resources::{MonitorInput, MonitorsIndexQuery, PaginationQuery},
+        resources::{MonitorInput, MonitorUpdate, MonitorsIndexQuery, PaginationQuery},
         saas::{HourlyHeatmapQuery, SaasProvisionRequest},
     },
     models::{monitor_results, monitors},
@@ -23,22 +23,25 @@ use crate::{
         },
         maintenance::resource_cleanup::ResourceCleanupService,
         monitoring::{
+            contracts::{CheckResult, MonitorStatus},
             creation::{
                 self as monitor_creation, build_configuration, canonical_snmp_interval,
-                ensure_reach_allowed, SUPPORTED_MONITOR_TYPES,
+                ensure_reach_allowed, ensure_supported_type,
             },
             device_status,
             execution_guard::{
                 calculate_smart_timeout_seconds, effective_timeout_seconds, try_acquire_monitor,
             },
-            heatmap::calculate_hourly_heatmap,
+            heatmap::calculate_hourly_heatmap_in,
             managed::{self, ProposedMonitor},
             ping_diagnostics,
             presenter::{present_monitors, MonitorResultPresentation, RECENT_RESULTS_LIMIT},
             result_processor::process_result,
+            rollup::measured_latency,
             runner::{run_monitor, RunOptions},
             saas::{get_saas_catalog, provision_saas_presets},
-            uptime::uptime_for_monitor,
+            scheduler::measure_on_probe,
+            uptime::{uptime_for_monitor, uptime_percentage},
         },
         shared::{
             errors::{AppError, AppResult},
@@ -109,14 +112,18 @@ async fn show(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<R
     let latencies: Vec<f64> = presented
         .recent_results
         .iter()
-        .filter_map(|result| result.latency_ms)
+        .filter_map(|result| measured_latency(&result.status, result.latency_ms))
         .collect();
     let total_checks = presented.recent_results.len();
-    let up_checks = presented
-        .recent_results
-        .iter()
-        .filter(|result| result.status == "up")
-        .count();
+    let count_status = |status: &str| {
+        presented
+            .recent_results
+            .iter()
+            .filter(|result| result.status == status)
+            .count()
+    };
+    let up_checks = count_status("up");
+    let down_checks = count_status("down");
     let view =
         serde_json::to_value(&presented).map_err(|error| AppError::Internal(error.into()))?;
     let stats = MonitorStats {
@@ -125,11 +132,7 @@ async fn show(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<R
         min_latency: latencies.iter().copied().reduce(f64::min),
         max_latency: latencies.iter().copied().reduce(f64::max),
         last_latency: latencies.last().copied(),
-        uptime_percentage: if total_checks == 0 {
-            100.0
-        } else {
-            (up_checks as f64 * 1000.0 / total_checks as f64).round() / 10.0
-        },
+        uptime_percentage: uptime_percentage(up_checks as i64, down_checks as i64),
         total_checks,
         up_checks,
     };
@@ -143,8 +146,13 @@ async fn update(
     State(ctx): State<AppContext>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-    Json(input): Json<MonitorInput>,
+    Json(body): Json<MonitorUpdate>,
 ) -> AppResult<Response> {
+    let MonitorUpdate {
+        input,
+        clear_device,
+        clear_probe,
+    } = body;
     let current = monitors::Entity::find_by_id(id)
         .one(&ctx.db)
         .await?
@@ -176,11 +184,7 @@ async fn update(
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        if !SUPPORTED_MONITOR_TYPES.contains(&kind_val.to_lowercase().as_str()) {
-            return Err(AppError::validation(format!(
-                "Tipo de monitor não suportado: '{kind_val}'."
-            )));
-        }
+        ensure_supported_type(kind_val, Some(&current.r#type))?;
     }
     let kind = input
         .monitor_type
@@ -214,7 +218,18 @@ async fn update(
         .enabled
         .or(input.is_enabled)
         .unwrap_or(current.enabled);
-    let device_id = input.device_id.or(current.device_id);
+    // O monitor gerenciado é do servidor: o vínculo dele não se desfaz.
+    let managed = managed::is_managed(&current.r#type);
+    let device_id = if clear_device && !managed {
+        None
+    } else {
+        input.device_id.or(current.device_id)
+    };
+    let chosen_probe = if clear_probe && !managed {
+        None
+    } else {
+        input.probe_id.or(current.probe_id)
+    };
     // O par (dispositivo, tipo) **resultante** é o que precisa ser válido:
     // checar só o que o payload informou deixaria passar a troca de dispositivo
     // de um monitor de ping que já existia, e é exatamente esse o caminho que
@@ -238,27 +253,40 @@ async fn update(
     let timeout_seconds = calculate_smart_timeout_seconds(&kind, interval_seconds)
         .min((interval_seconds - 1).max(1))
         .max(1);
-    let probe_id =
-        monitor_creation::default_probe(&ctx.db, &kind, input.probe_id.or(current.probe_id))
-            .await?;
+    let probe_id = monitor_creation::default_probe(&ctx.db, &kind, chosen_probe).await?;
+    let configuration = build_configuration(
+        &kind,
+        input.configuration,
+        input.target.as_deref(),
+        input.port,
+        Some(&current.configuration),
+    );
+    // O que muda a medição vale na hora: sem isso, um monitor de uma hora só
+    // conferiria o alvo novo (ou o intervalo menor) na próxima hora.
+    let measures_differently = configuration != current.configuration
+        || kind != current.r#type
+        || probe_id != current.probe_id
+        || interval_seconds != current.interval_seconds
+        || (enabled && !current.enabled);
     let row = monitors::ActiveModel {
         id: Set(id),
         device_id: Set(device_id),
         probe_id: Set(probe_id),
         r#type: Set(kind.clone()),
         name: Set(name),
-        configuration: Set(build_configuration(
-            &kind,
-            input.configuration,
-            input.target.as_deref(),
-            input.port,
-            Some(&current.configuration),
-        )),
+        configuration: Set(configuration),
         interval_seconds: Set(interval_seconds),
         timeout_seconds: Set(timeout_seconds),
         retry_count: Set(input.retry_count.unwrap_or(current.retry_count).max(0)),
         enabled: Set(enabled),
-        status: Set(input.status.unwrap_or(current.status)),
+        // Regravar o status lido no começo desfaria o de uma checagem que
+        // terminou no meio da edição.
+        status: input.status.map_or(NotSet, Set),
+        next_run_at: if measures_differently {
+            Set(None)
+        } else {
+            NotSet
+        },
         ..Default::default()
     }
     .update(&ctx.db)
@@ -267,6 +295,9 @@ async fn update(
     // deixaria a Central de Alertas apontando para algo que ninguém mais mede.
     if !enabled {
         recovery::resolve_alerts_for_monitor(&ctx, id, "Monitor desativado").await?;
+    }
+    if enabled != current.enabled || row.device_id != current.device_id {
+        refresh_devices(&ctx, [current.device_id, row.device_id]).await?;
     }
     let mut output = present_monitors(&ctx.db, vec![row.clone()], RECENT_RESULTS_LIMIT).await?;
     let new_response = output.remove(0);
@@ -315,6 +346,7 @@ async fn destroy(
     // monitor, e sem esta passagem a notificação de normalização nunca sairia.
     recovery::resolve_alerts_for_monitor(&ctx, id, "Monitor removido").await?;
     ResourceCleanupService::delete_monitor(&ctx.db, id).await?;
+    refresh_devices(&ctx, [current.device_id]).await?;
 
     let _ = AuditService::new(&ctx.db)
         .log(
@@ -336,6 +368,21 @@ async fn destroy(
         .await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// O que o "Testar agora" responde enquanto o probe não mediu. Não é gravado.
+fn pending_result(message: &str) -> CheckResult {
+    let now = Utc::now();
+    CheckResult {
+        success: false,
+        status: MonitorStatus::Unknown,
+        started_at: now,
+        finished_at: now,
+        duration_ms: 0,
+        message: Some(message.into()),
+        metrics: Vec::new(),
+        data: serde_json::json!({ "reason": "dispatched_to_probe" }),
+    }
 }
 
 async fn run(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
@@ -367,18 +414,39 @@ async fn run(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Re
         AppError::conflict("Uma verificação para este monitor já está em andamento")
     })?;
     let execution_configuration = ping_diagnostics::prepare_configuration(&ctx, &monitor).await?;
-    let result = run_monitor(
-        &ctx,
-        &monitor.r#type,
-        &execution_configuration,
-        RunOptions {
-            timeout_ms: Some(
-                effective_timeout_seconds(monitor.timeout_seconds, monitor.interval_seconds) as u64
-                    * 1000,
-            ),
-        },
-    )
-    .await?;
+    let timeout_ms =
+        effective_timeout_seconds(monitor.timeout_seconds, monitor.interval_seconds) as u64 * 1000;
+    let result = if let Some(probe_id) = monitor.probe_id {
+        // Quem mede é o probe: medir daqui gravaria a visão da central — em
+        // geral, uma queda — como se fosse a dele.
+        let measured = measure_on_probe(
+            &ctx,
+            &monitor,
+            probe_id,
+            &execution_configuration,
+            timeout_ms,
+        )
+        .await?;
+        let Some(result) = measured else {
+            let message =
+                "Verificação enviada ao agente; o resultado aparece assim que ele responder";
+            return Ok(format::json(MonitorRunResponse {
+                message: message.into(),
+                result: pending_result(message),
+            })?);
+        };
+        result
+    } else {
+        run_monitor(
+            &ctx,
+            &monitor.r#type,
+            &execution_configuration,
+            RunOptions {
+                timeout_ms: Some(timeout_ms),
+            },
+        )
+        .await?
+    };
     process_result(&ctx, monitor.id, &result, monitor.probe_id).await?;
     Ok(format::json(MonitorRunResponse {
         message: format!(
@@ -387,6 +455,17 @@ async fn run(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Re
         ),
         result,
     })?)
+}
+
+/// Recalcula os dispositivos que ganharam ou perderam um monitor.
+async fn refresh_devices(
+    ctx: &AppContext,
+    device_ids: impl IntoIterator<Item = Option<i64>>,
+) -> AppResult<()> {
+    for device_id in device_ids.into_iter().flatten() {
+        device_status::refresh_after_monitor_change(ctx, device_id).await?;
+    }
+    Ok(())
 }
 
 async fn toggle(
@@ -413,14 +492,7 @@ async fn toggle(
     if !enabled {
         recovery::resolve_alerts_for_monitor(&ctx, id, "Monitor desativado").await?;
     }
-    if let Some(device_id) = row.device_id {
-        if let Some(device) = crate::models::devices::Entity::find_by_id(device_id)
-            .one(&ctx.db)
-            .await?
-        {
-            device_status::refresh_from_monitors(&ctx, &device, None, None).await?;
-        }
-    }
+    refresh_devices(&ctx, [row.device_id]).await?;
     let mut output = present_monitors(&ctx.db, vec![row], RECENT_RESULTS_LIMIT).await?;
     Ok(format::json(output.remove(0))?)
 }
@@ -563,12 +635,13 @@ async fn saas_provision(
     Ok(format::json(res)?)
 }
 
-/// Matriz de calor horária de latência (§2.2.2).
+/// Matriz de calor horária de latência (§2.2.2), nos dias e horas do operador
+/// (o fuso da instalação).
 async fn hourly_heatmap(
     State(ctx): State<AppContext>,
     Query(query): Query<HourlyHeatmapQuery>,
 ) -> AppResult<Response> {
-    let res = calculate_hourly_heatmap(&ctx.db, query).await?;
+    let res = calculate_hourly_heatmap_in(&ctx.db, query, &Local, Utc::now()).await?;
     Ok(format::json(res)?)
 }
 

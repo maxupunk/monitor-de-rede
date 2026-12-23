@@ -10,22 +10,35 @@ class MaintenanceWindowsState {
   const MaintenanceWindowsState({
     this.windows = const <MaintenanceWindow>[],
     this.loading = false,
+    this.loaded = false,
+    this.listError,
     this.error,
   });
 
   final List<MaintenanceWindow> windows;
   final bool loading;
+
+  /// Já houve uma busca bem-sucedida: há o que atualizar.
+  final bool loaded;
+
+  /// Falha ao ler a lista; [error] é o da última ação.
+  final String? listError;
   final String? error;
 
   MaintenanceWindowsState copyWith({
     List<MaintenanceWindow>? windows,
     bool? loading,
+    bool? loaded,
+    String? listError,
+    bool clearListError = false,
     String? error,
     bool clearError = false,
   }) {
     return MaintenanceWindowsState(
       windows: windows ?? this.windows,
       loading: loading ?? this.loading,
+      loaded: loaded ?? this.loaded,
+      listError: clearListError ? null : (listError ?? this.listError),
       error: clearError ? null : (error ?? this.error),
     );
   }
@@ -36,7 +49,7 @@ class MaintenanceWindowsNotifier extends Notifier<MaintenanceWindowsState> {
   MaintenanceWindowsState build() => const MaintenanceWindowsState();
 
   Future<void> fetchWindows() async {
-    state = state.copyWith(loading: true, clearError: true);
+    state = state.copyWith(loading: true);
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -44,10 +57,17 @@ class MaintenanceWindowsNotifier extends Notifier<MaintenanceWindowsState> {
       state = state.copyWith(
         windows: asJsonList<MaintenanceWindow>(raw, MaintenanceWindow.fromJson),
         loading: false,
+        loaded: true,
+        clearListError: true,
       );
     } catch (err) {
-      state = state.copyWith(loading: false, error: describeError(err));
+      state = state.copyWith(loading: false, listError: describeError(err));
     }
+  }
+
+  /// Para a reconexão do SSE: só busca se alguma tela já abriu a lista.
+  Future<void> refreshIfLoaded() async {
+    if (state.loaded) await fetchWindows();
   }
 
   Future<bool> createWindow(Map<String, dynamic> payload) async {
@@ -56,10 +76,12 @@ class MaintenanceWindowsNotifier extends Notifier<MaintenanceWindowsState> {
       final raw = await ref
           .read(apiClientProvider)
           .post<Map<String, dynamic>>('/maintenance-windows', data: payload);
+      // A recarga pelo SSE pode ter chegado antes desta resposta.
+      final created = MaintenanceWindow.fromJson(raw);
       state = state.copyWith(
         windows: <MaintenanceWindow>[
-          ...state.windows,
-          MaintenanceWindow.fromJson(raw),
+          ...state.windows.where((w) => w.id != created.id),
+          created,
         ],
       );
       return true;

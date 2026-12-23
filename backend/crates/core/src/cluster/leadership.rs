@@ -72,6 +72,23 @@ pub trait LeaderLock: Send + Sync {
     async fn release(&self);
 }
 
+/// Quanto o banco pode demorar a responder sobre a trava. Abaixo do
+/// `idle_session_timeout` da sessão (30 s): quem ficou pendurado numa conexão
+/// meio-aberta precisa parar as rotinas antes de o servidor soltar a trava e
+/// outro processo assumir.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Uma pergunta à trava, com prazo; estourá-lo é erro como qualquer outro.
+async fn answered<T>(question: impl Future<Output = AppResult<T>>) -> AppResult<T> {
+    tokio::time::timeout(LOCK_TIMEOUT, question)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::Internal(anyhow::anyhow!(
+                "o banco não respondeu sobre a trava de liderança"
+            )))
+        })
+}
+
 /// Os intervalos do [`Elector`].
 #[derive(Debug, Clone, Copy)]
 pub struct ElectorTiming {
@@ -119,7 +136,7 @@ impl Elector {
     /// esperar até a próxima.
     pub async fn step(&self) -> Duration {
         if *self.state.borrow() {
-            match self.lock.still_held().await {
+            match answered(self.lock.still_held()).await {
                 Ok(true) => return self.timing.confirm,
                 Ok(false) => {
                     tracing::warn!(funcao = self.role.label(), "trava de liderança perdida");
@@ -131,10 +148,11 @@ impl Elector {
             // Para as rotinas antes de qualquer outra coisa: outro processo
             // pode estar assumindo agora.
             self.state.send_replace(false);
-            self.lock.release().await;
+            // Fechar uma conexão morta também pode pendurar.
+            let _ = tokio::time::timeout(LOCK_TIMEOUT, self.lock.release()).await;
             return self.timing.retry;
         }
-        match self.lock.try_acquire().await {
+        match answered(self.lock.try_acquire()).await {
             Ok(true) => {
                 tracing::info!(
                     funcao = self.role.label(),
@@ -474,5 +492,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value, 7);
+    }
+
+    /// Conexão meio-aberta: a pergunta não falha, só não volta.
+    struct HungLock;
+
+    #[async_trait]
+    impl LeaderLock for HungLock {
+        async fn try_acquire(&self) -> AppResult<bool> {
+            Ok(true)
+        }
+
+        async fn still_held(&self) -> AppResult<bool> {
+            std::future::pending().await
+        }
+
+        async fn release(&self) {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lider_sem_resposta_do_banco_para_antes_de_perder_a_trava() {
+        let (state, leader) = watch::channel(false);
+        let elector = Elector::new(
+            LeaderRole::Scheduler,
+            Arc::new(HungLock),
+            state,
+            ElectorTiming::default(),
+        );
+        elector.step().await;
+        assert!(*leader.borrow());
+
+        // A sessão da trava vence em 30 s no servidor.
+        tokio::time::timeout(Duration::from_secs(25), elector.step())
+            .await
+            .expect("a volta ficou pendurada");
+        assert!(!*leader.borrow(), "seguiria líder ao lado do novo");
     }
 }

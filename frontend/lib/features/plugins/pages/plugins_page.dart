@@ -117,11 +117,26 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
     }
   }
 
+  /// O pacote completo do plugin; `null` quando não deu, com o motivo já dito.
+  Future<PluginDetail?> _fetchDetail(PluginSummary summary) async {
+    try {
+      return await ref.read(pluginsProvider.notifier).fetchDetail(summary.id);
+    } catch (err) {
+      _showError('Erro ao abrir o plugin', err);
+      return null;
+    }
+  }
+
+  void _showError(String what, Object err) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('$what: ${describeError(err)}')));
+  }
+
   Future<void> _openReview(PluginSummary summary) async {
-    final detail = await ref
-        .read(pluginsProvider.notifier)
-        .fetchDetail(summary.id);
-    if (mounted) {
+    final detail = await _fetchDetail(summary);
+    if (detail != null && mounted) {
       await showPluginReviewDialog(context: context, detail: detail);
     }
   }
@@ -129,9 +144,8 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
   Future<void> _openEditor(PluginSummary? summary) async {
     PluginDetail? existing;
     if (summary != null) {
-      existing = await ref
-          .read(pluginsProvider.notifier)
-          .fetchDetail(summary.id);
+      existing = await _fetchDetail(summary);
+      if (existing == null) return;
     }
     if (mounted) {
       await showPluginEditorDialog(context: context, existing: existing);
@@ -200,7 +214,11 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
       tone: SemanticTone.error,
     );
     if (!ok || !mounted) return;
-    await ref.read(pluginsProvider.notifier).deletePlugin(summary.id);
+    try {
+      await ref.read(pluginsProvider.notifier).deletePlugin(summary.id);
+    } catch (err) {
+      _showError('Erro ao excluir', err);
+    }
   }
 
   bool _matchesFilters(PluginSummary p) {

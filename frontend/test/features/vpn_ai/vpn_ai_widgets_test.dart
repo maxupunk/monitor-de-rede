@@ -568,7 +568,9 @@ void main() {
     testWidgets('PluginApprovalOverlay shows write access confirmation modal', (
       tester,
     ) async {
-      final container = ProviderContainer();
+      final container = ProviderContainer(
+        overrides: [authProvider.overrideWith(_AdminAuthStub.new)],
+      );
       addTearDown(container.dispose);
 
       container.read(pluginsProvider.notifier).applyApprovalRequired(

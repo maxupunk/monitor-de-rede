@@ -56,7 +56,11 @@ class StatusIndicator extends StatelessWidget {
         compact: compact,
       ),
       _ => StatusIndicator(
-        label: status.isEmpty ? 'Desconhecido' : status,
+        label: switch (normalized) {
+          '' || 'unknown' => 'Desconhecido',
+          'disabled' => 'Desativado',
+          _ => status,
+        },
         tone: SemanticTone.secondary,
         compact: compact,
       ),

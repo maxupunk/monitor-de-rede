@@ -162,6 +162,16 @@ impl ProbeBuffer {
         Self::read_json(&self.file_path, "buffer do probe").await
     }
 
+    /// Deixa no buffer só o que ainda falta reenviar.
+    pub async fn replace_pending_results(&self, pending: &[BufferedResult]) {
+        if pending.is_empty() {
+            self.clear_pending_results().await;
+        } else {
+            self.write_atomic(&self.file_path, &pending, "buffer do probe")
+                .await;
+        }
+    }
+
     /// Limpa o buffer depois de um reenvio bem-sucedido.
     pub async fn clear_pending_results(&self) {
         Self::remove_with_not_found_warning(&self.file_path, "buffer do probe").await;

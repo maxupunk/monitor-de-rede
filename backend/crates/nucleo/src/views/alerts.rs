@@ -86,6 +86,9 @@ impl From<alert_rules::Model> for AlertRuleResponse {
 pub fn rule_event_payload(rule: &alert_rules::Model) -> Value {
     serde_json::json!({
         "id": rule.id,
+        "siteId": rule.site_id,
+        "deviceId": rule.device_id,
+        "monitorId": rule.monitor_id,
         "name": rule.name,
         "type": rule.r#type,
         "templateKey": rule.template_key,

@@ -60,14 +60,17 @@ pub(super) struct DuplexOutcome {
     pub received: u64,
     pub elapsed: Duration,
     pub samples: Vec<ThroughputSample>,
+    /// O par fechou (ou caiu) antes de `max_duration`. Para o servidor é o
+    /// fim normal; para o cliente, que dirige o teste, é uma queda.
+    pub peer_left: bool,
 }
 
 /// Roda até `max_duration`, até o par fechar ou até `cancel`.
 ///
 /// # Errors
 ///
-/// Só o cancelamento: queda do par é o fim normal de um teste btest (quem
-/// dirige fecha a conexão quando a duração acaba).
+/// Só o cancelamento: a saída do par vem em [`DuplexOutcome::peer_left`], e é
+/// quem chama que sabe se ela era esperada.
 pub(super) async fn run(
     stream: TcpStream,
     plan: &DuplexPlan,
@@ -121,10 +124,10 @@ pub(super) async fn run(
     }
     let sampler = Sampler::spawn(flows, sink.clone(), 0);
     let started = Instant::now();
-    let was_cancelled = tokio::select! {
-        () = cancel.cancelled() => true,
-        () = tokio::time::sleep(plan.max_duration) => false,
-        () = peer_gone.cancelled() => false,
+    let (was_cancelled, peer_left) = tokio::select! {
+        () = cancel.cancelled() => (true, false),
+        () = tokio::time::sleep(plan.max_duration) => (false, false),
+        () = peer_gone.cancelled() => (false, true),
     };
     let elapsed = started.elapsed();
     stop.cancel();
@@ -146,6 +149,7 @@ pub(super) async fn run(
         received: received.get().saturating_sub(scanner.control_bytes()),
         elapsed,
         samples,
+        peer_left,
     })
 }
 

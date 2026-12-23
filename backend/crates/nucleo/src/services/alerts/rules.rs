@@ -18,6 +18,7 @@ use crate::{
         },
         events::EventBus,
         shared::errors::{AppError, AppResult},
+        syslog::matcher::{CONDITION_KEYS, PATTERN_KEY, RULE_TYPE as LOG_PATTERN_TYPE},
     },
     views::alerts::{rule_event_payload, AlertRuleResponse},
 };
@@ -26,17 +27,53 @@ use crate::{
 pub const SEVERITIES: [&str; 3] = ["critical", "warning", "info"];
 
 /// O front envia a regra em linguagem simples (métrica/operador/valor); aqui
-/// garantimos o formato `{field, operator, value}` esperado pelo avaliador.
+/// garantimos o formato `{field, operator, value}` esperado pelo avaliador, mais
+/// as chaves que a regra de log lê ([`CONDITION_KEYS`]). O resto é descartado.
 #[must_use]
 pub fn normalize_condition(condition: &Value) -> Option<Value> {
     let object = condition.as_object()?;
     let field = object.get("field")?.as_str()?;
     let operator = object.get("operator")?.as_str()?;
-    Some(json!({
+    let mut normalized = json!({
         "field": field,
         "operator": operator,
         "value": object.get("value").cloned().unwrap_or(Value::Null),
-    }))
+    });
+    for key in CONDITION_KEYS {
+        if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
+            normalized[key] = value.clone();
+        }
+    }
+    Some(normalized)
+}
+
+/// Na edição de uma regra de log, a chave que o cliente não mandou mantém o
+/// valor atual; `null` explícito limpa.
+fn keep_log_settings(condition: &mut Value, sent: &Value, current: &Value) {
+    for key in CONDITION_KEYS {
+        if let (None, Some(value)) = (sent.get(key), current.get(key)) {
+            condition[key] = value.clone();
+        }
+    }
+}
+
+/// Regra de log sem padrão, ou com padrão que não compila, nunca dispararia — e
+/// ninguém ficaria sabendo.
+fn check_log_pattern(rule_type: &str, condition: &Value) -> AppResult<()> {
+    if rule_type != LOG_PATTERN_TYPE {
+        return Ok(());
+    }
+    let pattern = condition
+        .get(PATTERN_KEY)
+        .and_then(Value::as_str)
+        .filter(|pattern| !pattern.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::validation("Informe o texto ou padrão que a regra procura no log.")
+        })?;
+    regex::Regex::new(pattern).map_err(|_| {
+        AppError::validation("O padrão procurado no log não é uma expressão regular válida.")
+    })?;
+    Ok(())
 }
 
 /// Confere a condição contra o vocabulário do motor.
@@ -167,6 +204,8 @@ pub async fn create(
         .as_ref()
         .and_then(normalize_condition)
         .ok_or_else(invalid_condition)?;
+    let rule_type = input.rule_type.unwrap_or_else(|| "custom".into());
+    check_log_pattern(&rule_type, &condition)?;
     let name = input
         .name
         .as_deref()
@@ -191,7 +230,7 @@ pub async fn create(
         device_id: Set(input.device_id.flatten()),
         monitor_id: Set(input.monitor_id.flatten()),
         name: Set(name.to_string()),
-        r#type: Set(input.rule_type.unwrap_or_else(|| "custom".into())),
+        r#type: Set(rule_type),
         condition: Set(condition),
         severity: Set(input.severity.unwrap_or_else(|| "warning".into())),
         duration_seconds: Set(input.duration_seconds.unwrap_or(0)),
@@ -238,10 +277,22 @@ pub async fn update(
     let current = find(ctx, id).await?;
     let old_response = AlertRuleResponse::from(current.clone());
 
+    // Ligar e desligar não revalida: uma regra antiga ainda pode ser desligada.
+    let redefined = input.condition.is_some() || input.rule_type.is_some();
+    let rule_type = input.rule_type.unwrap_or(current.r#type);
     let condition = match input.condition.as_ref() {
-        Some(raw) => normalize_condition(raw).ok_or_else(invalid_condition)?,
+        Some(raw) => {
+            let mut condition = normalize_condition(raw).ok_or_else(invalid_condition)?;
+            if rule_type == LOG_PATTERN_TYPE {
+                keep_log_settings(&mut condition, raw, &current.condition);
+            }
+            condition
+        }
         None => current.condition.clone(),
     };
+    if redefined {
+        check_log_pattern(&rule_type, &condition)?;
+    }
     let recovery_window_seconds = match input.recovery_window_seconds {
         Some(value) if value < 0 => return Err(invalid_recovery_window()),
         Some(value) => value,
@@ -277,7 +328,7 @@ pub async fn update(
             .filter(|value| !value.is_empty())
             .unwrap_or(&current.name)
             .to_string()),
-        r#type: Set(input.rule_type.unwrap_or(current.r#type)),
+        r#type: Set(rule_type),
         condition: Set(condition),
         severity: Set(input.severity.unwrap_or(current.severity)),
         duration_seconds: Set(input.duration_seconds.unwrap_or(current.duration_seconds)),
@@ -351,7 +402,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn condicao_e_normalizada_para_os_tres_campos() {
+    fn chave_desconhecida_da_condicao_e_descartada() {
         let normalized = normalize_condition(&json!({
             "field": "latencyMs", "operator": "gt", "value": 200, "extra": "ignorado"
         }))
@@ -360,6 +411,20 @@ mod tests {
             normalized,
             json!({ "field": "latencyMs", "operator": "gt", "value": 200 })
         );
+    }
+
+    #[test]
+    fn nenhum_modelo_do_catalogo_perde_parte_da_condicao_ao_ser_editado() {
+        // A tela devolve a condição do modelo ao salvar: o que a normalização
+        // descartar deixa de valer, sem erro nenhum.
+        for template in super::super::catalog::templates::all() {
+            assert_eq!(
+                normalize_condition(&template.condition),
+                Some(template.condition.clone()),
+                "{}",
+                template.key
+            );
+        }
     }
 
     #[test]

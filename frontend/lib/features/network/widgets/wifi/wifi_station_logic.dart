@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:netmonitor_app/core/utils/device_presentation.dart';
 import 'package:netmonitor_app/features/network/models/wifi_models.dart';
 
 /// Um AP para onde o aparelho pode ir: transmite a mesma rede (SSID).
@@ -137,3 +138,16 @@ const List<(int, String)> wifiDisconnectBanOptions = <(int, String)>[
   (3600, 'Bloquear por 1 hora'),
   (86400, 'Bloquear por 24 horas'),
 ];
+
+/// Qualidade do sinal, com o "crítico" que o servidor também manda.
+String wifiGradeLabel(String? grade) => wifiSignalGradeLabel(grade);
+
+/// O nome do aparelho vigiado e onde ele está.
+String wifiWatchedLabel(WifiWatchedClientModel client) {
+  final where = switch (client.state) {
+    'connected' || 'online' => client.deviceName,
+    'pending' => 'aguardando',
+    _ => 'fora do Wi-Fi',
+  };
+  return where == null ? client.name : '${client.name} · $where';
+}

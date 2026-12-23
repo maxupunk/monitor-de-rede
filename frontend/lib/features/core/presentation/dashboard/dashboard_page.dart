@@ -4,6 +4,7 @@ import 'package:netmonitor_app/areas/composition_registries.dart';
 import 'package:netmonitor_app/core/areas/areas_provider.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/core/models/dashboard_models.dart';
 import 'package:netmonitor_app/features/core/providers/alerts_provider.dart';
@@ -22,6 +23,7 @@ class DashboardPage extends ConsumerStatefulWidget {
 
 class _DashboardPageState extends ConsumerState<DashboardPage> {
   VoidCallback? _unsubLayout;
+  VoidCallback? _unsubConnected;
   bool _promptOpen = false;
 
   @override
@@ -31,19 +33,24 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
       if (!mounted) return;
       _bootstrap();
     });
-    _unsubLayout = ref.read(sseServiceProvider.notifier).onEvent(
-      <String>['dashboard:layout_updated'],
-      (data, _) {
-        if (mounted) {
-          ref.read(dashboardProvider.notifier).applyRemoteLayout(data);
-        }
-      },
-    );
+    final sse = ref.read(sseServiceProvider.notifier);
+    _unsubLayout = sse.onEvent(<String>['dashboard:layout_updated'], (data, _) {
+      if (mounted) {
+        ref.read(dashboardProvider.notifier).applyRemoteLayout(data);
+      }
+    });
+    // Um layout salvo durante a queda não chega pelo evento.
+    _unsubConnected = sse.onEvent(<String>['stream:connected'], (_, _) {
+      if (mounted && ref.read(dashboardProvider).ready) {
+        ref.read(dashboardProvider.notifier).fetchServerLayout();
+      }
+    });
   }
 
   @override
   void dispose() {
     _unsubLayout?.call();
+    _unsubConnected?.call();
     super.dispose();
   }
 
@@ -60,6 +67,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
     await Future.wait<void>(<Future<void>>[
       ref.read(dashboardProvider.notifier).reload(),
       ref.read(monitorsProvider.notifier).fetchMonitors(),
+      ref.read(monitorsProvider.notifier).fetchReferenceCatalogs(),
       ref.read(alertsProvider.notifier).fetchActiveAlerts(),
     ]);
   }
@@ -75,57 +83,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
         subtitle:
             'Existe um layout salvo no servidor. Escolha como deseja sincronizar o Dashboard.',
         isDismissible: false,
-        builder: (sheetCtx) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              ChoiceCard(
-                title: 'Usar layout do servidor (Recomendado)',
-                subtitle:
-                    'Mantém todos os seus dispositivos sincronizados automaticamente.',
-                icon: Icons.cloud_sync_outlined,
-                tone: SemanticTone.primary,
-                onTap: () async {
-                  await ref
-                      .read(dashboardProvider.notifier)
-                      .chooseInitialSyncMode(DashboardSyncMode.server);
-                  if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
-                },
-              ),
-              const SizedBox(height: 10),
-              ChoiceCard(
-                title: 'Enviar layout local para o servidor',
-                subtitle:
-                    'Substitui o layout do servidor pela configuração deste aparelho.',
-                icon: Icons.cloud_upload_outlined,
-                tone: SemanticTone.info,
-                onTap: () async {
-                  await ref
-                      .read(dashboardProvider.notifier)
-                      .saveLayoutGlobally();
-                  await ref
-                      .read(dashboardProvider.notifier)
-                      .chooseInitialSyncMode(DashboardSyncMode.server);
-                  if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
-                },
-              ),
-              const SizedBox(height: 10),
-              ChoiceCard(
-                title: 'Manter somente neste dispositivo',
-                subtitle:
-                    'Desativa a sincronização automática neste navegador/aparelho.',
-                icon: Icons.devices_outlined,
-                tone: SemanticTone.secondary,
-                onTap: () async {
-                  await ref
-                      .read(dashboardProvider.notifier)
-                      .chooseInitialSyncMode(DashboardSyncMode.local);
-                  if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
-                },
-              ),
-            ],
-          );
-        },
+        builder: (_) => const _ServerLayoutPrompt(),
       );
       _promptOpen = false;
     });
@@ -323,8 +281,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                           final ok = await showConfirmActionDialog(
                             context: context,
                             title: 'Restaurar layout padrão?',
-                            message:
-                                'Os cards personalizados serão substituídos pelo layout inicial.',
+                            message: _resetMessage(dash.syncMode),
                             confirmLabel: 'Restaurar',
                             tone: SemanticTone.warning,
                           );
@@ -343,9 +300,11 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
               ] else
                 SearchFilterHeader(
                   title: 'Dashboard',
-                  subtitle: dash.syncMode == DashboardSyncMode.server
-                      ? 'Sincronizado com o servidor em tempo real'
-                      : 'Layout local neste dispositivo',
+                  subtitle: dash.syncMode == DashboardSyncMode.local
+                      ? 'Layout só deste dispositivo'
+                      : (dash.syncError != null
+                            ? 'Layout do servidor fora de sincronia'
+                            : 'Layout do servidor, o mesmo para todos'),
                   actions: <Widget>[
                     if (dash.isEditMode) ...<Widget>[
                       OutlinedButton.icon(
@@ -358,8 +317,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                           final ok = await showConfirmActionDialog(
                             context: context,
                             title: 'Restaurar layout padrão?',
-                            message:
-                                'Os cards personalizados serão substituídos pelo layout inicial.',
+                            message: _resetMessage(dash.syncMode),
                             confirmLabel: 'Restaurar',
                             tone: SemanticTone.warning,
                           );
@@ -447,9 +405,21 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                   const SizedBox(height: 12),
                 ],
               ],
+              if (dash.syncError != null) ...<Widget>[
+                InlineErrorPanel(
+                  message: dash.syncError!,
+                  onRetry: ref.read(dashboardProvider.notifier).retrySync,
+                ),
+                const SizedBox(height: 12),
+              ],
               if (!dash.ready)
                 const LoadingStateView(
                   message: 'Carregando catálogo do Dashboard...',
+                )
+              else if (dash.catalog == null)
+                ErrorStateView(
+                  message: dash.error ?? 'O catálogo de widgets não respondeu.',
+                  onRetry: _refresh,
                 )
               else if (visibleWidgets.isEmpty)
                 EmptyStateView(
@@ -488,6 +458,10 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                             child: _DashboardWidgetFrame(
                               widgetConfig: visibleWidgets[i],
                               editMode: dash.isEditMode,
+                              customTitle: _customTitle(
+                                dash,
+                                visibleWidgets[i],
+                              ),
                               canMoveUp: i > 0,
                               canMoveDown: i < visibleWidgets.length - 1,
                               hasConfig:
@@ -526,11 +500,103 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
   }
 }
 
+String _resetMessage(DashboardSyncMode mode) => mode == DashboardSyncMode.server
+    ? 'Os cards personalizados serão substituídos pelo layout inicial, para '
+          'todos que usam o layout do servidor.'
+    : 'Os cards personalizados serão substituídos pelo layout inicial neste '
+          'dispositivo.';
+
+String? _customTitle(DashboardState dash, DashboardWidgetConfig config) {
+  final catalogTitle = dash.catalog?.findByType(config.type)?.title;
+  return catalogTitle == null || config.title == catalogTitle
+      ? null
+      : config.title;
+}
+
+/// A escolha entre o layout deste aparelho e o do servidor. Só fecha quando a
+/// escolha valeu.
+class _ServerLayoutPrompt extends ConsumerStatefulWidget {
+  const _ServerLayoutPrompt();
+
+  @override
+  ConsumerState<_ServerLayoutPrompt> createState() =>
+      _ServerLayoutPromptState();
+}
+
+class _ServerLayoutPromptState extends ConsumerState<_ServerLayoutPrompt> {
+  bool _busy = false;
+  String? _error;
+
+  Future<void> _choose(DashboardSyncMode mode, {bool upload = false}) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final notifier = ref.read(dashboardProvider.notifier);
+    if (upload && !await notifier.saveLayoutGlobally()) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = ref.read(dashboardProvider).syncError;
+      });
+      return;
+    }
+    await notifier.chooseInitialSyncMode(mode);
+    if (mounted) Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (_error != null) ...<Widget>[
+          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+          const SizedBox(height: 10),
+        ],
+        ChoiceCard(
+          title: 'Usar layout do servidor (Recomendado)',
+          subtitle:
+              'O painel fica igual em todos os aparelhos. O layout deste '
+              'aparelho é descartado.',
+          icon: Icons.cloud_sync_outlined,
+          tone: SemanticTone.primary,
+          enabled: !_busy,
+          onTap: () => _choose(DashboardSyncMode.server),
+        ),
+        const SizedBox(height: 10),
+        ChoiceCard(
+          title: 'Enviar layout local para o servidor',
+          subtitle:
+              'Substitui o layout do servidor, para todos, pelo deste '
+              'aparelho.',
+          icon: Icons.cloud_upload_outlined,
+          tone: SemanticTone.info,
+          enabled: !_busy,
+          onTap: () => _choose(DashboardSyncMode.server, upload: true),
+        ),
+        const SizedBox(height: 10),
+        ChoiceCard(
+          title: 'Manter somente neste dispositivo',
+          subtitle:
+              'Desativa a sincronização automática neste navegador/aparelho.',
+          icon: Icons.devices_outlined,
+          tone: SemanticTone.secondary,
+          enabled: !_busy,
+          onTap: () => _choose(DashboardSyncMode.local),
+        ),
+      ],
+    );
+  }
+}
+
 class _DashboardWidgetFrame extends StatelessWidget {
   const _DashboardWidgetFrame({
     required this.widgetConfig,
     required this.editMode,
     required this.canMoveUp,
+    this.customTitle,
     required this.canMoveDown,
     required this.hasConfig,
     required this.onMoveUp,
@@ -542,6 +608,9 @@ class _DashboardWidgetFrame extends StatelessWidget {
 
   final DashboardWidgetConfig widgetConfig;
   final bool editMode;
+
+  /// O título que o operador deu ao card, quando não é o do catálogo.
+  final String? customTitle;
   final bool canMoveUp;
   final bool canMoveDown;
   final bool hasConfig;
@@ -554,7 +623,7 @@ class _DashboardWidgetFrame extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final contribution = DashboardWidgetRegistry.resolve(widgetConfig.type);
-    final child = contribution != null
+    final card = contribution != null
         ? contribution.builder(context, widgetConfig.config)
         : SectionCard(
             title: widgetConfig.title,
@@ -568,7 +637,24 @@ class _DashboardWidgetFrame extends StatelessWidget {
             ),
           );
 
-    if (!editMode) return child;
+    if (!editMode && customTitle != null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            customTitle!,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: context.textTheme.titleMedium?.copyWith(
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          const SizedBox(height: 6),
+          card,
+        ],
+      );
+    }
+    if (!editMode) return card;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -638,7 +724,7 @@ class _DashboardWidgetFrame extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 6),
-        child,
+        card,
       ],
     );
   }
@@ -669,6 +755,7 @@ class _DashboardWidgetConfigSheetBodyState
   int? _selectedMonitorId;
   String _timeframe = '1h';
   bool _saving = false;
+  String? _thresholdError;
 
   @override
   void initState() {
@@ -682,10 +769,14 @@ class _DashboardWidgetConfigSheetBodyState
     _selectedMonitorId = parseIntOrNull(existing?.config['monitorId']);
     _timeframe = (existing?.config['timeframe'] ?? '1h').toString();
     _warnCtrl = TextEditingController(
-      text: (existing?.config['warningThreshold'] ?? 75).toString(),
+      text: formatDecimal(
+        parseDoubleOrNull(existing?.config['warningThreshold']) ?? 75,
+      ),
     );
     _critCtrl = TextEditingController(
-      text: (existing?.config['criticalThreshold'] ?? 90).toString(),
+      text: formatDecimal(
+        parseDoubleOrNull(existing?.config['criticalThreshold']) ?? 90,
+      ),
     );
   }
 
@@ -699,16 +790,28 @@ class _DashboardWidgetConfigSheetBodyState
 
   Future<void> _save() async {
     if (_saving) return;
-    setState(() => _saving = true);
     final keys = widget.configKeys;
+    final warning = parseUserDecimal(_warnCtrl.text);
+    final critical = parseUserDecimal(_critCtrl.text);
+    if (keys.contains('warningThreshold') &&
+        (warning == null ||
+            critical == null ||
+            warning <= 0 ||
+            critical > 100 ||
+            warning >= critical)) {
+      setState(
+        () => _thresholdError =
+            'Use valores de 0 a 100, com o de aviso menor que o crítico.',
+      );
+      return;
+    }
+    setState(() => _saving = true);
     final cfg = <String, dynamic>{
       if (keys.contains('deviceId')) 'deviceId': _selectedDeviceId,
       if (keys.contains('monitorId')) 'monitorId': _selectedMonitorId,
       if (keys.contains('timeframe')) 'timeframe': _timeframe,
-      if (keys.contains('warningThreshold'))
-        'warningThreshold': parseDoubleOrNull(_warnCtrl.text) ?? 75,
-      if (keys.contains('criticalThreshold'))
-        'criticalThreshold': parseDoubleOrNull(_critCtrl.text) ?? 90,
+      if (keys.contains('warningThreshold')) 'warningThreshold': warning,
+      if (keys.contains('criticalThreshold')) 'criticalThreshold': critical,
     };
     final existing = widget.existing;
     final entry = widget.entry;
@@ -751,6 +854,7 @@ class _DashboardWidgetConfigSheetBodyState
         if (keys.contains('deviceId')) ...<Widget>[
           const SizedBox(height: 12),
           AppDropdownFormField<int?>(
+            key: ValueKey<String>('device-$safeDeviceId'),
             initialValue: safeDeviceId,
             decoration: const InputDecoration(labelText: 'Dispositivo'),
             items: <DropdownMenuItem<int?>>[
@@ -770,6 +874,7 @@ class _DashboardWidgetConfigSheetBodyState
         if (keys.contains('monitorId')) ...<Widget>[
           const SizedBox(height: 12),
           AppDropdownFormField<int?>(
+            key: ValueKey<String>('monitor-$safeMonitorId'),
             initialValue: safeMonitorId,
             decoration: const InputDecoration(labelText: 'Monitor'),
             items: <DropdownMenuItem<int?>>[
@@ -825,7 +930,7 @@ class _DashboardWidgetConfigSheetBodyState
               TextField(
                 controller: _warnCtrl,
                 keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Alerta (%)'),
+                decoration: const InputDecoration(labelText: 'Aviso (%)'),
               ),
               TextField(
                 controller: _critCtrl,
@@ -833,6 +938,13 @@ class _DashboardWidgetConfigSheetBodyState
                 decoration: const InputDecoration(labelText: 'Crítico (%)'),
               ),
             ],
+          ),
+        ],
+        if (_thresholdError != null) ...<Widget>[
+          const SizedBox(height: 8),
+          Text(
+            _thresholdError!,
+            style: TextStyle(color: context.colorScheme.error),
           ),
         ],
         const SizedBox(height: 18),

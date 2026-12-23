@@ -14,9 +14,14 @@
 //! a escrita no banco que originou o evento.
 
 use loco_rs::app::AppContext;
+use sea_orm::{ConnectionTrait, EntityTrait};
 use serde_json::{json, Value};
 
-use crate::{events::EventBus, models::alert_events};
+use crate::{
+    events::EventBus,
+    models::{alert_events, devices, monitors},
+    shared::errors::AppResult,
+};
 
 /// O evento serializado completo, no formato que a Central de Alertas consome.
 ///
@@ -52,9 +57,29 @@ pub fn event_payload(event: &alert_events::Model) -> Value {
     })
 }
 
+/// Acrescenta `device` e `monitor` (`{ id, name }`), como em `GET /api/alerts`:
+/// a tela mostra o nome do alvo sem consultar a API a cada aviso.
+async fn with_target_names<C: ConnectionTrait>(db: &C, payload: &mut Value) -> AppResult<()> {
+    let id = |payload: &Value, key: &str| payload.get(key).and_then(Value::as_i64);
+    if let Some(id) = id(payload, "deviceId") {
+        if let Some(device) = devices::Entity::find_by_id(id).one(db).await? {
+            payload["device"] = json!({ "id": id, "name": device.name });
+        }
+    }
+    if let Some(id) = id(payload, "monitorId") {
+        if let Some(monitor) = monitors::Entity::find_by_id(id).one(db).await? {
+            payload["monitor"] = json!({ "id": id, "name": monitor.name });
+        }
+    }
+    Ok(())
+}
+
 /// Publica e engole a falha com `warn!`: o CRUD já concluiu quando chegamos
 /// aqui.
-pub async fn publish(ctx: &AppContext, kind: &str, payload: Value) {
+pub async fn publish(ctx: &AppContext, kind: &str, mut payload: Value) {
+    if let Err(error) = with_target_names(&ctx.db, &mut payload).await {
+        tracing::debug!(%error, event = kind, "aviso de alerta sai sem o nome do alvo");
+    }
     if let Ok(bus) = EventBus::from_context(ctx) {
         if let Err(error) = bus.publish(&ctx.db, kind, payload).await {
             tracing::warn!(%error, event = kind, "falha ao publicar evento de alerta");

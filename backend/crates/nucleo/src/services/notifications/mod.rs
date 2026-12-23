@@ -12,9 +12,10 @@ pub mod formatter;
 pub mod http_channel;
 pub mod outbox;
 pub mod policy;
+pub mod revival;
 pub mod service;
 
-pub use contracts::{NotificationChannel, NotificationMessage, Severity};
+pub use contracts::{ChannelOutcome, NotificationChannel, NotificationMessage, Severity};
 /// O contrato dos canais mora no núcleo (o resumo da IA também o usa).
 pub use netmonitor_core::notifications::contracts;
 pub use policy::{NotificationKind, NotificationPolicy};

@@ -12,6 +12,7 @@ export 'choice_card.dart';
 export 'code_viewer.dart';
 export 'confirm_action_dialog.dart';
 export 'dividers_helper.dart';
+export 'inline_error_panel.dart';
 export 'key_value_row.dart';
 export 'kpi_card.dart';
 export 'menu_customize_sheet.dart';

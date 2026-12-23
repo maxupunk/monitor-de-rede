@@ -1,9 +1,12 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/form_validators.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/core/models/operations_models.dart';
+import 'package:netmonitor_app/features/core/presentation/alerts/alert_presentation.dart';
 import 'package:netmonitor_app/features/core/providers/maintenance_windows_provider.dart';
 import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -39,6 +42,9 @@ class _MaintenanceWindowsPageState
     super.dispose();
   }
 
+  String _scopeOf(MonitorsState refs, MaintenanceWindow window) =>
+      describeScope(refs, siteId: window.siteId, deviceId: window.deviceId);
+
   Future<void> _openForm([MaintenanceWindow? existing]) async {
     await showAdaptiveFormSheet<void>(
       context: context,
@@ -46,15 +52,50 @@ class _MaintenanceWindowsPageState
           ? 'Nova janela de manutenção'
           : 'Editar janela de manutenção',
       subtitle:
-          'Alertas ficam suprimidos para o escopo escolhido durante o período.',
+          'Os avisos do escopo escolhido não são enviados no período. Os '
+          'alertas continuam aparecendo na Central de Alertas.',
       maxWidth: 600,
       builder: (_) => _MaintenanceWindowFormSheetBody(existing: existing),
+    );
+  }
+
+  void _clearFilters() => setState(() {
+    _statusFilter = 'all';
+    _searchCtrl.clear();
+  });
+
+  Future<void> _delete(MaintenanceWindow window, String scope) async {
+    final active = window.statusAt(DateTime.now()) == 'active';
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Excluir janela?',
+      message: active
+          ? 'A janela "${window.name}" está em curso. Os avisos de $scope '
+                'voltam a ser enviados agora.'
+          : 'A janela "${window.name}" será removida.',
+      confirmLabel: 'Excluir',
+    );
+    if (!confirmed || !mounted) return;
+    final deleted = await ref
+        .read(maintenanceWindowsProvider.notifier)
+        .deleteWindow(window.id);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          deleted
+              ? 'Janela "${window.name}" excluída.'
+              : (ref.read(maintenanceWindowsProvider).error ??
+                    'Erro ao excluir janela de manutenção.'),
+        ),
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(maintenanceWindowsProvider);
+    final refs = ref.watch(monitorsProvider);
     final auth = ref.watch(authProvider);
     final now = DateTime.now();
     final q = _searchCtrl.text.trim().toLowerCase();
@@ -66,6 +107,7 @@ class _MaintenanceWindowsPageState
           if (q.isNotEmpty) {
             final match =
                 w.name.toLowerCase().contains(q) ||
+                _scopeOf(refs, w).toLowerCase().contains(q) ||
                 (w.description?.toLowerCase().contains(q) ?? false);
             if (!match) return false;
           }
@@ -133,7 +175,7 @@ class _MaintenanceWindowsPageState
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'Programe paradas planejadas sem gerar alertas falsos',
+                          'Programe paradas sem receber aviso do que você já espera',
                           style: context.textTheme.bodyMedium?.copyWith(
                             color: scheme.onSurfaceVariant,
                           ),
@@ -170,22 +212,43 @@ class _MaintenanceWindowsPageState
                 ],
               ),
               const SizedBox(height: 14),
-              if (state.loading && state.windows.isEmpty)
-                const LoadingStateView(
-                  message: 'Carregando janelas de manutenção...',
-                )
-              else if (state.error != null && state.windows.isEmpty)
-                ErrorStateView(
-                  message: state.error!,
+              if (state.listError != null && state.loaded) ...<Widget>[
+                InlineErrorPanel(
+                  message:
+                      'A lista pode estar desatualizada. '
+                      '${state.listError}',
                   onRetry: () => ref
                       .read(maintenanceWindowsProvider.notifier)
                       .fetchWindows(),
+                ),
+                const SizedBox(height: 10),
+              ],
+              if (!state.loaded && state.listError == null)
+                const LoadingStateView(
+                  message: 'Carregando janelas de manutenção...',
+                )
+              else if (state.listError != null && !state.loaded)
+                ErrorStateView(
+                  message: state.listError!,
+                  onRetry: () => ref
+                      .read(maintenanceWindowsProvider.notifier)
+                      .fetchWindows(),
+                )
+              else if (filtered.isEmpty && state.windows.isNotEmpty)
+                EmptyStateView(
+                  title: 'Nada encontrado',
+                  description: 'Nenhuma janela combina com o filtro.',
+                  icon: Icons.filter_alt_off_outlined,
+                  action: OutlinedButton(
+                    onPressed: _clearFilters,
+                    child: const Text('Limpar filtros'),
+                  ),
                 )
               else if (filtered.isEmpty)
                 EmptyStateView(
                   title: 'Nenhuma janela de manutenção',
                   description:
-                      'Crie uma janela para silenciar alertas durante intervenções programadas.',
+                      'Crie uma janela para não receber avisos durante intervenções programadas.',
                   icon: Icons.build_circle_outlined,
                   action: auth.canWrite
                       ? FilledButton.icon(
@@ -205,9 +268,7 @@ class _MaintenanceWindowsPageState
                         'scheduled' => ('Agendada', SemanticTone.info),
                         _ => ('Encerrada', SemanticTone.secondary),
                       };
-                      final scopeLabel = w.deviceId != null
-                          ? 'Dispositivo #${w.deviceId}'
-                          : (w.siteId != null ? 'Site #${w.siteId}' : 'Global');
+                      final scopeLabel = _scopeOf(refs, w);
 
                       return SectionCard(
                         title: w.name,
@@ -251,38 +312,7 @@ class _MaintenanceWindowsPageState
                                     label: const Text('Editar'),
                                   ),
                                   OutlinedButton.icon(
-                                    onPressed: () async {
-                                      final ok = await showConfirmActionDialog(
-                                        context: context,
-                                        title: 'Excluir janela?',
-                                        message:
-                                            'A janela "${w.name}" será removida.',
-                                        confirmLabel: 'Excluir',
-                                      );
-                                      if (ok) {
-                                        final deleted = await ref
-                                            .read(
-                                              maintenanceWindowsProvider
-                                                  .notifier,
-                                            )
-                                            .deleteWindow(w.id);
-                                        if (!deleted && context.mounted) {
-                                          final err = ref
-                                              .read(maintenanceWindowsProvider)
-                                              .error;
-                                          ScaffoldMessenger.of(
-                                            context,
-                                          ).showSnackBar(
-                                            SnackBar(
-                                              content: Text(
-                                                err ??
-                                                    'Erro ao excluir janela de manutenção.',
-                                              ),
-                                            ),
-                                          );
-                                        }
-                                      }
-                                    },
+                                    onPressed: () => _delete(w, scopeLabel),
                                     icon: Icon(
                                       Icons.delete_outline,
                                       size: 18,
@@ -311,6 +341,14 @@ class _MaintenanceWindowsPageState
       },
     );
   }
+}
+
+String _offsetLabel(DateTime at) {
+  final minutes = at.timeZoneOffset.inMinutes;
+  final sign = minutes < 0 ? '-' : '+';
+  final rest = minutes.abs() % 60;
+  return '$sign${minutes.abs() ~/ 60}'
+      '${rest == 0 ? '' : ':${rest.toString().padLeft(2, '0')}'}';
 }
 
 class _MaintenanceWindowFormSheetBody extends ConsumerStatefulWidget {
@@ -365,8 +403,8 @@ class _MaintenanceWindowFormSheetBodyState
     final date = await showDatePicker(
       context: ctx,
       initialDate: initial,
-      firstDate: DateTime(2024),
-      lastDate: DateTime(2035),
+      firstDate: DateTime(math.min(2024, initial.year)),
+      lastDate: DateTime(math.max(DateTime.now().year, initial.year) + 10),
     );
     if (date == null || !ctx.mounted) return null;
     final time = await showTimePicker(
@@ -376,6 +414,14 @@ class _MaintenanceWindowFormSheetBodyState
     if (time == null) return null;
     return DateTime(date.year, date.month, date.day, time.hour, time.minute);
   }
+
+  /// O início leva o término junto: a duração combinada continua valendo.
+  void _moveStart(DateTime picked) => setState(() {
+    final duration = _endsAt.difference(_startsAt);
+    _startsAt = picked;
+    if (!duration.isNegative) _endsAt = picked.add(duration);
+    _error = null;
+  });
 
   Future<void> _save() async {
     if (_saving) return;
@@ -392,6 +438,10 @@ class _MaintenanceWindowFormSheetBodyState
     }
     if (!_endsAt.isAfter(_startsAt)) {
       setState(() => _error = 'O término deve ser posterior ao início.');
+      return;
+    }
+    if (widget.existing == null && !_endsAt.isAfter(DateTime.now())) {
+      setState(() => _error = 'O término já passou: a janela não valeria.');
       return;
     }
     setState(() {
@@ -429,12 +479,6 @@ class _MaintenanceWindowFormSheetBodyState
   @override
   Widget build(BuildContext context) {
     final monitorsState = ref.watch(monitorsProvider);
-    final safeSiteId = monitorsState.sites.any((s) => s.id == _siteId)
-        ? _siteId
-        : null;
-    final safeDeviceId = monitorsState.devices.any((d) => d.id == _deviceId)
-        ? _deviceId
-        : null;
 
     return Form(
       key: _formKey,
@@ -483,7 +527,8 @@ class _MaintenanceWindowFormSheetBodyState
           if (_scope == 'site') ...<Widget>[
             const SizedBox(height: 12),
             AppDropdownFormField<int?>(
-              initialValue: safeSiteId,
+              key: ValueKey<String>('sites-$_siteId'),
+              initialValue: _siteId,
               decoration: const InputDecoration(labelText: 'Site'),
               items: <DropdownMenuItem<int?>>[
                 const DropdownMenuItem<int?>(
@@ -493,6 +538,12 @@ class _MaintenanceWindowFormSheetBodyState
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
+                if (_siteId != null &&
+                    !monitorsState.sites.any((s) => s.id == _siteId))
+                  DropdownMenuItem<int?>(
+                    value: _siteId,
+                    child: Text('Site #$_siteId'),
+                  ),
                 for (final s in monitorsState.sites)
                   DropdownMenuItem<int?>(
                     value: s.id,
@@ -505,7 +556,8 @@ class _MaintenanceWindowFormSheetBodyState
           if (_scope == 'device') ...<Widget>[
             const SizedBox(height: 12),
             AppDropdownFormField<int?>(
-              initialValue: safeDeviceId,
+              key: ValueKey<String>('devices-$_deviceId'),
+              initialValue: _deviceId,
               decoration: const InputDecoration(labelText: 'Dispositivo'),
               items: <DropdownMenuItem<int?>>[
                 const DropdownMenuItem<int?>(
@@ -515,6 +567,12 @@ class _MaintenanceWindowFormSheetBodyState
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
+                if (_deviceId != null &&
+                    !monitorsState.devices.any((d) => d.id == _deviceId))
+                  DropdownMenuItem<int?>(
+                    value: _deviceId,
+                    child: Text('Dispositivo #$_deviceId'),
+                  ),
                 for (final d in monitorsState.devices)
                   DropdownMenuItem<int?>(
                     value: d.id,
@@ -534,7 +592,7 @@ class _MaintenanceWindowFormSheetBodyState
               onPressed: () async {
                 final picked = await _pickDateTime(context, _startsAt);
                 if (picked != null && mounted) {
-                  setState(() => _startsAt = picked);
+                  _moveStart(picked);
                 }
               },
               child: const Text('Alterar'),
@@ -549,10 +607,31 @@ class _MaintenanceWindowFormSheetBodyState
               onPressed: () async {
                 final picked = await _pickDateTime(context, _endsAt);
                 if (picked != null && mounted) {
-                  setState(() => _endsAt = picked);
+                  setState(() {
+                    _endsAt = picked;
+                    _error = null;
+                  });
                 }
               },
               child: const Text('Alterar'),
+            ),
+          ),
+          Text(
+            _endsAt.isAfter(_startsAt)
+                ? 'Duração: ${formatTimeSpan(_startsAt, _endsAt)}. Horários '
+                      'no fuso deste aparelho (UTC${_offsetLabel(_startsAt)}).'
+                : 'O término precisa ser depois do início.',
+            style: context.textTheme.bodySmall,
+          ),
+          const SizedBox(height: 8),
+          NestedPanel(
+            tone: SemanticTone.info,
+            child: Text(
+              _endsAt.isAfter(DateTime.now())
+                  ? 'O que cair durante a janela não é avisado na hora. Se '
+                        'continuar fora do ar quando ela terminar, o aviso é '
+                        'enviado.'
+                  : 'Esta janela já terminou e não segura mais nenhum aviso.',
             ),
           ),
           const SizedBox(height: 14),

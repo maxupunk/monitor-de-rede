@@ -29,11 +29,12 @@ use crate::{
             contracts::AlertStatus,
             correlation, instability, rules, silence,
         },
-        audit::AuditActor,
+        audit::{self, AuditAction, AuditActor, ResourceType},
         devices::capabilities,
         monitoring::{
             result_processor::process_result,
             runner::{run_monitor, RunOptions},
+            scheduler::measure_on_probe,
         },
         shared::{
             errors::{AppError, AppResult},
@@ -50,6 +51,10 @@ use crate::{
 
 /// Teto do modo array de `GET /api/alerts` (§5.4).
 const ALERTS_ARRAY_LIMIT: u64 = 100;
+
+/// Teto dos alertas **abertos** nesse modo. É só proteção: a aba "Ativos" sai
+/// desta lista, e um aberto que não coubesse some da tela sem ter fechado.
+const OPEN_ALERTS_LIMIT: u64 = 2_000;
 
 // --- Regras -----------------------------------------------------------------
 
@@ -191,6 +196,7 @@ async fn catalog_index(
 
 async fn catalog_apply(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Json(input): Json<CatalogApplyInput>,
 ) -> AppResult<Response> {
     let keys = input.keys.unwrap_or_default();
@@ -208,6 +214,15 @@ async fn catalog_apply(
     let result = catalog::apply_scoped(&ctx.db, &keys, escopo).await?;
     for rule in &result.created {
         rules::publish(&ctx, "alert_rule:created", rule_event_payload(rule)).await;
+        audit::record(
+            &ctx.db,
+            &headers,
+            AuditAction::Create,
+            ResourceType::AlertRule,
+            (rule.id, &rule.name),
+            "Criou a regra a partir do catálogo",
+        )
+        .await;
     }
 
     let created: Vec<AlertRuleResponse> = result
@@ -235,7 +250,17 @@ async fn index(
     let base = alert_events::Entity::find().order_by_desc(alert_events_entity::Column::Id);
 
     let Some(page) = query.page else {
-        let events = base.limit(ALERTS_ARRAY_LIMIT).all(&ctx.db).await?;
+        // Os abertos entram todos, por mais antigos que sejam; o que completa a
+        // lista são os mais recentes.
+        let open = base
+            .clone()
+            .filter(alert_events_entity::Column::Status.is_in(AlertStatus::OPEN))
+            .limit(OPEN_ALERTS_LIMIT)
+            .all(&ctx.db)
+            .await?;
+        let mut events = base.limit(ALERTS_ARRAY_LIMIT).all(&ctx.db).await?;
+        let listed: std::collections::HashSet<i64> = events.iter().map(|event| event.id).collect();
+        events.extend(open.into_iter().filter(|event| !listed.contains(&event.id)));
         return Ok(format::json(serialize_events(&ctx.db, events).await?)?);
     };
 
@@ -258,14 +283,16 @@ async fn instability_index(
     State(ctx): State<AppContext>,
     Query(query): Query<InstabilityQuery>,
 ) -> AppResult<Response> {
-    Ok(format::json(
-        instability::load(
-            &ctx.db,
-            query.hours.unwrap_or(instability::DEFAULT_HOURS),
-            query.scope_key.as_deref(),
-        )
-        .await?,
-    )?)
+    let mut ranking = instability::load(
+        &ctx.db,
+        query.hours.unwrap_or(instability::DEFAULT_HOURS),
+        query.scope_key.as_deref(),
+    )
+    .await?;
+    if let Some(limit) = query.limit {
+        ranking.truncate(limit);
+    }
+    Ok(format::json(ranking)?)
 }
 
 /// Executa a checagem em tempo real do alvo do alerta (se for um monitor) e,
@@ -274,25 +301,26 @@ async fn instability_index(
 ///
 /// Devolve o evento recarregado do banco: o `process_result` pode tê-lo
 /// resolvido por dentro, e responder com a cópia antiga mostraria ao operador
-/// um alerta ativo que já não existe.
+/// um alerta ativo que já não existe. O booleano diz que quem mede é um agente
+/// remoto e a resposta dele ainda vem: nada foi conferido agora.
 async fn check_and_resolve(
     ctx: &AppContext,
     event: alert_events::Model,
-) -> AppResult<alert_events::Model> {
+) -> AppResult<(alert_events::Model, bool)> {
     if event.status == AlertStatus::Resolved.as_str() {
-        return Ok(event);
+        return Ok((event, false));
     }
     let Some(monitor_id) = event.monitor_id else {
-        return Ok(event);
+        return Ok((event, false));
     };
     let Some(monitor) = monitors::Entity::find_by_id(monitor_id)
         .one(&ctx.db)
         .await?
     else {
-        return Ok(event);
+        return Ok((event, false));
     };
     if !monitor.enabled {
-        return Ok(event);
+        return Ok((event, false));
     }
 
     let Some(_guard) =
@@ -302,42 +330,52 @@ async fn check_and_resolve(
             monitor_id,
             "verificação do alerta ignorada: monitor já em execução"
         );
-        return Ok(event);
+        return Ok((event, false));
     };
 
     // Falha de execução não invalida o alerta: mantém-se a avaliação pelo
     // estado atual, que continua sendo a fonte canônica.
     let execution_configuration =
         crate::services::monitoring::ping_diagnostics::prepare_configuration(ctx, &monitor).await?;
-    match run_monitor(
-        ctx,
+    let timeout_ms = crate::services::monitoring::execution_guard::calculate_smart_timeout_seconds(
         &monitor.r#type,
-        &execution_configuration,
-        RunOptions {
-            timeout_ms: Some(
-                crate::services::monitoring::execution_guard::calculate_smart_timeout_seconds(
-                    &monitor.r#type,
-                    monitor.interval_seconds,
-                ) as u64
-                    * 1_000,
-            ),
-        },
-    )
-    .await
-    {
-        Ok(result) => {
+        monitor.interval_seconds,
+    ) as u64
+        * 1_000;
+    let measured = if let Some(probe_id) = monitor.probe_id {
+        // Quem mede é o agente: daqui o alvo pode nem ter rota.
+        measure_on_probe(
+            ctx,
+            &monitor,
+            probe_id,
+            &execution_configuration,
+            timeout_ms,
+        )
+        .await
+    } else {
+        let options = RunOptions {
+            timeout_ms: Some(timeout_ms),
+        };
+        run_monitor(ctx, &monitor.r#type, &execution_configuration, options)
+            .await
+            .map(Some)
+    };
+    match measured {
+        Ok(Some(result)) => {
             process_result(ctx, monitor.id, &result, monitor.probe_id).await?;
         }
+        Ok(None) => return Ok((event, true)),
         Err(error) => {
             tracing::warn!(%error, monitor_id, "verificação do alerta não pôde ser executada");
-            return Ok(event);
+            return Ok((event, false));
         }
     }
 
-    Ok(alert_events::Entity::find_by_id(event.id)
+    let event = alert_events::Entity::find_by_id(event.id)
         .one(&ctx.db)
         .await?
-        .unwrap_or(event))
+        .unwrap_or(event);
+    Ok((event, false))
 }
 
 async fn load_event(ctx: &AppContext, id: i64) -> AppResult<alert_events::Model> {
@@ -355,8 +393,12 @@ async fn serialize_one(
     Ok(serialize_event(event, &relations))
 }
 
-async fn acknowledge(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
-    let event = check_and_resolve(&ctx, load_event(&ctx, id).await?).await?;
+async fn acknowledge(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    let (event, _) = check_and_resolve(&ctx, load_event(&ctx, id).await?).await?;
 
     if event.status == AlertStatus::Resolved.as_str() {
         return Ok(format::json(json!({
@@ -369,6 +411,9 @@ async fn acknowledge(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppR
     let event = alert_actions::acknowledge(&ctx, event).await?;
     // A recuperação pode ter fechado o alerta no meio do caminho.
     let resolved = event.status == AlertStatus::Resolved.as_str();
+    if !resolved {
+        audit_event(&ctx, &headers, &event, "Reconheceu o alerta".to_string()).await;
+    }
 
     Ok(format::json(json!({
         "message": if resolved {
@@ -382,7 +427,7 @@ async fn acknowledge(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppR
 }
 
 async fn verify(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
-    let event = check_and_resolve(&ctx, load_event(&ctx, id).await?).await?;
+    let (event, pending) = check_and_resolve(&ctx, load_event(&ctx, id).await?).await?;
     let resolved = event.status == AlertStatus::Resolved.as_str();
     // Sem monitor não há o que checar de novo: dizer "continua ativo" seria
     // afirmar algo que ninguém observou.
@@ -392,17 +437,39 @@ async fn verify(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult
             format!("Alerta #{id} resolvido com sucesso!")
         } else if !checkable {
             EVENT_ALERT_NOT_CHECKABLE.to_string()
+        } else if pending {
+            format!("Verificação do alerta #{id} enviada ao agente; se o alvo voltou, ele fecha quando a resposta chegar.")
         } else {
             format!("Alerta #{id} continua ativo: a checagem de agora ainda vê o problema.")
         },
         "event": serialize_one(&ctx, &event).await?,
         "resolved": resolved,
         "checkable": checkable,
+        "pending": pending,
     }))?)
 }
 
 /// A resposta de "verificar" para alerta de evento.
 const EVENT_ALERT_NOT_CHECKABLE: &str = "Este alerta vem de um evento (o túnel caiu, a interface mudou de estado), não de um monitor: não há checagem para repetir agora. Ele fecha sozinho quando o evento de volta chega. Se a condição já passou, encerre o alerta.";
+
+/// Quem mexeu no alerta fica na trilha: calar ou assumir um incidente é decisão
+/// de alguém.
+async fn audit_event(
+    ctx: &AppContext,
+    headers: &HeaderMap,
+    event: &alert_events::Model,
+    description: String,
+) {
+    audit::record(
+        &ctx.db,
+        headers,
+        AuditAction::Update,
+        ResourceType::AlertEvent,
+        (event.id, event.message.as_deref().unwrap_or("alerta")),
+        description,
+    )
+    .await;
+}
 
 /// `POST /api/alerts/{id}/close` — encerra o alerta à mão.
 async fn close(
@@ -411,12 +478,10 @@ async fn close(
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
     let event = alert_actions::close(&ctx, load_event(&ctx, id).await?).await?;
-    crate::services::audit::record(
-        &ctx.db,
+    audit_event(
+        &ctx,
         &headers,
-        crate::services::audit::AuditAction::Update,
-        crate::services::audit::ResourceType::AlertEvent,
-        (id, event.message.as_deref().unwrap_or("alerta")),
+        &event,
         "Encerrou o alerta manualmente".to_string(),
     )
     .await;
@@ -455,7 +520,7 @@ async fn verify_all(State(ctx): State<AppContext>) -> AppResult<Response> {
         .cloned()
         .collect();
 
-    let outcomes: Vec<AppResult<alert_events::Model>> = stream::iter(representative_events)
+    let outcomes: Vec<AppResult<(alert_events::Model, bool)>> = stream::iter(representative_events)
         .map(|event| {
             let ctx = ctx.clone();
             async move { check_and_resolve(&ctx, event).await }
@@ -463,8 +528,10 @@ async fn verify_all(State(ctx): State<AppContext>) -> AppResult<Response> {
         .buffer_unordered(8)
         .collect()
         .await;
+    let mut pending_count = 0;
     for outcome in outcomes {
-        outcome?;
+        let (_, pending) = outcome?;
+        pending_count += usize::from(pending);
     }
 
     let checkable_ids: Vec<i64> = checkable.iter().map(|event| event.id).collect();
@@ -479,6 +546,11 @@ async fn verify_all(State(ctx): State<AppContext>) -> AppResult<Response> {
     };
     let mut message =
         format!("{resolved_count} de {total_checked} alerta(s) de monitor resolvido(s)");
+    if pending_count > 0 {
+        message.push_str(&format!(
+            "; {pending_count} verificação(ões) enviada(s) ao agente, com resposta a caminho"
+        ));
+    }
     if !event_driven.is_empty() {
         message.push_str(&format!(
             "; {} alerta(s) de evento fecham sozinhos quando o evento de volta chega",
@@ -490,11 +562,13 @@ async fn verify_all(State(ctx): State<AppContext>) -> AppResult<Response> {
         "totalChecked": total_checked,
         "resolvedCount": resolved_count,
         "eventDriven": event_driven.len(),
+        "pendingCount": pending_count,
     }))?)
 }
 
 async fn silence_alert(
     State(ctx): State<AppContext>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     body: String,
 ) -> AppResult<Response> {
@@ -505,13 +579,45 @@ async fn silence_alert(
         .minutes
         .or(input.duration_minutes)
         .filter(|value| *value > 0)
-        .unwrap_or(silence::DEFAULT_SILENCE_MINUTES);
+        .unwrap_or(silence::DEFAULT_SILENCE_MINUTES)
+        .min(silence::MAX_SILENCE_MINUTES);
     let event = alert_actions::silence(&ctx, load_event(&ctx, id).await?, duration).await?;
+    if event.status != AlertStatus::Resolved.as_str() {
+        let description = format!("Silenciou o alerta por {duration} minutos");
+        audit_event(&ctx, &headers, &event, description).await;
+    }
     let serialized = serialize_one(&ctx, &event).await?;
 
     Ok(format::json(json!({
         "message": format!("Alerta #{id} silenciado por {duration} minutos"),
         "event": serialized,
+    }))?)
+}
+
+/// `DELETE /api/alerts/{id}/silence` — devolve o alerta à lista de ativos antes
+/// do prazo. Sem silêncio em curso, nada muda.
+async fn unsilence_alert(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    let (event, lifted) = alert_actions::unsilence(&ctx, load_event(&ctx, id).await?).await?;
+    if lifted {
+        audit_event(
+            &ctx,
+            &headers,
+            &event,
+            "Retirou o silêncio do alerta".into(),
+        )
+        .await;
+    }
+    Ok(format::json(json!({
+        "message": if lifted {
+            format!("Silêncio do alerta #{id} retirado")
+        } else {
+            format!("Alerta #{id} não estava silenciado")
+        },
+        "event": serialize_one(&ctx, &event).await?,
     }))?)
 }
 
@@ -536,7 +642,8 @@ pub async fn alerts_for_monitor(
         &ctx.db,
         alert_events::Entity::find()
             .filter(filter)
-            .order_by_desc(alert_events_entity::Column::CreatedAt),
+            .order_by_desc(alert_events_entity::Column::CreatedAt)
+            .order_by_desc(alert_events_entity::Column::Id),
         query.page.unwrap_or(1),
         query.limit.unwrap_or(20),
         |row| row,
@@ -591,6 +698,6 @@ pub fn routes() -> Routes {
         .add("/{id}/acknowledge", post(acknowledge))
         .add("/{id}/verify", post(verify))
         .add("/{id}/close", post(close))
-        .add("/{id}/silence", post(silence_alert))
+        .add("/{id}/silence", post(silence_alert).delete(unsilence_alert))
         .add("/{id}/correlation", get(correlation_index))
 }

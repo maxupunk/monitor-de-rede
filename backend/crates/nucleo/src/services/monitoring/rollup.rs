@@ -46,6 +46,19 @@ impl RollupStats {
     }
 }
 
+/// A latência de uma linha de `monitor_results`, só de quem respondeu.
+///
+/// O histórico gravado antes de o processamento descartar a latência das
+/// falhas traz zero (ping) ou o tempo limite (HTTP e TCP) nas quedas.
+const MEASURED_LATENCY_SQL: &str =
+    "CASE WHEN status IN ('down', 'unknown') THEN NULL ELSE latency_ms END";
+
+/// O mesmo critério de [`MEASURED_LATENCY_SQL`] para quem lê a linha bruta.
+#[must_use]
+pub fn measured_latency(status: &str, latency_ms: Option<f64>) -> Option<f64> {
+    latency_ms.filter(|value| value.is_finite() && !matches!(status, "down" | "unknown"))
+}
+
 /// Trunca um instante para o início da hora UTC.
 #[must_use]
 pub fn truncate_to_hour(dt: DateTime<Utc>) -> DateTime<Utc> {
@@ -333,9 +346,9 @@ where
                 SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END) AS up_checks, \
                 SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END) AS down_checks, \
                 SUM(CASE WHEN status NOT IN ('up', 'down') THEN 1 ELSE 0 END) AS unknown_checks, \
-                AVG(latency_ms) AS avg_latency_ms, \
-                MIN(latency_ms) AS min_latency_ms, \
-                MAX(latency_ms) AS max_latency_ms, \
+                AVG({MEASURED_LATENCY_SQL}) AS avg_latency_ms, \
+                MIN({MEASURED_LATENCY_SQL}) AS min_latency_ms, \
+                MAX({MEASURED_LATENCY_SQL}) AS max_latency_ms, \
                 MIN(started_at) AS first_started_at, \
                 MAX(finished_at) AS last_finished_at \
            FROM monitor_results \

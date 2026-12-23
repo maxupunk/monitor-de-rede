@@ -50,6 +50,8 @@ class _WifiWatchClientFormBodyState
     extends ConsumerState<_WifiWatchClientFormBody> {
   late final TextEditingController _nameCtrl;
   bool _saving = false;
+  String? _nameError;
+  String? _error;
 
   @override
   void initState() {
@@ -68,29 +70,43 @@ class _WifiWatchClientFormBodyState
   Future<void> _unwatch() async {
     final existing = widget.existing;
     if (existing == null || _saving) return;
-    setState(() => _saving = true);
-    await ref.read(wifiClientsProvider.notifier).unwatch(existing.id);
-    if (mounted) widget.onDone();
+    await _run(
+      () => ref.read(wifiClientsProvider.notifier).unwatch(existing.id),
+    );
+  }
+
+  Future<void> _run(Future<WifiActionOutcome<bool>> Function() action) async {
+    setState(() {
+      _saving = true;
+      _nameError = null;
+      _error = null;
+    });
+    final outcome = await action();
+    if (!mounted) return;
+    if (outcome.value == true) {
+      widget.onDone();
+    } else {
+      setState(() {
+        _saving = false;
+        _error = outcome.error;
+      });
+    }
   }
 
   Future<void> _save() async {
+    if (_saving) return;
     final trimmed = _nameCtrl.text.trim();
-    if (trimmed.isEmpty || _saving) return;
-    setState(() => _saving = true);
-    final existing = widget.existing;
-    final ok = existing != null
-        ? await ref
-              .read(wifiClientsProvider.notifier)
-              .renameWatched(existing.id, trimmed)
-        : await ref
-              .read(wifiClientsProvider.notifier)
-              .watch(widget.row.station.mac, trimmed);
-    if (!mounted) return;
-    if (ok) {
-      widget.onDone();
-    } else {
-      setState(() => _saving = false);
+    if (trimmed.isEmpty) {
+      setState(() => _nameError = 'Informe um apelido.');
+      return;
     }
+    final existing = widget.existing;
+    final notifier = ref.read(wifiClientsProvider.notifier);
+    await _run(
+      () => existing != null
+          ? notifier.renameWatched(existing.id, trimmed)
+          : notifier.watch(widget.row.station.mac, trimmed),
+    );
   }
 
   @override
@@ -101,8 +117,15 @@ class _WifiWatchClientFormBodyState
       children: <Widget>[
         TextField(
           controller: _nameCtrl,
-          decoration: const InputDecoration(labelText: 'Apelido do aparelho'),
+          decoration: InputDecoration(
+            labelText: 'Apelido do aparelho',
+            errorText: _nameError,
+          ),
         ),
+        if (_error != null) ...<Widget>[
+          const SizedBox(height: 10),
+          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
+        ],
         const SizedBox(height: 14),
         SymmetricalActionBar(
           children: <Widget>[
@@ -160,6 +183,7 @@ class WifiStationInspector extends ConsumerWidget {
     final canWrite = ref.watch(authProvider).canWrite;
     final wifi = ref.watch(wifiClientsProvider);
     final live = wifiLiveRow(wifi.rows, initial.station.mac);
+    final lastAp = wifi.snapshotFor(initial.deviceId);
     final row = live ?? initial;
     final st = row.station;
     final watched = wifi.watchedByMac[st.mac.toLowerCase()];
@@ -171,7 +195,17 @@ class WifiStationInspector extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        if (live == null)
+        if (live == null && lastAp?.status == 'failed')
+          NestedPanel(
+            tone: SemanticTone.warning,
+            child: Text(
+              '${initial.deviceName} não respondeu à última leitura '
+              '(${lastAp!.error ?? 'sem detalhe'}), então não dá para saber se '
+              'o aparelho continua conectado. Os dados abaixo são da leitura '
+              'anterior.',
+            ),
+          )
+        else if (live == null)
           const NestedPanel(
             tone: SemanticTone.warning,
             child: Text(
@@ -214,7 +248,7 @@ class WifiStationInspector extends ConsumerWidget {
         KeyValueRow(
           label: 'Sinal (RSSI)',
           value:
-              '${formatSignalDbm(st.signalDbm)} (${wifiSignalGradeLabel(st.signalGrade)})',
+              '${formatSignalDbm(st.signalDbm)} (${wifiGradeLabel(st.signalGrade)})',
         ),
         if (st.snrDb != null)
           KeyValueRow(label: 'SNR', value: '${st.snrDb} dB'),
@@ -350,13 +384,18 @@ class WifiStationInspector extends ConsumerWidget {
         if (pingState?.result != null) ...<Widget>[
           const SizedBox(height: 10),
           NestedPanel(
-            tone: pingState!.result!.lossPct == 0
-                ? SemanticTone.success
-                : SemanticTone.warning,
+            tone: switch (pingState!.result!) {
+              WifiPingResultModel(received: 0) => SemanticTone.error,
+              WifiPingResultModel(lossPct: 0) => SemanticTone.success,
+              _ => SemanticTone.warning,
+            },
             child: Text(
-              'Ping do AP até ${pingState.result!.target}: '
-              '${formatLatency(pingState.result!.avgMs)} · '
-              '${pingState.result!.received}/${pingState.result!.sent} recebidos',
+              pingState.result!.received == 0
+                  ? 'Ping do AP até ${pingState.result!.target}: '
+                        'nenhuma resposta (0/${pingState.result!.sent})'
+                  : 'Ping do AP até ${pingState.result!.target}: '
+                        '${formatLatency(pingState.result!.avgMs)} · '
+                        '${pingState.result!.received}/${pingState.result!.sent} recebidos',
             ),
           ),
         ] else if (pingState?.error != null) ...<Widget>[
@@ -373,6 +412,13 @@ class WifiStationInspector extends ConsumerWidget {
         const SizedBox(height: 6),
         if (roamHist?.loading == true)
           const LinearProgressIndicator()
+        else if (roamHist?.error != null)
+          InlineErrorPanel(
+            message: roamHist!.error!,
+            onRetry: () => ref
+                .read(wifiClientsProvider.notifier)
+                .fetchRoaming(initial.station.mac),
+          )
         else if (roamHist == null || roamHist.events.isEmpty)
           Text(
             'Nenhuma troca de AP registrada.',

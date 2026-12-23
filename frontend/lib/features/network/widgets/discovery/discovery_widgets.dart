@@ -6,6 +6,20 @@ import 'package:netmonitor_app/features/network/providers/sites_networks_provide
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
+/// Rótulo e cor da situação de uma varredura.
+({String label, SemanticTone tone}) scanStatusPresentation(String raw) {
+  return switch (raw.trim().toLowerCase()) {
+    'running' || 'scanning' => (label: 'Varrendo', tone: SemanticTone.info),
+    'pending' || 'queued' => (label: 'Na fila', tone: SemanticTone.info),
+    'idle' => (label: 'Iniciando', tone: SemanticTone.info),
+    'completed' => (label: 'Concluída', tone: SemanticTone.success),
+    'failed' => (label: 'Falhou', tone: SemanticTone.error),
+    'cancelled' ||
+    'canceled' => (label: 'Cancelada', tone: SemanticTone.warning),
+    _ => (label: 'Situação desconhecida', tone: SemanticTone.secondary),
+  };
+}
+
 class DiscoveryTopBar extends StatelessWidget {
   const DiscoveryTopBar({
     super.key,
@@ -193,24 +207,18 @@ class DiscoveryControlCard extends StatelessWidget {
   final VoidCallback onCancelScan;
   final VoidCallback onDismissStatus;
 
-  String _statusLabel(String raw) {
-    return switch (raw.toLowerCase()) {
-      'running' || 'scanning' => 'Varrendo',
-      'completed' => 'Concluída',
-      'failed' => 'Falhou',
-      'cancelled' || 'canceled' => 'Cancelada',
-      _ => raw,
-    };
-  }
-
   @override
   Widget build(BuildContext context) {
     final scan = discovery.scan;
-    final statusTone = scan.status == 'failed'
-        ? SemanticTone.error
-        : scan.status == 'completed'
-        ? SemanticTone.success
-        : SemanticTone.info;
+    // O snapshot da varredura nova ainda não chegou: o que está na memória é
+    // da anterior.
+    final starting = discovery.starting && !scan.isActive;
+    final status = scanStatusPresentation(starting ? 'idle' : scan.status);
+    final statusTone = status.tone;
+    final scannedNetwork = networks
+        .where((n) => n.id == scan.networkId)
+        .firstOrNull
+        ?.name;
     final statusPair = context.semanticColors.resolve(
       statusTone,
       context.colorScheme,
@@ -297,9 +305,19 @@ class DiscoveryControlCard extends StatelessWidget {
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
-                            discovery.isScanning
-                                ? '${_statusLabel(scan.status)} · ${scan.phase}'
-                                : '${_statusLabel(scan.status)} · ${countNoun(scan.hosts.length, 'host', 'hosts')}',
+                            <String>[
+                              status.label,
+                              if (!starting) ...<String>[
+                                ?scannedNetwork,
+                                discovery.isScanning
+                                    ? scan.phaseLabel
+                                    : countNoun(
+                                        scan.hosts.length,
+                                        'host',
+                                        'hosts',
+                                      ),
+                              ],
+                            ].join(' · '),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: context.textTheme.labelMedium?.copyWith(
@@ -309,14 +327,15 @@ class DiscoveryControlCard extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(width: 6),
-                        Text(
-                          '${scan.progressCurrent}/${scan.progressTotal}',
-                          style: context.textTheme.labelSmall?.copyWith(
-                            color: statusPair.onContainer,
-                            fontWeight: FontWeight.w700,
-                            fontFamily: 'monospace',
+                        if (!starting && scan.progressTotal > 0)
+                          Text(
+                            '${scan.progressCurrent}/${scan.progressTotal}',
+                            style: context.textTheme.labelSmall?.copyWith(
+                              color: statusPair.onContainer,
+                              fontWeight: FontWeight.w700,
+                              fontFamily: 'monospace',
+                            ),
                           ),
-                        ),
                         if (!discovery.isScanning && scan.status != 'failed')
                           IconButton(
                             visualDensity: VisualDensity.compact,
@@ -341,13 +360,13 @@ class DiscoveryControlCard extends StatelessWidget {
                         borderRadius: BorderRadius.circular(4),
                         child: LinearProgressIndicator(
                           minHeight: 4,
-                          value: scan.progressTotal > 0
+                          value: !starting && scan.progressTotal > 0
                               ? (scan.progressPercent / 100.0).clamp(0.0, 1.0)
                               : null,
                         ),
                       ),
                     ],
-                    if (scan.error != null) ...<Widget>[
+                    if (!starting && scan.error != null) ...<Widget>[
                       const SizedBox(height: 4),
                       Text(
                         scan.error!,
@@ -384,6 +403,10 @@ class DiscoveryResultsTab extends StatelessWidget {
     required this.onAdoptSingle,
     required this.onOpenDetails,
     required this.onRefresh,
+    this.adopting = false,
+    this.inventoryError,
+    this.onRetryInventory,
+    this.onCreateNetwork,
   });
 
   final List<StreamedDiscoveryHost> hosts;
@@ -392,6 +415,16 @@ class DiscoveryResultsTab extends StatelessWidget {
   final int managedCount;
   final Set<String> managedIps;
   final bool canWrite;
+
+  /// Uma adoção em lote está em curso.
+  final bool adopting;
+
+  /// A lista de dispositivos não carregou: "novo" e "gerenciado" não valem.
+  final String? inventoryError;
+  final VoidCallback? onRetryInventory;
+
+  /// Presente quando não há rede cadastrada para varrer.
+  final VoidCallback? onCreateNetwork;
   final String hostFilter;
   final TextEditingController searchController;
   final VoidCallback onSearchChanged;
@@ -436,7 +469,16 @@ class DiscoveryResultsTab extends StatelessWidget {
                       ),
                     ],
                   ),
-                  if (canWrite && newCount > 1) ...<Widget>[
+                  if (inventoryError != null) ...<Widget>[
+                    const SizedBox(height: 8),
+                    InlineErrorPanel(
+                      message:
+                          'Não foi possível conferir quais equipamentos já '
+                          'estão cadastrados: $inventoryError',
+                      onRetry: onRetryInventory ?? () {},
+                    ),
+                  ],
+                  if (canWrite && (newCount > 1 || adopting)) ...<Widget>[
                     const SizedBox(height: 8),
                     Align(
                       alignment: Alignment.centerRight,
@@ -446,12 +488,24 @@ class DiscoveryResultsTab extends StatelessWidget {
                           minimumSize: const Size(0, 36),
                           padding: const EdgeInsets.symmetric(horizontal: 12),
                         ),
-                        onPressed: onOpenBatchAdopt,
-                        icon: const Icon(
-                          Icons.playlist_add_check_outlined,
-                          size: 18,
+                        onPressed: adopting ? null : onOpenBatchAdopt,
+                        icon: adopting
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.playlist_add_check_outlined,
+                                size: 18,
+                              ),
+                        label: Text(
+                          adopting
+                              ? 'Adotando equipamentos...'
+                              : 'Adotar em lote ($newCount)',
                         ),
-                        label: Text('Adotar em lote ($newCount)'),
                       ),
                     ),
                   ],
@@ -460,14 +514,28 @@ class DiscoveryResultsTab extends StatelessWidget {
             ),
           ),
           if (hosts.isEmpty)
-            const SliverFillRemaining(
+            SliverFillRemaining(
               hasScrollBody: false,
-              child: EmptyStateView(
-                title: 'Nenhum host encontrado',
-                description:
-                    'Selecione uma rede acima e toque em "Varrer", ou ajuste os filtros.',
-                icon: Icons.radar,
-              ),
+              child: onCreateNetwork != null
+                  ? EmptyStateView(
+                      title: 'Nenhuma rede para varrer',
+                      description:
+                          'Cadastre a faixa de endereços da sua rede para '
+                          'procurar os equipamentos dela.',
+                      icon: Icons.lan_outlined,
+                      action: FilledButton.icon(
+                        onPressed: onCreateNetwork,
+                        icon: const Icon(Icons.add),
+                        label: const Text('Cadastrar rede IP'),
+                      ),
+                    )
+                  : EmptyStateView(
+                      title: 'Nenhum host encontrado',
+                      description: totalCount > 0
+                          ? 'Nenhum equipamento corresponde aos filtros.'
+                          : 'Escolha uma rede acima e inicie uma varredura.',
+                      icon: Icons.radar,
+                    ),
             )
           else
             SliverPadding(
@@ -828,8 +896,9 @@ class DiscoveryHistoryTab extends StatelessWidget {
                 return Card(
                   elevation: 2,
                   child: ListTile(
-                    leading: StatusIndicator.fromStatus(
-                      run.status,
+                    leading: StatusIndicator(
+                      label: scanStatusPresentation(run.status).label,
+                      tone: scanStatusPresentation(run.status).tone,
                       compact: true,
                     ),
                     title: Text(
@@ -840,7 +909,8 @@ class DiscoveryHistoryTab extends StatelessWidget {
                     ),
                     subtitle: Text(
                       '${countNoun(run.devicesFound, 'host encontrado', 'hosts encontrados')} · '
-                      'Iniciada: ${formatShortDateTime(run.startedAt)}',
+                      'Iniciada: ${formatShortDateTime(run.startedAt)}'
+                      '${run.error != null ? '\n${run.error}' : ''}',
                     ),
                     trailing: run.finishedAt != null
                         ? Text(formatTimeSpan(run.startedAt, run.finishedAt))
@@ -858,16 +928,28 @@ class DiscoveryConflictsTab extends StatelessWidget {
     super.key,
     required this.conflicts,
     required this.onRefresh,
+    this.error,
   });
 
   final List<NetworkConflictModel> conflicts;
+  final String? error;
   final Future<void> Function() onRefresh;
 
   @override
   Widget build(BuildContext context) {
     return RefreshIndicator(
       onRefresh: onRefresh,
-      child: conflicts.isEmpty
+      child: error != null
+          ? ListView(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              children: <Widget>[
+                InlineErrorPanel(
+                  message: 'Não foi possível verificar os conflitos: $error',
+                  onRetry: onRefresh,
+                ),
+              ],
+            )
+          : conflicts.isEmpty
           ? ListView(
               children: const <Widget>[
                 SizedBox(height: 32),
@@ -888,7 +970,7 @@ class DiscoveryConflictsTab extends StatelessWidget {
                   elevation: 2,
                   child: ListTile(
                     leading: SemanticChip(
-                      label: c.conflictType,
+                      label: c.typeLabel,
                       tone: SemanticTone.error,
                       compact: true,
                     ),

@@ -7,7 +7,7 @@
 use std::{net::IpAddr, time::Duration};
 
 use socket2::Type;
-use surge_ping::{Client, Config, PingIdentifier, PingSequence, ICMP};
+use surge_ping::{Client, Config, IcmpPacket, PingIdentifier, PingSequence, ICMP};
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_PROBE_COUNT: usize = 3;
@@ -68,6 +68,18 @@ pub fn create_icmp_client(is_ipv4: bool, ttl: Option<u32>) -> std::io::Result<Cl
         builder = builder.ttl(t);
     }
     Client::new(&builder.build())
+}
+
+/// O pacote é um eco respondido. O `surge-ping` entrega como resposta também o
+/// erro ICMP que o endereço pingado mandou ("inacessível", "proibido"); no
+/// Linux ele nem chega ao socket DGRAM, então aceitá-lo faria o mesmo alvo
+/// contar como resposta só nas outras plataformas.
+#[must_use]
+pub fn is_echo_reply(packet: &IcmpPacket) -> bool {
+    match packet {
+        IcmpPacket::V4(v4) => v4.get_icmp_type().0 == 0,
+        IcmpPacket::V6(v6) => v6.get_icmpv6_type().0 == 129,
+    }
 }
 
 /// Calcula o jitter (variação média de latência entre amostras consecutivas)
@@ -146,11 +158,11 @@ async fn run_ping_loop(
             res = pinger.ping(PingSequence(seq as u16), &payload) => res,
         };
         match ping_res {
-            Ok((_packet, rtt)) => {
+            Ok((packet, rtt)) if is_echo_reply(&packet) => {
                 let ms = duration_to_ms(rtt);
                 rtts.push(Some(ms));
             }
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 rtts.push(None);
             }
         }
@@ -211,6 +223,39 @@ fn calculate_probe_result(rtts: Vec<Option<f64>>, total_sent: usize) -> IcmpProb
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pacote ICMPv4 como chega a um socket RAW (cabeçalho IP incluído).
+    fn pacote_v4(kind: u8) -> IcmpPacket {
+        let ip_header = |payload_len: u8| {
+            let mut header = vec![0u8; 20];
+            header[0] = 0x45;
+            header[3] = 20 + payload_len;
+            header[8] = 64;
+            header[9] = 1;
+            header[12..16].copy_from_slice(&[127, 0, 0, 1]);
+            header[16..20].copy_from_slice(&[127, 0, 0, 1]);
+            header
+        };
+        let mut icmp = vec![kind, 0, 0, 0, 0, 7, 0, 1];
+        if kind != 0 {
+            // O erro devolve o cabeçalho IP e o começo do eco original.
+            icmp.extend(ip_header(8));
+            icmp.extend([8, 0, 0, 0, 0, 7, 0, 1]);
+        }
+        let mut raw = ip_header(icmp.len() as u8);
+        raw.extend(icmp);
+        let local = std::net::Ipv4Addr::LOCALHOST;
+        IcmpPacket::V4(
+            surge_ping::Icmpv4Packet::decode(&raw, Type::RAW, local, local).expect("pacote"),
+        )
+    }
+
+    #[test]
+    fn erro_icmp_nao_conta_como_resposta() {
+        assert!(is_echo_reply(&pacote_v4(0)));
+        assert!(!is_echo_reply(&pacote_v4(3)), "destino inacessível");
+        assert!(!is_echo_reply(&pacote_v4(11)), "TTL esgotado");
+    }
 
     #[test]
     fn round_two_casas_decimais() {

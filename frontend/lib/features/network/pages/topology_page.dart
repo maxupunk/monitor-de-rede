@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/network/sse_client.dart';
+import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/features/network/models/diagnostics_models.dart';
 import 'package:netmonitor_app/features/network/models/link_test_models.dart';
@@ -62,6 +64,10 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
 
   bool _editLayoutEnabled = false;
   bool _forceEngineLayout = false;
+
+  /// O desenho inteiro foi recalculado: salvar só os nós movidos deixaria o
+  /// resto no desenho antigo.
+  bool _layoutReplaced = false;
   bool _deletingEdge = false;
   int _acknowledgedRemoteRevision = 0;
 
@@ -113,7 +119,12 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
       _draggedNodeIds.clear();
       _undoStack.clear();
       _preDragSnapshot = null;
+      _layoutReplaced = false;
+      _selectedNodeId = null;
+      _selectedEdgeId = null;
     });
+    _clearPath();
+    _cancelLinkPicking();
     ref
         .read(topologyProvider.notifier)
         .fetchTopology(siteId: siteId, updateSiteFilter: true);
@@ -131,6 +142,7 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
     setState(() {
       _customPositions = computed.positions;
       _forceEngineLayout = false;
+      _layoutReplaced = true;
       _draggedNodeIds.clear();
       _undoStack.clear();
       _preDragSnapshot = null;
@@ -212,6 +224,8 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
   }
 
   Future<void> _saveLayout({List<int>? onlyNodeIds}) async {
+    final sent = _customPositions;
+    final sentMoves = Set<int>.of(_draggedNodeIds);
     final overridePositions = <int, TopologyPosition>{
       for (final entry in _customPositions.entries)
         entry.key: TopologyPosition(entry.value.dx, entry.value.dy),
@@ -219,7 +233,7 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
     final ok = await ref
         .read(topologyProvider.notifier)
         .saveLayout(
-          onlyNodeIds: onlyNodeIds,
+          onlyNodeIds: _layoutReplaced ? null : onlyNodeIds,
           overridePositions: overridePositions.isNotEmpty
               ? overridePositions
               : null,
@@ -227,13 +241,22 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
     if (!mounted) return;
     if (ok) {
       setState(() {
-        _customPositions.clear();
-        _draggedNodeIds.clear();
+        // O que foi movido enquanto salvava continua por salvar.
+        _draggedNodeIds.removeWhere(
+          (id) => sentMoves.contains(id) && _customPositions[id] == sent[id],
+        );
         _undoStack.clear();
-        _preDragSnapshot = null;
-        _acknowledgedRemoteRevision = ref
-            .read(topologyProvider)
-            .remoteLayoutRevision;
+        if (_draggedNodeIds.isEmpty) {
+          _customPositions = const <int, Offset>{};
+          _preDragSnapshot = null;
+        } else {
+          _preDragSnapshot = sent.isNotEmpty
+              ? sent
+              : offsetsFromTopologyPositions(
+                  ref.read(topologyProvider).positions,
+                );
+        }
+        _layoutReplaced = false;
       });
     }
     final msg = ok
@@ -520,6 +543,7 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
               .read(topologyProvider.notifier)
               .updateLink(existingEdge.id, payload)
         : ref.read(topologyProvider.notifier).addLink(payload),
+    readError: () => ref.read(topologyProvider).actionError,
   );
 
   Future<void> _confirmEdge(TopologyEdgeModel edge) async {
@@ -530,12 +554,15 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
           'targetInterfaceId': edge.targetInterfaceId,
           'linkType': edge.linkType,
         });
-    if (!ok && mounted) {
-      final err = ref.read(topologyProvider).actionError;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(err ?? 'Erro ao confirmar enlace.')),
-      );
-    }
+    if (!mounted) return;
+    final err = ref.read(topologyProvider).actionError;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok ? 'Enlace confirmado.' : (err ?? 'Erro ao confirmar enlace.'),
+        ),
+      ),
+    );
   }
 
   void _handleDeleteSelectedEdge() {
@@ -619,12 +646,17 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
         _applyLayoutMode(_filterSpec.layoutMode);
       case TopologyHudAction.recalculate:
         ref.read(topologyProvider.notifier).recalculateTopology().then((ok) {
-          if (!ok && mounted) {
-            final err = ref.read(topologyProvider).actionError;
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text(err ?? 'Erro ao recalcular topologia.')),
-            );
-          }
+          if (!mounted) return;
+          final err = ref.read(topologyProvider).actionError;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                ok
+                    ? 'Topologia recalculada.'
+                    : (err ?? 'Erro ao recalcular topologia.'),
+              ),
+            ),
+          );
         });
       case TopologyHudAction.addLink:
         _openLinkForm(initialSourceId: _selectedNodeId);
@@ -641,6 +673,7 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
           initialSiteId: topo.siteId,
           onSubmit: (p) =>
               ref.read(topologyProvider.notifier).createUnmanagedSwitch(p),
+          readError: () => ref.read(topologyProvider).actionError,
         );
       case TopologyHudAction.pathFinder:
         if (_pathPickingSourceId != null) {
@@ -661,6 +694,7 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
           _draggedNodeIds.clear();
           _undoStack.clear();
           _preDragSnapshot = null;
+          _layoutReplaced = false;
           _acknowledgedRemoteRevision = topo.remoteLayoutRevision;
         });
         ref.read(topologyProvider.notifier).fetchTopology();
@@ -703,8 +737,53 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
     }
   }
 
+  Widget _buildEmptyMap(TopologyState topo) => topo.siteId != null
+      ? EmptyStateView(
+          title: 'Nenhum equipamento neste site',
+          description:
+              'O mapa está filtrado por site. Os outros equipamentos continuam '
+              'cadastrados.',
+          icon: Icons.account_tree_outlined,
+          action: FilledButton.icon(
+            onPressed: () => _applySiteFilter(null),
+            icon: const Icon(Icons.public),
+            label: const Text('Ver todos os sites'),
+          ),
+        )
+      : EmptyStateView(
+          title: 'Nenhum dispositivo na topologia',
+          description:
+              'Cadastre equipamentos ou execute uma descoberta de rede.',
+          icon: Icons.account_tree_outlined,
+          action: FilledButton.icon(
+            onPressed: () => context.go('/discovery'),
+            icon: const Icon(Icons.radar),
+            label: const Text('Descobrir na rede'),
+          ),
+        );
+
+  /// Limpa os filtros de dados sem trocar o site, que recarregaria o mapa.
+  void _clearDataFilters() {
+    final siteId = _filterSpec.siteId;
+    _updateFilterSpec(
+      _filterSpec.clearDataFilters().copyWith(
+        siteId: siteId,
+        clearSiteId: siteId == null,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    // Reconectou: o que mudou durante a queda não é reenviado.
+    ref.listen(sseServiceProvider.select((s) => s.connectionState), (
+      previous,
+      next,
+    ) {
+      if (next == SseConnectionState.connected && previous != next) {
+        ref.read(topologyProvider.notifier).refreshIfLoaded();
+      }
+    });
     final topo = ref.watch(topologyProvider);
     final sites = ref.watch(sitesProvider).items;
     final devices = ref.watch(devicesProvider).items;
@@ -785,11 +864,17 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
                     ref.read(topologyProvider.notifier).fetchTopology(),
               )
             else if (topo.nodes.isEmpty)
-              const EmptyStateView(
-                title: 'Nenhum dispositivo na topologia',
-                description:
-                    'Cadastre equipamentos ou execute uma descoberta de rede.',
-                icon: Icons.account_tree_outlined,
+              _buildEmptyMap(topo)
+            else if (filterResult.visibleNodes.isEmpty)
+              EmptyStateView(
+                title: 'Nenhum equipamento com estes filtros',
+                description: 'Os filtros do mapa escondem todos eles.',
+                icon: Icons.filter_alt_off_outlined,
+                action: FilledButton.icon(
+                  onPressed: _clearDataFilters,
+                  icon: const Icon(Icons.filter_alt_off_outlined),
+                  label: const Text('Limpar filtros'),
+                ),
               )
             else
               Positioned.fill(
@@ -859,6 +944,16 @@ class _TopologyPageState extends ConsumerState<TopologyPage> {
               hasRemoteLayoutUpdate:
                   topo.remoteLayoutRevision > _acknowledgedRemoteRevision,
               rightInset: rightInset,
+              loadProblem: topo.nodes.isEmpty
+                  ? null
+                  : topo.error != null
+                  ? 'O mapa pode estar desatualizado: ${topo.error}'
+                  : topo.layoutError != null
+                  ? 'Não foi possível ler as posições salvas: '
+                        '${topo.layoutError}'
+                  : null,
+              onRetryLoad: () =>
+                  ref.read(topologyProvider.notifier).refreshIfLoaded(),
               activePath: activePath,
               pathNodeNames: resolvePathNodeNames(activePath, topo.nodes),
               pathPickingSourceName: _pathPickingSourceId != null

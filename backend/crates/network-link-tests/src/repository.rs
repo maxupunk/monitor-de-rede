@@ -370,7 +370,9 @@ pub async fn active<C: ConnectionTrait>(db: &C) -> AppResult<Vec<link_tests::Mod
         .await?)
 }
 
-/// Pernas com servidor ainda de pé num equipamento.
+/// Pernas com servidor ainda de pé num equipamento, da mais nova para a mais
+/// velha: o teste mais novo guardou como "estado anterior" o que o mais velho
+/// deixou, então é desfeito primeiro.
 ///
 /// # Errors
 ///
@@ -378,6 +380,7 @@ pub async fn active<C: ConnectionTrait>(db: &C) -> AppResult<Vec<link_tests::Mod
 pub async fn pending_cleanups<C: ConnectionTrait>(db: &C) -> AppResult<Vec<link_test_legs::Model>> {
     Ok(link_test_legs::Entity::find()
         .filter(link_test_legs::Column::Cleanup.is_not_null())
+        .order_by_desc(link_test_legs::Column::Id)
         .all(db)
         .await?)
 }

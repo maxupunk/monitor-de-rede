@@ -69,6 +69,11 @@ const REBUILD_LIMIT: u64 = 50;
 /// intervalos toleram o atraso normal do agendador sem tolerar um apagão.
 const MAX_GAP_INTERVALS: i32 = 3;
 
+/// O mesmo limite para quem não tem monitor (interface, aparelho Wi-Fi,
+/// container): o intervalo da coleta não está ao alcance do motor, e quinze
+/// minutos cobrem três ciclos de qualquer uma delas.
+const UNMONITORED_GAP: Duration = Duration::minutes(15);
+
 /// Depois de quanto tempo sem observação uma entrada em memória é varrida.
 ///
 /// Fecha o vazamento lento (F7): monitor ou regra apagados param de ser
@@ -125,7 +130,14 @@ impl ToleranceTracker {
         let tolerance = Duration::seconds(tolerance_seconds);
         let key = (rule_id, scope_key.to_string());
 
-        match self.remembered(&key, now, tolerance) {
+        let max_gap = match self.idle_for(&key, now) {
+            // A regra pode tolerar menos que o intervalo do monitor (2 min numa
+            // checagem de 5): entre uma leitura e a seguinte sempre passaria
+            // "uma tolerância inteira", e o alerta nunca abriria.
+            Some(idle) if idle > tolerance => tolerance.max(observation_gap(db, monitor_id).await?),
+            _ => tolerance,
+        };
+        match self.remembered(&key, now, max_gap) {
             Some(since) => Ok(now - since >= tolerance),
             None => {
                 // Memória vazia: ou é a primeira ocorrência, ou o processo
@@ -175,19 +187,19 @@ impl ToleranceTracker {
 
     /// A contagem em memória, se ainda valer.
     ///
-    /// Uma tolerância inteira sem observação rompe a continuidade: o que quer
-    /// que tenha acontecido nesse intervalo, ninguém viu. A entrada é
-    /// descartada e a contagem recomeça — é a mesma exigência de
-    /// "continuidade observada" que a reconstrução aplica ao histórico.
+    /// Mais que `max_gap` sem observação rompe a continuidade: o que quer que
+    /// tenha acontecido nesse intervalo, ninguém viu. A entrada é descartada e
+    /// a contagem recomeça — é a mesma exigência de "continuidade observada"
+    /// que a reconstrução aplica ao histórico.
     fn remembered(
         &self,
         key: &Key,
         now: DateTime<Utc>,
-        tolerance: Duration,
+        max_gap: Duration,
     ) -> Option<DateTime<Utc>> {
         let mut map = self.pending.lock().ok()?;
         let entry = *map.get(key)?;
-        if now - entry.last_seen_at > tolerance {
+        if now - entry.last_seen_at > max_gap {
             map.remove(key);
             return None;
         }
@@ -199,6 +211,12 @@ impl ToleranceTracker {
             },
         );
         Some(entry.since)
+    }
+
+    /// Há quanto tempo a contagem não é alimentada; `None` sem contagem.
+    fn idle_for(&self, key: &Key, now: DateTime<Utc>) -> Option<Duration> {
+        let map = self.pending.lock().ok()?;
+        map.get(key).map(|entry| now - entry.last_seen_at)
     }
 
     /// Quantas contagens estão em andamento (para os testes da memória).
@@ -223,6 +241,24 @@ impl ToleranceTracker {
             );
         }
     }
+}
+
+/// O maior silêncio entre duas observações que ainda é o ritmo normal do alvo.
+async fn observation_gap<C: ConnectionTrait>(
+    db: &C,
+    monitor_id: Option<i64>,
+) -> AppResult<Duration> {
+    let monitor = match monitor_id {
+        Some(id) => monitors::Entity::find_by_id(id).one(db).await?,
+        None => None,
+    };
+    Ok(monitor.map_or(UNMONITORED_GAP, |monitor| {
+        max_gap_of(monitor.interval_seconds)
+    }))
+}
+
+fn max_gap_of(interval_seconds: i32) -> Duration {
+    Duration::seconds(i64::from(interval_seconds.max(1)) * i64::from(MAX_GAP_INTERVALS))
 }
 
 /// Desde quando a condição bate, segundo o histórico gravado.
@@ -250,9 +286,7 @@ async fn rebuilt_since<C: ConnectionTrait>(
         .all(db)
         .await?;
 
-    let max_gap = Duration::seconds(i64::from(
-        monitor.interval_seconds.max(1) * MAX_GAP_INTERVALS,
-    ));
+    let max_gap = max_gap_of(monitor.interval_seconds);
     let mut since: Option<DateTime<Utc>> = None;
     let mut newer_at = now;
 
@@ -523,5 +557,60 @@ mod tests {
         assert!(do_motor
             .remembered(&chave(1, "monitor:1"), t0(), Duration::seconds(300))
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn tolerancia_menor_que_o_intervalo_do_monitor_ainda_dispara() {
+        use crate::test_schema::{MigratorTrait, TestMigrator as Migrator};
+        use sea_orm::{ActiveModelTrait, Set};
+        let db = sea_orm::Database::connect(
+            sea_orm::ConnectOptions::new("sqlite::memory:".to_owned())
+                .max_connections(1)
+                .min_connections(1)
+                .to_owned(),
+        )
+        .await
+        .expect("banco");
+        Migrator::up(&db, None).await.expect("migrations");
+        let monitor = monitors::ActiveModel {
+            r#type: Set("ping".into()),
+            name: Set("Alvo".into()),
+            configuration: Set(json!({})),
+            interval_seconds: Set(300),
+            timeout_seconds: Set(5),
+            retry_count: Set(0),
+            enabled: Set(true),
+            status: Set("up".into()),
+            created_at: Set(t0().into()),
+            updated_at: Set(t0().into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("monitor");
+
+        // A perda não fica no histórico: só a memória a acompanha.
+        let perda = condicao(fields::PACKET_LOSS, "gt", json!(10));
+        let memoria = ToleranceTracker::default();
+        for (monitor_id, alvo) in [(Some(monitor.id), "monitor:1"), (None, "interface:1")] {
+            let observar = |minutos| {
+                memoria.observe(
+                    &db,
+                    1,
+                    120,
+                    alvo,
+                    monitor_id,
+                    &perda,
+                    t0() + Duration::minutes(minutos),
+                )
+            };
+            assert!(!observar(0).await.unwrap(), "{alvo}: a primeira só conta");
+            assert!(observar(5).await.unwrap(), "{alvo}: dez minutos de perda");
+            // Um apagão de verdade continua rompendo a continuidade.
+            assert!(
+                !observar(60).await.unwrap(),
+                "{alvo}: ninguém viu a última hora"
+            );
+        }
     }
 }

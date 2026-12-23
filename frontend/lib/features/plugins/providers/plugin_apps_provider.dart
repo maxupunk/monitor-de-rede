@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/areas/area_contribution.dart';
 import 'package:netmonitor_app/core/navigation/nav_models.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
@@ -133,6 +134,10 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
   /// que chegue depois não sobrescreve a mais nova.
   final Map<int, int> _fleetGeneration = <int, int>{};
 
+  /// Últimos lotes terminados que o SSE entregou, mesmo com a frota ainda
+  /// carregando: a resposta pedida antes do fim não os devolve a "rodando".
+  final Map<int, PluginBatchView> _finishedBatches = <int, PluginBatchView>{};
+
   @override
   PluginAppsState build() => const PluginAppsState();
 
@@ -171,10 +176,64 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
             ),
           )
           .toList(growable: false);
-    } catch (_) {
+    } on ApiException catch (err) {
+      // Uma falha passageira não tira os aplicativos do menu; perder o acesso,
+      // sim.
+      if (!err.isForbidden && !err.isUnauthorized) return;
       state = state.copyWith(apps: const <PluginApp>[]);
       ref.read(pluginAppsNavProvider.notifier).state = const <NavApp>[];
+    } catch (_) {
+      // Resposta ilegível: fica o que já se sabia.
     }
+  }
+
+  /// O mais novo de um lote: terminado não volta a rodar, e o andamento não
+  /// anda para trás.
+  PluginBatchView _newestBatch(PluginBatchView incoming) {
+    if (!incoming.isRunning) return incoming;
+    final known =
+        _finishedBatches[incoming.id] ??
+        state.batchById(incoming.pluginId, incoming.id);
+    if (known == null) return incoming;
+    int settled(PluginBatchView batch) => batch.devices
+        .where((d) => d.status != 'pending' && d.status != 'running')
+        .length;
+    return !known.isRunning || settled(known) > settled(incoming)
+        ? known
+        : incoming;
+  }
+
+  FleetView _withNewestBatches(int pluginId, FleetView fleet) {
+    final listed = fleet.batches.map((batch) => batch.id).toSet();
+    final newest = fleet.batches.fold<int>(
+      0,
+      (max, batch) => batch.id > max ? batch.id : max,
+    );
+    return fleet.copyWith(
+      batches: List<PluginBatchView>.unmodifiable(
+        <PluginBatchView>[
+          // Começou depois de a resposta ser montada.
+          for (final batch
+              in state.fleets[pluginId]?.batches ?? const <PluginBatchView>[])
+            if (batch.id > newest && !listed.contains(batch.id)) batch,
+          for (final batch in fleet.batches) _newestBatch(batch),
+        ].take(_batchesLimit),
+      ),
+    );
+  }
+
+  /// O SSE (re)conectou: relê, uma vez, só as frotas com lote em andamento ou
+  /// recém-lançado de que ainda não se ouviu nada.
+  Future<void> resyncRunning() async {
+    final pending = <int>{
+      for (final entry in state.fleets.entries)
+        if (entry.value.batches.any((batch) => batch.isRunning)) entry.key,
+      for (final entry in _launched.entries)
+        if (state.fleets.containsKey(entry.value.pluginId) &&
+            state.batchById(entry.value.pluginId, entry.key) == null)
+          entry.value.pluginId,
+    };
+    await Future.wait<void>(pending.map(loadFleet));
   }
 
   Future<void> loadFleet(int pluginId) async {
@@ -197,7 +256,10 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
       final clearedErrors = Map<int, String>.from(state.fleetErrors)
         ..remove(pluginId);
       state = state.copyWith(
-        fleets: <int, FleetView>{...state.fleets, pluginId: fleet},
+        fleets: <int, FleetView>{
+          ...state.fleets,
+          pluginId: _withNewestBatches(pluginId, fleet),
+        },
         loadingFleets: Set<int>.unmodifiable(remainingLoading),
         fleetErrors: Map<int, String>.unmodifiable(clearedErrors),
         loading: remainingLoading.isNotEmpty,
@@ -374,7 +436,10 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
     try {
       final view = await _repo.identifyFleet(pluginId, deviceIds);
       state = state.copyWith(
-        fleets: <int, FleetView>{...state.fleets, pluginId: view},
+        fleets: <int, FleetView>{
+          ...state.fleets,
+          pluginId: _withNewestBatches(pluginId, view),
+        },
         identifying: false,
       );
       return view;
@@ -400,7 +465,14 @@ class PluginAppsNotifier extends Notifier<PluginAppsState> {
 
   // --- Handlers SSE (`plugin:batch_updated`, `plugin:run_output`, `plugin:run_step`, `plugin:apps_changed`) ---
 
-  void _upsertBatch(PluginBatchView batch) {
+  void _upsertBatch(PluginBatchView incoming) {
+    final batch = _newestBatch(incoming);
+    if (!batch.isRunning) {
+      _finishedBatches[batch.id] = batch;
+      while (_finishedBatches.length > _batchesLimit) {
+        _finishedBatches.remove(_finishedBatches.keys.first);
+      }
+    }
     final fleet = state.fleets[batch.pluginId];
     if (fleet == null) return;
     final statusAction = fleet.plugin.fleet?.statusAction;

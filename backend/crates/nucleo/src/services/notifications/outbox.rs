@@ -41,6 +41,8 @@ use crate::{
                 self, Decision, DeliveryInput, DeliveryLog, DigestPolicy, NotificationKind,
                 NotificationPolicy, SuppressReason,
             },
+            revival::{self, Standing},
+            service::Delivery,
             NotificationService,
         },
         shared::{errors::AppResult, transaction::begin_write},
@@ -65,6 +67,11 @@ const STALE_CLAIM_MINUTES: i64 = 5;
 /// tempestade acumulada trave o ciclo inteiro numa única passagem. O que sobra
 /// sai na seguinte, em ordem de id.
 const DISPATCH_BATCH: u64 = 200;
+
+/// Espera antes de reexaminar uma linha que ainda não pode sair: o ✅ cujo 🚨
+/// está na fila, o problema que ninguém reconferiu, o grupo que nem foi tentado
+/// porque o canal acabou de falhar.
+const RECHECK_SECONDS: i64 = 30;
 
 /// Grupo de correlação `global`: alvo sem site e sem dispositivo.
 const GLOBAL_GROUP: &str = "global";
@@ -150,18 +157,34 @@ pub async fn enqueue(ctx: &AppContext, request: NotificationRequest) -> AppResul
     )
     .await?;
 
+    let mut log = delivery_log(
+        &ctx.db,
+        request.alert_rule_id,
+        request.scope_key.as_deref(),
+        now,
+    )
+    .await?;
+    // O 🚨 ainda na fila (agrupamento, carência, canal fora) vai sair: o ✅ dele
+    // não é órfão, só não pode passar na frente.
+    let queued_problem = if request.kind == NotificationKind::Resolved {
+        queued_problem(
+            &ctx.db,
+            request.alert_rule_id,
+            request.scope_key.as_deref(),
+            None,
+        )
+        .await?
+    } else {
+        None
+    };
+    log.announced |= queued_problem.is_some();
+
     let decision = policy::decide(&DeliveryInput {
         kind: request.kind,
         severity: request.message.severity,
         policy: request.policy,
         digest,
-        log: delivery_log(
-            &ctx.db,
-            request.alert_rule_id,
-            request.scope_key.as_deref(),
-            now,
-        )
-        .await?,
+        log,
         group_last_sent_at: group_last_sent_at(&ctx.db, &group).await?,
         silenced: request.silenced,
         under_maintenance,
@@ -181,6 +204,9 @@ pub async fn enqueue(ctx: &AppContext, request: NotificationRequest) -> AppResul
     if status == PENDING && inhibitable {
         deliver_after =
             deliver_after.max(now + Duration::seconds(policy::INHIBITION_GRACE_SECONDS));
+    }
+    if let Some(problem) = queued_problem {
+        deliver_after = deliver_after.max(problem.deliver_after.with_timezone(&Utc));
     }
 
     notification_outbox::ActiveModel {
@@ -208,15 +234,22 @@ pub async fn enqueue(ctx: &AppContext, request: NotificationRequest) -> AppResul
 
 /// Entrega o que já venceu, consolidando o que couber numa mensagem só.
 ///
-/// Chamado a cada ciclo do scheduler. Falha de canal **não** sobe (§8.9): a
-/// linha é marcada como entregue de qualquer forma, porque o canal já registrou
-/// o próprio erro e reenviar em laço só multiplicaria a falha.
+/// Chamado a cada ciclo do scheduler. Falha de canal **não** sobe (§8.9): se
+/// nenhum canal aceitou, a mensagem espera e tenta de novo
+/// ([`policy::retry_at`]) até o prazo; se algum aceitou, está entregue.
 ///
 /// # Errors
 ///
 /// Propaga erro do banco.
 pub async fn dispatch_pending(ctx: &AppContext) -> AppResult<DispatchStats> {
     let now = Utc::now();
+    let revived = revival::revive(&ctx.db, now).await?;
+    if revived > 0 {
+        tracing::info!(
+            revived,
+            "problemas que continuam depois do silêncio voltaram para a fila"
+        );
+    }
     let due = claim_pending_batch(&ctx.db, now).await?;
     if due.is_empty() {
         return Ok(DispatchStats::default());
@@ -264,6 +297,8 @@ pub async fn dispatch_pending(ctx: &AppContext) -> AppResult<DispatchStats> {
         )
         .await?;
     }
+    let deliverable = settle_revived(ctx, deliverable, &mut stats, now).await?;
+    let deliverable = settle_resolutions(ctx, deliverable, &mut stats, now).await?;
     if deliverable.is_empty() {
         return Ok(stats);
     }
@@ -272,33 +307,213 @@ pub async fn dispatch_pending(ctx: &AppContext) -> AppResult<DispatchStats> {
     // relia o ambiente para montar os quatro destinos do zero.
     let channels = NotificationService::with_default_channels();
     let claimed_ids: Vec<i64> = deliverable.iter().map(|row| row.id).collect();
-    for (group, rows) in by_group(deliverable) {
+    let areas = areas_of_rules(&ctx.db, &deliverable).await?;
+    let mut groups = by_group(deliverable, &areas).into_iter();
+    while let Some(((group, area), rows)) = groups.next() {
         // Heartbeat do claim: uma passagem lenta (canal demorando) não pode
         // parecer abandonada e ser devolvida a `pending` por outra.
         refresh_claim(&ctx.db, &claimed_ids).await?;
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         let mut message = if rows.len() == 1 {
-            stats.delivered += 1;
             single_message(&rows[0])
         } else {
-            stats.delivered += 1;
-            stats.consolidated += rows.len() as u64;
             let label = group_label(&ctx.db, &group).await?;
             formatter::alert_digest(&label, &digest_items(&rows), highest_severity(&rows))
         };
         // A área do alerta (ADR 019): o canal por usuário (Web Push) só
         // entrega a quem tem acesso a ela.
-        let area = area_of_rows(&ctx.db, &rows).await?;
         if let Some(metadata) = message.metadata.as_object_mut() {
             metadata.insert("area".into(), area.id().into());
         } else {
             message.metadata = serde_json::json!({ "area": area.id() });
         }
-        channels.notify(ctx, &message).await;
-        mark(ctx, &ids, SENT, None, now).await?;
+        match channels.deliver(ctx, &message).await {
+            Delivery::Done => {
+                stats.delivered += 1;
+                if rows.len() > 1 {
+                    stats.consolidated += rows.len() as u64;
+                }
+                mark(ctx, &ids, SENT, None, now).await?;
+            }
+            Delivery::Rejected => {
+                give_up(ctx, &ids, &mut stats, now).await?;
+            }
+            Delivery::Retry => {
+                retry_later(ctx, &rows, &mut stats, now).await?;
+                // Com todos os canais fora, insistir grupo a grupo só seguraria
+                // o ciclo pelo tempo limite de cada um. Os demais voltam logo —
+                // e não atrás deste, que pode ser o único problema.
+                let untried: Vec<i64> = groups
+                    .by_ref()
+                    .flat_map(|(_, rows)| rows)
+                    .map(|row| row.id)
+                    .collect();
+                postpone(ctx, &untried, now + Duration::seconds(RECHECK_SECONDS)).await?;
+            }
+        }
     }
 
     Ok(stats)
+}
+
+/// As linhas que voltaram para a fila ([`revival`]): sai a do problema visto de
+/// novo, espera a que ninguém conferiu, cala a do que acabou.
+async fn settle_revived(
+    ctx: &AppContext,
+    rows: Vec<notification_outbox::Model>,
+    stats: &mut DispatchStats,
+    now: DateTime<Utc>,
+) -> AppResult<Vec<notification_outbox::Model>> {
+    let events = revival::events_of(&ctx.db, &rows).await?;
+    let mut deliverable = Vec::with_capacity(rows.len());
+    let mut unknown = Vec::new();
+    for row in rows {
+        let event = revival::event_id_of(&row).and_then(|id| events.get(&id));
+        match revival::standing_of(&row, event, now) {
+            None | Some(Standing::Confirmed) => deliverable.push(row),
+            Some(Standing::Unknown) => unknown.push(row.id),
+            Some(Standing::Over(reason)) => {
+                stats.suppressed += 1;
+                mark(ctx, &[row.id], SUPPRESSED, Some(reason), now).await?;
+            }
+        }
+    }
+    postpone(ctx, &unknown, now + Duration::seconds(RECHECK_SECONDS)).await?;
+    Ok(deliverable)
+}
+
+/// O ✅ sai junto com o 🚨 dele ou depois: espera o que ainda está na fila e cala
+/// se o 🚨 acabou engolido.
+async fn settle_resolutions(
+    ctx: &AppContext,
+    rows: Vec<notification_outbox::Model>,
+    stats: &mut DispatchStats,
+    now: DateTime<Utc>,
+) -> AppResult<Vec<notification_outbox::Model>> {
+    let announcing: HashSet<(Option<i64>, Option<String>)> = rows
+        .iter()
+        .filter(|row| announces_problem(row))
+        .map(|row| (row.alert_rule_id, row.scope_key.clone()))
+        .collect();
+    let mut deliverable = Vec::with_capacity(rows.len());
+    for row in rows {
+        let in_this_batch = announcing.contains(&(row.alert_rule_id, row.scope_key.clone()));
+        if row.kind != NotificationKind::Resolved.as_str() || in_this_batch {
+            deliverable.push(row);
+            continue;
+        }
+        let scope = row.scope_key.as_deref();
+        if let Some(problem) =
+            queued_problem(&ctx.db, row.alert_rule_id, scope, Some(row.id)).await?
+        {
+            let recheck = now + Duration::seconds(RECHECK_SECONDS);
+            let after = recheck.max(problem.deliver_after.with_timezone(&Utc));
+            postpone(ctx, &[row.id], after).await?;
+        } else if delivery_log(&ctx.db, row.alert_rule_id, scope, now)
+            .await?
+            .announced
+        {
+            deliverable.push(row);
+        } else {
+            stats.suppressed += 1;
+            mark(
+                ctx,
+                &[row.id],
+                SUPPRESSED,
+                Some(SuppressReason::Unannounced),
+                now,
+            )
+            .await?;
+        }
+    }
+    Ok(deliverable)
+}
+
+fn announces_problem(row: &notification_outbox::Model) -> bool {
+    row.kind
+        .parse()
+        .is_ok_and(NotificationKind::announces_problem)
+}
+
+/// O aviso de problema do par (regra, alvo) que ainda está na fila, anterior à
+/// linha `before`.
+async fn queued_problem<C: ConnectionTrait>(
+    db: &C,
+    alert_rule_id: Option<i64>,
+    scope_key: Option<&str>,
+    before: Option<i64>,
+) -> AppResult<Option<notification_outbox::Model>> {
+    let mut query = notification_outbox::Entity::find()
+        .filter(pair_filter(alert_rule_id, scope_key))
+        .filter(notification_outbox::Column::Status.is_in([PENDING, PROCESSING]))
+        .filter(notification_outbox::Column::Kind.is_in([
+            NotificationKind::Problem.as_str(),
+            NotificationKind::Flapping.as_str(),
+        ]))
+        .order_by_desc(notification_outbox::Column::Id);
+    if let Some(before) = before {
+        query = query.filter(notification_outbox::Column::Id.lt(before));
+    }
+    Ok(query.one(db).await?)
+}
+
+/// Nenhum canal aceitou: cada linha volta no seu tempo, e a que esgotou o prazo
+/// fica registrada como não entregue.
+async fn retry_later(
+    ctx: &AppContext,
+    rows: &[notification_outbox::Model],
+    stats: &mut DispatchStats,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    let mut expired = Vec::new();
+    for row in rows {
+        match policy::retry_at(row.created_at.with_timezone(&Utc), now) {
+            Some(after) => postpone(ctx, &[row.id], after).await?,
+            None => expired.push(row.id),
+        }
+    }
+    tracing::warn!(
+        rows = rows.len(),
+        expired = expired.len(),
+        "nenhum canal aceitou a notificação; nova tentativa agendada"
+    );
+    give_up(ctx, &expired, stats, now).await
+}
+
+async fn give_up(
+    ctx: &AppContext,
+    ids: &[i64],
+    stats: &mut DispatchStats,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    stats.suppressed += ids.len() as u64;
+    mark(ctx, ids, SUPPRESSED, Some(SuppressReason::Undelivered), now).await
+}
+
+/// Devolve à fila linhas que esta passagem reservou, para depois de `after`.
+async fn postpone(ctx: &AppContext, ids: &[i64], after: DateTime<Utc>) -> AppResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let after: sea_orm::prelude::DateTimeWithTimeZone = after.into();
+    notification_outbox::Entity::update_many()
+        .col_expr(
+            notification_outbox::Column::Status,
+            sea_orm::sea_query::Expr::value(PENDING),
+        )
+        .col_expr(
+            notification_outbox::Column::SentAt,
+            sea_orm::sea_query::Expr::value(Option::<sea_orm::prelude::DateTimeWithTimeZone>::None),
+        )
+        .col_expr(
+            notification_outbox::Column::DeliverAfter,
+            sea_orm::sea_query::Expr::value(after),
+        )
+        .filter(notification_outbox::Column::Id.is_in(ids.iter().copied()))
+        .filter(notification_outbox::Column::Status.eq(PROCESSING))
+        .exec(&ctx.db)
+        .await?;
+    Ok(())
 }
 
 /// Reserva atomicamente um lote de notificações vencidas dentro de `begin_write`,
@@ -397,14 +612,25 @@ async fn refresh_claim<C: ConnectionTrait>(db: &C, ids: &[i64]) -> AppResult<()>
     Ok(())
 }
 
+/// Um lote que sai numa mensagem só: o grupo de correlação e a área.
+type GroupKey = (String, Area);
+
 /// Agrupa preservando a ordem de chegada dos grupos e das linhas.
+///
+/// Áreas diferentes não dividem a mensagem: a consolidada é entregue a quem vê
+/// a área dela (ADR 019), e misturar levaria o alerta de uma a quem não a vê.
 fn by_group(
     rows: Vec<notification_outbox::Model>,
-) -> Vec<(String, Vec<notification_outbox::Model>)> {
-    let mut order: Vec<String> = Vec::new();
-    let mut grouped: HashMap<String, Vec<notification_outbox::Model>> = HashMap::new();
+    areas: &HashMap<i64, Area>,
+) -> Vec<(GroupKey, Vec<notification_outbox::Model>)> {
+    let mut order: Vec<GroupKey> = Vec::new();
+    let mut grouped: HashMap<GroupKey, Vec<notification_outbox::Model>> = HashMap::new();
     for row in rows {
-        let key = row.group_key.clone();
+        let area = row
+            .alert_rule_id
+            .and_then(|id| areas.get(&id).copied())
+            .unwrap_or(Area::Core);
+        let key = (row.group_key.clone(), area);
         if !grouped.contains_key(&key) {
             order.push(key.clone());
         }
@@ -417,49 +643,42 @@ fn by_group(
 }
 
 fn single_message(row: &notification_outbox::Model) -> NotificationMessage {
+    let mut metadata = row.metadata.clone();
+    if let Some(metadata) = metadata.as_object_mut() {
+        metadata.remove(revival::REVIVAL);
+    }
     NotificationMessage {
         title: row.title.clone(),
         body: row.body.clone(),
         severity: Severity::parse(&row.severity),
-        metadata: row.metadata.clone(),
+        metadata,
     }
 }
 
-/// A área das notificações de um lote: a da regra que as gerou (pelo modelo
-/// do catálogo). Lote de áreas diferentes, regra manual ou sem regra: o
-/// Núcleo, que todo usuário vê.
-async fn area_of_rows<C: ConnectionTrait>(
+/// A área de cada regra das linhas (pelo modelo do catálogo). Regra manual ou
+/// já removida: o Núcleo, que todo usuário vê.
+async fn areas_of_rules<C: ConnectionTrait>(
     db: &C,
     rows: &[notification_outbox::Model],
-) -> AppResult<Area> {
-    let mut unique_ids = HashSet::with_capacity(rows.len());
-    for row in rows {
-        let Some(id) = row.alert_rule_id else {
-            return Ok(Area::Core);
-        };
-        unique_ids.insert(id);
+) -> AppResult<HashMap<i64, Area>> {
+    let rule_ids: HashSet<i64> = rows.iter().filter_map(|row| row.alert_rule_id).collect();
+    if rule_ids.is_empty() {
+        return Ok(HashMap::new());
     }
-    let rule_ids: Vec<i64> = unique_ids.into_iter().collect();
-    let rules = alert_rules::Entity::find()
-        .filter(alert_rules::Column::Id.is_in(rule_ids.clone()))
+    Ok(alert_rules::Entity::find()
+        .filter(alert_rules::Column::Id.is_in(rule_ids))
         .all(db)
-        .await?;
-    // Alguma regra do lote foi removida: cai para o Núcleo para não vazar/esconder.
-    if rules.len() != rule_ids.len() {
-        return Ok(Area::Core);
-    }
-    let mut areas = rules.iter().map(|rule| {
-        rule.template_key
-            .as_deref()
-            .and_then(templates::find)
-            .map_or(Area::Core, |template| template.category.area())
-    });
-    let first = areas.next().unwrap_or(Area::Core);
-    Ok(if areas.all(|area| area == first) {
-        first
-    } else {
-        Area::Core
-    })
+        .await?
+        .iter()
+        .map(|rule| {
+            let area = rule
+                .template_key
+                .as_deref()
+                .and_then(templates::find)
+                .map_or(Area::Core, |template| template.category.area());
+            (rule.id, area)
+        })
+        .collect())
 }
 
 /// Os pares (título, corpo) que a mensagem consolidada enumera.
@@ -597,10 +816,12 @@ async fn group_last_sent_at<C: ConnectionTrait>(
     db: &C,
     group: &str,
 ) -> AppResult<Option<DateTime<Utc>>> {
+    // Pelo instante, e não pelo id: a linha que esperou sai depois das novas.
     Ok(notification_outbox::Entity::find()
         .filter(notification_outbox::Column::GroupKey.eq(group))
         .filter(notification_outbox::Column::Status.eq(SENT))
-        .order_by_desc(notification_outbox::Column::Id)
+        .filter(notification_outbox::Column::SentAt.is_not_null())
+        .order_by_desc(notification_outbox::Column::SentAt)
         .one(db)
         .await?
         .and_then(|row| row.sent_at)
@@ -643,12 +864,18 @@ mod tests {
 
     #[test]
     fn o_agrupamento_preserva_a_ordem_de_chegada() {
-        let grupos = by_group(vec![
-            linha(1, "site:1", "warning"),
-            linha(2, "site:2", "warning"),
-            linha(3, "site:1", "warning"),
-        ]);
-        let chaves: Vec<&str> = grupos.iter().map(|(key, _)| key.as_str()).collect();
+        let grupos = by_group(
+            vec![
+                linha(1, "site:1", "warning"),
+                linha(2, "site:2", "warning"),
+                linha(3, "site:1", "warning"),
+            ],
+            &HashMap::new(),
+        );
+        let chaves: Vec<&str> = grupos
+            .iter()
+            .map(|((group, _), _)| group.as_str())
+            .collect();
         assert_eq!(chaves, ["site:1", "site:2"]);
         assert_eq!(grupos[0].1.len(), 2);
         assert_eq!(grupos[1].1.len(), 1);

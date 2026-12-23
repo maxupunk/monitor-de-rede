@@ -6,7 +6,10 @@ use serde::Deserialize;
 use crate::services::{
     monitoring::contracts::{CheckMetric, CheckResult, Checker, MonitorStatus},
     network_tools::dns::{
-        latency::{measure_dns_lookup, DnsLookupOptions, DnsProtocol, DEFAULT_DNS_TIMEOUT_MS},
+        latency::{
+            measure_dns_lookup, DnsLookupOptions, DnsLookupSample, DnsProtocol,
+            DEFAULT_DNS_TIMEOUT_MS,
+        },
         wire,
     },
 };
@@ -30,7 +33,33 @@ pub struct DnsConfig {
     pub timeout_ms: u64,
     #[serde(default)]
     pub warning_threshold_ms: Option<f64>,
+    /// `true` vigia o nome (não existir é queda); `false` vigia só o servidor
+    /// (qualquer resposta dele serve). Ver [`DnsConfig::watches_name`].
+    #[serde(default)]
+    pub expect_name: Option<bool>,
 }
+
+impl DnsConfig {
+    /// O que este monitor vigia: o nome ou o servidor DNS.
+    ///
+    /// Sem `expectName`, decide a origem: o provisionamento em lote de
+    /// servidores sempre grava `protocol` e consulta um nome qualquer
+    /// (`google.com`) só para ver se o servidor responde — um servidor interno,
+    /// que não conhece nomes de fora, responde NXDOMAIN e está no ar. O
+    /// formulário e a IA não gravam `protocol`, e ali o nome é o alvo.
+    fn watches_name(&self) -> bool {
+        self.expect_name.unwrap_or(self.protocol.is_none())
+    }
+}
+
+/// `true` quando o servidor respondeu que o nome não existe (NXDOMAIN).
+fn name_does_not_exist(sample: &DnsLookupSample) -> bool {
+    sample.success
+        && wire::DNS_RCODE_MESSAGES
+            .iter()
+            .any(|(code, message)| *code == "NXDomain" && *message == sample.message)
+}
+
 const fn default_timeout() -> u64 {
     DEFAULT_DNS_TIMEOUT_MS
 }
@@ -50,6 +79,7 @@ impl Checker for DnsChecker {
             Ok(value) => value,
             Err(error) => return failed(started_at, error.to_string()),
         };
+        let watches_name = config.watches_name();
         let mut domains = vec![config.domain];
         domains.extend(
             config
@@ -74,8 +104,14 @@ impl Checker for DnsChecker {
                 .await,
             );
         }
+        let missing: Vec<&str> = samples
+            .iter()
+            .filter(|sample| watches_name && name_does_not_exist(sample))
+            .map(|sample| sample.hostname.as_str())
+            .collect();
         let successful: Vec<f64> = samples
             .iter()
+            .filter(|sample| !missing.contains(&sample.hostname.as_str()))
             .filter_map(|sample| sample.success.then_some(sample.lookup_time_ms).flatten())
             .collect();
         let total = samples.len().max(1);
@@ -100,17 +136,17 @@ impl Checker for DnsChecker {
             .first()
             .map(|sample| sample.server.clone())
             .unwrap_or_default();
+        let mut message = format!("DNS: {}/{total} consultas responderam", successful.len());
+        if !missing.is_empty() {
+            message = format!("{message}; não existe no DNS: {}", missing.join(", "));
+        }
         CheckResult {
             success: status != MonitorStatus::Down,
             status,
             started_at,
             finished_at,
             duration_ms: (finished_at - started_at).num_milliseconds().max(0),
-            message: Some(format!(
-                "DNS: {}/{} consultas responderam",
-                successful.len(),
-                total
-            )),
+            message: Some(message),
             metrics: vec![
                 CheckMetric {
                     name: "dns_lookup_time".into(),
@@ -154,5 +190,63 @@ fn failed(started_at: chrono::DateTime<Utc>, error: String) -> CheckResult {
         message: Some(format!("Falha na consulta DNS: {error}")),
         metrics: vec![],
         data: serde_json::json!({}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::op::{Message, OpCode, ResponseCode};
+    use tokio::net::UdpSocket;
+
+    /// Servidor DNS local que só conhece `existe.test`.
+    async fn servidor() -> String {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut buffer = [0_u8; 1_024];
+            while let Ok((read, from)) = socket.recv_from(&mut buffer).await {
+                let query = wire::decode_message(&buffer[..read]).unwrap();
+                let mut reply = Message::response(query.metadata.id, OpCode::Query);
+                if !query.queries[0].name().to_string().starts_with("existe") {
+                    reply.metadata.response_code = ResponseCode::NXDomain;
+                }
+                let _ = socket.send_to(&reply.to_vec().unwrap(), from).await;
+            }
+        });
+        address
+    }
+
+    async fn verificar(mut config: serde_json::Value) -> CheckResult {
+        config["dnsServer"] = servidor().await.into();
+        config["timeoutMs"] = 2_000.into();
+        DnsChecker
+            .execute(serde_json::from_value(config).unwrap())
+            .await
+    }
+
+    #[tokio::test]
+    async fn nome_que_nao_existe_e_queda_do_monitor_do_nome() {
+        let existe = verificar(serde_json::json!({ "domain": "existe.test" })).await;
+        assert_eq!(existe.status, MonitorStatus::Up);
+
+        let sumiu = verificar(serde_json::json!({ "domain": "sumiu.test" })).await;
+        assert_eq!(sumiu.status, MonitorStatus::Down);
+        assert!(sumiu.message.unwrap().contains("sumiu.test"));
+
+        let um_deles = verificar(serde_json::json!({
+            "domain": "existe.test", "domains": ["sumiu.test"]
+        }))
+        .await;
+        assert_eq!(um_deles.status, MonitorStatus::Warning);
+    }
+
+    #[tokio::test]
+    async fn quem_vigia_o_servidor_aceita_qualquer_resposta_dele() {
+        // O que o provisionamento em lote grava.
+        let lote = serde_json::json!({
+            "domain": "sumiu.test", "recordType": "A", "protocol": "udp"
+        });
+        assert_eq!(verificar(lote).await.status, MonitorStatus::Up);
     }
 }

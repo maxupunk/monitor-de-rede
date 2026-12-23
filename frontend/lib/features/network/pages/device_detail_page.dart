@@ -10,8 +10,10 @@ import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/models/link_test_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
 import 'package:netmonitor_app/features/network/providers/link_tests_provider.dart';
+import 'package:netmonitor_app/features/network/providers/sites_networks_provider.dart';
 import 'package:netmonitor_app/features/network/providers/wifi_provider.dart';
 import 'package:netmonitor_app/features/network/widgets/device_access_host.dart';
+import 'package:netmonitor_app/features/network/widgets/device_delete_dialog.dart';
 import 'package:netmonitor_app/features/network/widgets/device_detail/device_detail_actions_bar.dart';
 import 'package:netmonitor_app/features/network/widgets/device_detail/device_detail_tabs.dart';
 import 'package:netmonitor_app/features/network/widgets/device_form_sheet.dart';
@@ -46,11 +48,15 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
     if (widget.initialTab != null && widget.initialTab!.isNotEmpty) {
       _selectedTabId = widget.initialTab!;
     }
-    Future<void>.microtask(
-      () => ref
+    Future<void>.microtask(() {
+      ref
           .read(deviceDetailProvider.notifier)
-          .loadDeviceDetails(widget.deviceId),
-    );
+          .loadDeviceDetails(widget.deviceId);
+      // O dispositivo só traz o id da rede; o nome vem da lista de redes.
+      if (ref.read(networksProvider).items.isEmpty) {
+        ref.read(networksProvider.notifier).fetchNetworks();
+      }
+    });
   }
 
   @override
@@ -70,17 +76,25 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
   }
 
   Future<void> _confirmDelete(DeviceModel device) async {
-    final ok = await showConfirmActionDialog(
-      context: context,
-      title: 'Excluir dispositivo',
-      message: 'Remover "${device.name}" e todos os dados monitorados dele?',
-      confirmLabel: 'Excluir',
-    );
-    if (!ok || !mounted) return;
-    final deleted = await ref
-        .read(devicesProvider.notifier)
-        .deleteDevice(device.id);
+    final deleted = await confirmAndDeleteDevice(context, ref, device);
     if (deleted && mounted) context.go('/devices');
+  }
+
+  Future<void> _pollSnmp(int deviceId) async {
+    final ok = await ref
+        .read(deviceDetailProvider.notifier)
+        .triggerSnmpPoll(deviceId);
+    if (!mounted || widget.deviceId != deviceId) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? 'Coleta SNMP concluída.'
+              : ref.read(deviceDetailProvider).error ??
+                    'Não foi possível coletar por SNMP.',
+        ),
+      ),
+    );
   }
 
   @override
@@ -89,10 +103,12 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
     final auth = ref.watch(authProvider);
     final visibleAreas = ref.watch(visibleAreasProvider);
     final networkEnabled = visibleAreas.contains(ProductArea.network);
-    final device = detail.device;
+    // A store é uma só: enquanto o novo carrega, o anterior não aparece.
+    final device = detail.device?.id == widget.deviceId ? detail.device : null;
     final caps = detail.capabilities;
 
-    if (detail.loading && device == null) {
+    if (device == null &&
+        (detail.loading || detail.device != null || detail.error == null)) {
       return const LoadingStateView(
         message: 'Carregando detalhes do equipamento...',
       );
@@ -148,7 +164,10 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
         title: 'Eventos (${detail.events.length})',
         icon: Icons.event_note_outlined,
         isPlugin: false,
-        builder: (_) => DeviceEventsTab(events: detail.events),
+        builder: (_) => DeviceEventsTab(
+          events: detail.events,
+          failed: detail.failedSections.contains(DeviceDetailSection.events),
+        ),
       ),
       if (networkEnabled &&
           (caps?.wifi == true ||
@@ -362,9 +381,7 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                               initialHost: device.ipAddress,
                             ),
                             onLinkTest: openLinkTest,
-                            onSnmpPoll: () => ref
-                                .read(deviceDetailProvider.notifier)
-                                .triggerSnmpPoll(device.id),
+                            onSnmpPoll: () => _pollSnmp(device.id),
                             onSnmpScan: () => showSnmpScanDialog(
                               context,
                               deviceId: device.id,
@@ -376,6 +393,18 @@ class _DeviceDetailPageState extends ConsumerState<DeviceDetailPage> {
                         ],
                       ),
                     ),
+                    if (detail.loadError != null ||
+                        detail.failedSections.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 10),
+                      InlineErrorPanel(
+                        message: detail.loadError != null
+                            ? 'Não foi possível atualizar este dispositivo; os dados abaixo podem estar desatualizados. ${detail.loadError}'
+                            : 'Não foi possível carregar ${detail.failedSections.map((s) => s.label).join(', ')}.',
+                        onRetry: () => ref
+                            .read(deviceDetailProvider.notifier)
+                            .loadDeviceDetails(widget.deviceId),
+                      ),
+                    ],
                     const SizedBox(height: 10),
                     ResponsiveGrid(
                       xs: 2,

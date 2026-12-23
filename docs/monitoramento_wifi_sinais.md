@@ -320,7 +320,8 @@ pelo MAC, e só ele gera alerta.
   2 min por padrão) procura os vigiados (`watch::observe_fleet`). A leitura é a mesma da tela
   (`collector::read_fleet`): sai pelo SSE e respeita a vez de cada AP.
 - **Onde está:** o vigiado é procurado em **todos** os roteadores; roaming é estar conectado, e
-  se dois APs o veem, vale o de sinal melhor.
+  se dois APs o veem, vale o critério do §5.5. Listado por um AP sem o sinal, ele não vai à
+  tabela, mas está conectado: o fato sai sem sinal nem saúde.
 - **Só leitura completa prova ausência.** Se algum roteador falhou ou estava ocupado, quem não
   foi achado fica sem fato naquele ciclo: roteador fora do ar já é alerta do monitor dele, não
   "câmera desconectada".
@@ -336,8 +337,8 @@ pelo MAC, e só ele gera alerta.
 | `wifi_watched_poor_signal` — Aparelho vigiado com sinal ruim | `wifiClientHealth = critical` por 15 min | aviso |
 
   Tempo, severidade e canais se ajustam na tela de regras, como qualquer outra. A volta do
-  aparelho (conectado e sem sinal crítico) põe o alerta em recuperação; deixar de vigiar o
-  fecha na hora.
+  aparelho (conectado, com qualquer sinal) põe o alerta em recuperação — o de sinal ruim só
+  depois que a condição dele deixa de bater; deixar de vigiar o fecha na hora.
 - **Estado na tela:** `pending` (aguardando a primeira leitura completa), `connected` ou
   `offline`, publicado como snapshot `wifi:watched` no boot, a cada ciclo e a cada mudança.
 
@@ -348,8 +349,11 @@ pelo MAC, e só ele gera alerta.
   antiga) e, empatados, o de sinal melhor. A tela usa o mesmo critério (`dedupeByMac`).
 - **Troca de AP** (`detect::detect`): o aparelho aparece num AP diferente do da rodada anterior.
   Quem não aparece numa rodada continua onde estava (o "Ler agora" de um AP só não apaga os outros);
-  quem some por mais de 10 min e volta noutro AP é reconexão, não roaming. A memória de onde cada
-  um estava é do processo: depois de um restart, a primeira rodada só reaprende.
+  quem some por mais de 10 min (ou de duas leituras em segundo plano, o que for maior) e volta
+  noutro AP é reconexão, não roaming. Se o AP onde ele estava não respondeu e o outro o vê parado
+  há mais de 10 s, nada muda até a próxima leitura: pode ser a sobra da associação antiga. A
+  memória de onde cada um estava é do processo: depois de um restart, a primeira rodada só
+  reaprende; troca já gravada por outro processo da central não é contada de novo.
 - **Histórico** (`wifi_roaming_events`): hora, MAC, AP de origem e destino (id e nome — o nome fica
   se o equipamento for apagado), sinal antes (última leitura no AP antigo) e depois, e se a troca
   fechou o ping-pong. Retenção pelas Configurações de Wi-Fi (padrão 30 dias), na purga periódica

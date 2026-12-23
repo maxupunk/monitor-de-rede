@@ -16,7 +16,7 @@ use crate::{
         MonitorTimeSeriesResponse,
     },
     models::{devices, monitor_results, monitors},
-    services::shared::errors::AppResult,
+    services::{monitoring::rollup::measured_latency, shared::errors::AppResult},
 };
 
 #[derive(Debug, Default)]
@@ -115,12 +115,13 @@ where
         let res_time: DateTime<Utc> = res.started_at.with_timezone(&Utc);
         let offset = (res_time - start_time).num_seconds();
 
+        let latency_ms = measured_latency(&res.status, res.latency_ms);
         let is_down = res.status == "down" || res.status == "offline";
         if is_down {
             global_down_count += 1;
         }
 
-        if let Some(lat) = res.latency_ms {
+        if let Some(lat) = latency_ms {
             if lat.is_finite() {
                 global_latency_sum += lat;
                 global_latency_count += 1;
@@ -138,7 +139,7 @@ where
                 bucket.down_count += 1;
             }
 
-            if let Some(lat) = res.latency_ms {
+            if let Some(lat) = latency_ms {
                 if lat.is_finite() {
                     bucket.latency_sum += lat;
                     bucket.latency_count += 1;
@@ -151,7 +152,7 @@ where
                     .monitor_items
                     .entry(mon.id)
                     .and_modify(|item| {
-                        if let Some(lat) = res.latency_ms {
+                        if let Some(lat) = latency_ms {
                             item.latency_ms = Some(lat);
                         }
                         item.status = res.status.clone();
@@ -164,7 +165,7 @@ where
                         monitor_type: mon.r#type.clone(),
                         device_name: dev_name,
                         status: res.status.clone(),
-                        latency_ms: res.latency_ms,
+                        latency_ms,
                         loss_pct: if is_down { 100 } else { 0 },
                     });
             }

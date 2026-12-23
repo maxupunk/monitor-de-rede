@@ -209,9 +209,11 @@ class _AppTabBarState extends State<AppTabBar> {
     _lastRevealed = index;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final ctx = index < _keys.length ? _keys[index].currentContext : null;
-      if (!mounted || ctx == null) return;
-      Scrollable.ensureVisible(
-        ctx,
+      final tab = ctx?.findRenderObject();
+      if (!mounted || tab == null || !_scroll.hasClients) return;
+      // Só a barra: `Scrollable.ensureVisible` rolaria a página junto.
+      _scroll.position.ensureVisible(
+        tab,
         alignment: 0.5,
         duration: first ? Duration.zero : const Duration(milliseconds: 250),
         curve: Curves.easeOutCubic,

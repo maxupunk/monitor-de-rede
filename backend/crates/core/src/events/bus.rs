@@ -215,7 +215,21 @@ impl EventBus {
 
     /// Snapshot que chegou de outro processo: entra no cache e vai às abas
     /// deste, sem voltar a ser anunciado.
+    ///
+    /// O que é mais velho que o guardado é descartado: a releitura do outbox e o
+    /// `Resync` repetem estados passados, e aplicá-los faria a tela andar para
+    /// trás até a coleta seguinte.
     pub fn apply_remote_snapshot(&self, origin: &str, key: String, event: DomainEvent) {
+        let stored = self
+            .lock_snapshots()
+            .get(&(event.event_type.clone(), key.clone()))
+            .and_then(|stored| instant_of(&stored.encoded.event));
+        if stored
+            .zip(instant_of(&event))
+            .is_some_and(|(stored, incoming)| incoming < stored)
+        {
+            return;
+        }
         self.store_snapshot(key, event, Some(origin.to_string()));
     }
 
@@ -348,6 +362,13 @@ impl EventBus {
     }
 }
 
+/// Quando o evento aconteceu; `None` se o carimbo for ilegível.
+fn instant_of(event: &DomainEvent) -> Option<chrono::DateTime<Utc>> {
+    chrono::DateTime::parse_from_rfc3339(&event.occurred_at)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +399,24 @@ mod tests {
         let event = receiver.recv().await.unwrap();
         assert_eq!(event.event_type, "docker:snapshot");
         assert_eq!(event.payload["available"], true);
+    }
+
+    #[tokio::test]
+    async fn snapshot_remoto_mais_velho_nao_desfaz_o_mais_novo() {
+        let estado = |minuto: u32, valor: i64| DomainEvent {
+            event_type: "wifi:ap".into(),
+            payload: serde_json::json!({ "v": valor }),
+            occurred_at: format!("2026-12-22T10:{minuto:02}:00+00:00"),
+        };
+        let bus = EventBus::create();
+        let mut aba = bus.subscribe();
+        bus.apply_remote_snapshot("b", "ap-1".into(), estado(5, 2));
+        bus.apply_remote_snapshot("b", "ap-1".into(), estado(1, 1));
+        assert_eq!(bus.current_snapshots()[0].payload["v"], 2);
+        assert_eq!(aba.try_recv().unwrap().payload["v"], 2);
+        assert!(aba.try_recv().is_err(), "o estado velho não vai à aba");
+
+        bus.apply_remote_snapshot("b", "ap-1".into(), estado(6, 3));
+        assert_eq!(bus.current_snapshots()[0].payload["v"], 3);
     }
 }

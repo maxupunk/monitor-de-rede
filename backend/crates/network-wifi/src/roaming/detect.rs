@@ -1,7 +1,7 @@
 //! A detecção de roaming, pura: onde cada aparelho está numa rodada de
 //! leitura e quem mudou de AP desde a anterior.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -11,8 +11,16 @@ use crate::{
 };
 
 /// Sumiu por mais que isto e voltou noutro AP: é uma reconexão, não roaming
-/// (o celular que saiu de manhã e voltou à tarde).
+/// (o celular que saiu de manhã e voltou à tarde). É o piso: ver [`roam_gap`].
 pub const ROAM_GAP: Duration = Duration::minutes(10);
+
+/// O prazo de [`ROAM_GAP`] para a cadência configurada: sempre cabem duas
+/// rodadas em segundo plano. Com leitura a cada 15 min, um prazo fixo de 10
+/// esqueceria todo mundo entre uma rodada e a outra.
+#[must_use]
+pub fn roam_gap(background_interval_s: u32) -> Duration {
+    ROAM_GAP.max(Duration::seconds(2 * i64::from(background_interval_s)))
+}
 
 /// Dois APs listam o mesmo aparelho e um deles o vê parado há este tanto a
 /// mais: aquele é a sobra da associação antiga, não onde ele está.
@@ -54,6 +62,21 @@ impl Location {
         }
         self.signal_dbm > other.signal_dbm
     }
+
+    /// Parado há tempo bastante para ser a sobra de uma associação antiga.
+    fn is_idle(&self) -> bool {
+        self.inactive_ms.is_some_and(|ms| ms > STALE_MARGIN_MS)
+    }
+}
+
+/// Os APs que a rodada leu com sucesso.
+#[must_use]
+pub fn read_devices(round: &[WifiDeviceSnapshot]) -> BTreeSet<i64> {
+    round
+        .iter()
+        .filter(|snapshot| snapshot.status == WifiReadStatus::Ok)
+        .map(|snapshot| snapshot.device_id)
+        .collect()
 }
 
 /// Onde cada aparelho está, pelas leituras bem-sucedidas da rodada.
@@ -90,6 +113,8 @@ pub struct Roam {
     pub mac: String,
     pub from: Location,
     pub to: Location,
+    /// Quando foi visto por último em `from`.
+    pub seen_at: DateTime<Utc>,
 }
 
 /// Teto defensivo de MACs lembrados em memória (redes de visitantes com MAC
@@ -97,21 +122,32 @@ pub struct Roam {
 const MAX_KNOWN_MACS: usize = 10_000;
 
 /// Compara a rodada com o que se sabia e devolve as trocas; atualiza `known`.
-/// Aparelho que não aparece na rodada continua onde estava até passar
-/// [`ROAM_GAP`] sem ser visto.
+/// Aparelho que não aparece na rodada continua onde estava até passar `gap`
+/// sem ser visto.
+///
+/// `read` são os APs lidos na rodada. Se o AP onde o aparelho estava não
+/// respondeu e o outro o vê parado, não dá para saber se ele trocou ou se é a
+/// sobra da associação antiga: nada muda até a próxima leitura.
 pub fn detect(
     known: &mut HashMap<String, Seen>,
     current: &BTreeMap<String, Location>,
+    read: &BTreeSet<i64>,
+    gap: Duration,
     now: DateTime<Utc>,
 ) -> Vec<Roam> {
     let mut roams = Vec::new();
     for (mac, location) in current {
         if let Some(previous) = known.get(mac) {
-            if previous.location.device_id != location.device_id && now - previous.at <= ROAM_GAP {
+            let moved = previous.location.device_id != location.device_id;
+            if moved && location.is_idle() && !read.contains(&previous.location.device_id) {
+                continue;
+            }
+            if moved && now - previous.at <= gap {
                 roams.push(Roam {
                     mac: mac.clone(),
                     from: previous.location.clone(),
                     to: location.clone(),
+                    seen_at: previous.at,
                 });
             }
         }
@@ -123,7 +159,7 @@ pub fn detect(
             },
         );
     }
-    known.retain(|_, seen| now - seen.at <= ROAM_GAP);
+    known.retain(|_, seen| now - seen.at <= gap);
     if known.len() > MAX_KNOWN_MACS {
         let mut by_age: Vec<(DateTime<Utc>, String)> = known
             .iter()
@@ -202,6 +238,15 @@ pub(crate) mod tests {
 
     const CELULAR: &str = "aa:bb:cc:dd:ee:01";
 
+    /// Uma rodada em que estes APs foram lidos, com o prazo padrão.
+    fn rodada(
+        known: &mut HashMap<String, Seen>,
+        aps: &[WifiDeviceSnapshot],
+        now: DateTime<Utc>,
+    ) -> Vec<Roam> {
+        detect(known, &locate(aps), &read_devices(aps), ROAM_GAP, now)
+    }
+
     #[test]
     fn localiza_pela_atividade_mais_recente_e_depois_pelo_sinal() {
         // A sobra da associação antiga (parada há 40 s) perde para o AP novo,
@@ -227,14 +272,14 @@ pub(crate) mod tests {
     fn troca_de_ap_vira_roaming_com_o_sinal_dos_dois_lados() {
         let mut known = HashMap::new();
         let t0 = Utc::now();
-        let primeira = locate(&[ap(1, vec![estacao(CELULAR, -78, 100)])]);
-        assert!(detect(&mut known, &primeira, t0).is_empty(), "primeira vez");
+        let primeira = [ap(1, vec![estacao(CELULAR, -78, 100)])];
+        assert!(rodada(&mut known, &primeira, t0).is_empty(), "primeira vez");
 
-        let mesma = locate(&[ap(1, vec![estacao(CELULAR, -80, 100)])]);
-        assert!(detect(&mut known, &mesma, t0 + Duration::seconds(15)).is_empty());
+        let mesma = [ap(1, vec![estacao(CELULAR, -80, 100)])];
+        assert!(rodada(&mut known, &mesma, t0 + Duration::seconds(15)).is_empty());
 
-        let outra = locate(&[ap(2, vec![estacao(CELULAR, -55, 100)])]);
-        let trocas = detect(&mut known, &outra, t0 + Duration::seconds(30));
+        let outra = [ap(2, vec![estacao(CELULAR, -55, 100)])];
+        let trocas = rodada(&mut known, &outra, t0 + Duration::seconds(30));
         assert_eq!(trocas.len(), 1);
         assert_eq!(trocas[0].mac, CELULAR);
         assert_eq!(trocas[0].from.device_id, 1);
@@ -251,20 +296,12 @@ pub(crate) mod tests {
     fn rodada_sem_o_aparelho_nao_apaga_onde_ele_estava() {
         let mut known = HashMap::new();
         let t0 = Utc::now();
-        detect(
-            &mut known,
-            &locate(&[ap(1, vec![estacao(CELULAR, -60, 100)])]),
-            t0,
-        );
+        rodada(&mut known, &[ap(1, vec![estacao(CELULAR, -60, 100)])], t0);
         // Leitura de outro AP só (o "Ler agora" de um equipamento).
-        detect(
+        rodada(&mut known, &[ap(3, Vec::new())], t0 + Duration::seconds(20));
+        let trocas = rodada(
             &mut known,
-            &locate(&[ap(3, Vec::new())]),
-            t0 + Duration::seconds(20),
-        );
-        let trocas = detect(
-            &mut known,
-            &locate(&[ap(2, vec![estacao(CELULAR, -60, 100)])]),
+            &[ap(2, vec![estacao(CELULAR, -60, 100)])],
             t0 + Duration::seconds(40),
         );
         assert_eq!(trocas.len(), 1, "continuava no AP 1");
@@ -274,20 +311,54 @@ pub(crate) mod tests {
     fn voltar_muito_depois_noutro_ap_e_reconexao() {
         let mut known = HashMap::new();
         let t0 = Utc::now();
-        detect(
-            &mut known,
-            &locate(&[ap(1, vec![estacao(CELULAR, -60, 100)])]),
-            t0,
-        );
+        rodada(&mut known, &[ap(1, vec![estacao(CELULAR, -60, 100)])], t0);
         let tarde = t0 + ROAM_GAP + Duration::seconds(1);
-        detect(&mut known, &BTreeMap::new(), tarde);
+        rodada(&mut known, &[], tarde);
         assert!(known.is_empty(), "esquece quem sumiu");
-        let trocas = detect(
+        let trocas = rodada(
             &mut known,
-            &locate(&[ap(2, vec![estacao(CELULAR, -60, 100)])]),
+            &[ap(2, vec![estacao(CELULAR, -60, 100)])],
             tarde,
         );
         assert!(trocas.is_empty());
+    }
+
+    #[test]
+    fn leitura_espacada_nao_perde_o_roaming() {
+        assert_eq!(roam_gap(120), ROAM_GAP);
+        let gap = roam_gap(900);
+        let mut known = HashMap::new();
+        let t0 = Utc::now();
+        let sala = [ap(1, vec![estacao(CELULAR, -60, 100)]), ap(2, Vec::new())];
+        let cozinha = [ap(1, Vec::new()), ap(2, vec![estacao(CELULAR, -60, 100)])];
+        let lidos = read_devices(&sala);
+        detect(&mut known, &locate(&sala), &lidos, gap, t0);
+        let depois = t0 + Duration::minutes(15);
+        let trocas = detect(&mut known, &locate(&cozinha), &lidos, gap, depois);
+        assert_eq!(trocas.len(), 1);
+        assert_eq!(trocas[0].seen_at, t0);
+    }
+
+    #[test]
+    fn sobra_noutro_ap_com_o_atual_fora_do_ar_nao_e_roaming() {
+        let mut known = HashMap::new();
+        let t0 = Utc::now();
+        let sobra = || ap(2, vec![estacao(CELULAR, -70, 90_000)]);
+        rodada(
+            &mut known,
+            &[ap(1, vec![estacao(CELULAR, -60, 100)]), sobra()],
+            t0,
+        );
+        // O AP 1 não respondeu; o 2 ainda lista a associação antiga.
+        let mut falhou = ap(1, Vec::new());
+        falhou.status = WifiReadStatus::Failed;
+        let t1 = t0 + Duration::seconds(120);
+        assert!(rodada(&mut known, &[falhou.clone(), sobra()], t1).is_empty());
+        assert_eq!(known[CELULAR].location.device_id, 1, "continua no AP 1");
+        // Ativo no AP 2, a troca vale mesmo sem ler o 1.
+        let ativo = ap(2, vec![estacao(CELULAR, -70, 50)]);
+        let t2 = t1 + Duration::seconds(120);
+        assert_eq!(rodada(&mut known, &[falhou, ativo], t2).len(), 1);
     }
 
     #[test]

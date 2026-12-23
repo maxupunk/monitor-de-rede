@@ -843,6 +843,16 @@ Cada item carrega severidade, esforço, responsável sugerido e critério de ace
     - Destinos: gravação que só ganha o nome final depois de conferida, prazos, nova tentativa na nuvem, teste que grava, lê e apaga, senha não reaproveitada em outro servidor.
     - Telas: falha de carga que não apaga configuração, confirmação proporcional ao risco, jobs que não ficam presos, próximo passo em cada erro.
 
+- [x] **Vistoria de rede, monitores, alertas e eventos** 🟢 Concluído (2026-12-22)
+  - **Arquivos:** `backend/crates/nucleo/src/services/{alerts,monitoring,notifications,probes,network_tools}/`, `backend/crates/core/src/{events,cluster,monitoring}/`, `backend/crates/network/`, `backend/crates/network-wifi/`, `backend/crates/network-link-tests/`, `frontend/lib/features/{core,network,plugins}/`
+  - **Implementado:**
+    - Monitores: um alvo lento não segura os outros, sonda que não mediu não derruba o alvo, latência de queda fora das médias, relógio que recua não para monitor nem rotina.
+    - Alertas: recuperação por regra, queda que continua depois da manutenção é avisada, mensagem repetida quando todos os canais falham, regra de log criada pela tela dispara, silêncio removível.
+    - Dispositivos: troca de IP leva os monitores, porta seguida pelo nome após reinício, sem pico falso de tráfego, SNMP v1 tolera OID ausente.
+    - Wi-Fi e velocidade: limpeza do equipamento em toda falha (refeita a cada 15 min), teste interrompido não conta como resultado, traceroute correto no Linux.
+    - Plugins: fila de escrita por equipamento, execução órfã encerrada, máscara de segredo com caracteres especiais.
+    - Telas: estado relido ao reconectar, ausência de leitura diferente de zero, erro visível em cada ação.
+
 ---
 
 ## 7. Matriz obrigatória de validação

@@ -77,6 +77,16 @@ pub struct SiteRef {
     pub name: String,
 }
 
+/// Referência compacta a uma rede.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct NetworkRef {
+    #[ts(type = "number | null")]
+    pub id: Option<i64>,
+    pub name: String,
+}
+
 /// Referência compacta a um dispositivo pai.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -128,6 +138,10 @@ pub struct DevicePresenterItem {
     pub updated_at: String,
     pub site: Option<SiteRef>,
     pub parent: Option<ParentRef>,
+    /// A rede (faixa) a que o dispositivo pertence.
+    pub network: Option<NetworkRef>,
+    /// O MAC informado no cadastro ou, sem ele, o da primeira porta conhecida.
+    pub mac_address: Option<String>,
     pub system_key: Option<String>,
     pub is_system: bool,
     #[ts(type = "number | null")]
@@ -153,9 +167,11 @@ mod tests {
             metric_value: 1_000.0,
             unit: "bps".into(),
             created_at: "01/01/2026 12:00:00".into(),
+            recorded_at: "2026-01-01T12:00:00+00:00".into(),
         };
         let json = serde_json::to_value(&item).unwrap();
         assert_eq!(json["deviceId"], 2);
+        assert_eq!(json["recordedAt"], "2026-01-01T12:00:00+00:00");
         assert_eq!(json["interfaceId"], 3);
         assert_eq!(json["metricName"], "inBps");
         assert_eq!(json["metricValue"], 1_000.0);
@@ -170,6 +186,7 @@ mod tests {
             severity: "critical".into(),
             message: "caiu".into(),
             created_at: "01/01/2026 12:00:00".into(),
+            occurred_at: "2026-01-01T12:00:00+00:00".into(),
         };
         let json = serde_json::to_value(&item).unwrap();
         assert_eq!(json["eventType"], "down");
@@ -194,6 +211,9 @@ pub struct DeviceMetricItem {
     pub metric_value: f64,
     pub unit: String,
     pub created_at: String,
+    /// O instante da leitura em ISO 8601 (o `created_at` é o texto da tabela,
+    /// em UTC).
+    pub recorded_at: String,
 }
 
 /// Evento de alerta de um dispositivo exibido na aba de eventos.
@@ -209,6 +229,8 @@ pub struct DeviceEventItem {
     pub severity: String,
     pub message: String,
     pub created_at: String,
+    /// O instante do evento em ISO 8601.
+    pub occurred_at: String,
 }
 
 /// Query de correlação de banda x latência.

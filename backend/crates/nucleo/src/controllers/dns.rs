@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use chrono::{Duration, Utc};
 use futures::TryStreamExt;
 use loco_rs::prelude::*;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use serde::Serialize;
 
 use crate::{
@@ -15,10 +15,8 @@ use crate::{
     models::{dns_servers, monitor_results, monitors},
     services::{
         monitoring::{
-            execution_guard::{calculate_smart_timeout_seconds, effective_timeout_seconds},
+            execution_guard::calculate_smart_timeout_seconds,
             presenter::{present_monitors, RECENT_RESULTS_LIMIT},
-            result_processor::process_result,
-            runner::{run_monitor, RunOptions},
         },
         network_tools::dns::{
             latency::{
@@ -26,6 +24,7 @@ use crate::{
                 DnsBenchmarkOptions, DnsLookupOptions, DnsProtocol, DnsServerRanking,
                 DnsServerTarget, DEFAULT_BENCHMARK_HOSTNAMES, DEFAULT_DNS_SERVERS,
             },
+            provision::{create_monitors, new_monitor, ping_monitor},
             registry::DnsServerRegistry,
             wire,
         },
@@ -163,6 +162,7 @@ struct PerformanceBucket {
     min_latency: Option<f64>,
     max_latency: Option<f64>,
     total: usize,
+    answered: usize,
     points: Vec<DnsHistoryPoint>,
     point_stride: usize,
     points_seen: usize,
@@ -312,7 +312,13 @@ async fn performance(
             protocol: protocol.into(),
             ..Default::default()
         });
-        bucket.total += 1;
+        // `warning` é o servidor que respondeu devagar ou a parte das
+        // consultas; `unknown` é a verificação que nem aconteceu.
+        let answered = matches!(result.status.as_str(), "up" | "warning");
+        if result.status != "unknown" {
+            bucket.total += 1;
+        }
+        bucket.answered += usize::from(answered);
         if !bucket.monitor_ids.contains(&monitor.id) {
             bucket.monitor_ids.push(monitor.id);
         }
@@ -321,14 +327,14 @@ async fn performance(
             .and_then(|value| value.get("avgLookupTimeMs"))
             .and_then(serde_json::Value::as_f64)
             .or(result.latency_ms);
-        if result.status == "up" {
+        if answered {
             if let Some(value) = lookup {
                 bucket.add_latency(value);
             }
         }
         bucket.add_point(DnsHistoryPoint {
             timestamp: checked_at,
-            latency_ms: if result.status == "up" { lookup } else { None },
+            latency_ms: if answered { lookup } else { None },
             status: result.status.clone(),
         });
     }
@@ -358,13 +364,15 @@ async fn performance(
                     values[sampled_count / 2]
                 }
             }),
+            // Fração de 0 a 1, como no benchmark: a tela lê os dois com a
+            // mesma régua, e "1" em porcentagem viraria 100%.
             success_rate: if bucket.total == 0 {
                 0.0
             } else {
-                (count as f64 / bucket.total as f64 * 1000.0).round() / 10.0
+                (bucket.answered as f64 / bucket.total as f64 * 1_000.0).round() / 1_000.0
             },
             total_queries: bucket.total,
-            failed_queries: bucket.total - count,
+            failed_queries: bucket.total - bucket.answered,
             error: None,
         });
 
@@ -453,7 +461,7 @@ async fn provision(
     };
 
     let mut seen_dns_targets: HashSet<(String, String)> = HashSet::new();
-    let mut created_rows = Vec::new();
+    let mut planned = Vec::new();
     let mut already_monitored_count = 0;
 
     for item in input.servers {
@@ -463,6 +471,9 @@ async fn provision(
         }
         let protocol = DnsProtocol::parse(item.protocol.as_deref())?;
         let protocol_str = protocol.as_str();
+        if matches!(protocol, DnsProtocol::Udp | DnsProtocol::Tcp) {
+            parse_server_address(server_addr)?;
+        }
         let effective_target = if protocol_str == "doh" {
             item.doh_url
                 .as_deref()
@@ -498,7 +509,8 @@ async fn provision(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             m_protocol == protocol_str
-                && (m_server == server_addr
+                && (protocol == DnsProtocol::System
+                    || m_server == server_addr
                     || (protocol_str == "doh"
                         && item.doh_url.as_deref().map(str::trim) == Some(m_server)))
         });
@@ -534,44 +546,15 @@ async fn provision(
             .min((interval_seconds - 1).max(1))
             .max(1);
 
-        let active_model = monitors::ActiveModel {
-            device_id: Set(None),
-            probe_id: Set(None),
-            r#type: Set("dns".into()),
-            name: Set(name.clone()),
-            configuration: Set(config),
-            interval_seconds: Set(interval_seconds),
-            timeout_seconds: Set(timeout_seconds),
-            retry_count: Set(3),
-            enabled: Set(true),
-            status: Set("unknown".into()),
-            ..Default::default()
-        };
+        planned.push(new_monitor(
+            "dns",
+            name.clone(),
+            config,
+            interval_seconds,
+            timeout_seconds,
+        ));
 
-        let inserted = active_model.insert(&ctx.db).await?;
-
-        if execute_now {
-            let timeout_ms =
-                (effective_timeout_seconds(inserted.timeout_seconds, inserted.interval_seconds)
-                    as u64)
-                    * 1000;
-            if let Ok(result) = run_monitor(
-                &ctx,
-                &inserted.r#type,
-                &inserted.configuration,
-                RunOptions {
-                    timeout_ms: Some(timeout_ms),
-                },
-            )
-            .await
-            {
-                let _ = process_result(&ctx, inserted.id, &result, inserted.probe_id).await;
-            }
-        }
-
-        created_rows.push(inserted);
-
-        if include_ping && protocol_str != "doh" {
+        if include_ping && !matches!(protocol, DnsProtocol::Doh | DnsProtocol::System) {
             let ping_host = if let Ok((host, _)) = parse_server_address(server_addr) {
                 host
             } else {
@@ -579,52 +562,16 @@ async fn provision(
             };
 
             if known_ping_hosts.insert(ping_host.to_ascii_lowercase()) {
-                let ping_name = format!("Ping {name}");
-                let ping_model = monitors::ActiveModel {
-                    device_id: Set(None),
-                    probe_id: Set(None),
-                    r#type: Set("ping".into()),
-                    name: Set(ping_name),
-                    configuration: Set(serde_json::json!({ "host": ping_host })),
-                    interval_seconds: Set(interval_seconds),
-                    timeout_seconds: Set(5),
-                    retry_count: Set(3),
-                    enabled: Set(true),
-                    status: Set("unknown".into()),
-                    ..Default::default()
-                };
-                if let Ok(inserted_ping) = ping_model.insert(&ctx.db).await {
-                    if execute_now {
-                        let timeout_ms = (effective_timeout_seconds(
-                            inserted_ping.timeout_seconds,
-                            inserted_ping.interval_seconds,
-                        ) as u64)
-                            * 1000;
-                        if let Ok(result) = run_monitor(
-                            &ctx,
-                            &inserted_ping.r#type,
-                            &inserted_ping.configuration,
-                            RunOptions {
-                                timeout_ms: Some(timeout_ms),
-                            },
-                        )
-                        .await
-                        {
-                            let _ = process_result(
-                                &ctx,
-                                inserted_ping.id,
-                                &result,
-                                inserted_ping.probe_id,
-                            )
-                            .await;
-                        }
-                    }
-                    created_rows.push(inserted_ping);
-                }
+                planned.push(ping_monitor(
+                    format!("Ping {name}"),
+                    &ping_host,
+                    interval_seconds,
+                ));
             }
         }
     }
 
+    let created_rows = create_monitors(&ctx, planned, execute_now).await?;
     let count = created_rows.len();
     let monitors_presentation =
         present_monitors(&ctx.db, created_rows, RECENT_RESULTS_LIMIT).await?;
@@ -687,7 +634,8 @@ async fn provision_ping(
         .all(&ctx.db)
         .await?;
 
-    let mut created_rows = Vec::new();
+    let mut planned = Vec::new();
+    let mut planned_hosts: HashSet<String> = HashSet::new();
     let mut already_monitored_count = 0;
 
     for (name, addr) in servers {
@@ -708,9 +656,7 @@ async fn provision_ping(
                     .and_then(serde_json::Value::as_str)
                     .map(|h| h.eq_ignore_ascii_case(&ping_host))
                     .unwrap_or(false)
-        }) || created_rows
-            .iter()
-            .any(|m: &monitors::Model| m.target().eq_ignore_ascii_case(&ping_host));
+        }) || !planned_hosts.insert(ping_host.to_ascii_lowercase());
 
         if already_exists {
             already_monitored_count += 1;
@@ -723,44 +669,10 @@ async fn provision_ping(
             format!("Ping DNS {name} ({ping_host})")
         };
 
-        let active_model = monitors::ActiveModel {
-            device_id: Set(None),
-            probe_id: Set(None),
-            r#type: Set("ping".into()),
-            name: Set(monitor_name),
-            configuration: Set(serde_json::json!({ "host": ping_host })),
-            interval_seconds: Set(interval_seconds),
-            timeout_seconds: Set(5),
-            retry_count: Set(3),
-            enabled: Set(true),
-            status: Set("unknown".into()),
-            ..Default::default()
-        };
-
-        let inserted = active_model.insert(&ctx.db).await?;
-
-        if execute_now {
-            let timeout_ms =
-                (effective_timeout_seconds(inserted.timeout_seconds, inserted.interval_seconds)
-                    as u64)
-                    * 1000;
-            if let Ok(result) = run_monitor(
-                &ctx,
-                &inserted.r#type,
-                &inserted.configuration,
-                RunOptions {
-                    timeout_ms: Some(timeout_ms),
-                },
-            )
-            .await
-            {
-                let _ = process_result(&ctx, inserted.id, &result, inserted.probe_id).await;
-            }
-        }
-
-        created_rows.push(inserted);
+        planned.push(ping_monitor(monitor_name, &ping_host, interval_seconds));
     }
 
+    let created_rows = create_monitors(&ctx, planned, execute_now).await?;
     let count = created_rows.len();
     let monitors_presentation =
         present_monitors(&ctx.db, created_rows, RECENT_RESULTS_LIMIT).await?;

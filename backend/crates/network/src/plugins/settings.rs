@@ -195,6 +195,7 @@ async fn plain<C: ConnectionTrait>(
         None => json!({}),
     };
     decrypt_in_place(&mut value, &fields)?;
+    params::prune_unknown(&schema, &mut value);
     // Um campo novo no esquema (plugin atualizado) ganha o padrão sem que a
     // configuração antiga fique inválida.
     Ok(params::validate(Some(&schema), &value).unwrap_or(value))
@@ -486,5 +487,43 @@ mod tests {
             invalid.to_string().contains("networks[1].ssid"),
             "{invalid}"
         );
+    }
+
+    /// O plugin foi atualizado e o esquema perdeu campos que a configuração
+    /// guardada ainda tem.
+    #[tokio::test]
+    async fn campo_que_saiu_do_esquema_nao_prende_a_configuracao() {
+        let (db, mut plugin, device_id) = setup().await;
+        save(
+            &db,
+            &plugin,
+            Scope::Fleet,
+            json!({ "mesh_key": "meshsecret", "networks": [ { "ssid": "Loja", "key": "senha-loja-1" } ] }),
+            None,
+        )
+        .await
+        .unwrap();
+        let patch = json!({ "channel": "6" });
+        patch_device(&db, &plugin, device_id, patch.as_object().unwrap(), None)
+            .await
+            .unwrap();
+        plugin.manifest["settings"] = json!({
+            "fleet": { "type": "object", "properties": {
+                "country": { "type": "string", "default": "BR" },
+                "networks": { "type": "array", "items": { "type": "object",
+                    "properties": { "ssid": { "type": "string" } } } } } },
+            "device": { "type": "object", "properties": {
+                "power": { "type": "string", "default": "auto" } } }
+        });
+
+        let seen = view(&db, &plugin, Scope::Fleet).await.unwrap().unwrap();
+        assert!(!seen.to_string().contains("$enc"), "cifra na tela: {seen}");
+        assert_eq!(seen["country"], "BR", "campo novo ganha o padrão");
+        assert_eq!(seen["networks"][0]["ssid"], "Loja");
+        let patch = json!({ "power": "20" });
+        let saved = patch_device(&db, &plugin, device_id, patch.as_object().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(saved, json!({ "power": "20" }));
     }
 }

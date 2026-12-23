@@ -40,6 +40,8 @@ class TopologyHud extends StatelessWidget {
     required this.recalculating,
     required this.hasRemoteLayoutUpdate,
     required this.rightInset,
+    this.loadProblem,
+    this.onRetryLoad,
     this.activePath,
     this.pathNodeNames = const <String>[],
     this.pathPickingSourceName,
@@ -82,6 +84,10 @@ class TopologyHud extends StatelessWidget {
   final bool recalculating;
   final bool hasRemoteLayoutUpdate;
   final double rightInset;
+
+  /// O que falhou ao atualizar o mapa que continua na tela.
+  final String? loadProblem;
+  final VoidCallback? onRetryLoad;
   final TopologyPathResult? activePath;
   final List<String> pathNodeNames;
   final String? pathPickingSourceName;
@@ -186,6 +192,16 @@ class TopologyHud extends StatelessWidget {
                     ),
                 ],
               ),
+              if (loadProblem != null) ...<Widget>[
+                const SizedBox(height: 6),
+                TopologyFloatingBanner(
+                  icon: Icons.sync_problem_outlined,
+                  tone: SemanticTone.error,
+                  label: loadProblem!,
+                  actionLabel: 'Tentar novamente',
+                  onAction: onRetryLoad,
+                ),
+              ],
               if (linkPickingActive) ...<Widget>[
                 const SizedBox(height: 6),
                 TopologyFloatingBanner(

@@ -1,9 +1,10 @@
 //! Fila persistente de discovery em `discovery_runs`.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use loco_rs::app::AppContext;
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    QueryOrder, Set,
 };
 
 use crate::discovery::{
@@ -110,18 +111,7 @@ pub async fn enqueue_network_scan(
         if is_abandoned(&current) {
             // Fecha a órfã antes de enfileirar a nova, senão ela bloqueia a rede
             // para sempre.
-            let timeout_minutes = running_timeout_minutes(&current);
-            discovery_runs::ActiveModel {
-                id: Set(current.id),
-                status: Set("failed".into()),
-                finished_at: Set(Some(Utc::now().into())),
-                error: Set(Some(format!(
-                    "Varredura abandonada (sem conclusão após {timeout_minutes} min)."
-                ))),
-                ..Default::default()
-            }
-            .update(&txn)
-            .await?;
+            close_abandoned(&txn, &current).await?;
         } else {
             let stored_cidr = current
                 .configuration
@@ -195,19 +185,44 @@ pub async fn schedule_due_networks(db: &sea_orm::DatabaseConnection) -> AppResul
                 .next_scan_at
                 .is_none_or(|next| next.with_timezone(&Utc) <= now)
     }) {
-        enqueue_network_scan(db, &network).await?;
-        let interval = i64::from(network.scan_interval).max(MIN_SCAN_INTERVAL_SECONDS);
-        networks::ActiveModel {
-            id: Set(network.id),
-            last_scan_at: Set(Some(now.into())),
-            next_scan_at: Set(Some((now + chrono::Duration::seconds(interval)).into())),
-            ..Default::default()
+        // Faixa que não dá para varrer (cadastro antigo ou importado) fica de
+        // fora sozinha: um erro aqui pararia a agenda de todas as outras.
+        if !network.scannable() {
+            tracing::debug!(network_id = network.id, cidr = %network.cidr, "faixa não varredurável");
+            continue;
         }
-        .update(db)
-        .await?;
+        enqueue_network_scan(db, &network).await?;
+        mark_scanned(db, &network, now).await?;
         count += 1;
     }
     Ok(count)
+}
+
+/// Quando a rede volta a vencer, contando de `last`.
+#[must_use]
+pub fn next_scan_after(last: DateTime<Utc>, scan_interval: i32) -> DateTime<Utc> {
+    last + chrono::Duration::seconds(i64::from(scan_interval).max(MIN_SCAN_INTERVAL_SECONDS))
+}
+
+/// Registra a varredura iniciada agora, pedida à mão ou pela agenda.
+///
+/// # Errors
+///
+/// Propaga erro do banco.
+pub async fn mark_scanned(
+    db: &sea_orm::DatabaseConnection,
+    network: &networks::Model,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    networks::ActiveModel {
+        id: Set(network.id),
+        last_scan_at: Set(Some(now.into())),
+        next_scan_at: Set(Some(next_scan_after(now, network.scan_interval).into())),
+        ..Default::default()
+    }
+    .update(db)
+    .await?;
+    Ok(())
 }
 
 async fn claim_pending_run(
@@ -230,18 +245,7 @@ async fn claim_pending_run(
         return Ok(None);
     }
     for running in running {
-        let timeout_minutes = running_timeout_minutes(&running);
-        discovery_runs::ActiveModel {
-            id: Set(running.id),
-            status: Set("failed".into()),
-            finished_at: Set(Some(Utc::now().into())),
-            error: Set(Some(format!(
-                "Varredura abandonada (sem conclusão após {timeout_minutes} min)."
-            ))),
-            ..Default::default()
-        }
-        .update(&txn)
-        .await?;
+        close_abandoned(&txn, &running).await?;
     }
 
     let Some(run) = discovery_runs::Entity::find()
@@ -285,6 +289,57 @@ async fn claim_pending_run(
     Ok(Some((run, cidr, session)))
 }
 
+/// Quanto a varredura entregue a um probe segura a sessão ao vivo antes de o
+/// probe começar. Com o agente desligado ela continua na fila dele, mas sem
+/// parar as varreduras da central.
+const PROBE_PICKUP_GRACE_MINUTES: i64 = 2;
+
+/// A execução que ocupa a sessão sem usá-la: encerrada, abandonada ou à espera
+/// de um probe que não apareceu. A abandonada é fechada aqui.
+async fn stale_session_run(
+    ctx: &AppContext,
+    session: &ScanSessionService,
+    now: DateTime<Utc>,
+) -> AppResult<Option<i64>> {
+    let Some(run_id) = session.state().await.run_id else {
+        return Ok(None);
+    };
+    let Some(run) = discovery_runs::Entity::find_by_id(run_id)
+        .one(&ctx.db)
+        .await?
+    else {
+        return Ok(Some(run_id));
+    };
+    if is_abandoned(&run) {
+        close_abandoned(&ctx.db, &run).await?;
+        return Ok(Some(run_id));
+    }
+    let waited = now.signed_duration_since(run.started_at.with_timezone(&Utc));
+    let stale = match run.status.as_str() {
+        "pending" => waited.num_minutes() >= PROBE_PICKUP_GRACE_MINUTES,
+        "running" => false,
+        _ => true,
+    };
+    Ok(stale.then_some(run_id))
+}
+
+/// Fecha como `failed` uma run que passou do prazo sem concluir.
+async fn close_abandoned<C: ConnectionTrait>(db: &C, run: &discovery_runs::Model) -> AppResult<()> {
+    let timeout_minutes = running_timeout_minutes(run);
+    discovery_runs::ActiveModel {
+        id: Set(run.id),
+        status: Set("failed".into()),
+        finished_at: Set(Some(Utc::now().into())),
+        error: Set(Some(format!(
+            "Varredura abandonada (sem conclusão após {timeout_minutes} min)."
+        ))),
+        ..Default::default()
+    }
+    .update(db)
+    .await?;
+    Ok(())
+}
+
 async fn execute_claimed_run(
     ctx: &AppContext,
     run: discovery_runs::Model,
@@ -294,7 +349,13 @@ async fn execute_claimed_run(
     // Reserva a sessão ao vivo como o botão "Escanear": `start` sobrescreveria
     // a de uma varredura manual (ou de probe) em curso. Ocupada, a run volta
     // para a fila e o próximo ciclo tenta de novo.
-    let Some(cancel) = session.try_reserve(run.network_id).await else {
+    let mut reserved = session.try_reserve(run.network_id).await;
+    if reserved.is_none() {
+        if let Some(stale) = stale_session_run(ctx, session, Utc::now()).await? {
+            reserved = session.take_over(run.network_id, stale).await;
+        }
+    }
+    let Some(cancel) = reserved else {
         discovery_runs::Entity::update_many()
             .col_expr(
                 netmonitor_core::models::_entities::discovery_runs::Column::Status,
@@ -317,7 +378,7 @@ async fn execute_claimed_run(
     {
         Ok(network) => network.and_then(|network| network.gateway),
         Err(error) => {
-            session.finish(Some(error.to_string())).await;
+            session.finish(Some(run.id), Some(error.to_string())).await;
             let _ = discovery_runs::ActiveModel {
                 id: Set(run.id),
                 status: Set("failed".into()),
@@ -447,5 +508,37 @@ mod tests {
         let config = run_configuration(&network);
         assert_eq!(config["usableHosts"], 2_046);
         assert_eq!(config["truncated"], false);
+    }
+
+    async fn banco() -> sea_orm::DatabaseConnection {
+        use crate::migrations::{MigratorTrait, TestMigrator};
+        let mut options = sea_orm::ConnectOptions::new("sqlite::memory:".to_owned());
+        options.max_connections(1).min_connections(1);
+        let db = sea_orm::Database::connect(options).await.unwrap();
+        TestMigrator::up(&db, None).await.unwrap();
+        db
+    }
+
+    /// Uma rede com faixa inválida (importada, antiga) não pode parar a
+    /// varredura automática das outras.
+    #[tokio::test]
+    async fn rede_com_faixa_invalida_nao_trava_a_agenda_das_outras() {
+        let db = banco().await;
+        for (nome, cidr) in [("Quebrada", "não é faixa"), ("Matriz", "192.168.0.0/24")] {
+            networks::ActiveModel {
+                name: Set(nome.into()),
+                cidr: Set(cidr.into()),
+                scan_enabled: Set(true),
+                scan_interval: Set(3600),
+                active: Set(true),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        assert_eq!(schedule_due_networks(&db).await.unwrap(), 1);
+        let runs = discovery_runs::Entity::find().all(&db).await.unwrap();
+        assert_eq!(runs.len(), 1);
     }
 }

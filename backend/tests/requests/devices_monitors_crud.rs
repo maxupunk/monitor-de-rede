@@ -756,7 +756,8 @@ async fn buckets_horarios_incluem_o_que_o_rollup_ainda_nao_agregou() {
         };
         let esperado = vec![
             (truncate_to_hour(antiga), 1, 0, Some(10.0)),
-            (truncate_to_hour(recem_fechada), 1, 1, Some(30.0)),
+            // A latência de uma queda não é do alvo e não entra na média.
+            (truncate_to_hour(recem_fechada), 1, 1, None),
         ];
         let desde = Utc::now() - Duration::days(7);
         let antes = hourly_buckets(&ctx.db, monitor_id, desde, Utc::now())

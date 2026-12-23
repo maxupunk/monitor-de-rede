@@ -4,11 +4,35 @@ import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/form_validators.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/core/utils/network_address_utils.dart';
 import 'package:netmonitor_app/features/network/models/site_network_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
 import 'package:netmonitor_app/features/network/providers/sites_networks_provider.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
+
+/// As mesmas regras do servidor: IPv4 de /8 a /32, IPv6 de /112 a /128, ou um
+/// endereço único sem barra.
+String? validateNetworkCidr(String? value) {
+  final text = value?.trim() ?? '';
+  if (text.isEmpty) return 'Informe o bloco CIDR.';
+  const invalid = 'Informe um bloco CIDR válido (ex.: 192.168.1.0/24).';
+  final parts = text.split('/');
+  if (parts.length > 2 || !isIpLiteral(parts.first)) return invalid;
+  if (parts.length == 1) return null;
+  final prefix = int.tryParse(parts.last);
+  final isIpv6 = parts.first.contains(':');
+  if (prefix == null || prefix < 0 || prefix > (isIpv6 ? 128 : 32)) {
+    return invalid;
+  }
+  if (isIpv6 && prefix < 112) {
+    return 'Rede grande demais: em IPv6, use de /112 a /128.';
+  }
+  if (!isIpv6 && prefix < 8) {
+    return 'Rede grande demais: use de /8 a /32.';
+  }
+  return null;
+}
 
 class NetworksPage extends ConsumerStatefulWidget {
   const NetworksPage({super.key});
@@ -53,15 +77,37 @@ class _NetworksPageState extends ConsumerState<NetworksPage> {
   }
 
   Future<void> _confirmDelete(NetworkModel network) async {
+    final linked = ref
+        .read(devicesProvider)
+        .items
+        .where((d) => d.networkId == network.id)
+        .length;
     final ok = await showConfirmActionDialog(
       context: context,
       title: 'Excluir rede IP',
-      message: 'Remover a rede "${network.name}" (${network.cidr})?',
+      message:
+          'Remover a rede "${network.name}" (${network.cidr})?\n\n'
+          '${linked > 0 ? '${countNoun(linked, 'dispositivo', 'dispositivos')} desta rede '
+                    '${linked == 1 ? 'continua cadastrado e monitorado, mas fica' : 'continuam cadastrados e monitorados, mas ficam'} sem rede. ' : ''}'
+          'O histórico de varreduras dela é apagado.',
       confirmLabel: 'Excluir',
     );
-    if (ok) {
-      await ref.read(networksProvider.notifier).deleteNetwork(network.id);
-    }
+    if (!ok || !mounted) return;
+    final deleted = await ref
+        .read(networksProvider.notifier)
+        .deleteNetwork(network.id);
+    if (!mounted) return;
+    if (deleted) ref.read(devicesProvider.notifier).fetchDevices();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          deleted
+              ? 'Rede "${network.name}" excluída.'
+              : ref.read(networksProvider).error ??
+                    'Não foi possível excluir a rede.',
+        ),
+      ),
+    );
   }
 
   @override
@@ -76,7 +122,7 @@ class _NetworksPageState extends ConsumerState<NetworksPage> {
         .where((n) {
           if (_siteFilter != null && n.siteId != _siteFilter) return false;
           if (query.isEmpty) return true;
-          return '${n.name} ${n.cidr} ${n.gateway ?? ''} ${n.description ?? ''} ${n.vlanId ?? ''}'
+          return '${n.name} ${n.cidr} ${n.gateway ?? ''} ${n.vlanId ?? ''}'
               .toLowerCase()
               .contains(query);
         })
@@ -178,6 +224,16 @@ class _NetworksPageState extends ConsumerState<NetworksPage> {
                 ],
               ),
               const SizedBox(height: 14),
+              if (state.loadError != null &&
+                  state.items.isNotEmpty) ...<Widget>[
+                InlineErrorPanel(
+                  message:
+                      'Não foi possível atualizar a lista: ${state.loadError}',
+                  onRetry: () =>
+                      ref.read(networksProvider.notifier).fetchNetworks(),
+                ),
+                const SizedBox(height: 12),
+              ],
               if (state.loading && state.items.isEmpty)
                 const LoadingStateView(message: 'Carregando redes IP...')
               else if (state.error != null && state.items.isEmpty)
@@ -185,6 +241,20 @@ class _NetworksPageState extends ConsumerState<NetworksPage> {
                   message: state.error!,
                   onRetry: () =>
                       ref.read(networksProvider.notifier).fetchNetworks(),
+                )
+              else if (filtered.isEmpty && state.items.isNotEmpty)
+                EmptyStateView(
+                  title: 'Nenhuma rede corresponde aos filtros',
+                  description: 'Confira a busca e o site escolhido.',
+                  icon: Icons.search_off,
+                  action: FilledButton.tonalIcon(
+                    onPressed: () => setState(() {
+                      _searchCtrl.clear();
+                      _siteFilter = null;
+                    }),
+                    icon: const Icon(Icons.close),
+                    label: const Text('Limpar filtros'),
+                  ),
                 )
               else if (filtered.isEmpty)
                 EmptyStateView(
@@ -346,14 +416,6 @@ class _NetworksPageState extends ConsumerState<NetworksPage> {
                                       .surfaceContainerHighest,
                                 ),
                               ),
-                              if (network.description != null &&
-                                  network.description!.isNotEmpty) ...<Widget>[
-                                const SizedBox(height: 8),
-                                Text(
-                                  network.description!,
-                                  style: context.textTheme.bodySmall,
-                                ),
-                              ],
                             ],
                           ),
                         );
@@ -391,7 +453,6 @@ class _NetworkFormBodyState extends ConsumerState<_NetworkFormBody> {
   late final TextEditingController _gatewayCtrl;
   late final TextEditingController _vlanCtrl;
   late final TextEditingController _intervalCtrl;
-  late final TextEditingController _descCtrl;
   int? _siteId;
   int? _probeId;
   bool _scanEnabled = false;
@@ -408,7 +469,6 @@ class _NetworkFormBodyState extends ConsumerState<_NetworkFormBody> {
     _intervalCtrl = TextEditingController(
       text: (existing?.scanInterval ?? 3600).toString(),
     );
-    _descCtrl = TextEditingController(text: existing?.description ?? '');
     _siteId = existing?.siteId;
     _probeId = existing?.probeId;
     _scanEnabled = existing?.scanEnabled ?? false;
@@ -421,7 +481,6 @@ class _NetworkFormBodyState extends ConsumerState<_NetworkFormBody> {
     _gatewayCtrl.dispose();
     _vlanCtrl.dispose();
     _intervalCtrl.dispose();
-    _descCtrl.dispose();
     super.dispose();
   }
 
@@ -439,10 +498,10 @@ class _NetworkFormBodyState extends ConsumerState<_NetworkFormBody> {
       if (_vlanCtrl.text.trim().isNotEmpty)
         'vlan': int.tryParse(_vlanCtrl.text.trim()),
       'scanEnabled': _scanEnabled,
-      if (_scanEnabled)
-        'scanInterval': int.tryParse(_intervalCtrl.text.trim()) ?? 3600,
-      if (_descCtrl.text.trim().isNotEmpty)
-        'description': _descCtrl.text.trim(),
+      if (_scanEnabled) 'scanInterval': int.parse(_intervalCtrl.text.trim()),
+      // O PUT substitui a rede inteira: o que a tela não edita volta como veio.
+      if (widget.existing?.dnsServers != null)
+        'dnsServers': widget.existing!.dnsServers,
     };
     final ok = widget.existing != null
         ? await ref
@@ -486,10 +545,7 @@ class _NetworkFormBodyState extends ConsumerState<_NetworkFormBody> {
                   labelText: 'Bloco CIDR *',
                   hintText: '192.168.1.0/24',
                 ),
-                validator: FormValidators.compose(<FormFieldValidator<String>>[
-                  FormValidators.required('Informe o bloco CIDR.'),
-                  FormValidators.cidr(),
-                ]),
+                validator: validateNetworkCidr,
               ),
               TextFormField(
                 controller: _vlanCtrl,
@@ -567,13 +623,16 @@ class _NetworkFormBodyState extends ConsumerState<_NetworkFormBody> {
               decoration: const InputDecoration(
                 labelText: 'Intervalo de varredura (segundos)',
               ),
+              validator: FormValidators.compose(<FormFieldValidator<String>>[
+                FormValidators.required('Informe o intervalo de varredura.'),
+                FormValidators.integerRange(
+                  1,
+                  2147483647,
+                  message:
+                      'Informe um número inteiro de segundos, a partir de 1.',
+                ),
+              ]),
             ),
-          const SizedBox(height: 10),
-          TextFormField(
-            controller: _descCtrl,
-            maxLines: 2,
-            decoration: const InputDecoration(labelText: 'Descrição'),
-          ),
           const SizedBox(height: 16),
           SymmetricalActionBar(
             children: <Widget>[

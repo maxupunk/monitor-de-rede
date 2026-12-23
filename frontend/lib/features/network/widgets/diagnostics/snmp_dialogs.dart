@@ -64,18 +64,28 @@ class _SnmpTestBodyState extends ConsumerState<_SnmpTestBody> {
   }
 
   Future<void> _test({required bool autoDetect}) async {
-    if (_hostCtrl.text.trim().isEmpty) return;
+    final host = _hostCtrl.text.trim();
+    final port = int.tryParse(_portCtrl.text.trim());
+    if (host.isEmpty || port == null || port < 1 || port > 65535) {
+      setState(
+        () => _error = host.isEmpty
+            ? 'Informe o endereço IP ou o nome do equipamento.'
+            : 'A porta deve ser um número de 1 a 65535 (o padrão é 161).',
+      );
+      return;
+    }
     setState(() {
       _testing = true;
       _error = null;
+      _result = null;
       _interfaces = const <DeviceInterfaceModel>[];
     });
     try {
       final res = await ref
           .read(snmpProfilesProvider.notifier)
           .testSnmp(
-            host: _hostCtrl.text.trim(),
-            port: int.tryParse(_portCtrl.text.trim()) ?? 161,
+            host: host,
+            port: port,
             profileId: _profileId,
             autoDetect: autoDetect,
           );
@@ -88,8 +98,8 @@ class _SnmpTestBodyState extends ConsumerState<_SnmpTestBody> {
         final ifaces = await ref
             .read(snmpProfilesProvider.notifier)
             .queryInterfaces(
-              host: _hostCtrl.text.trim(),
-              port: int.tryParse(_portCtrl.text.trim()) ?? 161,
+              host: host,
+              port: port,
               profileId: res.profileId ?? _profileId,
             );
         if (mounted) setState(() => _interfaces = ifaces);
@@ -181,6 +191,11 @@ class _SnmpTestBodyState extends ConsumerState<_SnmpTestBody> {
             ),
           ),
           const SizedBox(height: 6),
+          if (_interfaces.length > 20)
+            Text(
+              'Mostrando as 20 primeiras.',
+              style: context.textTheme.bodySmall,
+            ),
           for (final iface in _interfaces.take(20))
             ListTile(
               dense: true,
@@ -232,6 +247,7 @@ class _SnmpScanBodyState extends ConsumerState<_SnmpScanBody> {
   SnmpScanResultModel? _scan;
   bool _scanning = true;
   bool _applying = false;
+  String? _applyError;
   bool _enableCpu = false;
   bool _enableMem = false;
   bool _clearRemoved = false;
@@ -269,7 +285,10 @@ class _SnmpScanBodyState extends ConsumerState<_SnmpScanBody> {
   }
 
   Future<void> _apply() async {
-    setState(() => _applying = true);
+    setState(() {
+      _applying = true;
+      _applyError = null;
+    });
     final ok = await ref
         .read(deviceDetailProvider.notifier)
         .applySnmpMonitors(
@@ -281,7 +300,14 @@ class _SnmpScanBodyState extends ConsumerState<_SnmpScanBody> {
           clearRemovedHistory: _clearRemoved,
         );
     if (!mounted) return;
-    setState(() => _applying = false);
+    setState(() {
+      _applying = false;
+      if (!ok) {
+        _applyError =
+            ref.read(deviceDetailProvider).error ??
+            'Não foi possível aplicar os monitores.';
+      }
+    });
     if (ok) widget.onApplied();
   }
 
@@ -414,6 +440,10 @@ class _SnmpScanBodyState extends ConsumerState<_SnmpScanBody> {
           value: _clearRemoved,
           onChanged: (v) => setState(() => _clearRemoved = v),
         ),
+        if (_applyError != null) ...<Widget>[
+          const SizedBox(height: 8),
+          NestedPanel(tone: SemanticTone.error, child: Text(_applyError!)),
+        ],
         const SizedBox(height: 12),
         Align(
           alignment: Alignment.centerRight,
@@ -459,6 +489,9 @@ class _SnmpProfilesBodyState extends ConsumerState<_SnmpProfilesBody> {
   final _vendorCtrl = TextEditingController();
   final _oidPrefixCtrl = TextEditingController();
   bool _creating = false;
+  bool _saving = false;
+  String? _formError;
+  String? _listError;
 
   @override
   void initState() {
@@ -466,6 +499,25 @@ class _SnmpProfilesBodyState extends ConsumerState<_SnmpProfilesBody> {
     Future<void>.microtask(
       () => ref.read(snmpProfilesProvider.notifier).fetchProfiles(),
     );
+  }
+
+  Future<void> _delete(SnmpProfileModel profile) async {
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Excluir perfil SNMP',
+      message:
+          'Excluir "${profile.name}"? Os sensores que só ele conhece deixam de '
+          'ser reconhecidos nas próximas leituras.',
+      confirmLabel: 'Excluir',
+    );
+    if (!confirmed || !mounted) return;
+    String? error;
+    try {
+      await ref.read(snmpProfilesProvider.notifier).deleteProfile(profile.id);
+    } catch (err) {
+      error = describeActionError(err);
+    }
+    if (mounted) setState(() => _listError = error);
   }
 
   @override
@@ -478,8 +530,11 @@ class _SnmpProfilesBodyState extends ConsumerState<_SnmpProfilesBody> {
   }
 
   Future<void> _saveNew() async {
-    if (_idCtrl.text.trim().isEmpty || _nameCtrl.text.trim().isEmpty) return;
-    await ref.read(snmpProfilesProvider.notifier).saveProfile(<String, dynamic>{
+    if (_idCtrl.text.trim().isEmpty || _nameCtrl.text.trim().isEmpty) {
+      setState(() => _formError = 'Informe o ID e o nome do perfil.');
+      return;
+    }
+    final payload = <String, dynamic>{
       'id': _idCtrl.text.trim(),
       'name': _nameCtrl.text.trim(),
       'vendor': _vendorCtrl.text.trim().isEmpty
@@ -489,13 +544,31 @@ class _SnmpProfilesBodyState extends ConsumerState<_SnmpProfilesBody> {
       if (_oidPrefixCtrl.text.trim().isNotEmpty)
         'sysObjectIdPrefix': _oidPrefixCtrl.text.trim(),
       'sensors': const <Map<String, dynamic>>[],
+    };
+    setState(() {
+      _saving = true;
+      _formError = null;
     });
+    try {
+      await ref.read(snmpProfilesProvider.notifier).saveProfile(payload);
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _formError = describeActionError(err);
+        });
+      }
+      return;
+    }
     if (!mounted) return;
     _idCtrl.clear();
     _nameCtrl.clear();
     _vendorCtrl.clear();
     _oidPrefixCtrl.clear();
-    setState(() => _creating = false);
+    setState(() {
+      _saving = false;
+      _creating = false;
+    });
   }
 
   @override
@@ -558,11 +631,18 @@ class _SnmpProfilesBodyState extends ConsumerState<_SnmpProfilesBody> {
                     ),
                   ],
                 ),
+                if (_formError != null) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Text(
+                    _formError!,
+                    style: TextStyle(color: context.colorScheme.error),
+                  ),
+                ],
                 const SizedBox(height: 10),
                 Align(
                   alignment: Alignment.centerRight,
                   child: FilledButton(
-                    onPressed: _saveNew,
+                    onPressed: _saving ? null : _saveNew,
                     child: const Text('Salvar perfil'),
                   ),
                 ),
@@ -571,6 +651,10 @@ class _SnmpProfilesBodyState extends ConsumerState<_SnmpProfilesBody> {
           ),
         ],
         const SizedBox(height: 12),
+        if (_listError != null) ...<Widget>[
+          NestedPanel(tone: SemanticTone.error, child: Text(_listError!)),
+          const SizedBox(height: 12),
+        ],
         if (profiles.isEmpty)
           const EmptyStateView(
             title: 'Nenhum perfil SNMP carregado',
@@ -616,9 +700,7 @@ class _SnmpProfilesBodyState extends ConsumerState<_SnmpProfilesBody> {
                     IconButton(
                       tooltip: 'Excluir perfil',
                       icon: const Icon(Icons.delete_outline, size: 18),
-                      onPressed: () => ref
-                          .read(snmpProfilesProvider.notifier)
-                          .deleteProfile(p.id),
+                      onPressed: () => _delete(p),
                     ),
                 ],
               ),

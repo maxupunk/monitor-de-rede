@@ -144,7 +144,20 @@ String? validatePluginWidget(String? widget, String raw) {
   }
 }
 
+/// O padrão é do servidor (sintaxe do Rust): o que o navegador não entende
+/// (`(?i)`, `\z`) fica para ele conferir, em vez de quebrar o formulário.
+bool _matchesPattern(String pattern, String text) {
+  try {
+    return RegExp('^(?:$pattern)\$').hasMatch(text);
+  } on FormatException {
+    return true;
+  }
+}
+
 String? validatePluginField(PluginSchemaField field, Object? value) {
+  if (value is List) {
+    return field.required && value.isEmpty ? 'Obrigatório' : null;
+  }
   final text = value?.toString() ?? '';
   if (field.required && (value == null || text.isEmpty)) {
     return 'Obrigatório';
@@ -153,9 +166,13 @@ String? validatePluginField(PluginSchemaField field, Object? value) {
 
   final pattern = field.schema['pattern'];
   if (pattern is String && pattern.isNotEmpty) {
-    if (!RegExp('^(?:$pattern)\$').hasMatch(text)) {
-      return 'Formato inválido';
-    }
+    if (!_matchesPattern(pattern, text)) return 'Formato inválido';
+  }
+  if (field.kind == 'integer' && int.tryParse(text.trim()) == null) {
+    return 'Precisa ser um número inteiro';
+  }
+  if (field.kind == 'number' && num.tryParse(text.trim()) == null) {
+    return 'Precisa ser um número';
   }
   final minLen = field.schema['minLength'];
   if (minLen is num && text.length < minLen.toInt()) {

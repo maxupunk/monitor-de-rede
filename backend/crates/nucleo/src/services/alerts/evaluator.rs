@@ -1,9 +1,9 @@
 //! Avaliação de uma condição de regra contra os fatos observados (§8.7).
 //!
-//! O comportamento é porte literal do `rule_evaluator.ts`. A parte não óbvia
-//! está em `eq`/`neq`: no JavaScript eles usam `===`, **sem coerção**, e é por
-//! isso que o template `snmp_interface_oper_down` compara com a string `"2"`.
-//! Consertar isso aqui silenciaria a regra de todo mundo que já a aplicou.
+//! A parte não óbvia está em `eq`/`neq`: um número e o **texto** desse número
+//! são o mesmo valor. O template `snmp_interface_oper_down` grava `"2"` na
+//! condição e o coletor SNMP publica `2.0`; comparados sem coerção, a regra
+//! nunca disparava. Fora esse par não há coerção: `true` não é `1`.
 
 use serde_json::Value;
 
@@ -95,8 +95,8 @@ pub fn evaluate(condition: &AlertRuleCondition, dataset: &AlertFacts) -> bool {
     };
 
     match operator {
-        Operator::Eq => strict_equals(field_value, &condition.value),
-        Operator::Neq => !strict_equals(field_value, &condition.value),
+        Operator::Eq => same_value(field_value, &condition.value),
+        Operator::Neq => !same_value(field_value, &condition.value),
         Operator::Gt => compare(field_value, &condition.value, |a, b| a > b),
         Operator::Gte => compare(field_value, &condition.value, |a, b| a >= b),
         Operator::Lt => compare(field_value, &condition.value, |a, b| a < b),
@@ -105,18 +105,21 @@ pub fn evaluate(condition: &AlertRuleCondition, dataset: &AlertFacts) -> bool {
     }
 }
 
-/// Equivalente ao `===` do JavaScript.
+/// Igualdade de valores da regra.
 ///
 /// Dois números comparam pelo valor numérico e não pela representação: o JSON
 /// da regra pode trazer `200` (inteiro) enquanto a métrica chega como `200.0`
-/// (`f64` do checker), e para o `===` do original isso é o mesmo número. Entre
-/// tipos diferentes não há coerção alguma — `2` nunca é igual a `"2"`.
-fn strict_equals(left: &Value, right: &Value) -> bool {
+/// (`f64` do checker). O mesmo vale quando um dos lados é o texto do número.
+fn same_value(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
             (Some(a), Some(b)) => a == b,
             _ => a == b,
         },
+        (Value::Number(number), Value::String(text))
+        | (Value::String(text), Value::Number(number)) => {
+            text.trim().parse::<f64>().ok() == number.as_f64()
+        }
         _ => left == right,
     }
 }
@@ -181,14 +184,24 @@ mod tests {
     }
 
     #[test]
-    fn eq_compara_sem_coercao_como_o_javascript() {
-        // Matriz de paridade #28: o template `snmp_interface_oper_down` grava
-        // `"2"` string; um `2` numérico não pode satisfazê-lo.
-        let numerico = dataset(&[("ifOperStatus", json!(2))]);
-        assert!(!evaluate(
+    fn eq_trata_o_numero_e_o_texto_dele_como_o_mesmo_valor() {
+        // O template `snmp_interface_oper_down` grava `"2"` e o coletor SNMP
+        // publica `2.0`: a porta fora do ar precisa disparar.
+        let numerico = dataset(&[("ifOperStatus", json!(2.0))]);
+        assert!(evaluate(
             &condition("ifOperStatus", "eq", json!("2")),
             &numerico
         ));
+        assert!(!evaluate(
+            &condition("ifOperStatus", "neq", json!("2")),
+            &numerico
+        ));
+        assert!(!evaluate(
+            &condition("ifOperStatus", "eq", json!("ligada")),
+            &numerico
+        ));
+        let logico = dataset(&[("success", json!(true))]);
+        assert!(!evaluate(&condition("success", "eq", json!(1)), &logico));
         let textual = dataset(&[("ifOperStatus", json!("2"))]);
         assert!(evaluate(
             &condition("ifOperStatus", "eq", json!("2")),

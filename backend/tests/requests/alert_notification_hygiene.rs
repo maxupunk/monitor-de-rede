@@ -31,11 +31,11 @@ use serial_test::serial;
 
 use super::prepare_data;
 
-fn json_of(text: &str) -> Value {
+pub(super) fn json_of(text: &str) -> Value {
     serde_json::from_str(text).expect("resposta JSON")
 }
 
-fn resultado(status: MonitorStatus) -> CheckResult {
+pub(super) fn resultado(status: MonitorStatus) -> CheckResult {
     let now = Utc::now();
     CheckResult {
         success: status == MonitorStatus::Up,
@@ -50,7 +50,7 @@ fn resultado(status: MonitorStatus) -> CheckResult {
 }
 
 /// O diário inteiro, do mais velho para o mais novo.
-async fn diario(ctx: &loco_rs::app::AppContext) -> Vec<notification_outbox::Model> {
+pub(super) async fn diario(ctx: &loco_rs::app::AppContext) -> Vec<notification_outbox::Model> {
     notification_outbox::Entity::find()
         .order_by_asc(notification_outbox::Column::Id)
         .all(&ctx.db)
@@ -60,12 +60,12 @@ async fn diario(ctx: &loco_rs::app::AppContext) -> Vec<notification_outbox::Mode
 
 /// Desliga o agrupamento: o que estes testes medem é cooldown e inibição, e a
 /// espera do digest só embaralharia a leitura.
-fn sem_agrupamento() {
+pub(super) fn sem_agrupamento() {
     std::env::set_var("NOTIFICATION_DIGEST_WINDOW_SECONDS", "0");
     std::env::set_var("NOTIFICATION_DIGEST_WAIT_SECONDS", "0");
 }
 
-fn agrupamento_padrao() {
+pub(super) fn agrupamento_padrao() {
     std::env::remove_var("NOTIFICATION_DIGEST_WINDOW_SECONDS");
     std::env::remove_var("NOTIFICATION_DIGEST_WAIT_SECONDS");
 }
@@ -73,7 +73,7 @@ fn agrupamento_padrao() {
 /// A instalação nova provisiona o conjunto básico do catálogo, e várias dessas
 /// regras casam com `status: down` — o diário ficaria com linhas de regras que
 /// o teste não configurou. Aqui interessa exatamente uma regra vigiando o alvo.
-async fn so_a_regra_do_teste(request: &TestServer, payload: Value) -> i64 {
+pub(super) async fn so_a_regra_do_teste(request: &TestServer, payload: Value) -> i64 {
     let existentes = json_of(&request.get("/api/alert-rules").await.text());
     for regra in existentes.as_array().expect("lista de regras") {
         let id = regra["id"].as_i64().unwrap();
@@ -84,7 +84,11 @@ async fn so_a_regra_do_teste(request: &TestServer, payload: Value) -> i64 {
 }
 
 /// Monitor TCP para uma porta fechada em loopback: `down` determinístico.
-async fn monitor_quebrado(request: &TestServer, nome: &str, device_id: Option<i64>) -> i64 {
+pub(super) async fn monitor_quebrado(
+    request: &TestServer,
+    nome: &str,
+    device_id: Option<i64>,
+) -> i64 {
     let mut payload = json!({
         "name": nome, "type": "tcp", "target": "127.0.0.1", "port": 9
     });
@@ -97,7 +101,7 @@ async fn monitor_quebrado(request: &TestServer, nome: &str, device_id: Option<i6
 
 /// Antecipa a liberação das linhas represadas, para o despacho não depender de
 /// esperar a janela de verdade.
-async fn liberar_agora(ctx: &loco_rs::app::AppContext) {
+pub(super) async fn liberar_agora(ctx: &loco_rs::app::AppContext) {
     for row in diario(ctx).await {
         if row.status == "pending" {
             let mut active: notification_outbox::ActiveModel = row.into();

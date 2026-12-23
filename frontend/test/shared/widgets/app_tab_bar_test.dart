@@ -135,4 +135,33 @@ void main() {
       expect(find.text('32'), findsOneWidget);
     });
   });
+
+  testWidgets('revelar a aba selecionada não rola a página', (tester) async {
+    final page = ScrollController();
+    addTearDown(page.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListView(
+            controller: page,
+            children: <Widget>[
+              const SizedBox(height: 450),
+              AppTabBar(
+                selectedIndex: 9,
+                onSelected: (_) {},
+                tabs: <AppTabItem>[
+                  for (var i = 0; i < 10; i++)
+                    AppTabItem(label: 'Aba longa $i'),
+                ],
+              ),
+              const SizedBox(height: 2000),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(page.offset, 0);
+    expect(find.text('Aba longa 9').hitTestable(), findsOneWidget);
+  });
 }

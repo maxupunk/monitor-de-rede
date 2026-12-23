@@ -190,7 +190,19 @@ async fn download(client: &reqwest::Client, url: &str) -> AppResult<Vec<Assignme
     let text = response.text().await.map_err(|error| {
         AppError::business_rule(format!("Download de {url} interrompido: {error}"))
     })?;
-    Ok(ieee::parse(&text))
+    assignments_from(url, &text)
+}
+
+/// Os fabricantes de uma fonte. Página de erro ou portal cativo respondem 200
+/// sem nenhum: aceitá-los apagaria aquele registro da base.
+fn assignments_from(url: &str, text: &str) -> AppResult<Vec<Assignment>> {
+    let assignments = ieee::parse(text);
+    if assignments.is_empty() {
+        return Err(AppError::business_rule(format!(
+            "{url} não devolveu nenhum fabricante (a resposta não é o registro do IEEE)."
+        )));
+    }
+    Ok(assignments)
 }
 
 /// Baixa o registro de `sources`, substitui a tabela e reinstala a memória.
@@ -288,6 +300,12 @@ mod tests {
     use chrono::Duration as ChronoDuration;
 
     use super::*;
+
+    /// Portal cativo responde 200 com HTML: não é um registro vazio.
+    #[test]
+    fn pagina_que_nao_e_o_registro_e_recusada() {
+        assert!(assignments_from("http://x", "<html><body>Login</body></html>").is_err());
+    }
 
     #[test]
     fn registro_vazio_ou_velho_precisa_atualizar() {

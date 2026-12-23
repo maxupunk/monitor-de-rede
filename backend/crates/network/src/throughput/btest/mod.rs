@@ -470,6 +470,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queda_do_servidor_no_meio_vem_marcada_no_relatorio() {
+        // O servidor falso fecha logo depois de aceitar: o teste pedia 1 s.
+        let (addr, _enviado) = fake_auth_server(MD5_CHALLENGE, codec::AUTH_OK).await;
+        let auth = BtestAuth {
+            user: "test".into(),
+            password: "test".into(),
+        };
+        let caiu = run_against(addr, Some(&auth)).await.expect("parcial");
+        assert!(caiu.interrupted);
+
+        let (cliente, servidor, _) = loopback(TestDirection::Send).await;
+        assert!(!cliente.interrupted, "durou o pedido");
+        assert!(!servidor.interrupted, "o cliente fechar é o fim normal");
+    }
+
+    #[test]
+    fn relatorio_de_agente_anterior_continua_legivel() {
+        let mut value =
+            serde_json::to_value(ThroughputReport::empty(ThroughputEngine::Btest)).expect("json");
+        value.as_object_mut().expect("objeto").remove("interrupted");
+        let lido: ThroughputReport = serde_json::from_value(value).expect("lido");
+        assert!(!lido.interrupted);
+    }
+
+    #[tokio::test]
     async fn autenticacao_md5_recusada() {
         let (addr, _) = fake_auth_server(MD5_CHALLENGE, codec::AUTH_FAILED).await;
         let auth = BtestAuth {

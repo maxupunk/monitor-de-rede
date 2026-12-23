@@ -246,6 +246,6 @@ async fn notifications(ctx: &AppContext, since: DateTime<Utc>, limit: usize) -> 
             "suppress_reason": row.suppress_reason,
             "sent_at": row.sent_at.as_ref().map(rfc3339),
         })).collect::<Vec<_>>(),
-        "note": "Falhas de entrega não ficam gravadas; para elas, grep source='logs' com pattern do canal (telegram, email, webhook).",
+        "note": "suppress_reason 'undelivered' = nenhum canal aceitou em 24 h. Falha de um canal só, com outro aceitando, não fica gravada: grep source='logs' com pattern do canal (telegram, email, webhook).",
     }))
 }

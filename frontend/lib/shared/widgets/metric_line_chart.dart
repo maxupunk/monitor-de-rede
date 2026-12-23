@@ -9,6 +9,11 @@ import 'package:netmonitor_app/theme/app_theme.dart';
 class MetricSeriesPoint {
   const MetricSeriesPoint({required this.x, required this.y, this.label});
 
+  /// Instante sem medida: a linha se interrompe em vez de ligar os vizinhos.
+  const MetricSeriesPoint.gap(this.x) : y = double.nan, label = null;
+
+  bool get isGap => y.isNaN;
+
   final double x;
   final double y;
   final String? label;
@@ -37,6 +42,7 @@ class MetricLineChart extends StatelessWidget {
     this.height = 220,
     this.yFormatter,
     this.xFormatter,
+    this.timeAxis = false,
     this.minY,
     this.maxY,
     this.emptyText = 'Sem dados no período selecionado.',
@@ -46,13 +52,18 @@ class MetricLineChart extends StatelessWidget {
   final double height;
   final String Function(double value)? yFormatter;
   final String Function(double value)? xFormatter;
+
+  /// `x` é um instante (ms desde a época): o eixo e a dica mostram a hora local.
+  final bool timeAxis;
   final double? minY;
   final double? maxY;
   final String emptyText;
 
   @override
   Widget build(BuildContext context) {
-    final nonEmpty = series.where((s) => s.points.isNotEmpty).toList();
+    final nonEmpty = series
+        .where((s) => s.points.any((pt) => !pt.isGap))
+        .toList();
     final scheme = context.colorScheme;
     final semantics = context.semanticColors;
 
@@ -72,8 +83,13 @@ class MetricLineChart extends StatelessWidget {
 
     var computedMinY = double.infinity;
     var computedMaxY = double.negativeInfinity;
+    var minX = double.infinity;
+    var maxX = double.negativeInfinity;
     for (final s in nonEmpty) {
       for (final pt in s.points) {
+        minX = math.min(minX, pt.x);
+        maxX = math.max(maxX, pt.x);
+        if (pt.isGap) continue;
         if (pt.y < computedMinY) computedMinY = pt.y;
         if (pt.y > computedMaxY) computedMaxY = pt.y;
       }
@@ -89,18 +105,37 @@ class MetricLineChart extends StatelessWidget {
         ? effectiveMinY + 1
         : rawMaxY;
 
+    DateTime at(double x) => DateTime.fromMillisecondsSinceEpoch(x.round());
+    final formatX = timeAxis
+        ? (double x) => formatAxisTime(at(x), (maxX - minX).round())
+        : xFormatter;
+
     final bars = nonEmpty
         .map((s) {
           final colors = semantics.resolve(s.tone, scheme);
+          final few = s.points.length <= 2;
+          // Uma medida entre duas lacunas não forma linha: vira ponto.
+          final lonely = <double>{
+            for (final (i, pt) in s.points.indexed)
+              if (!pt.isGap &&
+                  (i == 0 || s.points[i - 1].isGap) &&
+                  (i == s.points.length - 1 || s.points[i + 1].isGap))
+                pt.x,
+          };
           return LineChartBarData(
             spots: s.points
-                .map((pt) => FlSpot(pt.x, pt.y))
+                .map((pt) => pt.isGap ? FlSpot.nullSpot : FlSpot(pt.x, pt.y))
                 .toList(growable: false),
             isCurved: true,
             preventCurveOverShooting: true,
             barWidth: 2.5,
             color: colors.foreground,
-            dotData: FlDotData(show: s.points.length <= 2),
+            dotData: FlDotData(
+              show: few || lonely.isNotEmpty,
+
+              checkToShowDot: (spot, _) =>
+                  spot != FlSpot.nullSpot && (few || lonely.contains(spot.x)),
+            ),
             belowBarData: BarAreaData(
               show: s.showArea,
               gradient: LinearGradient(
@@ -174,14 +209,16 @@ class MetricLineChart extends StatelessWidget {
             ),
             bottomTitles: AxisTitles(
               sideTitles: SideTitles(
-                showTitles: xFormatter != null,
+                showTitles: formatX != null,
                 reservedSize: 26,
+                minIncluded: !timeAxis,
+                maxIncluded: !timeAxis,
                 getTitlesWidget: (value, meta) {
-                  if (xFormatter == null) return const SizedBox.shrink();
+                  if (formatX == null) return const SizedBox.shrink();
                   return Padding(
                     padding: const EdgeInsets.only(top: 6),
                     child: Text(
-                      xFormatter!(value),
+                      formatX(value),
                       style: TextStyle(
                         fontSize: 11,
                         color: scheme.onSurfaceVariant,
@@ -202,8 +239,11 @@ class MetricLineChart extends StatelessWidget {
                       final formattedY = yFormatter != null
                           ? yFormatter!(spot.y)
                           : formatDecimal(spot.y, maxDigits: 1, minDigits: 1);
+                      final when = timeAxis
+                          ? '${formatShortDateTime(at(spot.x))} · '
+                          : '';
                       return LineTooltipItem(
-                        '${seriesItem.name}: $formattedY',
+                        '$when${seriesItem.name}: $formattedY',
                         TextStyle(
                           color: scheme.onInverseSurface,
                           fontWeight: FontWeight.w700,

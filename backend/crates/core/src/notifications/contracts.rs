@@ -45,6 +45,18 @@ pub struct NotificationMessage {
     pub metadata: Value,
 }
 
+/// O que aconteceu com a mensagem num canal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelOutcome {
+    Delivered,
+    /// Canal sem configuração, ou sem ninguém inscrito: não havia o que tentar.
+    Skipped,
+    /// O destino recusou **esta** mensagem; repetir daria no mesmo.
+    Rejected,
+    /// Falha de rede, limite de envio ou erro do destino: vale tentar de novo.
+    Unreachable,
+}
+
 /// Um destino de notificação.
 ///
 /// `send` devolve `bool` em vez de `Result` de propósito: no motor de alertas,
@@ -55,6 +67,16 @@ pub trait NotificationChannel: Send + Sync {
     fn name(&self) -> &str;
 
     async fn send(&self, ctx: &AppContext, message: &NotificationMessage) -> bool;
+
+    /// Como [`Self::send`], dizendo também **por que** não chegou — é o que
+    /// decide se vale repetir. Padrão: quem só sabe `false` não é repetido.
+    async fn attempt(&self, ctx: &AppContext, message: &NotificationMessage) -> ChannelOutcome {
+        if self.send(ctx, message).await {
+            ChannelOutcome::Delivered
+        } else {
+            ChannelOutcome::Skipped
+        }
+    }
 }
 
 /// Requisição HTTP que um canal de webhook precisa montar.

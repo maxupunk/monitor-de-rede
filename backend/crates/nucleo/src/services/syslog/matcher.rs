@@ -46,6 +46,14 @@ use crate::{
 /// Tipo da regra no catálogo. É o que separa as regras deste motor das demais.
 pub const RULE_TYPE: &str = "log_pattern";
 
+/// O que a `condition` de uma regra de log diz além de campo, operador e valor.
+/// Quem grava a regra preserva exatamente estas chaves: chave nova lida aqui
+/// entra na lista, ou a tela a apaga ao salvar.
+pub const CONDITION_KEYS: [&str; 3] = [PATTERN_KEY, MIN_SEVERITY_KEY, WINDOW_SECONDS_KEY];
+pub const PATTERN_KEY: &str = "pattern";
+const MIN_SEVERITY_KEY: &str = "minSeverity";
+const WINDOW_SECONDS_KEY: &str = "windowSeconds";
+
 /// Janela padrão quando a regra não define uma.
 pub const DEFAULT_WINDOW_SECONDS: i64 = 300;
 
@@ -93,7 +101,7 @@ impl PatternRule {
             return None;
         }
         let condition = rule.condition.as_object()?;
-        let pattern = condition.get("pattern")?.as_str()?;
+        let pattern = condition.get(PATTERN_KEY)?.as_str()?;
         let regex = if let Some(compiled) = cache.get(pattern) {
             compiled.clone()
         } else {
@@ -110,11 +118,11 @@ impl PatternRule {
                 .unwrap_or_else(|| format!("rule_{}", rule.id)),
             regex,
             min_severity: condition
-                .get("minSeverity")
+                .get(MIN_SEVERITY_KEY)
                 .and_then(Value::as_i64)
                 .and_then(|valor| i16::try_from(valor).ok()),
             window_seconds: condition
-                .get("windowSeconds")
+                .get(WINDOW_SECONDS_KEY)
                 .and_then(Value::as_i64)
                 .filter(|valor| *valor > 0)
                 .unwrap_or(DEFAULT_WINDOW_SECONDS),
@@ -205,7 +213,7 @@ impl PatternMatcher {
             .unwrap_or_else(PoisonError::into_inner);
         let active_patterns: HashSet<&str> = rows
             .iter()
-            .filter_map(|rule| rule.condition.get("pattern")?.as_str())
+            .filter_map(|rule| rule.condition.get(PATTERN_KEY)?.as_str())
             .collect();
         cache.retain(|pattern, _| active_patterns.contains(pattern.as_str()));
         rows.iter()

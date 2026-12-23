@@ -17,7 +17,10 @@ use loco_rs::app::AppContext;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{json, Map};
 
-use super::{collector::FleetReading, roaming, rounds, watchlist};
+use super::{
+    collector::{FleetReading, UnmeasuredStation},
+    roaming, rounds, watchlist,
+};
 use crate::{
     dtos::{WifiDeviceSnapshot, WifiReadStatus, WifiStation},
     wifi_client::{WifiClientFacts, WifiClientPresence},
@@ -72,10 +75,11 @@ pub async fn observe_fleet(ctx: &AppContext, reading: &FleetReading) -> AppResul
     // Usa o mesmo desempate de `roaming::detect::locate` (atividade recente
     // antes de sinal) indexado uma única vez por MAC em O(A*S) + O(1).
     let stations_by_mac = index_stations(&reading.snapshots);
+    let unmeasured = index_unmeasured(reading);
     let observations: Vec<(&wifi_watched_clients::Model, Observation)> = watched
         .iter()
         .filter_map(|client| {
-            observe_indexed(client, &stations_by_mac, reading.complete, now)
+            observe_indexed(client, &stations_by_mac, &unmeasured, reading.complete, now)
                 .map(|observation| (client, observation))
         })
         .collect();
@@ -145,9 +149,18 @@ fn index_stations(
     out
 }
 
+fn index_unmeasured(reading: &FleetReading) -> HashMap<&str, &UnmeasuredStation> {
+    reading
+        .unmeasured
+        .iter()
+        .map(|station| (station.mac.as_str(), station))
+        .collect()
+}
+
 fn observe_indexed(
     client: &wifi_watched_clients::Model,
     stations_by_mac: &HashMap<&str, (&WifiDeviceSnapshot, &WifiStation)>,
+    unmeasured: &HashMap<&str, &UnmeasuredStation>,
     complete: bool,
     now: DateTime<Utc>,
 ) -> Option<Observation> {
@@ -156,9 +169,20 @@ fn observe_indexed(
             device_id: Some(snapshot.device_id),
             presence: WifiClientPresence::Connected {
                 device_name: snapshot.device_name.clone(),
-                signal_dbm: station.signal_dbm,
-                health: station.health,
+                signal_dbm: Some(station.signal_dbm),
+                health: Some(station.health),
                 health_reason: station.health_reason.clone(),
+            },
+        });
+    }
+    if let Some(station) = unmeasured.get(client.mac.as_str()) {
+        return Some(Observation {
+            device_id: Some(station.device_id),
+            presence: WifiClientPresence::Connected {
+                device_name: station.device_name.clone(),
+                signal_dbm: None,
+                health: None,
+                health_reason: None,
             },
         });
     }
@@ -182,7 +206,13 @@ fn observe(
     now: DateTime<Utc>,
 ) -> Option<Observation> {
     let indexed = index_stations(&reading.snapshots);
-    observe_indexed(client, &indexed, reading.complete, now)
+    observe_indexed(
+        client,
+        &indexed,
+        &index_unmeasured(reading),
+        reading.complete,
+        now,
+    )
 }
 
 /// A estação com o MAC nas leituras bem-sucedidas. Visto por dois APs no
@@ -316,13 +346,14 @@ mod tests {
                 ap(2, WifiReadStatus::Ok, vec![estacao(-55)]),
             ],
             complete: true,
+            unmeasured: Vec::new(),
         };
         let visto = observe(&vigiado(Some(5), now), &leitura, now).expect("conectado");
         assert_eq!(visto.device_id, Some(2));
         assert!(matches!(
             visto.presence,
             WifiClientPresence::Connected {
-                signal_dbm: -55,
+                signal_dbm: Some(-55),
                 ..
             }
         ));
@@ -334,6 +365,7 @@ mod tests {
         let leitura = FleetReading {
             snapshots: vec![ap(1, WifiReadStatus::Failed, Vec::new())],
             complete: false,
+            unmeasured: Vec::new(),
         };
         assert_eq!(observe(&vigiado(Some(5), now), &leitura, now), None);
     }
@@ -344,6 +376,7 @@ mod tests {
         let leitura = FleetReading {
             snapshots: vec![ap(1, WifiReadStatus::Ok, Vec::new())],
             complete: true,
+            unmeasured: Vec::new(),
         };
         let fora = observe(&vigiado(Some(12), now), &leitura, now).expect("fora");
         assert_eq!(fora.device_id, Some(7), "o último AP onde esteve");

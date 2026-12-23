@@ -108,3 +108,16 @@ String shortGitSha(String? sha, {int length = 7, String fallback = '—'}) {
   final safeLen = math.max(1, math.min(length, trimmed.length));
   return trimmed.substring(0, safeLen);
 }
+
+final RegExp _centralTimestamp = RegExp(
+  r'^(\d{2})/(\d{2})/(\d{4}) (\d{2}:\d{2}:\d{2})$',
+);
+
+/// Métricas e eventos do dispositivo chegam como `dd/MM/aaaa HH:mm:ss` em UTC,
+/// sem o fuso; vira ISO para os formatadores mostrarem o horário local.
+String isoFromCentralTimestamp(Object? raw) {
+  final text = (raw ?? '').toString();
+  final match = _centralTimestamp.firstMatch(text);
+  if (match == null) return text;
+  return '${match[3]}-${match[2]}-${match[1]}T${match[4]}Z';
+}

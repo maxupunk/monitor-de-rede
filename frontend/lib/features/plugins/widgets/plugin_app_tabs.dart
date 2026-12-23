@@ -104,9 +104,11 @@ class PluginAppMembersTab extends ConsumerWidget {
                       ),
                       onPressed: appsState.identifying
                           ? null
-                          : () => ref
-                                .read(pluginAppsProvider.notifier)
-                                .identify(pluginId),
+                          : () => runFleetOp(
+                              () => ref
+                                  .read(pluginAppsProvider.notifier)
+                                  .identify(pluginId),
+                            ),
                       icon: appsState.identifying
                           ? const SizedBox(
                               width: 14,
@@ -484,6 +486,13 @@ class PluginAppHistoryTab extends ConsumerWidget {
                 ),
                 const SizedBox(height: 8),
               ],
+              if (batch.error != null) ...<Widget>[
+                NestedPanel(
+                  tone: SemanticTone.error,
+                  child: Text(batch.error!),
+                ),
+                const SizedBox(height: 8),
+              ],
               if (batch.result != null) ...<Widget>[
                 Builder(
                   builder: (context) {
@@ -544,7 +553,7 @@ class PluginAppHistoryTab extends ConsumerWidget {
                         (d.runId != null &&
                                 appsState.lastSteps[d.runId!] != null
                             ? appsState.lastSteps[d.runId!]!.request
-                            : d.status),
+                            : batchStatusPresentation(d.status).label),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),

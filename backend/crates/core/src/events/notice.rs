@@ -131,6 +131,12 @@ impl RecentIds {
         }
     }
 
+    /// O `id` já foi entregue?
+    #[must_use]
+    pub fn contains(&self, id: i64) -> bool {
+        self.known.contains(&id)
+    }
+
     /// Registra o `id`; `false` se ele já tinha sido entregue.
     pub fn insert(&mut self, id: i64) -> bool {
         if !self.known.insert(id) {

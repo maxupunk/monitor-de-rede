@@ -6,9 +6,16 @@ import 'package:http/http.dart' as http;
 import 'package:netmonitor_app/core/network/sse_client.dart';
 import 'package:netmonitor_app/core/network/sse_transport.dart';
 
-SseTransport createTransport() => _IoSseTransport();
+SseTransport createTransport() => IoSseTransport();
 
-class _IoSseTransport implements SseTransport {
+class IoSseTransport implements SseTransport {
+  IoSseTransport({this.idleTimeout = const Duration(seconds: 75)});
+
+  /// A central manda um sinal de vida a cada 25 s. Três sem chegar é a rede
+  /// que sumiu sem fechar a conexão (celular que trocou de Wi-Fi): sem este
+  /// prazo, a tela diria "em tempo real" com dado parado.
+  final Duration idleTimeout;
+
   http.Client? _client;
   StreamSubscription<String>? _subscription;
   bool _closed = false;
@@ -44,6 +51,7 @@ class _IoSseTransport implements SseTransport {
         onOpen();
 
         _subscription = response.stream
+            .timeout(idleTimeout)
             .transform(utf8.decoder)
             .listen(
               (chunk) {

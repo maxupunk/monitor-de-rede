@@ -884,3 +884,191 @@ async fn troca_de_ap_desconexao_e_calibracao_agem_sobre_o_aparelho_certo() {
     })
     .await;
 }
+
+/// Vigia o notebook e devolve o id.
+async fn vigia_o_notebook(request: &loco_rs::TestServer) -> i64 {
+    let created = request
+        .post("/api/wifi/watched")
+        .json(&json!({ "mac": "AA-BB-CC-DD-EE-01", "name": "Câmera" }))
+        .await;
+    json_of(&created.text())["id"].as_i64().unwrap()
+}
+
+/// Faz de conta que o vigiado foi visto pela última vez há 15 minutos.
+async fn visto_ha_15_min(ctx: &AppContext, id: i64) {
+    let mut visto: wifi_watched_clients::ActiveModel = wifi_watched_clients::Entity::find_by_id(id)
+        .one(&ctx.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    visto.last_seen_at = Set(Some((Utc::now() - chrono::Duration::minutes(15)).into()));
+    visto.update(&ctx.db).await.unwrap();
+}
+
+/// O AP lista o aparelho e ainda não mediu o sinal: ele está conectado. Dizer
+/// "fora do Wi-Fi" seria um alerta crítico falso.
+#[tokio::test]
+#[serial]
+async fn vigiado_sem_sinal_informado_continua_conectado() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session(&mut request, &ctx, Role::Admin).await;
+        let (ap, stations) = ap_with_wifi(&request, &ctx).await;
+        let id = vigia_o_notebook(&request).await;
+        *stations.lock().unwrap() =
+            vec![json!({ "mac": "AA:BB:CC:DD:EE:01", "hostname": "notebook" })];
+        visto_ha_15_min(&ctx, id).await;
+
+        assert_eq!(wifi::watch::run(&ctx).await.unwrap(), 1);
+        let cliente = watched_snapshot(&ctx)["clients"][0].clone();
+        assert_eq!(cliente["state"], "connected", "{cliente}");
+        assert_eq!(cliente["deviceId"], ap.id);
+        assert!(events_of(&ctx, id).await.is_empty());
+    })
+    .await;
+}
+
+/// O aparelho voltou, com interferência: nenhuma regra fala disso, e o alerta
+/// "fora do Wi-Fi" não pode ficar aberto com ele conectado.
+#[tokio::test]
+#[serial]
+async fn vigiado_que_volta_com_interferencia_fecha_o_alerta_de_queda() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session(&mut request, &ctx, Role::Admin).await;
+        let (_, stations) = ap_with_wifi(&request, &ctx).await;
+        let id = vigia_o_notebook(&request).await;
+        stations.lock().unwrap().clear();
+        visto_ha_15_min(&ctx, id).await;
+        wifi::watch::run(&ctx).await.unwrap();
+        assert_eq!(events_of(&ctx, id).await[0].status, "active");
+
+        let mut com_interferencia = notebook();
+        com_interferencia["tx_packets"] = json!(600);
+        com_interferencia["tx_retries"] = json!(400);
+        stations.lock().unwrap().push(com_interferencia);
+        wifi::watch::run(&ctx).await.unwrap();
+        let status = events_of(&ctx, id).await[0].status.clone();
+        assert!(
+            status == "recovering" || status == "resolved",
+            "status após a volta: {status}"
+        );
+    })
+    .await;
+}
+
+/// O AP de onde o aparelho saiu foi apagado do cadastro: a troca (e as outras
+/// da mesma rodada) continua indo para o histórico.
+#[tokio::test]
+#[serial]
+async fn roaming_vindo_de_um_ap_apagado_vai_para_o_historico() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session(&mut request, &ctx, Role::Admin).await;
+        let plugin = wifi_plugin(&request).await;
+        let (porta_sala, _) = serve_ap(vec![celular(-60)]).await;
+        let (porta_cozinha, cozinha) = serve_ap(Vec::new()).await;
+        let ap_sala = attach_ap(&request, &ctx, plugin, "AP Sala", porta_sala).await;
+        let ap_cozinha = attach_ap(&request, &ctx, plugin, "AP Cozinha", porta_cozinha).await;
+        wifi::rounds::run(&ctx, Requester::watch()).await.unwrap();
+
+        devices::Entity::delete_by_id(ap_sala.id)
+            .exec(&ctx.db)
+            .await
+            .unwrap();
+        cozinha.lock().unwrap().push(celular(-55));
+        wifi::rounds::run(&ctx, Requester::watch()).await.unwrap();
+
+        let trocas = wifi_roaming_events::Entity::find()
+            .all(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(trocas.len(), 1);
+        assert_eq!(trocas[0].from_device_id, None);
+        assert_eq!(trocas[0].from_device_name, "AP Sala");
+        assert_eq!(trocas[0].to_device_id, Some(ap_cozinha.id));
+    })
+    .await;
+}
+
+/// Com o mapa aberto em dois processos da central, os dois leem os APs e veem
+/// a mesma troca: contá-la duas vezes inventa ping-pong.
+#[tokio::test]
+#[serial]
+async fn troca_ja_gravada_por_outro_processo_nao_conta_de_novo() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session(&mut request, &ctx, Role::Admin).await;
+        let plugin = wifi_plugin(&request).await;
+        let (porta_sala, sala) = serve_ap(vec![celular(-60)]).await;
+        let (porta_cozinha, cozinha) = serve_ap(Vec::new()).await;
+        let ap_sala = attach_ap(&request, &ctx, plugin, "AP Sala", porta_sala).await;
+        let ap_cozinha = attach_ap(&request, &ctx, plugin, "AP Cozinha", porta_cozinha).await;
+        wifi::rounds::run(&ctx, Requester::watch()).await.unwrap();
+
+        // O outro processo leu antes e gravou a troca.
+        wifi_roaming_events::ActiveModel {
+            mac: Set(CELULAR.into()),
+            from_device_id: Set(Some(ap_sala.id)),
+            from_device_name: Set("AP Sala".into()),
+            to_device_id: Set(Some(ap_cozinha.id)),
+            to_device_name: Set("AP Cozinha".into()),
+            ping_pong: Set(false),
+            created_at: Set(Utc::now().into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        move_to(&cozinha, &sala, -55);
+        wifi::rounds::run(&ctx, Requester::watch()).await.unwrap();
+        let gravadas = || async {
+            wifi_roaming_events::Entity::find()
+                .all(&ctx.db)
+                .await
+                .unwrap()
+                .len()
+        };
+        assert_eq!(gravadas().await, 1);
+
+        // A volta é outra troca.
+        move_to(&sala, &cozinha, -58);
+        wifi::rounds::run(&ctx, Requester::watch()).await.unwrap();
+        assert_eq!(gravadas().await, 2);
+    })
+    .await;
+}
+
+/// O AP não respondeu à última leitura: dizer que o aparelho "não está mais
+/// conectado" ou que o AP "não transmite a rede" manda procurar no lugar
+/// errado.
+#[tokio::test]
+#[serial]
+async fn acao_sobre_ap_que_nao_respondeu_diz_que_a_leitura_falhou() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        session(&mut request, &ctx, Role::Admin).await;
+        let plugin = wifi_plugin(&request).await;
+        let (porta_sala, _) = serve_ap(vec![celular(-75)]).await;
+        // Porta sem ninguém ouvindo: o AP está fora do ar.
+        let porta_morta = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let sala = attach_ap(&request, &ctx, plugin, "AP Sala", porta_sala).await;
+        let morto = attach_ap(&request, &ctx, plugin, "AP Garagem", porta_morta).await;
+        wifi::rounds::run(&ctx, Requester::watch()).await.unwrap();
+
+        for pedido in [
+            json!({ "deviceId": sala.id, "mac": CELULAR, "targetDeviceId": morto.id }),
+            json!({ "deviceId": morto.id, "mac": CELULAR, "targetDeviceId": sala.id }),
+        ] {
+            let resposta = request.post("/api/wifi/steer").json(&pedido).await;
+            assert_eq!(resposta.status_code(), 400);
+            let texto = resposta.text();
+            assert!(
+                texto.contains("A última leitura de AP Garagem falhou"),
+                "{texto}"
+            );
+        }
+    })
+    .await;
+}

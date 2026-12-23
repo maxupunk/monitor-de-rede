@@ -7,7 +7,10 @@ use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
 use crate::{
     dtos::resources::DnsServerInput,
     models::dns_servers,
-    services::shared::errors::{AppError, AppResult},
+    services::{
+        network_tools::dns::latency::parse_server_address,
+        shared::errors::{AppError, AppResult},
+    },
 };
 
 fn validate(address: &str, protocol: &str) -> AppResult<()> {
@@ -21,6 +24,15 @@ fn validate(address: &str, protocol: &str) -> AppResult<()> {
         return Err(AppError::validation(
             "O endpoint DoH precisa começar com https://",
         ));
+    }
+    if protocol != "doh" {
+        if address.contains('/') || address.contains(char::is_whitespace) {
+            return Err(AppError::validation(
+                "Informe só o IP ou o nome do servidor, com a porta se precisar \
+                 (ex.: 1.1.1.1:53). Endereço https:// é do protocolo DoH.",
+            ));
+        }
+        parse_server_address(address)?;
     }
     Ok(())
 }

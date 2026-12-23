@@ -6,10 +6,12 @@
 //! vigorar. A hierarquia é respeitada: uma janela no site cobre todos os
 //! dispositivos daquele site; uma janela no dispositivo cobre só ele.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
-    QueryFilter, Set,
+    QueryFilter, QuerySelect, Set,
 };
 
 use crate::{
@@ -85,6 +87,54 @@ where
     C: ConnectionTrait,
 {
     Ok(maintenance_windows::Entity::find_ordered().all(db).await?)
+}
+
+/// Quais destes dispositivos estão em manutenção agora — a mesma regra de
+/// [`is_under_maintenance`], em três consultas para qualquer quantidade.
+///
+/// # Errors
+///
+/// Propaga erro do banco.
+pub async fn devices_under_maintenance<C>(
+    db: &C,
+    device_ids: &[i64],
+    now: DateTime<Utc>,
+) -> AppResult<HashSet<i64>>
+where
+    C: ConnectionTrait,
+{
+    if device_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let windows = maintenance_windows::Entity::find()
+        .filter(maintenance_windows::Column::StartsAt.lte(now))
+        .filter(maintenance_windows::Column::EndsAt.gte(now))
+        .all(db)
+        .await?;
+    if windows.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let sites: HashMap<i64, Option<i64>> = devices::Entity::find()
+        .select_only()
+        .column(devices::Column::Id)
+        .column(devices::Column::SiteId)
+        .filter(devices::Column::Id.is_in(device_ids.iter().copied()))
+        .into_tuple::<(i64, Option<i64>)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(device_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            let site = sites.get(id).copied().flatten();
+            windows.iter().any(|window| match window.device_id {
+                Some(device) => device == *id,
+                None => window.site_id.is_some() && window.site_id == site,
+            })
+        })
+        .collect())
 }
 
 /// Payload de criação/edição de uma janela.

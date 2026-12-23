@@ -33,6 +33,13 @@ class PaginationMeta {
   }
 }
 
+/// Junta a página seguinte à lista já carregada, sem repetir o que mudou de
+/// página: um item novo no topo empurra os outros uma posição.
+List<T> appendPage<T>(List<T> loaded, List<T> next, Object Function(T) idOf) {
+  final seen = loaded.map(idOf).toSet();
+  return <T>[...loaded, ...next.where((item) => seen.add(idOf(item)))];
+}
+
 /// Envelope paginado genérico aceitando tanto `{ data: [...], meta: {...} }`
 /// quanto uma `List` direta.
 @immutable

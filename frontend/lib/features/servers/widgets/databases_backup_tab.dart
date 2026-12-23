@@ -10,7 +10,6 @@ import 'package:netmonitor_app/features/servers/widgets/database_backup_history_
 import 'package:netmonitor_app/features/servers/widgets/database_connection_form_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_container_link_sheet.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_restore_dialog.dart';
-import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 

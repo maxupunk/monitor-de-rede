@@ -541,9 +541,6 @@ class WifiHubEmptyState extends ConsumerWidget {
     required bool canWrite,
   }) {
     final semantics = context.semanticColors;
-    final failedDevices = wifi.devices
-        .where((d) => d.status == 'failed' && d.error != null)
-        .toList(growable: false);
     final configuredCount = sources.totalConfiguredAps > 0
         ? sources.totalConfiguredAps
         : wifi.devices.length;
@@ -568,22 +565,6 @@ class WifiHubEmptyState extends ConsumerWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            if (failedDevices.isNotEmpty) ...<Widget>[
-              NestedPanel(
-                tone: SemanticTone.warning,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    for (final dev in failedDevices.take(3))
-                      Text(
-                        '${dev.deviceName}: ${dev.error}',
-                        style: context.textTheme.bodySmall,
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-            ],
             SymmetricalActionBar(
               children: <Widget>[
                 if (canWrite)
@@ -631,6 +612,7 @@ class WifiHubEmptyState extends ConsumerWidget {
   }) {
     final semantics = context.semanticColors;
     final devices = wifi.devices;
+    final online = devices.length - wifi.failedDevices.length;
     final apNames = devices.map((d) => d.deviceName).take(4).join(', ');
     final extraCount = devices.length > 4 ? ' +${devices.length - 4}' : '';
 
@@ -644,7 +626,7 @@ class WifiHubEmptyState extends ConsumerWidget {
         icon: Icons.wifi_find,
         iconTone: SemanticTone.plugin,
         trailing: SemanticChip(
-          label: countNoun(devices.length, 'AP online', 'APs online'),
+          label: countNoun(online, 'AP online', 'APs online'),
           tone: SemanticTone.success,
           compact: true,
         ),

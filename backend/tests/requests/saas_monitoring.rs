@@ -6,7 +6,7 @@ use netmonitor_nucleo::dtos::saas::{
     HourlyHeatmapResponse, SaasPresetsResponse, SaasProvisionResponse,
 };
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, Local, TimeZone, Utc};
 use loco_rs::testing::prelude::*;
 use netmonitor_core::models::{_entities::monitor_results_hourly, monitors};
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
@@ -168,9 +168,17 @@ async fn heatmap_horario_calcula_matriz_e_detecta_picos() {
         // 2. Insere dados horários:
         // - Hora 10: 20ms
         // - Hora 20 (Pico): 150ms
-        let yesterday = (now - Duration::days(1)).date_naive();
-        let t_h10 = yesterday.and_hms_opt(10, 0, 0).unwrap().and_utc();
-        let t_h20 = yesterday.and_hms_opt(20, 0, 0).unwrap().and_utc();
+        // (no horário do operador: é o que a grade mostra)
+        let yesterday = (Local::now() - Duration::days(1)).date_naive();
+        let as_utc = |hour| {
+            Local
+                .from_local_datetime(&yesterday.and_hms_opt(hour, 0, 0).unwrap())
+                .earliest()
+                .expect("hora local")
+                .with_timezone(&Utc)
+        };
+        let t_h10 = as_utc(10);
+        let t_h20 = as_utc(20);
 
         monitor_results_hourly::ActiveModel {
             monitor_id: Set(mon.id),

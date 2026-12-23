@@ -10,6 +10,7 @@ Future<void> showUnmanagedSwitchSheet({
   required List<SiteModel> sites,
   int? initialSiteId,
   required Future<bool> Function(Map<String, dynamic> payload) onSubmit,
+  String? Function()? readError,
 }) {
   return showAdaptiveFormSheet<void>(
     context: context,
@@ -25,6 +26,7 @@ Future<void> showUnmanagedSwitchSheet({
         }
         return ok;
       },
+      readError: readError,
     ),
   );
 }
@@ -34,11 +36,15 @@ class _UnmanagedSwitchSheetBody extends StatefulWidget {
     required this.sites,
     this.initialSiteId,
     required this.onSubmit,
+    this.readError,
   });
 
   final List<SiteModel> sites;
   final int? initialSiteId;
   final Future<bool> Function(Map<String, dynamic> payload) onSubmit;
+
+  /// Motivo da recusa, lido depois de um [onSubmit] que falhou.
+  final String? Function()? readError;
 
   @override
   State<_UnmanagedSwitchSheetBody> createState() =>
@@ -51,6 +57,12 @@ class _UnmanagedSwitchSheetBodyState extends State<_UnmanagedSwitchSheetBody> {
   final TextEditingController _portsCtrl = TextEditingController(text: '8');
   int? _selectedSiteId;
   bool _saving = false;
+  String? _nameError;
+  String? _portsError;
+  String? _submitError;
+
+  /// O mesmo teto que a central aplica.
+  static const int _maxPorts = 128;
 
   @override
   void initState() {
@@ -69,23 +81,31 @@ class _UnmanagedSwitchSheetBodyState extends State<_UnmanagedSwitchSheetBody> {
   }
 
   Future<void> _handleSubmit() async {
-    if (_nameCtrl.text.trim().isEmpty || _saving) return;
-    final parsedPorts = int.tryParse(_portsCtrl.text.trim()) ?? 8;
-    final safePorts = parsedPorts.clamp(1, 256);
+    if (_saving) return;
+    final ports = int.tryParse(_portsCtrl.text.trim());
+    final validPorts = ports != null && ports >= 1 && ports <= _maxPorts;
+    setState(() {
+      _nameError = _nameCtrl.text.trim().isEmpty
+          ? 'Informe o nome do switch.'
+          : null;
+      _portsError = validPorts ? null : 'Use de 1 a $_maxPorts portas.';
+      _submitError = null;
+    });
+    if (_nameError != null || !validPorts) return;
     setState(() => _saving = true);
     final ok = await widget.onSubmit(<String, dynamic>{
       'name': _nameCtrl.text.trim(),
       if (_vendorCtrl.text.trim().isNotEmpty) 'vendor': _vendorCtrl.text.trim(),
-      'portCount': safePorts,
+      'portCount': ports,
       'siteId': _selectedSiteId,
     });
     if (mounted && !ok) {
-      setState(() => _saving = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Não foi possível criar o switch não gerenciável.'),
-        ),
-      );
+      setState(() {
+        _saving = false;
+        _submitError =
+            widget.readError?.call() ??
+            'Não foi possível criar o switch não gerenciável.';
+      });
     }
   }
 
@@ -96,7 +116,10 @@ class _UnmanagedSwitchSheetBodyState extends State<_UnmanagedSwitchSheetBody> {
       children: <Widget>[
         TextField(
           controller: _nameCtrl,
-          decoration: const InputDecoration(labelText: 'Nome do switch *'),
+          decoration: InputDecoration(
+            labelText: 'Nome do switch *',
+            errorText: _nameError,
+          ),
         ),
         const SizedBox(height: 12),
         ResponsiveFieldRow(
@@ -109,7 +132,10 @@ class _UnmanagedSwitchSheetBodyState extends State<_UnmanagedSwitchSheetBody> {
             TextField(
               controller: _portsCtrl,
               keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Portas'),
+              decoration: InputDecoration(
+                labelText: 'Portas',
+                errorText: _portsError,
+              ),
             ),
           ],
         ),
@@ -131,6 +157,10 @@ class _UnmanagedSwitchSheetBodyState extends State<_UnmanagedSwitchSheetBody> {
             ],
             onChanged: (v) => setState(() => _selectedSiteId = v),
           ),
+        ],
+        if (_submitError != null) ...<Widget>[
+          const SizedBox(height: 12),
+          NestedPanel(tone: SemanticTone.error, child: Text(_submitError!)),
         ],
         const SizedBox(height: 16),
         SymmetricalActionBar(

@@ -7,7 +7,10 @@
 
 use loco_rs::{app::AppContext, mailer::Email};
 
-use crate::services::notifications::contracts::{NotificationChannel, NotificationMessage};
+use super::html_escape;
+use crate::services::notifications::contracts::{
+    ChannelOutcome, NotificationChannel, NotificationMessage,
+};
 
 /// Destinatário usado quando `SMTP_TO` não está definido.
 const DEFAULT_RECIPIENT: &str = "admin@monitor.local";
@@ -52,6 +55,10 @@ impl NotificationChannel for EmailChannel {
     }
 
     async fn send(&self, ctx: &AppContext, message: &NotificationMessage) -> bool {
+        self.attempt(ctx, message).await == ChannelOutcome::Delivered
+    }
+
+    async fn attempt(&self, ctx: &AppContext, message: &NotificationMessage) -> ChannelOutcome {
         let subject = Self::subject(message);
         let Some(mailer) = ctx.mailer.as_ref() else {
             tracing::info!(
@@ -60,7 +67,7 @@ impl NotificationChannel for EmailChannel {
                 body = %message.body,
                 "canal de e-mail sem mailer configurado; notificação apenas registrada"
             );
-            return false;
+            return ChannelOutcome::Skipped;
         };
 
         let email = Email {
@@ -72,21 +79,13 @@ impl NotificationChannel for EmailChannel {
         };
 
         match mailer.mail(&email).await {
-            Ok(()) => true,
+            Ok(()) => ChannelOutcome::Delivered,
             Err(error) => {
                 tracing::warn!(%error, "erro ao enviar notificação por e-mail");
-                false
+                ChannelOutcome::Unreachable
             }
         }
     }
-}
-
-/// Escapa o mínimo para o corpo HTML: a mensagem carrega nome de dispositivo
-/// digitado pelo operador, e um `<` solto quebraria o corpo do e-mail.
-fn html_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 #[cfg(test)]

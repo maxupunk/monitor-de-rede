@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{
     sea_query::Query, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -314,6 +314,7 @@ async fn interfaces_by_ids<C: ConnectionTrait>(
 async fn latest_traffic(
     db: &sea_orm::DatabaseConnection,
     interface_ids: &BTreeSet<i64>,
+    now: DateTime<Utc>,
 ) -> AppResult<BTreeMap<i64, (Option<f64>, Option<f64>)>> {
     let mut latest: BTreeMap<i64, (Option<f64>, Option<f64>)> = BTreeMap::new();
     if interface_ids.is_empty() {
@@ -328,6 +329,10 @@ async fn latest_traffic(
     )
     .await?;
     for m in recent_metrics {
+        // Taxa de um equipamento que parou de responder não é a de agora.
+        if now.signed_duration_since(m.recorded_at.with_timezone(&Utc)) > HEALTH_MAX_AGE {
+            continue;
+        }
         if let Some(iface_id) = m.interface_id {
             let entry = latest.entry(iface_id).or_insert((None, None));
             if (m.name == "inBps" || m.name == "traffic_rx_bytes") && entry.0.is_none() {
@@ -412,7 +417,7 @@ pub async fn get_topology(
         .flatten()
         .collect();
     let interfaces = interfaces_by_ids(db, &interface_ids).await?;
-    let traffic = latest_traffic(db, &interface_ids).await?;
+    let traffic = latest_traffic(db, &interface_ids, Utc::now()).await?;
     let health = device_health(db, &ids).await?;
     let site_names: BTreeMap<i64, String> = sites::Entity::find()
         .all(db)

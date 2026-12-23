@@ -109,7 +109,7 @@ class _FakeDiagnosticsService extends DiagnosticsService {
       sent: 4,
       samples: 4,
       lossPct: 0,
-      small: QuickPingRtt(minMs: 1.0, avgMs: 1.8, maxMs: 2.5),
+      small: QuickPingRtt(minMs: 1.0, p50Ms: 1.8, p95Ms: 2.5),
       capacityNote: 'Link saudável',
       verdict: 'OK',
     );

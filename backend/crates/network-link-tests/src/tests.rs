@@ -7,7 +7,7 @@ use std::{
     collections::VecDeque,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -31,9 +31,9 @@ use super::{
     health::{HealthReader, HealthReaders, HealthReading, HealthTarget, LinkTestHealthPhase},
     janitor,
     model::{
-        as_db, LinkTest, LinkTestFix, LinkTestKind, LinkTestLegKind, LinkTestOrigin, LinkTestQuery,
-        LinkTestRequest, LinkTestRole, LinkTestScheduleInput, LinkTestSide, LinkTestSpecInput,
-        LinkTestStageKey, LinkTestStatus, LinkTestStepStatus,
+        as_db, LinkTest, LinkTestDirection, LinkTestFix, LinkTestKind, LinkTestLegKind,
+        LinkTestOrigin, LinkTestQuery, LinkTestRequest, LinkTestRole, LinkTestScheduleInput,
+        LinkTestSide, LinkTestSpecInput, LinkTestStageKey, LinkTestStatus, LinkTestStepStatus,
     },
     plan, repository,
     repository::Requester,
@@ -47,9 +47,10 @@ use netmonitor_core::{
 };
 use netmonitor_network::throughput::{
     btest::{self, BtestServer},
-    driver::{LocalDriver, ThroughputDriver},
+    driver::{DriveRequest, LocalDriver, ThroughputDriver},
     iperf3::fake_server::{Behavior, FakeServer},
-    sample_channel, TestDirection, TestProtocol, ThroughputEngine, ThroughputSpec,
+    sample_channel, SampleSink, TestDirection, TestProtocol, ThroughputEngine, ThroughputReport,
+    ThroughputSpec,
 };
 use netmonitor_network::{
     plugins::{
@@ -75,6 +76,11 @@ struct FakePlugins {
     serve_port: Option<u16>,
     /// `tp_run` só volta quando o teste é cancelado.
     block_run: bool,
+    /// `tp_serve` já mexeu no equipamento e ainda não respondeu: espera o
+    /// cancelamento (que o interrompe) ou termina sozinho.
+    slow_serve: bool,
+    /// `tp_stop` falha (equipamento fora do ar).
+    stop_fails: AtomicBool,
     /// `tp_prepare` responde "não ficou pronto" com este motivo.
     not_ready: Option<&'static str>,
     /// Respostas do `tp_check`, uma por chamada, na ordem; acabou a fila,
@@ -169,6 +175,14 @@ impl PluginInvoker for FakePlugins {
                     None => json!({ "ready": true, "installed": ["iperf3"] }),
                 }),
             ),
+            "tp_serve"
+                if self.slow_serve
+                    && tokio::time::timeout(Duration::from_millis(400), cancel.cancelled())
+                        .await
+                        .is_ok() =>
+            {
+                done(RunStatus::Cancelled, None)
+            }
             "tp_serve" => done(
                 RunStatus::Succeeded,
                 Some(json!({
@@ -176,6 +190,7 @@ impl PluginInvoker for FakePlugins {
                     "handle": "pid:4242"
                 })),
             ),
+            "tp_stop" if self.stop_fails.load(Ordering::Relaxed) => done(RunStatus::Failed, None),
             "tp_stop" => done(RunStatus::Succeeded, Some(json!({ "stopped": true }))),
             "tp_run" if self.block_run => {
                 cancel.cancelled().await;
@@ -214,6 +229,37 @@ struct Drivers;
 impl DriverResolver for Drivers {
     fn central(&self) -> Arc<dyn ThroughputDriver> {
         Arc::new(LocalDriver)
+    }
+
+    fn agent(&self, _agent_id: i64) -> AppResult<Arc<dyn ThroughputDriver>> {
+        Err(AppError::business_rule("sem agente nos testes"))
+    }
+}
+
+/// Conecta, "mede" e volta com o relatório que o teste mandou.
+struct FixedDriver(ThroughputReport);
+
+#[async_trait]
+impl ThroughputDriver for FixedDriver {
+    async fn drive(
+        &self,
+        _request: &DriveRequest,
+        _sink: &SampleSink,
+        _cancel: &CancellationToken,
+    ) -> AppResult<ThroughputReport> {
+        Ok(self.0.clone())
+    }
+
+    fn origin(&self) -> String {
+        "central".to_owned()
+    }
+}
+
+struct FixedDrivers(ThroughputReport);
+
+impl DriverResolver for FixedDrivers {
+    fn central(&self) -> Arc<dyn ThroughputDriver> {
+        Arc::new(FixedDriver(self.0.clone()))
     }
 
     fn agent(&self, _agent_id: i64) -> AppResult<Arc<dyn ThroughputDriver>> {
@@ -1525,6 +1571,203 @@ async fn cancelar_interrompe_e_sempre_encerra_o_servidor() {
     ));
 }
 
+/// Relatório de quem enviou `bytes` durante `seconds`.
+fn enviado(bytes: u64, seconds: u32) -> ThroughputReport {
+    ThroughputReport {
+        tx_bytes: bytes,
+        tx_bps: Some(bytes as f64 * 8.0 / f64::from(seconds)),
+        ..ThroughputReport::empty(ThroughputEngine::Iperf3)
+    }
+}
+
+/// Um teste da central até um OpenWrt cujo motor devolve `report`.
+async fn central_com_relatorio(report: ThroughputReport) -> LinkTest {
+    let plugins = Arc::new(FakePlugins::default());
+    let db = db().await;
+    let mut env = Arc::try_unwrap(env_with(db, Arc::clone(&plugins), None))
+        .ok()
+        .unwrap();
+    env.drivers = Arc::new(FixedDrivers(report));
+    let env = Arc::new(env);
+    device(&env.db, "Servidor NetMonitor", "127.0.0.2", true).await;
+    let p = openwrt_plugin(&env.db).await;
+    let alvo = device(&env.db, "OpenWrt", "127.0.0.1", false).await;
+    install(&env.db, &alvo, &p).await;
+    let started = service::start(
+        Arc::clone(&env),
+        &LinkTestRequest {
+            target_device_id: Some(alvo.id),
+            spec: Some(LinkTestSpecInput {
+                duration_s: Some(10),
+                direction: Some(LinkTestDirection::Forward),
+                ..Default::default()
+            }),
+            ..request(LinkTestKind::Server)
+        },
+        user(),
+    )
+    .await
+    .unwrap();
+    let test = finished(&env, started.id).await;
+    assert_eq!(plugins.calls("tp_stop").len(), 1, "o servidor é encerrado");
+    test
+}
+
+/// Conectou, mas nenhum byte passou: "0 bps, sucesso" é uma tela que mente.
+#[tokio::test]
+#[serial(link_tests)]
+async fn motor_nativo_que_nao_passou_byte_e_falha() {
+    let test = central_com_relatorio(enviado(0, 10)).await;
+    assert_eq!(test.status, LinkTestStatus::Failed, "{test:#?}");
+    assert_eq!(test.legs[0].forward_bps, None);
+    assert!(test.error.unwrap().contains("nenhum byte passou"));
+}
+
+/// A conexão caiu no segundo 2 de 10: a média do pedaço não é o resultado.
+#[tokio::test]
+#[serial(link_tests)]
+async fn medida_interrompida_no_comeco_nao_vira_resultado() {
+    let test = central_com_relatorio(enviado(25_000_000, 2)).await;
+    assert_eq!(test.status, LinkTestStatus::Failed, "{test:#?}");
+    assert_eq!(test.legs[0].forward_bps, None);
+
+    let test = central_com_relatorio(enviado(125_000_000, 10)).await;
+    assert_eq!(test.status, LinkTestStatus::Succeeded, "{test:#?}");
+    assert_eq!(test.legs[0].forward_bps, Some(1e8));
+}
+
+/// Cancelar enquanto o `serve` roda não pode interrompê-lo no meio: o
+/// equipamento já foi mexido (iperf3 de pé, btest sem autenticação) e só o
+/// `handle` que ele devolve permite desfazer.
+#[tokio::test]
+#[serial(link_tests)]
+async fn cancelar_durante_o_serve_ainda_desfaz_o_que_ele_criou() {
+    let plugins = Arc::new(FakePlugins {
+        slow_serve: true,
+        ..FakePlugins::default()
+    });
+    let env = env_with(db().await, Arc::clone(&plugins), None);
+    let (_, _, link_id) = dois_openwrt(&env.db).await;
+    let started = service::start(
+        Arc::clone(&env),
+        &LinkTestRequest {
+            link_id: Some(link_id),
+            ..request(LinkTestKind::Link)
+        },
+        user(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..100 {
+        if !plugins.calls("tp_serve").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    service::cancel(&env, started.id).await.unwrap();
+    let test = finished(&env, started.id).await;
+    assert_eq!(test.status, LinkTestStatus::Cancelled, "{test:#?}");
+    assert_eq!(test.legs[0].status, LinkTestStepStatus::Cancelled);
+    assert!(
+        plugins.calls("tp_run").is_empty(),
+        "não mede depois de cancelado"
+    );
+    assert_eq!(plugins.calls("tp_stop").len(), 1, "o que subiu é encerrado");
+}
+
+/// O `stop` que falhou é refeito sem esperar o servidor reiniciar, e nunca
+/// enquanto o equipamento está em outro teste.
+#[tokio::test]
+#[serial(link_tests)]
+async fn limpeza_que_falhou_e_refeita_pela_rotina() {
+    let plugins = Arc::new(FakePlugins::default());
+    plugins.stop_fails.store(true, Ordering::Relaxed);
+    let env = env_with(db().await, Arc::clone(&plugins), None);
+    let (a, b, link_id) = dois_openwrt(&env.db).await;
+    let started = service::start(
+        Arc::clone(&env),
+        &LinkTestRequest {
+            link_id: Some(link_id),
+            ..request(LinkTestKind::Link)
+        },
+        user(),
+    )
+    .await
+    .unwrap();
+    finished(&env, started.id).await;
+    assert_eq!(
+        repository::pending_cleanups(&env.db).await.unwrap().len(),
+        1
+    );
+    assert_eq!(plugins.calls("tp_stop").len(), 1);
+    while !guard::busy_devices().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Ainda fora do ar: continua pendente.
+    let stats = janitor::retry_cleanups(&env).await.unwrap();
+    assert_eq!((stats.stopped, stats.still_pending), (0, 1));
+    assert_eq!(plugins.calls("tp_stop").len(), 2);
+
+    plugins.stop_fails.store(false, Ordering::Relaxed);
+    // Ocupado por outro teste: desfazer agora derrubaria a medida dele.
+    let vaga = guard::reserve(&[a.id, b.id].into(), &|id| id.to_string()).unwrap();
+    let stats = janitor::retry_cleanups(&env).await.unwrap();
+    assert_eq!((stats.stopped, stats.still_pending), (0, 1));
+    assert_eq!(plugins.calls("tp_stop").len(), 2);
+    drop(vaga);
+
+    let stats = janitor::retry_cleanups(&env).await.unwrap();
+    assert_eq!((stats.stopped, stats.still_pending), (1, 0));
+    assert!(repository::pending_cleanups(&env.db)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// Dois testes deixaram o mesmo equipamento por limpar: o mais novo guardou
+/// como "estado anterior" o que o mais velho deixou, então ele é desfeito
+/// primeiro.
+#[tokio::test]
+#[serial(link_tests)]
+async fn limpezas_do_mesmo_equipamento_saem_da_mais_nova_para_a_mais_velha() {
+    let plugins = Arc::new(FakePlugins::default());
+    let env = env_with(db().await, Arc::clone(&plugins), None);
+    let (_, b, link_id) = dois_openwrt(&env.db).await;
+    let built = plan::build(
+        &env,
+        &LinkTestRequest {
+            link_id: Some(link_id),
+            ..request(LinkTestKind::Link)
+        },
+    )
+    .await
+    .unwrap();
+    for handle in ["velho", "novo"] {
+        let (mut test, legs) = repository::insert(&env.db, &built, user()).await.unwrap();
+        test.status = as_db(&LinkTestStatus::Failed);
+        repository::save_test(&env.db, &test).await.unwrap();
+        let mut leg = legs[0].clone();
+        leg.status = as_db(&LinkTestStepStatus::Failed);
+        leg.cleanup = Some(json!(PendingCleanup {
+            device_id: b.id,
+            plugin_slug: "lt-openwrt".into(),
+            action: "tp_stop".into(),
+            engine: ThroughputEngine::Iperf3,
+            handle: handle.into(),
+        }));
+        repository::save_leg(&env.db, &leg).await.unwrap();
+    }
+    let stats = janitor::retry_cleanups(&env).await.unwrap();
+    assert_eq!(stats.stopped, 2);
+    let handles: Vec<Value> = plugins
+        .calls("tp_stop")
+        .into_iter()
+        .map(|(_, params)| params["handle"].clone())
+        .collect();
+    assert_eq!(handles, [json!("novo"), json!("velho")]);
+}
+
 #[tokio::test]
 #[serial(link_tests)]
 async fn janitor_encerra_pendencias_e_marca_interrompidos() {
@@ -1659,6 +1902,120 @@ async fn agendamento_vencido_dispara_e_guarda_o_desfecho() {
         schedules::create(&env, &ruim, None).await,
         Err(AppError::Validation(_))
     ));
+}
+
+/// O laço confere a cada minuto: contar o intervalo a partir do disparo faz o
+/// horário escorregar um pouco por execução, até o teste diário cair fora da
+/// janela e pular um dia.
+#[tokio::test]
+#[serial(link_tests)]
+async fn agendamento_nao_escorrega_a_cada_execucao() {
+    let env = env_with(db().await, Arc::new(FakePlugins::default()), None);
+    let (_, _, link_id) = dois_openwrt(&env.db).await;
+    let agenda = schedules::create(
+        &env,
+        &LinkTestScheduleInput {
+            name: "Diário".into(),
+            kind: LinkTestKind::Link,
+            link_id: Some(link_id),
+            source_device_id: None,
+            target_device_id: None,
+            interval_minutes: 60,
+            window_start: None,
+            window_end: None,
+            enabled: true,
+            spec: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let marcado = schedules::find(&env, agenda.id)
+        .await
+        .unwrap()
+        .next_run_at
+        .unwrap()
+        .to_utc();
+
+    let started = schedules::run_due(Arc::clone(&env), marcado + chrono::Duration::seconds(45))
+        .await
+        .unwrap();
+    assert_eq!(started, 1);
+    let row = schedules::find(&env, agenda.id).await.unwrap();
+    assert_eq!(
+        row.next_run_at.unwrap().to_utc(),
+        marcado + chrono::Duration::hours(1)
+    );
+    for _ in 0..300 {
+        if guard::busy_devices().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Parado por horas: conta de agora, sem enfileirar os atrasados.
+    let volta = marcado + chrono::Duration::hours(9);
+    schedules::run_due(Arc::clone(&env), volta).await.unwrap();
+    let row = schedules::find(&env, agenda.id).await.unwrap();
+    assert_eq!(
+        row.next_run_at.unwrap().to_utc(),
+        volta + chrono::Duration::hours(1)
+    );
+    for _ in 0..300 {
+        if guard::busy_devices().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Teste órfão (o processo que o rodava caiu) cancelado pela tela: o
+/// agendamento não pode ficar "em andamento" para sempre.
+#[tokio::test]
+#[serial(link_tests)]
+async fn cancelar_teste_orfao_atualiza_o_agendamento() {
+    let env = env_with(db().await, Arc::new(FakePlugins::default()), None);
+    let (_, _, link_id) = dois_openwrt(&env.db).await;
+    let pedido = LinkTestRequest {
+        link_id: Some(link_id),
+        ..request(LinkTestKind::Link)
+    };
+    let agenda = schedules::create(
+        &env,
+        &LinkTestScheduleInput {
+            name: "Torre".into(),
+            kind: LinkTestKind::Link,
+            link_id: Some(link_id),
+            source_device_id: None,
+            target_device_id: None,
+            interval_minutes: 60,
+            window_start: None,
+            window_end: None,
+            enabled: true,
+            spec: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let built = plan::build(&env, &pedido).await.unwrap();
+    let requester = Requester {
+        origin: LinkTestOrigin::Schedule,
+        schedule_id: Some(agenda.id),
+        user_id: None,
+    };
+    let (mut test, _) = repository::insert(&env.db, &built, requester)
+        .await
+        .unwrap();
+    test.status = as_db(&LinkTestStatus::Running);
+    repository::save_test(&env.db, &test).await.unwrap();
+    schedules::record_result(&env, agenda.id, test.id, LinkTestStatus::Running)
+        .await
+        .unwrap();
+
+    service::cancel(&env, test.id).await.unwrap();
+    let row = schedules::find(&env, agenda.id).await.unwrap();
+    assert_eq!(row.last_status.as_deref(), Some("cancelled"));
 }
 
 #[tokio::test]

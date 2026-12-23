@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use agent_protocol::AgentEvent;
+use chrono::{DateTime, Duration, Utc};
 use loco_rs::app::AppContext;
 use netmonitor_core::agents::command::AgentCommandDispatchers;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
@@ -11,7 +12,11 @@ use serde::Deserialize;
 use crate::{
     models::monitors,
     services::{
-        monitoring::{contracts::CheckResult, result_processor::process_result},
+        monitoring::{
+            contracts::{CheckResult, MonitorStatus},
+            result_processor::process_result,
+        },
+        probes::agent::is_execution_failure,
         shared::errors::{AppError, AppResult},
     },
 };
@@ -58,6 +63,62 @@ async fn load_monitor_owners(
     Ok(owners)
 }
 
+/// Diferença entre os relógios que não vale corrigir.
+const CLOCK_SKEW_TOLERANCE_SECONDS: i64 = 2;
+
+/// Quanto depois do despacho uma checagem ainda pode começar: a validade da
+/// tarefa na fila mais a folga da execução.
+const START_WINDOW_SECONDS: i64 = 300;
+
+/// Até quando um resultado guardado pelo probe ainda usa o despacho como
+/// referência; mais velho que isso, o identificador não é um instante crível.
+const DISPATCH_MAX_AGE_DAYS: i64 = 30;
+
+/// O instante em que a central despachou a tarefa, lido do identificador
+/// (`task-<monitor>-<milissegundos>`, em `dispatcher::task_id`).
+fn dispatched_at(
+    task_id: Option<&str>,
+    monitor_id: i64,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let millis = task_id?
+        .strip_prefix(&format!("task-{monitor_id}-"))?
+        .parse()
+        .ok()?;
+    DateTime::from_timestamp_millis(millis)
+        .filter(|at| *at <= now && now - *at <= Duration::days(DISPATCH_MAX_AGE_DAYS))
+}
+
+/// Traz os horários do probe para o relógio da central.
+///
+/// O estado do monitor segue o resultado mais novo. Com o relógio do probe
+/// adiantado, um resultado carimbado no futuro venceria todos os seguintes; com
+/// ele atrasado, todos perderiam para o último e o monitor congelaria. A
+/// checagem começa entre o despacho e a validade da tarefa e termina antes de
+/// chegar aqui: o que sai disso é deslocado, mantendo a duração.
+fn align_to_central_clock(
+    result: &CheckResult,
+    dispatched_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> CheckResult {
+    let tolerance = Duration::seconds(CLOCK_SKEW_TOLERANCE_SECONDS);
+    let mut shift = Duration::zero();
+    if let Some(dispatched_at) = dispatched_at {
+        let earliest = dispatched_at - tolerance;
+        let latest = dispatched_at + Duration::seconds(START_WINDOW_SECONDS);
+        if result.started_at < earliest || result.started_at > latest {
+            shift = dispatched_at - result.started_at;
+        }
+    }
+    if result.finished_at + shift > now + tolerance {
+        shift = now - result.finished_at;
+    }
+    let mut aligned = result.clone();
+    aligned.started_at += shift;
+    aligned.finished_at += shift;
+    aligned
+}
+
 /// Processa um lote inteiro.
 ///
 /// Uma falha por item é registrada e o laço segue: um resultado malformado — ou
@@ -77,6 +138,7 @@ pub async fn receive_batch_results(
         return Ok(0);
     }
     let owners = load_monitor_owners(ctx, payloads).await?;
+    let now = Utc::now();
     let mut processed = 0;
     for item in payloads {
         let allowed = match owners.get(&item.monitor_id) {
@@ -93,7 +155,15 @@ pub async fn receive_batch_results(
             );
             continue;
         }
-        match process_result(ctx, item.monitor_id, &item.result, Some(probe_id)).await {
+        let mut result = align_to_central_clock(
+            &item.result,
+            dispatched_at(item.task_id.as_deref(), item.monitor_id, now),
+            now,
+        );
+        if is_execution_failure(&result) {
+            result.status = MonitorStatus::Unknown;
+        }
+        match process_result(ctx, item.monitor_id, &result, Some(probe_id)).await {
             Ok(Some(_)) => processed += 1,
             Ok(None) => {
                 tracing::debug!(
@@ -139,7 +209,64 @@ pub async fn receive_discovery_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::probes::dispatcher;
     use serde_json::json;
+
+    fn medido(inicio: DateTime<Utc>, duracao_ms: i64) -> CheckResult {
+        CheckResult {
+            success: true,
+            status: MonitorStatus::Up,
+            started_at: inicio,
+            finished_at: inicio + Duration::milliseconds(duracao_ms),
+            duration_ms: duracao_ms,
+            message: None,
+            metrics: Vec::new(),
+            data: json!({}),
+        }
+    }
+
+    #[test]
+    fn horario_coerente_nao_e_mexido() {
+        let now = Utc::now();
+        let despacho = now - Duration::minutes(20);
+        let original = medido(despacho + Duration::seconds(3), 40);
+        let alinhado = align_to_central_clock(&original, Some(despacho), now);
+        assert_eq!(alinhado.started_at, original.started_at);
+        // Sem despacho conhecido, um resultado antigo do buffer fica como veio.
+        let antigo = medido(now - Duration::days(2), 40);
+        assert_eq!(
+            align_to_central_clock(&antigo, None, now).started_at,
+            antigo.started_at
+        );
+    }
+
+    #[test]
+    fn relogio_adiantado_ou_atrasado_volta_ao_despacho_com_a_mesma_duracao() {
+        let now = Utc::now();
+        let despacho = now - Duration::seconds(2);
+        for desvio in [Duration::hours(3), Duration::hours(-3)] {
+            let alinhado =
+                align_to_central_clock(&medido(despacho + desvio, 40), Some(despacho), now);
+            assert_eq!(alinhado.started_at, despacho);
+            assert_eq!(
+                alinhado.finished_at - alinhado.started_at,
+                Duration::milliseconds(40)
+            );
+        }
+        // Sem despacho, o futuro ainda não pode passar de agora.
+        let futuro = align_to_central_clock(&medido(now + Duration::hours(3), 40), None, now);
+        assert_eq!(futuro.finished_at, now);
+    }
+
+    #[test]
+    fn o_despacho_sai_do_identificador_da_tarefa() {
+        let now = DateTime::from_timestamp_millis(1_700_000_000_000).expect("instante");
+        let id = dispatcher::task_id(7, now);
+        assert_eq!(dispatched_at(Some(&id), 7, now), Some(now));
+        assert_eq!(dispatched_at(Some(&id), 8, now), None, "outro monitor");
+        assert_eq!(dispatched_at(Some("task-7-1"), 7, now), None, "não crível");
+        assert_eq!(dispatched_at(None, 7, now), None);
+    }
 
     #[test]
     fn o_payload_do_agente_e_lido_em_camel_case() {

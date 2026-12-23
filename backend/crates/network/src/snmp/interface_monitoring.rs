@@ -6,7 +6,11 @@
 //! `interface_speed_downgrade`), podendo ser ajustadas ou desligadas pelo
 //! operador sem alterar código.
 
+use std::collections::{BTreeMap, HashSet};
+
+use chrono::{DateTime, Duration, Utc};
 use loco_rs::app::AppContext;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{json, Value};
 
 use crate::central::Central;
@@ -17,7 +21,7 @@ use netmonitor_core::{
         fields,
     },
     events::EventBus,
-    models::{device_interfaces, devices},
+    models::{_entities::alert_events, device_interfaces, devices},
     monitoring::link_speed::format_speed,
     shared::errors::AppResult,
 };
@@ -76,6 +80,74 @@ pub async fn evaluate_interface_state(
             },
         )
         .await
+}
+
+/// Há quanto tempo o alerta precisa estar aberto para fechar porque a
+/// interface sumiu do equipamento. Um PPPoE caído também some da tabela, e o
+/// alerta dele não pode fechar enquanto alguém ainda pode estar atrás.
+const MISSING_INTERFACE_GRACE: Duration = Duration::days(7);
+
+/// Por que ninguém mais vai observar a volta desta interface, se for o caso.
+/// `observed` é a linha dela nesta leitura; `None`, quando não veio.
+/// `disabled_on_device` vem da leitura: o `admin_status` da linha é a escolha
+/// do operador na central, não o estado do equipamento.
+fn unobserved_reason(
+    observed: Option<&device_interfaces::Model>,
+    disabled_on_device: bool,
+    alert_started_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<&'static str> {
+    match observed {
+        Some(interface) if interface.admin_status.as_deref() == Some("down") => {
+            Some("A interface deixou de ser monitorada.")
+        }
+        Some(_) if disabled_on_device => Some("A interface foi desativada no equipamento."),
+        None if now - alert_started_at >= MISSING_INTERFACE_GRACE => {
+            Some("A interface não existe mais no equipamento.")
+        }
+        _ => None,
+    }
+}
+
+/// Fecha os alertas de interface que esta leitura mostra que ninguém mais
+/// observa: sem isso, ficariam abertos para sempre.
+///
+/// # Errors
+///
+/// Propaga erro do banco.
+pub async fn close_unobserved(
+    ctx: &AppContext,
+    device_id: i64,
+    observed: &BTreeMap<i32, device_interfaces::Model>,
+    disabled_on_device: &HashSet<i32>,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    // Tabela vazia é falha de leitura, não equipamento sem portas.
+    if observed.is_empty() {
+        return Ok(());
+    }
+    let open = alert_events::Entity::find()
+        .filter(alert_events::Column::DeviceId.eq(device_id))
+        .filter(alert_events::Column::ScopeKey.starts_with("interface:"))
+        .filter(alert_events::Column::ResolvedAt.is_null())
+        .all(&ctx.db)
+        .await?;
+    for event in open {
+        let Some(scope_key) = event.scope_key else {
+            continue;
+        };
+        let interface = observed
+            .iter()
+            .find(|(_, interface)| AlertScopeKey::interface(interface.id) == scope_key);
+        let disabled = interface.is_some_and(|(index, _)| disabled_on_device.contains(index));
+        let row = interface.map(|(_, interface)| interface);
+        if let Some(reason) = unobserved_reason(row, disabled, event.started_at.to_utc(), now) {
+            Central::from_context(ctx)?
+                .close_alert_scope(ctx, &scope_key, reason)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Feed em tempo real: os fatos observados, independentemente de alertar.

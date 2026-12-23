@@ -99,7 +99,13 @@ class _PluginActionRunnerSheetBodyState
                         deviceId: widget.deviceId,
                         pluginId: widget.plugin.id,
                         action: revealAction,
-                        params: _values,
+                        // A senha é da rede como está no equipamento: se o
+                        // nome está sendo trocado, vale o atual.
+                        params: <String, dynamic>{
+                          ..._values,
+                          if ('${_values['original_ssid'] ?? ''}'.isNotEmpty)
+                            'ssid': _values['original_ssid'],
+                        },
                       ),
                 );
               });

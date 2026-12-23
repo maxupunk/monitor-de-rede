@@ -182,7 +182,6 @@ async fn delete_subscription(
         .await?;
 
     info!(
-        endpoint,
         user_id,
         rows_affected = res.rows_affected,
         "Subscrição Web Push cancelada"

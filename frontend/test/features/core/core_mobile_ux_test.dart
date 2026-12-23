@@ -507,7 +507,6 @@ void main() {
       await tester.tap(find.text('Abrir Monitor'));
       await tester.pumpAndSettle();
       expect(find.text('Intervalo (s)'), findsOneWidget);
-      expect(find.text('Timeout (s)'), findsOneWidget);
       expect(find.text('Tentativas'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
@@ -517,8 +516,8 @@ void main() {
       await tester.tap(find.text('Abrir Regra'));
       await tester.pumpAndSettle();
       expect(find.text('Nova regra de alerta'), findsOneWidget);
-      expect(find.text('Duração (s)'), findsOneWidget);
-      expect(find.text('Cooldown (s)'), findsOneWidget);
+      expect(find.text('Confirmar por'), findsOneWidget);
+      expect(find.text('Intervalo entre avisos'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

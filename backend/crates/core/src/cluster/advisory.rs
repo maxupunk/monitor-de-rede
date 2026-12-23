@@ -66,29 +66,29 @@ fn db_error(error: sqlx::Error) -> AppError {
 impl LeaderLock for PgAdvisoryLock {
     async fn try_acquire(&self) -> AppResult<bool> {
         let mut session = self.session.lock().await;
-        if session.is_none() {
-            *session = Some(self.open().await.map_err(db_error)?);
-        }
-        let Some(conn) = session.as_mut() else {
-            return Ok(false);
+        // A conexão sai da gaveta durante a consulta e só volta se ela
+        // responder: interrompida no meio (prazo do `Elector`), cai junto, e a
+        // próxima tentativa abre outra.
+        let mut conn = match session.take() {
+            Some(conn) => conn,
+            None => self.open().await.map_err(db_error)?,
         };
         match sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
             .bind(self.key)
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut conn)
             .await
         {
-            Ok(acquired) => Ok(acquired),
-            Err(error) => {
-                // Sessão quebrada: a próxima tentativa abre outra.
-                *session = None;
-                Err(db_error(error))
+            Ok(acquired) => {
+                *session = Some(conn);
+                Ok(acquired)
             }
+            Err(error) => Err(db_error(error)),
         }
     }
 
     async fn still_held(&self) -> AppResult<bool> {
         let mut session = self.session.lock().await;
-        let Some(conn) = session.as_mut() else {
+        let Some(mut conn) = session.take() else {
             return Ok(false);
         };
         // Consultar `pg_locks` pela própria sessão prova as duas coisas de uma
@@ -101,14 +101,14 @@ impl LeaderLock for PgAdvisoryLock {
                 AND objid::bigint = ($1::bigint & 4294967295))",
         )
         .bind(self.key)
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut conn)
         .await;
         match held {
-            Ok(held) => Ok(held),
-            Err(error) => {
-                *session = None;
-                Err(db_error(error))
+            Ok(held) => {
+                *session = Some(conn);
+                Ok(held)
             }
+            Err(error) => Err(db_error(error)),
         }
     }
 

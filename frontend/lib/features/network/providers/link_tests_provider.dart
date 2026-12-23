@@ -6,12 +6,51 @@ import 'package:flutter_riverpod/legacy.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/latest_request.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/models/link_test_models.dart';
 
 const int linkTestSampleLimit = 120;
 const int linkTestHealthLimit = 480;
 const int linkTestHistoryPerPage = 20;
+
+/// O que a página do histórico mostra: o mesmo recorte pedido à API.
+@immutable
+class LinkTestPageFilter {
+  const LinkTestPageFilter({
+    this.deviceId,
+    this.linkId,
+    this.status,
+    this.kind,
+  });
+
+  final int? deviceId;
+  final int? linkId;
+  final String? status;
+  final String? kind;
+
+  bool matches(LinkTestModel test) {
+    if (status != null && status!.isNotEmpty && test.status != status) {
+      return false;
+    }
+    if (kind != null && kind!.isNotEmpty && test.kind != kind) return false;
+    final wantedDevice = deviceId;
+    if (wantedDevice != null &&
+        test.sourceDeviceId != wantedDevice &&
+        test.targetDeviceId != wantedDevice &&
+        !test.legs.any(
+          (l) => l.a.deviceId == wantedDevice || l.b.deviceId == wantedDevice,
+        )) {
+      return false;
+    }
+    final wantedLink = linkId;
+    return wantedLink == null ||
+        test.linkId == wantedLink ||
+        test.legs.any(
+          (l) => l.edgeId == wantedLink || l.edgeIds.contains(wantedLink),
+        );
+  }
+}
 
 String formatLinkTestApiError(Object err) => describeError(err);
 
@@ -59,6 +98,7 @@ class LinkTestsState {
     this.schedulesLoaded = false,
     this.schedulesLoading = false,
     this.schedulesError,
+    this.detailError,
     this.focusedId,
   });
 
@@ -74,6 +114,9 @@ class LinkTestsState {
   final bool schedulesLoaded;
   final bool schedulesLoading;
   final String? schedulesError;
+
+  /// Falha ao abrir um teste; vale para o último que se tentou abrir.
+  final String? detailError;
   final int? focusedId;
 
   List<LinkTestModel> get allSorted {
@@ -113,6 +156,8 @@ class LinkTestsState {
     bool? schedulesLoading,
     String? schedulesError,
     bool clearSchedulesError = false,
+    String? detailError,
+    bool clearDetailError = false,
     int? focusedId,
     bool clearFocusedId = false,
   }) {
@@ -131,12 +176,17 @@ class LinkTestsState {
       schedulesError: clearSchedulesError
           ? null
           : (schedulesError ?? this.schedulesError),
+      detailError: clearDetailError ? null : (detailError ?? this.detailError),
       focusedId: clearFocusedId ? null : (focusedId ?? this.focusedId),
     );
   }
 }
 
 class LinkTestsNotifier extends Notifier<LinkTestsState> {
+  final LatestRequest _pageRequest = LatestRequest();
+  final LatestRequest _scheduleRequest = LatestRequest();
+  LinkTestPageFilter _pageFilter = const LinkTestPageFilter();
+
   @override
   LinkTestsState build() => const LinkTestsState();
 
@@ -200,6 +250,13 @@ class LinkTestsNotifier extends Notifier<LinkTestsState> {
     String? status,
     String? kind,
   }) async {
+    final request = _pageRequest.begin();
+    _pageFilter = LinkTestPageFilter(
+      deviceId: deviceId,
+      linkId: linkId,
+      status: status,
+      kind: kind,
+    );
     state = state.copyWith(pageLoading: true, clearPageError: true);
     try {
       final query = <String, dynamic>{
@@ -213,15 +270,14 @@ class LinkTestsNotifier extends Notifier<LinkTestsState> {
       final raw = await ref
           .read(apiClientProvider)
           .get<dynamic>('/link-tests', queryParameters: query);
+      if (!_pageRequest.isCurrent(request)) return;
       final map = asJsonMap(raw);
+      final merged = Map<int, LinkTestModel>.from(state.tests);
       final items = asJsonMapList(map['items'])
           .map(LinkTestModel.tryFromJson)
           .whereType<LinkTestModel>()
+          .map((item) => merged[item.id] = _newest(merged[item.id], item))
           .toList(growable: false);
-      final merged = Map<int, LinkTestModel>.from(state.tests);
-      for (final item in items) {
-        merged[item.id] = item;
-      }
       state = state.copyWith(
         tests: merged,
         pageItems: items,
@@ -230,6 +286,7 @@ class LinkTestsNotifier extends Notifier<LinkTestsState> {
         pageLoading: false,
       );
     } catch (err) {
+      if (!_pageRequest.isCurrent(request)) return;
       state = state.copyWith(
         pageLoading: false,
         pageError: formatLinkTestApiError(err),
@@ -238,6 +295,7 @@ class LinkTestsNotifier extends Notifier<LinkTestsState> {
   }
 
   Future<LinkTestModel?> fetchDetail(int id) async {
+    state = state.copyWith(clearDetailError: true);
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -245,19 +303,37 @@ class LinkTestsNotifier extends Notifier<LinkTestsState> {
       final parsed = LinkTestModel.tryFromJson(raw);
       if (parsed == null) return null;
       _seedSamples(parsed);
-      _upsert(parsed);
+      // Abrir um teste antigo não o traz para a página que está na tela.
+      _upsert(parsed, listed: false);
       return parsed;
-    } catch (_) {
+    } catch (err) {
+      state = state.copyWith(
+        detailError:
+            'Não foi possível abrir o teste #$id: '
+            '${formatLinkTestApiError(err)}',
+      );
       return null;
     }
   }
 
+  void clearDetailError() => state = state.copyWith(clearDetailError: true);
+
+  /// Relê, uma vez, os testes em andamento: o fim de um teste não é reenviado
+  /// pelo SSE, e quem estava desconectado ficaria com ele "em execução".
+  Future<void> resyncActive() async {
+    await Future.wait(<Future<void>>[
+      for (final test in state.activeTests) fetchDetail(test.id),
+    ]);
+  }
+
   Future<void> fetchSchedules() async {
+    final request = _scheduleRequest.begin();
     state = state.copyWith(schedulesLoading: true, clearSchedulesError: true);
     try {
       final raw = await ref
           .read(apiClientProvider)
           .get<dynamic>('/link-test-schedules');
+      if (!_scheduleRequest.isCurrent(request)) return;
       final list = asJsonMapList(
         raw,
       ).map(LinkTestScheduleModel.fromJson).toList(growable: false);
@@ -267,6 +343,7 @@ class LinkTestsNotifier extends Notifier<LinkTestsState> {
         schedulesLoading: false,
       );
     } catch (err) {
+      if (!_scheduleRequest.isCurrent(request)) return;
       state = state.copyWith(
         schedulesLoading: false,
         schedulesError: formatLinkTestApiError(err),
@@ -329,52 +406,49 @@ class LinkTestsNotifier extends Notifier<LinkTestsState> {
   }
 
   Future<int?> runScheduleNow(LinkTestScheduleModel schedule) async {
-    try {
-      final raw = await ref
-          .read(apiClientProvider)
-          .post<dynamic>(
-            '/link-test-schedules/${schedule.id}/run',
-            data: const <String, dynamic>{},
-          );
-      final id = parseIntOrNull(asJsonMap(raw)['id']);
-      if (id != null) focus(id);
-      return id;
-    } on ApiException catch (err) {
-      if (err.statusCode == 404 || err.statusCode == 405) {
-        return start(<String, dynamic>{
-          'kind': schedule.kind,
-          if (schedule.linkId != null) 'linkId': schedule.linkId,
-          if (schedule.sourceDeviceId != null)
-            'sourceDeviceId': schedule.sourceDeviceId,
-          if (schedule.targetDeviceId != null)
-            'targetDeviceId': schedule.targetDeviceId,
-          'spec': schedule.spec.toJson(),
-        });
-      }
-      rethrow;
-    }
+    final raw = await ref
+        .read(apiClientProvider)
+        .post<dynamic>(
+          '/link-test-schedules/${schedule.id}/run',
+          data: const <String, dynamic>{},
+        );
+    final id = parseIntOrNull(asJsonMap(raw)['id']);
+    if (id != null) focus(id);
+    return id;
   }
 
-  void _upsert(LinkTestModel test) {
+  /// Um teste terminado não volta a andar por causa de uma leitura atrasada.
+  static LinkTestModel _newest(LinkTestModel? known, LinkTestModel incoming) =>
+      known != null && !known.isActive && incoming.isActive ? known : incoming;
+
+  void _upsert(LinkTestModel test, {bool listed = true}) {
     final prev = state.tests[test.id];
-    if (prev != null && !prev.isActive && test.isActive) return;
+    if (_newest(prev, test) != test) return;
     final nextTests = Map<int, LinkTestModel>.from(state.tests)
       ..[test.id] = test;
     final nextPage = List<LinkTestModel>.from(state.pageItems);
     final idx = nextPage.indexWhere((t) => t.id == test.id);
-    if (idx >= 0) {
+    var total = state.total;
+    final belongs = _pageFilter.matches(test);
+    if (idx >= 0 && belongs) {
       nextPage[idx] = test;
-    } else if (state.page == 1) {
-      nextPage.insert(0, test);
-      if (nextPage.length > linkTestHistoryPerPage) {
-        nextPage.length = linkTestHistoryPerPage;
+    } else if (idx >= 0) {
+      nextPage.removeAt(idx);
+      total = total > 0 ? total - 1 : 0;
+    } else if (listed &&
+        belongs &&
+        (prev == null || !_pageFilter.matches(prev))) {
+      total += 1;
+      if (state.page == 1) {
+        nextPage
+          ..add(test)
+          ..sort((a, b) => b.id.compareTo(a.id));
+        if (nextPage.length > linkTestHistoryPerPage) {
+          nextPage.length = linkTestHistoryPerPage;
+        }
       }
     }
-    state = state.copyWith(
-      tests: nextTests,
-      pageItems: nextPage,
-      total: idx >= 0 ? state.total : state.total + 1,
-    );
+    state = state.copyWith(tests: nextTests, pageItems: nextPage, total: total);
   }
 
   void _seedSamples(LinkTestModel test) {
@@ -386,25 +460,30 @@ class LinkTestsNotifier extends Notifier<LinkTestsState> {
     );
     for (final leg in test.legs) {
       for (final flow in const <String>['forward', 'reverse']) {
-        final list = leg.samples.where((s) => s.flow == flow).toList()
-          ..sort((a, b) => a.tMs.compareTo(b.tMs));
-        if (list.isNotEmpty) {
-          nextSamples[linkTestSampleKey(
-            test.id,
-            leg.seq,
-            flow,
-          )] = list.length > linkTestSampleLimit
+        final loaded = leg.samples.where((s) => s.flow == flow).toList();
+        if (loaded.isNotEmpty) {
+          final key = linkTestSampleKey(test.id, leg.seq, flow);
+          // As que chegaram pelo SSE durante a carga continuam.
+          final known = loaded.map((s) => s.tMs).toSet();
+          final list = <LinkTestSampleModel>[
+            ...loaded,
+            ...?state.samples[key]?.where((s) => !known.contains(s.tMs)),
+          ]..sort((a, b) => a.tMs.compareTo(b.tMs));
+          nextSamples[key] = list.length > linkTestSampleLimit
               ? list.sublist(list.length - linkTestSampleLimit)
               : list;
         }
       }
       if (leg.health.isNotEmpty) {
-        final sorted = List<LinkTestHealthSampleModel>.from(leg.health)
-          ..sort((a, b) => a.atMs.compareTo(b.atMs));
-        nextHealth[linkTestHealthKey(
-          test.id,
-          leg.seq,
-        )] = sorted.length > linkTestHealthLimit
+        final key = linkTestHealthKey(test.id, leg.seq);
+        final known = leg.health.map((h) => (h.deviceId, h.atMs)).toSet();
+        final sorted = <LinkTestHealthSampleModel>[
+          ...leg.health,
+          ...?state.health[key]?.where(
+            (h) => !known.contains((h.deviceId, h.atMs)),
+          ),
+        ]..sort((a, b) => a.atMs.compareTo(b.atMs));
+        nextHealth[key] = sorted.length > linkTestHealthLimit
             ? sorted.sublist(sorted.length - linkTestHealthLimit)
             : sorted;
       }

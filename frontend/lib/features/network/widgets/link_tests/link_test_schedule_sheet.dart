@@ -4,8 +4,23 @@ import 'package:netmonitor_app/features/network/models/link_test_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
 import 'package:netmonitor_app/features/network/providers/link_tests_provider.dart';
 import 'package:netmonitor_app/features/network/providers/topology_provider.dart';
+import 'package:netmonitor_app/features/network/widgets/link_tests/link_test_telemetry_cards.dart'
+    show linkTestLoadWarning;
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
+
+/// Os limites que o servidor aceita (`network-link-tests`).
+const int _minIntervalMinutes = 15;
+const int _maxIntervalMinutes = 7 * 24 * 60;
+const int _maxDurationS = 60;
+const int _maxNameLength = 120;
+
+/// `"6:00"` → `"06:00"`; `null` fora do formato.
+String? _normalizeHhmm(String text) {
+  final match = RegExp(r'^([01]?\d|2[0-3]):([0-5]\d)$').firstMatch(text.trim());
+  if (match == null) return null;
+  return '${match[1]!.padLeft(2, '0')}:${match[2]}';
+}
 
 Future<void> showLinkTestScheduleSheet(
   BuildContext context, {
@@ -88,8 +103,12 @@ class _LinkTestScheduleFormBodyState
     required int? validSourceId,
     required int? validTargetId,
   }) async {
-    if (_nameCtrl.text.trim().isEmpty) {
-      setState(() => _formError = 'Informe o nome do agendamento.');
+    final name = _nameCtrl.text.trim();
+    if (name.isEmpty || name.length > _maxNameLength) {
+      setState(
+        () => _formError =
+            'Informe o nome do agendamento (até $_maxNameLength caracteres).',
+      );
       return;
     }
     if (_kind == 'link' && validLinkId == null) {
@@ -105,6 +124,45 @@ class _LinkTestScheduleFormBodyState
       return;
     }
 
+    final interval = int.tryParse(_intervalCtrl.text.trim());
+    if (interval == null ||
+        interval < _minIntervalMinutes ||
+        interval > _maxIntervalMinutes) {
+      setState(
+        () => _formError =
+            'O intervalo deve ficar entre $_minIntervalMinutes e '
+            '$_maxIntervalMinutes minutos (uma semana).',
+      );
+      return;
+    }
+    final duration = int.tryParse(_durationCtrl.text.trim());
+    if (duration == null || duration < 1 || duration > _maxDurationS) {
+      setState(
+        () => _formError =
+            'A duração deve ficar entre 1 e $_maxDurationS segundos.',
+      );
+      return;
+    }
+    final startText = _windowStartCtrl.text.trim();
+    final endText = _windowEndCtrl.text.trim();
+    if (startText.isEmpty != endText.isEmpty) {
+      setState(
+        () => _formError =
+            'Informe o início e o fim da janela de horário, ou deixe os dois '
+            'vazios.',
+      );
+      return;
+    }
+    final windowStart = _normalizeHhmm(startText);
+    final windowEnd = _normalizeHhmm(endText);
+    if (startText.isNotEmpty && (windowStart == null || windowEnd == null)) {
+      setState(
+        () => _formError =
+            'Horário da janela inválido. Use HH:MM, de 00:00 a 23:59.',
+      );
+      return;
+    }
+
     setState(() {
       _saving = true;
       _formError = null;
@@ -113,7 +171,7 @@ class _LinkTestScheduleFormBodyState
     final existing = widget.existing;
     final limitMbps = existing?.spec.limitMbps;
     final payload = <String, dynamic>{
-      'name': _nameCtrl.text.trim(),
+      'name': name,
       'kind': _kind,
       if (_kind == 'link' && validLinkId != null) 'linkId': validLinkId,
       if (_kind != 'link' && _kind != 'server' && validSourceId != null)
@@ -121,19 +179,14 @@ class _LinkTestScheduleFormBodyState
       if (_kind != 'link' && validTargetId != null)
         'targetDeviceId': validTargetId,
       'spec': <String, dynamic>{
-        'durationS': int.tryParse(_durationCtrl.text.trim()) ?? 10,
+        'durationS': duration,
         'direction': _direction,
         'streams': existing?.spec.streams ?? 4,
         if (limitMbps != null && limitMbps > 0) 'limitMbps': limitMbps,
       },
-      'intervalMinutes': (int.tryParse(_intervalCtrl.text.trim()) ?? 60).clamp(
-        15,
-        43200,
-      ),
-      if (_windowStartCtrl.text.trim().isNotEmpty)
-        'windowStart': _windowStartCtrl.text.trim(),
-      if (_windowEndCtrl.text.trim().isNotEmpty)
-        'windowEnd': _windowEndCtrl.text.trim(),
+      'intervalMinutes': interval,
+      'windowStart': ?windowStart,
+      'windowEnd': ?windowEnd,
       'enabled': _enabled,
     };
 
@@ -238,6 +291,7 @@ class _LinkTestScheduleFormBodyState
         const SizedBox(height: 10),
         if (_kind == 'link')
           AppDropdownFormField<int?>(
+            key: ValueKey<(String, int?)>((_kind, validLinkId)),
             initialValue: validLinkId,
             decoration: const InputDecoration(labelText: 'Enlace'),
             items: edges
@@ -259,6 +313,7 @@ class _LinkTestScheduleFormBodyState
         else ...<Widget>[
           if (_kind != 'server') ...<Widget>[
             AppDropdownFormField<int?>(
+              key: ValueKey<(String, int?)>((_kind, validSourceId)),
               initialValue: validSourceId,
               decoration: const InputDecoration(labelText: 'Origem'),
               items: sources
@@ -278,6 +333,7 @@ class _LinkTestScheduleFormBodyState
             const SizedBox(height: 10),
           ],
           AppDropdownFormField<int?>(
+            key: ValueKey<(String, int?)>((_kind, validTargetId)),
             initialValue: validTargetId,
             decoration: const InputDecoration(labelText: 'Destino'),
             items: targets
@@ -301,9 +357,7 @@ class _LinkTestScheduleFormBodyState
             TextField(
               controller: _intervalCtrl,
               keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                labelText: 'Intervalo (min >= 15)',
-              ),
+              decoration: const InputDecoration(labelText: 'Intervalo (min)'),
             ),
             TextField(
               controller: _durationCtrl,
@@ -348,6 +402,17 @@ class _LinkTestScheduleFormBodyState
               ),
             ),
           ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          'A janela usa a hora do servidor e pode cruzar a meia-noite '
+          '(22:00 a 06:00). Vazia, o teste roda a qualquer hora.',
+          style: context.textTheme.bodySmall,
+        ),
+        const SizedBox(height: 10),
+        const NestedPanel(
+          tone: SemanticTone.warning,
+          child: Text(linkTestLoadWarning),
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,

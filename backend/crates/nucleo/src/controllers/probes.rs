@@ -30,7 +30,7 @@ use crate::{
         maintenance::resource_cleanup::ResourceCleanupService,
         probes::{
             dispatcher,
-            liveness::{status_payload, STATUS_ONLINE},
+            liveness::{is_probe_alive, status_payload, STATUS_ONLINE},
             receiver::{self, ProbeDiscoveryResultPayload, ProbeResultPayload},
         },
         shared::{
@@ -98,10 +98,29 @@ struct HeartbeatInput {
 #[serde(rename_all = "camelCase")]
 struct ProbeResultsInput {
     token: Option<String>,
+    /// Lidos item a item ([`readable_items`]): um item ilegível não pode levar
+    /// junto o lote, que o agente apaga do buffer ao receber o 200.
     #[serde(default)]
-    results: Vec<ProbeResultPayload>,
+    results: Vec<serde_json::Value>,
     #[serde(default)]
-    discovery_results: Vec<ProbeDiscoveryResultPayload>,
+    discovery_results: Vec<serde_json::Value>,
+}
+
+/// Os itens que a central entende; os outros são registrados e ignorados.
+fn readable_items<T: serde::de::DeserializeOwned>(
+    items: Vec<serde_json::Value>,
+    probe_id: i64,
+) -> Vec<T> {
+    items
+        .into_iter()
+        .filter_map(|item| {
+            serde_json::from_value(item)
+                .inspect_err(
+                    |error| tracing::warn!(%error, probe_id, "item ilegível no lote do probe"),
+                )
+                .ok()
+        })
+        .collect()
 }
 
 /// Publica no SSE apenas quando o estado do probe realmente muda.
@@ -352,13 +371,27 @@ async fn revoke(
     Ok(format::json(ProbeResponse::from(saved))?)
 }
 async fn test(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
-    probes::Entity::find_by_id(id)
+    // A central não chama o probe (ele só disca para fora): o que ela sabe é
+    // se ele está batendo o heartbeat.
+    let probe = probes::Entity::find_by_id(id)
         .one(&ctx.db)
         .await?
         .ok_or_else(|| AppError::not_found("Probe não encontrado"))?;
-    Ok(format::json(
-        serde_json::json!({"message":format!("Teste de conectividade enviado para o probe ID {id}")}),
-    )?)
+    let alive = is_probe_alive(Some(&probe));
+    let message = if alive {
+        format!("O probe '{}' está respondendo", probe.name)
+    } else if probe.status == probes::STATUS_REVOKED {
+        format!("O probe '{}' está revogado", probe.name)
+    } else if probe.last_seen_at.is_none() {
+        format!("O probe '{}' nunca se conectou", probe.name)
+    } else {
+        format!("O probe '{}' parou de responder", probe.name)
+    };
+    Ok(format::json(serde_json::json!({
+        "message": message,
+        "alive": alive,
+        "lastSeenAt": probe.last_seen_at.map(|value| value.to_rfc3339()),
+    }))?)
 }
 
 // --- Protocolo do agente (token de probe) -----------------------------------
@@ -434,19 +467,35 @@ async fn results(
     headers: HeaderMap,
     body: String,
 ) -> AppResult<Response> {
-    let input: ProbeResultsInput = optional_body(&body);
-    let probe = authenticate(&ctx, &headers, input.token.as_deref()).await?;
-    if !input.results.is_empty() {
-        receiver::receive_batch_results(&ctx, probe.id, &input.results).await?;
+    let parsed: Result<ProbeResultsInput, _> = if body.trim().is_empty() {
+        Ok(ProbeResultsInput::default())
+    } else {
+        serde_json::from_str(&body)
+    };
+    let body_token = parsed
+        .as_ref()
+        .ok()
+        .and_then(|input| input.token.as_deref());
+    let probe = authenticate(&ctx, &headers, body_token).await?;
+    // Corpo ilegível não é lote vazio: com 200 o agente apagaria do buffer o
+    // que não foi lido.
+    let input = parsed
+        .map_err(|error| AppError::bad_request(format!("Lote de resultados ilegível: {error}")))?;
+    let count = input.results.len() + input.discovery_results.len();
+    let results: Vec<ProbeResultPayload> = readable_items(input.results, probe.id);
+    if !results.is_empty() {
+        receiver::receive_batch_results(&ctx, probe.id, &results).await?;
     }
-    if !input.discovery_results.is_empty() {
-        receiver::receive_discovery_results(&ctx, probe.id, &input.discovery_results).await?;
+    let discovery: Vec<ProbeDiscoveryResultPayload> =
+        readable_items(input.discovery_results, probe.id);
+    if !discovery.is_empty() {
+        receiver::receive_discovery_results(&ctx, probe.id, &discovery).await?;
     }
     // `count` é o que o agente mandou, não o que foi aceito; o agente usa o
     // campo somente para diagnóstico.
     Ok(format::json(serde_json::json!({
         "status": "processed",
-        "count": input.results.len() + input.discovery_results.len(),
+        "count": count,
     }))?)
 }
 

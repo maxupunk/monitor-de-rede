@@ -3,14 +3,17 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
+import 'package:netmonitor_app/core/models/pagination.dart';
+import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
+import 'package:netmonitor_app/core/utils/latest_request.dart';
 import 'package:netmonitor_app/features/core/models/alert_models.dart';
-import 'package:netmonitor_app/features/core/models/event_models.dart';
 import 'package:netmonitor_app/features/core/models/monitor_models.dart';
 import 'package:netmonitor_app/features/core/presentation/alerts/alert_dialogs.dart';
+import 'package:netmonitor_app/features/core/presentation/alerts/alert_presentation.dart';
+import 'package:netmonitor_app/features/core/presentation/monitors/monitor_actions.dart';
 import 'package:netmonitor_app/features/core/presentation/monitors/monitor_form_sheet.dart';
-import 'package:netmonitor_app/features/core/providers/alerts_provider.dart';
 import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -56,36 +59,66 @@ class MonitorDetailView extends ConsumerStatefulWidget {
 class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
   int _uptimeHours = 24;
   MonitorUptimeResponse? _uptime;
+  String? _uptimeError;
+  final LatestRequest _uptimeRequest = LatestRequest();
   Map<String, dynamic>? _baseline;
+
+  /// A busca do monitor já terminou: antes disso, faltar não é "não existe".
+  bool _fetched = false;
 
   bool _historyExpanded = false;
   bool _historyLoading = false;
+  String? _historyError;
+  final LatestRequest _historyRequest = LatestRequest();
   List<MonitorResult> _historyResults = const <MonitorResult>[];
   PaginationMeta? _historyMeta;
 
   bool _alertsExpanded = false;
   bool _alertsLoading = false;
+  String? _alertsError;
+  final LatestRequest _alertsRequest = LatestRequest();
   List<AlertEvent> _monitorAlerts = const <AlertEvent>[];
   PaginationMeta? _alertsMeta;
 
   VoidCallback? _unsubAlerts;
+  VoidCallback? _unsubResults;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _loadAll());
-    _unsubAlerts = ref.read(sseServiceProvider.notifier).onEvent(
+    final bus = ref.read(sseServiceProvider.notifier);
+    _unsubAlerts = bus.onEvent(
       <String>[
         'alert:triggered',
+        'alert:updated',
         'alert:resolved',
         'alert:acknowledged',
         'alert:silenced',
+        'stream:connected',
+        'stream:resync',
       ],
-      (data, _) {
+      (data, event) {
         final monId = parseIntOrNull(data['monitorId']);
-        if (monId == widget.monitorId && _alertsExpanded && mounted) {
+        final mine =
+            monId == widget.monitorId || event.type.startsWith('stream:');
+        if (mine && _alertsExpanded && mounted) {
           _loadAlerts(page: 1, append: false);
         }
+      },
+    );
+    // O percentual do período é calculado na central: acompanha cada
+    // verificação nova, com as rajadas agrupadas pelo barramento.
+    _unsubResults = bus.onEvent(
+      <String>['monitor:result', 'stream:connected', 'stream:resync'],
+      (data, event) {
+        final monId = parseIntOrNull(data['monitorId']);
+        if (monId != widget.monitorId && !event.type.startsWith('stream:')) {
+          return;
+        }
+        bus.scheduleRefresh('monitor-uptime:${widget.monitorId}', () async {
+          if (mounted) await _loadUptime();
+        });
       },
     );
   }
@@ -95,8 +128,16 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.monitorId != widget.monitorId) {
       setState(() {
+        _fetched = false;
         _uptime = null;
+        _uptimeError = null;
         _baseline = null;
+        _historyExpanded = false;
+        _alertsExpanded = false;
+        _historyRequest.invalidate();
+        _alertsRequest.invalidate();
+        _historyLoading = false;
+        _alertsLoading = false;
         _historyResults = const <MonitorResult>[];
         _historyMeta = null;
         _monitorAlerts = const <AlertEvent>[];
@@ -111,74 +152,116 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
   @override
   void dispose() {
     _unsubAlerts?.call();
+    _unsubResults?.call();
     super.dispose();
   }
 
   Future<void> _loadAll() async {
     if (!mounted) return;
+    final id = widget.monitorId;
     final notifier = ref.read(monitorsProvider.notifier);
-    final mon = await notifier.fetchMonitorById(widget.monitorId);
-    final up = await notifier.fetchUptime(
-      widget.monitorId,
-      hours: _uptimeHours,
-    );
-    Map<String, dynamic>? base;
-    if (mon != null && !mon.isSnmpGauge) {
-      base = await notifier.fetchBaseline(widget.monitorId);
+    final mon = await notifier.fetchMonitorById(id);
+    if (!mounted || id != widget.monitorId) return;
+    setState(() => _fetched = true);
+    if (mon == null) return;
+    await _loadUptime();
+    if (mon.isSnmpGauge) return;
+    final base = await notifier.fetchBaseline(id);
+    if (!mounted || id != widget.monitorId) return;
+    setState(() => _baseline = base);
+  }
+
+  Future<void> _loadUptime() async {
+    final ticket = _uptimeRequest.begin();
+    MonitorUptimeResponse? uptime;
+    String? error;
+    try {
+      uptime = await ref
+          .read(monitorsProvider.notifier)
+          .fetchUptime(widget.monitorId, hours: _uptimeHours);
+    } catch (err) {
+      error = describeError(err);
     }
-    if (!mounted) return;
+    if (!mounted || !_uptimeRequest.isCurrent(ticket)) return;
     setState(() {
-      _uptime = up;
-      _baseline = base;
+      _uptime = uptime;
+      _uptimeError = error;
     });
   }
 
   Future<void> _changeUptimeRange(int hours) async {
-    setState(() => _uptimeHours = hours);
-    final up = await ref
-        .read(monitorsProvider.notifier)
-        .fetchUptime(widget.monitorId, hours: hours);
-    if (!mounted) return;
-    setState(() => _uptime = up);
+    setState(() {
+      _uptimeHours = hours;
+      // O número do período anterior não vale sob o rótulo do novo.
+      _uptime = null;
+      _uptimeError = null;
+    });
+    await _loadUptime();
   }
 
   Future<void> _loadHistory({int page = 1, bool append = false}) async {
-    setState(() => _historyLoading = true);
+    final ticket = _historyRequest.begin();
+    setState(() {
+      _historyLoading = true;
+      _historyError = null;
+    });
     try {
       final res = await ref
           .read(monitorsProvider.notifier)
           .fetchMonitorResultsPage(widget.monitorId, page: page, limit: 30);
-      if (!mounted) return;
+      if (!mounted || !_historyRequest.isCurrent(ticket)) return;
       setState(() {
         _historyResults = append
-            ? <MonitorResult>[..._historyResults, ...res.data]
+            ? appendPage(_historyResults, res.data, (r) => r.id)
             : res.data;
         _historyMeta = res.meta;
         _historyLoading = false;
       });
-    } catch (_) {
-      if (mounted) setState(() => _historyLoading = false);
+    } catch (err) {
+      if (!mounted || !_historyRequest.isCurrent(ticket)) return;
+      setState(() {
+        _historyLoading = false;
+        _historyError = describeError(err);
+      });
     }
   }
 
   Future<void> _loadAlerts({int page = 1, bool append = false}) async {
-    setState(() => _alertsLoading = true);
+    final ticket = _alertsRequest.begin();
+    setState(() {
+      _alertsLoading = true;
+      _alertsError = null;
+    });
     try {
       final res = await ref
           .read(monitorsProvider.notifier)
           .fetchMonitorAlertsPage(widget.monitorId, page: page, limit: 25);
-      if (!mounted) return;
+      if (!mounted || !_alertsRequest.isCurrent(ticket)) return;
       setState(() {
         _monitorAlerts = append
-            ? <AlertEvent>[..._monitorAlerts, ...res.data]
+            ? appendPage(_monitorAlerts, res.data, (a) => a.id)
             : res.data;
         _alertsMeta = res.meta;
         _alertsLoading = false;
       });
-    } catch (_) {
-      if (mounted) setState(() => _alertsLoading = false);
+    } catch (err) {
+      if (!mounted || !_alertsRequest.isCurrent(ticket)) return;
+      setState(() {
+        _alertsLoading = false;
+        _alertsError = describeError(err);
+      });
     }
   }
+
+  static double? _instant(String raw) =>
+      parseDateOrNull(raw)?.millisecondsSinceEpoch.toDouble();
+
+  static List<MetricSeriesPoint> _samples(List<MonitorGaugeSample> history) =>
+      <MetricSeriesPoint>[
+        for (final sample in history)
+          if (_instant(sample.recordedAt) case final x?)
+            MetricSeriesPoint(x: x, y: sample.value),
+      ]..sort((a, b) => a.x.compareTo(b.x));
 
   @override
   Widget build(BuildContext context) {
@@ -188,7 +271,7 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
         ? monitorsState.currentMonitor
         : null;
 
-    if (monitorsState.loading && monitor == null) {
+    if (!_fetched && monitor == null) {
       return const LoadingStateView(
         message: 'Carregando detalhes do monitor...',
       );
@@ -200,25 +283,27 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
       );
     }
 
-    final recent = monitor.recentResults; // oldest -> newest (do NOT reverse)
+    // Uma verificação sem resposta fica como lacuna: ligar os vizinhos
+    // esconderia a queda.
     final latencyPoints = <MetricSeriesPoint>[
-      for (var i = 0; i < recent.length; i++)
-        if (recent[i].latencyMs != null)
-          MetricSeriesPoint(x: i.toDouble(), y: recent[i].latencyMs!),
-    ];
+      for (final result in monitor.recentResults)
+        if (_instant(result.finishedAt) case final x?)
+          if (result.latencyMs case final latency?)
+            MetricSeriesPoint(x: x, y: latency)
+          else
+            MetricSeriesPoint.gap(x),
+    ]..sort((a, b) => a.x.compareTo(b.x));
 
-    final inPoints = <MetricSeriesPoint>[
-      for (var i = 0; i < monitor.inHistory.length; i++)
-        MetricSeriesPoint(x: i.toDouble(), y: monitor.inHistory[i].value),
-    ];
-    final outPoints = <MetricSeriesPoint>[
-      for (var i = 0; i < monitor.outHistory.length; i++)
-        MetricSeriesPoint(x: i.toDouble(), y: monitor.outHistory[i].value),
-    ];
-    final gaugePoints = <MetricSeriesPoint>[
-      for (var i = 0; i < monitor.gaugeHistory.length; i++)
-        MetricSeriesPoint(x: i.toDouble(), y: monitor.gaugeHistory[i].value),
-    ];
+    final inPoints = _samples(monitor.inHistory);
+    final outPoints = _samples(monitor.outHistory);
+    final gaugePoints = _samples(monitor.gaugeHistory);
+    final uptime = _uptime;
+    final noData = uptime != null && !uptime.hasData;
+    final period = switch (_uptimeHours) {
+      24 => '24h',
+      168 => '7d',
+      _ => '30d',
+    };
 
     return RefreshIndicator(
       onRefresh: _loadAll,
@@ -249,7 +334,7 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                             fontWeight: FontWeight.w800,
                           ),
                         ),
-                        StatusIndicator.fromStatus(monitor.normalizedStatus),
+                        MonitorStatusBadge(monitor: monitor),
                         SemanticChip(
                           label: monitor.type.toUpperCase(),
                           tone: SemanticTone.primary,
@@ -266,7 +351,13 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '${monitor.target} · Intervalo ${monitor.intervalSeconds}s · Timeout ${monitor.timeoutSeconds}s',
+                      <String>[
+                        if (monitor.target.isNotEmpty) monitor.target,
+                        'Verifica a cada ${formatDurationSeconds(monitor.intervalSeconds)}',
+                        monitor.lastCheckedAt == null
+                            ? 'ainda não verificado'
+                            : 'última ${formatRelativeTime(monitor.lastCheckedAt)}',
+                      ].join(' · '),
                       style: context.textTheme.bodySmall?.copyWith(
                         color: context.colorScheme.onSurfaceVariant,
                       ),
@@ -285,16 +376,23 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                 FilledButton.icon(
                   onPressed: monitorsState.runningId == monitor.id
                       ? null
-                      : () => ref
-                            .read(monitorsProvider.notifier)
-                            .runMonitor(monitor.id),
-                  icon: const Icon(Icons.play_arrow, size: 18),
-                  label: const Text('Testar agora'),
+                      : () => runMonitorWithFeedback(context, ref, monitor),
+                  icon: monitorsState.runningId == monitor.id
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.play_arrow, size: 18),
+                  label: Text(
+                    monitorsState.runningId == monitor.id
+                        ? 'Testando…'
+                        : 'Testar agora',
+                  ),
                 ),
                 OutlinedButton.icon(
-                  onPressed: () => ref
-                      .read(monitorsProvider.notifier)
-                      .toggleEnabled(monitor.id, !monitor.isEnabled),
+                  onPressed: () =>
+                      toggleMonitorWithFeedback(context, ref, monitor),
                   icon: Icon(
                     monitor.isEnabled ? Icons.pause : Icons.play_arrow_outlined,
                     size: 18,
@@ -315,17 +413,11 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                 ),
                 OutlinedButton.icon(
                   onPressed: () async {
-                    final ok = await showConfirmActionDialog(
-                      context: context,
-                      title: 'Excluir monitor?',
-                      message:
-                          'Esta ação remove "${monitor.name}" permanentemente.',
-                      confirmLabel: 'Excluir',
+                    final deleted = await deleteMonitorWithFeedback(
+                      context,
+                      ref,
+                      monitor,
                     );
-                    if (!ok) return;
-                    final deleted = await ref
-                        .read(monitorsProvider.notifier)
-                        .deleteMonitor(monitor.id);
                     if (deleted && mounted) widget.onClose?.call();
                   },
                   icon: Icon(
@@ -367,6 +459,14 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
             ],
           ),
           const SizedBox(height: 10),
+          if (_uptimeError != null) ...<Widget>[
+            InlineErrorPanel(
+              message:
+                  'Não foi possível calcular a disponibilidade: $_uptimeError',
+              onRetry: _loadUptime,
+            ),
+            const SizedBox(height: 10),
+          ],
           ResponsiveGrid(
             xs: 2,
             sm: 2,
@@ -375,45 +475,43 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
             xl: 4,
             children: <Widget>[
               KpiCard(
-                label:
-                    'Uptime (${_uptimeHours == 24
-                        ? '24h'
-                        : _uptimeHours == 168
-                        ? '7d'
-                        : '30d'})',
-                value: formatPercent(
-                  _uptime?.uptimePercentage ?? monitor.stats?.uptimePercentage,
-                ),
+                label: 'Disponibilidade ($period)',
+                value: noData ? '—' : formatPercent(uptime?.uptimePercentage),
+                subtitle: noData ? 'Sem verificações no período' : null,
                 icon: Icons.verified_outlined,
-                tone: SemanticTone.success,
+                tone: (uptime?.downChecks ?? 0) > 0
+                    ? SemanticTone.warning
+                    : uptime == null || noData
+                    ? SemanticTone.info
+                    : SemanticTone.success,
               ),
               KpiCard(
                 label: 'Latência média',
-                value: formatLatency(
-                  _uptime?.avgLatencyMs ?? monitor.stats?.avgLatency,
-                ),
+                value: formatLatency(uptime?.avgLatencyMs, fallback: '—'),
                 subtitle: 'Última: ${formatLatency(monitor.lastLatencyMs)}',
                 icon: Icons.speed,
                 tone: SemanticTone.primary,
               ),
               KpiCard(
                 label: 'Verificações OK',
-                value: formatInteger(
-                  _uptime?.upChecks ?? monitor.stats?.upChecks ?? 0,
-                ),
-                subtitle:
-                    'de ${formatInteger(_uptime?.totalChecks ?? monitor.stats?.totalChecks ?? 0)}',
+                value: formatInteger(uptime?.upChecks),
+                subtitle: uptime == null
+                    ? null
+                    : 'de ${formatInteger(uptime.totalChecks)}',
                 icon: Icons.check_circle_outline,
                 tone: SemanticTone.info,
               ),
               KpiCard(
-                label: 'Quedas no período',
-                value: formatInteger(_uptime?.downChecks ?? 0),
-                subtitle:
-                    'Última: ${formatRelativeTime(monitor.lastCheckedAt)}',
+                label: 'Verificações com falha',
+                value: formatInteger(uptime?.downChecks),
+                subtitle: (uptime?.unknownChecks ?? 0) > 0
+                    ? '${formatInteger(uptime!.unknownChecks)} sem resultado'
+                    : null,
                 icon: Icons.error_outline,
-                tone: (_uptime?.downChecks ?? 0) > 0
+                tone: (uptime?.downChecks ?? 0) > 0
                     ? SemanticTone.error
+                    : uptime == null || noData
+                    ? SemanticTone.info
                     : SemanticTone.success,
               ),
             ],
@@ -479,11 +577,12 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                 : (monitor.isSnmpGauge
                       ? 'Histórico de métrica SNMP'
                       : 'Latência recente'),
-            subtitle: 'Atualizado automaticamente em tempo real via SSE',
+            subtitle: 'Atualiza sozinho a cada verificação',
             icon: Icons.show_chart,
             child: monitor.isTrafficMonitor
                 ? MetricLineChart(
                     height: 220,
+                    timeAxis: true,
                     series: <MetricLineSeries>[
                       MetricLineSeries(
                         name: 'Entrada (RX)',
@@ -501,9 +600,10 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                 : monitor.isSnmpGauge
                 ? MetricLineChart(
                     height: 220,
+                    timeAxis: true,
                     series: <MetricLineSeries>[
                       MetricLineSeries(
-                        name: monitor.snmpMode,
+                        name: snmpModeLabel(monitor.snmpMode),
                         points: gaugePoints,
                         tone: SemanticTone.primary,
                       ),
@@ -515,6 +615,8 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                   )
                 : MetricLineChart(
                     height: 220,
+                    timeAxis: true,
+                    emptyText: 'Nenhuma verificação recente com latência.',
                     series: <MetricLineSeries>[
                       MetricLineSeries(
                         name: 'Latência',
@@ -533,9 +635,7 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
             trailing: TextButton(
               onPressed: () {
                 setState(() => _historyExpanded = !_historyExpanded);
-                if (_historyExpanded && _historyResults.isEmpty) {
-                  _loadHistory(page: 1);
-                }
+                if (_historyExpanded) _loadHistory(page: 1);
               },
               child: Text(_historyExpanded ? 'Ocultar' : 'Carregar'),
             ),
@@ -551,12 +651,25 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
+                      if (_historyError != null)
+                        InlineErrorPanel(
+                          message: _historyError!,
+                          onRetry: () => _loadHistory(page: 1),
+                        )
+                      else if (_historyResults.isEmpty)
+                        const EmptyStateView(
+                          title: 'Nenhuma verificação gravada',
+                          icon: Icons.history,
+                        ),
                       for (final item in _historyResults) ...<Widget>[
                         ListTile(
                           dense: true,
                           contentPadding: EdgeInsets.zero,
-                          leading: StatusIndicator.fromStatus(
-                            item.status,
+                          leading: MonitorStatusBadge(
+                            monitor: monitor.copyWith(
+                              status: item.status,
+                              isEnabled: true,
+                            ),
                             compact: true,
                           ),
                           title: Text(
@@ -573,7 +686,7 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                                 )
                               : null,
                           trailing: Text(
-                            formatLatency(item.latencyMs),
+                            formatLatency(item.latencyMs, fallback: '—'),
                             style: const TextStyle(fontWeight: FontWeight.w700),
                           ),
                         ),
@@ -603,9 +716,7 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
             trailing: TextButton(
               onPressed: () {
                 setState(() => _alertsExpanded = !_alertsExpanded);
-                if (_alertsExpanded && _monitorAlerts.isEmpty) {
-                  _loadAlerts(page: 1);
-                }
+                if (_alertsExpanded) _loadAlerts(page: 1);
               },
               child: Text(_alertsExpanded ? 'Ocultar' : 'Carregar'),
             ),
@@ -618,6 +729,11 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                   )
                 : _alertsLoading && _monitorAlerts.isEmpty
                 ? const LoadingStateView(message: 'Carregando alertas...')
+                : _alertsError != null
+                ? InlineErrorPanel(
+                    message: _alertsError!,
+                    onRetry: () => _loadAlerts(page: 1),
+                  )
                 : _monitorAlerts.isEmpty
                 ? const EmptyStateView(
                     title: 'Nenhum alerta registrado',
@@ -638,7 +754,15 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                             style: const TextStyle(fontWeight: FontWeight.w700),
                           ),
                           subtitle: Text(
-                            '${formatDateTime(alert.startedAt ?? alert.createdAt)} · ${alert.message}',
+                            <String>[
+                              alertStatusPresentation(
+                                alert.effectiveStatus(DateTime.now()),
+                              ).$1,
+                              formatDateTime(
+                                alert.startedAt ?? alert.createdAt,
+                              ),
+                              alert.message,
+                            ].join(' · '),
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -646,21 +770,15 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                               ? Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: <Widget>[
-                                    IconButton(
-                                      tooltip: 'Reconhecer',
-                                      icon: const Icon(
-                                        Icons.done_all,
-                                        size: 18,
+                                    if (alert.canAcknowledge)
+                                      AcknowledgeAlertButton(
+                                        alertId: alert.id,
+                                        compact: true,
+                                        onDone: () => _loadAlerts(page: 1),
                                       ),
-                                      onPressed: () async {
-                                        await ref
-                                            .read(alertsProvider.notifier)
-                                            .acknowledgeAlert(alert.id);
-                                        await _loadAlerts(page: 1);
-                                      },
-                                    ),
                                     IconButton(
                                       tooltip: 'Silenciar',
+                                      color: context.colorScheme.primary,
                                       icon: const Icon(
                                         Icons.notifications_off_outlined,
                                         size: 18,
@@ -676,10 +794,7 @@ class _MonitorDetailViewState extends ConsumerState<MonitorDetailView> {
                                     ),
                                   ],
                                 )
-                              : StatusIndicator.fromStatus(
-                                  alert.effectiveStatus(DateTime.now()),
-                                  compact: true,
-                                ),
+                              : null,
                         ),
                         const Divider(height: 1),
                       ],

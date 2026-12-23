@@ -1,6 +1,8 @@
 //! Persistência atômica da observação de um monitor e atualização do dispositivo.
 
-use chrono::Utc;
+use std::borrow::Cow;
+
+use chrono::{Duration, Utc};
 use loco_rs::app::AppContext;
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, EntityTrait, QueryFilter, Set,
@@ -21,18 +23,40 @@ use crate::{
     },
 };
 
-/// Extrai a medida que alimenta os gráficos de latência na precedência que
-/// evita zerar monitores TCP ou DNS.
+/// As medidas que servem de latência, na precedência que evita zerar monitores
+/// TCP ou DNS.
+const LATENCY_METRICS: [&str; 5] = [
+    "latency",
+    "response_time",
+    "dns_lookup_time",
+    "resolution_time",
+    "connect_time",
+];
+
+/// Quanto à frente do relógio da central um `last_run_at` ainda é crível.
+const CLOCK_TOLERANCE_MINUTES: i64 = 5;
+
+/// O resultado sem a latência de quem não respondeu.
+///
+/// Os checkers preenchem a medida também na falha — zero no ping, o tempo
+/// gasto até o limite no HTTP e no TCP. Isso não é latência do alvo: o zero
+/// derrubava a média e o mínimo dos gráficos, e o tempo limite abria alerta de
+/// latência alta junto com o de queda.
+fn without_unmeasured_latency(result: &CheckResult) -> Cow<'_, CheckResult> {
+    let is_latency = |metric: &CheckMetric| LATENCY_METRICS.contains(&metric.name.as_str());
+    let answered = matches!(result.status, MonitorStatus::Up | MonitorStatus::Warning);
+    if answered || !result.metrics.iter().any(is_latency) {
+        return Cow::Borrowed(result);
+    }
+    let mut cleaned = result.clone();
+    cleaned.metrics.retain(|metric| !is_latency(metric));
+    Cow::Owned(cleaned)
+}
+
+/// Extrai a medida que alimenta os gráficos de latência.
 #[must_use]
 pub fn pick_latency_metric(metrics: &[CheckMetric]) -> Option<&CheckMetric> {
-    const PRECEDENCE: [&str; 5] = [
-        "latency",
-        "response_time",
-        "dns_lookup_time",
-        "resolution_time",
-        "connect_time",
-    ];
-    PRECEDENCE
+    LATENCY_METRICS
         .iter()
         .find_map(|name| metrics.iter().find(|metric| metric.name == *name))
 }
@@ -127,11 +151,26 @@ pub async fn process_result(
     result: &CheckResult,
     probe_id: Option<i64>,
 ) -> AppResult<Option<monitor_results::Model>> {
+    let result = &*without_unmeasured_latency(result);
     let txn = begin_write(&ctx.db).await?;
     let Some(monitor) = monitors::Entity::find_by_id(monitor_id).one(&txn).await? else {
         txn.commit().await?;
         return Ok(None);
     };
+    // O probe repete o envio quando a resposta se perde no caminho: a mesma
+    // execução não vira duas linhas de histórico nem conta duas vezes.
+    if probe_id.is_some() {
+        if let Some(existing) = monitor_results::Entity::find()
+            .filter(monitor_results::Column::MonitorId.eq(monitor.id))
+            .filter(monitor_results::Column::StartedAt.eq(result.started_at.fixed_offset()))
+            .filter(monitor_results::Column::FinishedAt.eq(result.finished_at.fixed_offset()))
+            .one(&txn)
+            .await?
+        {
+            txn.commit().await?;
+            return Ok(Some(existing));
+        }
+    }
     let latency = pick_latency_metric(&result.metrics).map(|metric| metric.value);
     // Guardado antes da escrita: `statusChanged` no evento SSE compara com o
     // status que a linha tinha, não com o que acabamos de gravar.
@@ -161,24 +200,30 @@ pub async fn process_result(
     // termina depois vence) e é estrito: o reenvio idêntico de um resultado já
     // aplicado (o `ProbeBuffer` repostando após falha) não reavalia o estado
     // nem os alertas uma segunda vez.
-    let updated = monitors::Entity::update_many()
-        .col_expr(
-            monitors::Column::Status,
-            Expr::value(result.status.as_str()),
-        )
-        .col_expr(
-            monitors::Column::LastRunAt,
-            Expr::value(result.finished_at.fixed_offset()),
-        )
-        .col_expr(monitors::Column::UpdatedAt, Expr::value(Utc::now()))
-        .filter(monitors::Column::Id.eq(monitor.id))
-        .filter(
-            Condition::any()
-                .add(monitors::Column::LastRunAt.is_null())
-                .add(monitors::Column::LastRunAt.lt(result.finished_at.fixed_offset())),
-        )
-        .exec(&txn)
-        .await?;
+    let updated =
+        monitors::Entity::update_many()
+            .col_expr(
+                monitors::Column::Status,
+                Expr::value(result.status.as_str()),
+            )
+            .col_expr(
+                monitors::Column::LastRunAt,
+                Expr::value(result.finished_at.fixed_offset()),
+            )
+            .col_expr(monitors::Column::UpdatedAt, Expr::value(Utc::now()))
+            .filter(monitors::Column::Id.eq(monitor.id))
+            .filter(
+                Condition::any()
+                    .add(monitors::Column::LastRunAt.is_null())
+                    .add(monitors::Column::LastRunAt.lt(result.finished_at.fixed_offset()))
+                    // Um relógio que já esteve adiantado deixou um horário que
+                    // ainda não chegou: nada venceria dele até lá.
+                    .add(monitors::Column::LastRunAt.gt(
+                        (Utc::now() + Duration::minutes(CLOCK_TOLERANCE_MINUTES)).fixed_offset(),
+                    )),
+            )
+            .exec(&txn)
+            .await?;
     txn.commit().await?;
 
     if updated.rows_affected == 0 {
@@ -199,8 +244,12 @@ pub async fn process_result(
                 MonitorStatus::Warning => Some(DeviceStatus::Warning),
                 MonitorStatus::Unknown | MonitorStatus::Disabled => None,
             };
-            let seen_at = (result.status == MonitorStatus::Up).then_some(result.finished_at);
-            device_status::refresh_from_monitors(ctx, &device, observed, seen_at).await?;
+            // Degradado também é resposta: o equipamento foi visto.
+            let seen_at = matches!(result.status, MonitorStatus::Up | MonitorStatus::Warning)
+                .then_some(result.finished_at);
+            if monitor.enabled {
+                device_status::refresh_from_monitors(ctx, &device, observed, seen_at).await?;
+            }
             loaded_device = Some(device);
         }
     }
@@ -209,19 +258,24 @@ pub async fn process_result(
     // Avaliar alertas é best-effort pelo mesmo motivo da publicação: a
     // observação técnica já está gravada e não pode ser desfeita porque o
     // motor de alertas topou com uma regra corrompida.
-    let adaptive_latency = match alerts::manager::evaluate_monitor_result_with_device(
-        ctx,
-        &monitor,
-        loaded_device.as_ref(),
-        result,
-    )
-    .await
-    {
-        Ok(assessment) => Some(assessment),
-        Err(error) => {
+    //
+    // Monitor pausado não alerta: a pausa já resolveu os alertas dele, e um
+    // resultado que estava em andamento (ou o "Testar agora") abriria um que
+    // ninguém mais fecharia.
+    let adaptive_latency = if monitor.enabled {
+        alerts::manager::evaluate_monitor_result_with_device(
+            ctx,
+            &monitor,
+            loaded_device.as_ref(),
+            result,
+        )
+        .await
+        .inspect_err(|error| {
             tracing::warn!(%error, monitor_id = monitor.id, "falha ao avaliar alertas do monitor");
-            None
-        }
+        })
+        .ok()
+    } else {
+        None
     };
 
     // Publicação e persistência de SSE são best-effort: uma falha de relay não

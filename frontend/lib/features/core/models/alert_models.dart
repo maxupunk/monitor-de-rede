@@ -123,6 +123,17 @@ class AlertRule {
       isEnabled: enabled,
     );
   }
+
+  /// A regra de um evento SSE por cima da que já está na tela. O evento pode
+  /// não trazer o escopo: o que falta fica como estava, e não vira "global".
+  AlertRule mergeRealtime(Map<String, dynamic> json) {
+    return AlertRule.fromJson(<String, dynamic>{
+      'siteId': siteId,
+      'deviceId': deviceId,
+      'monitorId': monitorId,
+      ...json,
+    });
+  }
 }
 
 @immutable
@@ -182,7 +193,6 @@ class AlertRuleTemplate {
   }
 }
 
-@immutable
 /// Resumo dos alertas abertos para o dashboard: o KPI e o card leem daqui,
 /// e "críticos" conta só os que ainda precisam de alguém.
 @immutable
@@ -228,6 +238,7 @@ class AlertsAttention {
       : 'Operação estável';
 }
 
+@immutable
 class AlertEvent {
   const AlertEvent({
     required this.id,
@@ -289,6 +300,20 @@ class AlertEvent {
   bool canSilence(DateTime now) =>
       !isResolved && effectiveStatus(now) != 'silenced';
 
+  /// Até quando as notificações deste alerta estão suspensas, ou nulo. O
+  /// prazo vale mesmo que o alerta volte a `active` numa recaída.
+  DateTime? mutedUntil(DateTime now) {
+    if (isResolved) return null;
+    final until = DateTime.tryParse(silencedUntil ?? '');
+    return until != null && until.isAfter(now) ? until : null;
+  }
+
+  /// `critical` e `error` são o mesmo nível para quem filtra.
+  bool matchesSeverity(String filter) =>
+      filter == 'all' ||
+      severity == filter ||
+      (filter == 'critical' && severity == 'error');
+
   /// Filtro de status da Central de Alertas. "Abertos" (`active`) são os que
   /// precisam de alguém — inclusive oscilando e em recuperação.
   bool matchesStatusFilter(String filter, DateTime now) => switch (filter) {
@@ -349,7 +374,37 @@ class AlertEvent {
     );
   }
 
+  /// O alerta de um evento SSE por cima do que já está na tela: o evento não
+  /// traz os nomes do equipamento e do monitor, e às vezes nem o título.
+  AlertEvent mergeRealtime(Map<String, dynamic> json) {
+    final next = AlertEvent.fromJson(json);
+    return AlertEvent(
+      id: id,
+      alertRuleId: next.alertRuleId ?? alertRuleId,
+      deviceId: next.deviceId ?? deviceId,
+      monitorId: next.monitorId ?? monitorId,
+      severity: json['severity'] == null ? severity : next.severity,
+      status: json['status'] == null ? status : next.status,
+      title: json['title'] == null ? title : next.title,
+      message: json['message'] == null ? message : next.message,
+      data: next.data ?? data,
+      acknowledgedBy: next.acknowledgedBy ?? acknowledgedBy,
+      // Fora do silêncio, o prazo antigo não vale mais.
+      silencedUntil:
+          next.silencedUntil ??
+          (json['status'] == null || next.status == 'silenced'
+              ? silencedUntil
+              : null),
+      deviceName: next.deviceName ?? deviceName,
+      monitorName: next.monitorName ?? monitorName,
+      startedAt: next.startedAt ?? startedAt,
+      createdAt: next.createdAt.isEmpty ? createdAt : next.createdAt,
+      resolvedAt: next.resolvedAt ?? resolvedAt,
+    );
+  }
+
   factory AlertEvent.fromJson(Map<String, dynamic> json) {
+    final data = json['data'] is Map ? asJsonMap(json['data']) : null;
     final dev = json['device'] is Map ? asJsonMap(json['device']) : null;
     final mon = json['monitor'] is Map ? asJsonMap(json['monitor']) : null;
     return AlertEvent(
@@ -361,9 +416,10 @@ class AlertEvent {
       status: (json['status'] ?? 'active').toString(),
       title: (json['title'] ?? json['ruleName'] ?? 'Alerta').toString(),
       message: (json['message'] ?? '').toString(),
-      data: json['data'] is Map ? asJsonMap(json['data']) : null,
+      data: data,
       acknowledgedBy: json['acknowledgedBy'] as String?,
-      silencedUntil: json['silencedUntil'] as String?,
+      silencedUntil: (json['silencedUntil'] ?? data?['silencedUntil'])
+          ?.toString(),
       deviceName: (json['deviceName'] ?? dev?['name']) as String?,
       monitorName: (json['monitorName'] ?? mon?['name']) as String?,
       startedAt: json['startedAt'] as String?,

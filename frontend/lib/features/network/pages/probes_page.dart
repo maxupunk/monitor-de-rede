@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/site_network_models.dart';
 import 'package:netmonitor_app/features/network/providers/sites_networks_provider.dart';
@@ -18,6 +19,7 @@ class ProbesPage extends ConsumerStatefulWidget {
 class _ProbesPageState extends ConsumerState<ProbesPage> {
   final TextEditingController _searchCtrl = TextEditingController();
   String _statusFilter = 'all';
+  VoidCallback? _unsub;
 
   @override
   void initState() {
@@ -25,26 +27,34 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
     Future<void>.microtask(
       () => ref.read(probesProvider.notifier).fetchProbes(),
     );
+    // O que mudou durante uma queda da conexão não chega por evento.
+    _unsub = ref.read(sseServiceProvider.notifier).onEvent(
+      <String>['stream:connected', 'probe:deleted'],
+      (_, _) {
+        if (mounted) ref.read(probesProvider.notifier).fetchProbes();
+      },
+    );
   }
 
   @override
   void dispose() {
+    _unsub?.call();
     _searchCtrl.dispose();
     super.dispose();
   }
 
+  void _notify(String message) => ScaffoldMessenger.of(
+    context,
+  ).showSnackBar(SnackBar(content: Text(message)));
+
+  void _clearFilters() => setState(() {
+    _statusFilter = 'all';
+    _searchCtrl.clear();
+  });
+
   Future<void> _testProbe(ProbeModel probe) async {
-    final ok = await ref.read(probesProvider.notifier).testProbe(probe.id);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          ok
-              ? 'Sonda "${probe.name}" respondeu com sucesso.'
-              : (ref.read(probesProvider).error ?? 'Falha ao testar sonda.'),
-        ),
-      ),
-    );
+    final result = await ref.read(probesProvider.notifier).testProbe(probe.id);
+    if (mounted) _notify(result.message);
   }
 
   Future<void> _revokeProbe(ProbeModel probe) async {
@@ -55,13 +65,16 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
           'Revogar o token de acesso da sonda "${probe.name}"? Ela não poderá mais reportar medições até ser registrada novamente.',
       confirmLabel: 'Revogar',
     );
-    if (!confirmed) return;
-    final ok = await ref.read(probesProvider.notifier).revokeProbe(probe.id);
-    if (ok && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Sonda "${probe.name}" revogada.')),
-      );
-    }
+    if (!confirmed || !mounted) return;
+    final failure = await ref
+        .read(probesProvider.notifier)
+        .revokeProbe(probe.id);
+    if (!mounted) return;
+    _notify(
+      failure == null
+          ? 'Sonda "${probe.name}" revogada.'
+          : 'A sonda "${probe.name}" não foi revogada: $failure',
+    );
   }
 
   @override
@@ -72,11 +85,14 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
 
     final filtered = state.items
         .where((p) {
-          if (_statusFilter != 'all' && p.status != _statusFilter) return false;
+          final matches = switch (_statusFilter) {
+            'all' => true,
+            'online' => p.isOnline,
+            _ => p.status == _statusFilter,
+          };
+          if (!matches) return false;
           if (query.isEmpty) return true;
-          return '${p.name} ${p.location ?? ''} ${p.ipAddress ?? ''} ${p.probeType ?? ''}'
-              .toLowerCase()
-              .contains(query);
+          return p.name.toLowerCase().contains(query);
         })
         .toList(growable: false);
 
@@ -114,7 +130,7 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
                         if (!isCompact) ...<Widget>[
                           const SizedBox(height: 2),
                           Text(
-                            'Coletores remotos e sonda dedicada WireGuard (vpn-probe) atualizados via SSE',
+                            'Quem mede a partir de outros pontos da rede e da VPN',
                             style: context.textTheme.bodySmall?.copyWith(
                               color: context.colorScheme.onSurfaceVariant,
                             ),
@@ -155,7 +171,7 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
               const SizedBox(height: 10),
               UnifiedFilterBar(
                 searchController: _searchCtrl,
-                searchHint: 'Buscar sonda por nome, IP ou localização...',
+                searchHint: 'Buscar sonda por nome...',
                 onSearchChanged: (_) => setState(() {}),
                 quickChips: statusOptions
                     .map(
@@ -218,8 +234,8 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        'A sonda vpn-probe mede ICMP/SNMP na faixa 10.8.0.x dentro do namespace WireGuard. '
-                        'Na topologia padrão o namespace já reside no container da API; com VPN_PROBE_EXTERNAL=true ela aparece aqui.',
+                        'Na instalação padrão, a própria central mede os equipamentos da VPN. '
+                        'A sonda vpn-probe só aparece aqui quando roda à parte (VPN_PROBE_EXTERNAL=true).',
                         style: context.textTheme.bodySmall,
                       ),
                     ),
@@ -227,13 +243,31 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
                 ),
               ),
               const SizedBox(height: 14),
-              if (state.loading && state.items.isEmpty)
+              if (state.error != null && state.items.isNotEmpty) ...<Widget>[
+                InlineErrorPanel(
+                  message: 'A lista pode estar desatualizada. ${state.error}',
+                  onRetry: () =>
+                      ref.read(probesProvider.notifier).fetchProbes(),
+                ),
+                const SizedBox(height: 10),
+              ],
+              if (state.items.isEmpty && !state.loaded && state.error == null)
                 const LoadingStateView(message: 'Carregando sondas de rede...')
               else if (state.error != null && state.items.isEmpty)
                 ErrorStateView(
                   message: state.error!,
                   onRetry: () =>
                       ref.read(probesProvider.notifier).fetchProbes(),
+                )
+              else if (filtered.isEmpty && state.items.isNotEmpty)
+                EmptyStateView(
+                  title: 'Nada encontrado',
+                  description: 'Nenhuma sonda combina com o filtro.',
+                  icon: Icons.filter_alt_off_outlined,
+                  action: OutlinedButton(
+                    onPressed: _clearFilters,
+                    child: const Text('Limpar filtros'),
+                  ),
                 )
               else if (filtered.isEmpty)
                 const EmptyStateView(
@@ -254,14 +288,13 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
                         final testing = state.testingId == probe.id;
                         return SectionCard(
                           title: probe.name,
-                          subtitle:
-                              probe.location ??
-                              probe.ipAddress ??
-                              'Sem localização',
+                          subtitle: probe.isVpnProbe
+                              ? 'Mede pela VPN'
+                              : 'Mede a partir do servidor onde está instalada',
                           icon: probe.isVpnProbe
                               ? Icons.vpn_lock_outlined
                               : Icons.sensors,
-                          iconTone: probe.status == 'online'
+                          iconTone: probe.isOnline
                               ? SemanticTone.success
                               : probe.status == 'revoked'
                               ? SemanticTone.error
@@ -270,6 +303,12 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
                               ? const StatusIndicator(
                                   label: 'Revogada',
                                   tone: SemanticTone.error,
+                                  compact: true,
+                                )
+                              : probe.status == 'busy'
+                              ? const StatusIndicator(
+                                  label: 'Ocupada',
+                                  tone: SemanticTone.success,
                                   compact: true,
                                 )
                               : StatusIndicator.fromStatus(
@@ -342,15 +381,10 @@ class _ProbesPageState extends ConsumerState<ProbesPage> {
                               ),
                               const SizedBox(height: 8),
                               KeyValueRow(
-                                label: 'IP',
-                                value: probe.ipAddress ?? '—',
-                                monospace: true,
-                              ),
-                              KeyValueRow(
-                                label: 'Último heartbeat',
-                                value: formatRelativeTime(
-                                  probe.lastHeartbeatAt,
-                                ),
+                                label: 'Último sinal de vida',
+                                value: probe.lastHeartbeatAt == null
+                                    ? 'Nunca se conectou'
+                                    : formatRelativeTime(probe.lastHeartbeatAt),
                               ),
                             ],
                           ),

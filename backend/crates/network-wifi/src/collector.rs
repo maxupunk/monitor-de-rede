@@ -32,6 +32,7 @@ use crate::dtos::{
 use netmonitor_core::{
     events::EventBus,
     models::devices,
+    network_tools::neighbor_cache::normalize_mac,
     shared::errors::{AppError, AppResult},
 };
 use netmonitor_network::plugins::wifi_source::{self as source, Requester, WifiSource};
@@ -48,6 +49,26 @@ pub struct FleetReading {
     /// Todos os equipamentos com plugin Wi-Fi foram lidos com sucesso. Só
     /// assim a ausência de um aparelho prova que ele saiu do Wi-Fi.
     pub complete: bool,
+    /// Quem um AP lista sem informar o sinal.
+    pub unmeasured: Vec<UnmeasuredStation>,
+}
+
+/// Um aparelho que o AP lista sem o sinal: falta o que o classifica, então
+/// não vai à tela — mas está conectado, e o vigia precisa saber disso.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmeasuredStation {
+    pub device_id: i64,
+    pub device_name: String,
+    pub mac: String,
+}
+
+/// O que a leitura de um equipamento trouxe.
+#[derive(Default)]
+struct StationsRead {
+    stations: Vec<WifiStation>,
+    networks: Vec<WifiNetwork>,
+    /// MACs listados sem o sinal.
+    unmeasured: Vec<String>,
 }
 
 /// Um equipamento a ler.
@@ -97,7 +118,7 @@ pub async fn read_fleet(ctx: &AppContext, requester: Requester) -> AppResult<Fle
     let device_ids: Vec<i64> = targets.iter().map(|target| target.device.id).collect();
     forget_others(ctx, &device_ids);
 
-    let snapshots = read_all(ctx, claim(ctx, targets), requester, true).await;
+    let (snapshots, unmeasured) = read_all(ctx, claim(ctx, targets), requester, true).await;
     let complete = !device_ids.is_empty()
         && snapshots.len() == device_ids.len()
         && snapshots
@@ -106,6 +127,7 @@ pub async fn read_fleet(ctx: &AppContext, requester: Requester) -> AppResult<Fle
     Ok(FleetReading {
         snapshots,
         complete,
+        unmeasured,
     })
 }
 
@@ -173,23 +195,24 @@ async fn read_all(
     targets: Vec<(Target, ReadingGuard)>,
     requester: Requester,
     full_fleet: bool,
-) -> Vec<WifiDeviceSnapshot> {
+) -> (Vec<WifiDeviceSnapshot>, Vec<UnmeasuredStation>) {
     // O fabricante de cada MAC sai da memória do processo.
     vendors::service::ensure_loaded(&ctx.db).await;
     let settings = settings::load(&ctx.db).await.unwrap_or_default();
     let settings_ref = &settings;
     let calibrations = calibration::load(&ctx.db).await.unwrap_or_default();
     let calibrations_ref = &calibrations;
-    let snapshots = futures::stream::iter(targets)
+    let (snapshots, unmeasured): (Vec<_>, Vec<_>) = futures::stream::iter(targets)
         .map(|(target, guard)| async move {
             let environment = settings_ref.environment_for(target.device.id);
-            let snapshot = read(ctx, &target, requester, environment, calibrations_ref).await;
+            let (snapshot, unmeasured) =
+                read(ctx, &target, requester, environment, calibrations_ref).await;
             publish(ctx, &snapshot);
             drop(guard);
-            snapshot
+            (snapshot, unmeasured)
         })
         .buffer_unordered(fleet::CONCURRENCY)
-        .collect::<Vec<_>>()
+        .unzip()
         .await;
     // Quem trocou de AP desde a rodada anterior: histórico, mapa e ping-pong.
     // Numa leitura de um único AP, combina com os snapshots atuais dos demais
@@ -209,7 +232,7 @@ async fn read_all(
     if let Err(error) = roaming::track_with_settings(ctx, &roaming_view, settings_ref).await {
         tracing::warn!(%error, "falha ao registrar o roaming Wi-Fi");
     }
-    snapshots
+    (snapshots, unmeasured.into_iter().flatten().collect())
 }
 
 async fn read(
@@ -218,15 +241,9 @@ async fn read(
     requester: Requester,
     environment: WifiEnvironment,
     calibrations: &Calibrations,
-) -> WifiDeviceSnapshot {
-    let (status, error, (stations, networks)) = match stations(
-        ctx,
-        target,
-        requester,
-        environment,
-        calibrations,
-    )
-    .await
+) -> (WifiDeviceSnapshot, Vec<UnmeasuredStation>) {
+    let (status, error, read) = match stations(ctx, target, requester, environment, calibrations)
+        .await
     {
         Ok(read) => (WifiReadStatus::Ok, None, read),
         Err(error) => {
@@ -234,18 +251,28 @@ async fn read(
             (
                 WifiReadStatus::Failed,
                 Some(error.to_string()),
-                (Vec::new(), Vec::new()),
+                StationsRead::default(),
             )
         }
     };
-    snapshot(
+    let unmeasured = read
+        .unmeasured
+        .into_iter()
+        .map(|mac| UnmeasuredStation {
+            device_id: target.device.id,
+            device_name: target.device.name.clone(),
+            mac,
+        })
+        .collect();
+    let snapshot = snapshot(
         target,
         status,
         Some(Utc::now().to_rfc3339()),
         error,
-        stations,
-        networks,
-    )
+        read.stations,
+        read.networks,
+    );
+    (snapshot, unmeasured)
 }
 
 async fn stations(
@@ -254,7 +281,7 @@ async fn stations(
     requester: Requester,
     environment: WifiEnvironment,
     calibrations: &Calibrations,
-) -> AppResult<(Vec<WifiStation>, Vec<WifiNetwork>)> {
+) -> AppResult<StationsRead> {
     let Target { device, source } = target;
     let output = source
         .run(
@@ -269,6 +296,12 @@ async fn stations(
     let report = contract::parse_clients(output).map_err(|error| {
         AppError::service_unavailable(format!("O plugin `{}`: {error}.", source.slug))
     })?;
+    let unmeasured = report
+        .stations
+        .iter()
+        .filter(|reading| reading.signal_dbm.is_none())
+        .filter_map(|reading| normalize_mac(&reading.mac))
+        .collect();
     let mut stations: Vec<_> = report
         .stations
         .into_iter()
@@ -276,7 +309,11 @@ async fn stations(
         .collect();
     station::sort_worst_first(&mut stations);
     let networks = station::networks(report.networks, &stations);
-    Ok((stations, networks))
+    Ok(StationsRead {
+        stations,
+        networks,
+        unmeasured,
+    })
 }
 
 /// O estado "lendo", com o que a leitura anterior trouxe.
@@ -348,18 +385,44 @@ pub(crate) fn current_snapshot(ctx: &AppContext, device_id: i64) -> Option<WifiD
         .find(|snapshot| snapshot.device_id == device_id)
 }
 
+/// Por que o último estado do equipamento não basta para dizer que algo *não*
+/// está nele; `None` quando a leitura foi boa.
+pub(crate) fn inconclusive(snapshot: &WifiDeviceSnapshot) -> Option<AppError> {
+    let name = &snapshot.device_name;
+    match snapshot.status {
+        WifiReadStatus::Ok => None,
+        WifiReadStatus::Reading => Some(AppError::business_rule(format!(
+            "{name} está sendo lido agora. Espere a leitura terminar e tente de novo."
+        ))),
+        WifiReadStatus::Failed => {
+            let reason = snapshot
+                .error
+                .as_deref()
+                .map(|error| format!(": {}", error.trim_end_matches('.')))
+                .unwrap_or_default();
+            Some(AppError::business_rule(format!(
+                "A última leitura de {name} falhou{reason}. Confira o acesso ao equipamento, \
+                 atualize os APs e tente de novo."
+            )))
+        }
+    }
+}
+
 /// A estação `mac` como o equipamento a viu na última leitura — a base das
 /// ações sobre um aparelho (calibrar, trocar de AP, desconectar).
 ///
 /// # Errors
 ///
-/// `422` quando o aparelho não está mais no equipamento.
+/// `400` quando o aparelho não está mais no equipamento, ou quando a última
+/// leitura não permite dizer.
 pub(crate) fn current_station(
     ctx: &AppContext,
     device_id: i64,
     mac: &str,
 ) -> AppResult<WifiStation> {
-    current_snapshot(ctx, device_id)
+    let snapshot = current_snapshot(ctx, device_id);
+    let doubt = snapshot.as_ref().and_then(inconclusive);
+    snapshot
         .and_then(|snapshot| {
             snapshot
                 .stations
@@ -367,9 +430,11 @@ pub(crate) fn current_station(
                 .find(|station| station.mac == mac)
         })
         .ok_or_else(|| {
-            AppError::business_rule(
-                "O aparelho não está mais conectado a este AP. Atualize os APs e tente de novo.",
-            )
+            doubt.unwrap_or_else(|| {
+                AppError::business_rule(
+                    "O aparelho não está mais conectado a este AP. Atualize os APs e tente de novo.",
+                )
+            })
         })
 }
 

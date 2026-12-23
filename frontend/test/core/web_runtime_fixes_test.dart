@@ -92,7 +92,7 @@ class _FakeAlertsNotifier extends AlertsNotifier {
   bool fetchedCatalog = false;
 
   @override
-  AlertsState build() => const AlertsState();
+  AlertsState build() => const AlertsState(loaded: true, rulesLoaded: true);
 
   @override
   Future<void> fetchActiveAlerts() async {}

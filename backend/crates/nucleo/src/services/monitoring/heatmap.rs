@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{Datelike, Duration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
 use futures::TryStreamExt;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, StreamTrait};
 
@@ -17,7 +17,7 @@ use crate::{
     },
     models::{monitor_results, monitor_results_hourly, monitors},
     services::{
-        monitoring::rollup::{truncate_to_hour, unrolled_since},
+        monitoring::rollup::{measured_latency, unrolled_since},
         shared::errors::AppResult,
     },
 };
@@ -59,13 +59,11 @@ impl HourlyAccumulator {
             "down" => self.down_checks += 1,
             _ => {}
         }
-        if let Some(lat) = result.latency_ms {
-            if lat.is_finite() {
-                self.latency_sum += lat;
-                self.latency_count += 1;
-                self.min_latency = Some(self.min_latency.map_or(lat, |cur| cur.min(lat)));
-                self.max_latency = Some(self.max_latency.map_or(lat, |cur| cur.max(lat)));
-            }
+        if let Some(lat) = measured_latency(&result.status, result.latency_ms) {
+            self.latency_sum += lat;
+            self.latency_count += 1;
+            self.min_latency = Some(self.min_latency.map_or(lat, |cur| cur.min(lat)));
+            self.max_latency = Some(self.max_latency.map_or(lat, |cur| cur.max(lat)));
         }
     }
 
@@ -101,7 +99,8 @@ impl HourlyAccumulator {
     }
 }
 
-/// Gera a matriz de calor horária de latência com agregação de picos e métricas de QoE.
+/// A matriz de calor horária com dias e horas em UTC (a leitura da IA, que
+/// declara o fuso na resposta).
 pub async fn calculate_hourly_heatmap<C>(
     db: &C,
     query: HourlyHeatmapQuery,
@@ -109,9 +108,41 @@ pub async fn calculate_hourly_heatmap<C>(
 where
     C: ConnectionTrait + StreamTrait + Send,
 {
+    calculate_hourly_heatmap_in(db, query, &Utc, Utc::now()).await
+}
+
+/// Meia-noite do dia no fuso (ou a primeira hora que existe, num dia em que o
+/// horário de verão a pula).
+fn day_start<Z: TimeZone>(zone: &Z, day: NaiveDate) -> DateTime<Utc> {
+    let midnight = day.and_time(NaiveTime::MIN);
+    (0..24)
+        .find_map(|hour| {
+            zone.from_local_datetime(&(midnight + Duration::hours(hour)))
+                .earliest()
+        })
+        .map_or_else(|| midnight.and_utc(), |start| start.with_timezone(&Utc))
+}
+
+/// Gera a matriz de calor horária de latência com agregação de picos e métricas
+/// de QoE, com os dias e as horas de `zone`.
+///
+/// `days` conta dias inteiros terminando hoje: um dia é o de hoje desde a
+/// meia-noite.
+pub async fn calculate_hourly_heatmap_in<C, Z>(
+    db: &C,
+    query: HourlyHeatmapQuery,
+    zone: &Z,
+    now: DateTime<Utc>,
+) -> AppResult<HourlyHeatmapResponse>
+where
+    C: ConnectionTrait + StreamTrait + Send,
+    Z: TimeZone + Sync,
+    Z::Offset: Send,
+{
     let days_count = query.days.unwrap_or(7).clamp(1, 30);
-    let now = Utc::now();
-    let window_start = truncate_to_hour(now - Duration::days(days_count - 1));
+    let end_day = now.with_timezone(zone).date_naive();
+    let start_day = end_day - Duration::days(days_count - 1);
+    let window_start = day_start(zone, start_day);
 
     // Seleciona os monitores elegíveis
     let mut monitors_query = monitors::Entity::find();
@@ -160,8 +191,8 @@ where
         })
         .collect();
 
-    let start_date_str = window_start.format("%Y-%m-%d").to_string();
-    let end_date_str = now.format("%Y-%m-%d").to_string();
+    let start_date_str = start_day.format("%Y-%m-%d").to_string();
+    let end_date_str = end_day.format("%Y-%m-%d").to_string();
 
     if monitor_ids.is_empty() {
         return Ok(HourlyHeatmapResponse {
@@ -201,8 +232,8 @@ where
     let mut map: HashMap<(String, u32), HourlyAccumulator> = HashMap::new();
 
     while let Some(record) = hourly_records.try_next().await? {
-        let dt = record.bucket.with_timezone(&Utc);
-        let date_key = dt.format("%Y-%m-%d").to_string();
+        let dt = record.bucket.with_timezone(zone);
+        let date_key = dt.date_naive().format("%Y-%m-%d").to_string();
         let hour = dt.hour();
         let acc = map.entry((date_key, hour)).or_default();
         acc.add_hourly_bucket(&record);
@@ -218,8 +249,8 @@ where
         .await?;
 
     while let Some(raw) = raw_recent.try_next().await? {
-        let dt = raw.started_at.with_timezone(&Utc);
-        let date_key = dt.format("%Y-%m-%d").to_string();
+        let dt = raw.started_at.with_timezone(zone);
+        let date_key = dt.date_naive().format("%Y-%m-%d").to_string();
         let hour = dt.hour();
         let acc = map.entry((date_key, hour)).or_default();
         acc.add_raw_result(&raw);
@@ -227,8 +258,7 @@ where
 
     // Constrói a grade completa ordenada por data e hora
     let mut matrix = Vec::new();
-    let mut current_day = window_start.date_naive();
-    let end_day = now.date_naive();
+    let mut current_day = start_day;
 
     while current_day <= end_day {
         let date_str = current_day.format("%Y-%m-%d").to_string();

@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet};
 
 use loco_rs::app::AppContext;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, Set,
@@ -578,16 +579,46 @@ pub async fn run_tests<C: ConnectionTrait>(
     let package = package_of(&model)?;
     let library = super::runs::load_library(db, &package.manifest.uses).await?;
     let report = testing::run_unit_tests_with(&package, &library).await;
-    let current = model.status.clone();
-    let mut active: plugins::ActiveModel = model.into();
-    active.last_test_at = Set(Some(chrono::Utc::now().into()));
-    active.last_test_ok = Set(Some(report.passed));
-    if current == status::DRAFT && report.passed {
-        active.status = Set(status::TESTED.to_owned());
-    } else if current == status::TESTED && !report.passed {
-        active.status = Set(status::DRAFT.to_owned());
+    let tested = record_test(db, &model, report.passed, chrono::Utc::now()).await?;
+    Ok((tested, report))
+}
+
+/// Grava o resultado dos testes só se o plugin ainda for o que foi testado:
+/// editado ou reimportado enquanto eles rodavam, o código novo não herda a
+/// aprovação do antigo.
+async fn record_test<C: ConnectionTrait>(
+    db: &C,
+    model: &plugins::Model,
+    passed: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AppResult<plugins::Model> {
+    let next = match (model.status.as_str(), passed) {
+        (status::DRAFT, true) => status::TESTED,
+        (status::TESTED, false) => status::DRAFT,
+        (current, _) => current,
+    };
+    let saved = plugins::Entity::update_many()
+        .col_expr(
+            plugins::Column::LastTestAt,
+            Expr::value(chrono::DateTime::<chrono::FixedOffset>::from(now)),
+        )
+        .col_expr(plugins::Column::LastTestOk, Expr::value(passed))
+        .col_expr(plugins::Column::Status, Expr::value(next))
+        .col_expr(
+            plugins::Column::UpdatedAt,
+            Expr::value(chrono::DateTime::<chrono::FixedOffset>::from(now)),
+        )
+        .filter(plugins::Column::Id.eq(model.id))
+        .filter(plugins::Column::Checksum.eq(&model.checksum))
+        .filter(plugins::Column::Status.eq(&model.status))
+        .exec(db)
+        .await?;
+    if saved.rows_affected == 0 {
+        return Err(AppError::conflict(
+            "O plugin mudou enquanto os testes rodavam. Rode os testes de novo.",
+        ));
     }
-    Ok((active.update(db).await?, report))
+    find(db, model.id).await
 }
 
 /// A prévia do editor: roda os testes unitários de um pacote **sem gravar
@@ -1571,5 +1602,25 @@ mod tests {
         assert_eq!(excl_view.plugin.installed_count, 1);
         assert_eq!(excl_view.installed.len(), 1);
         assert!(excl_view.available.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plugin_editado_durante_os_testes_nao_herda_a_aprovacao() {
+        let db = db().await;
+        let slow = SCRIPT.replace("{ #{", "{ sleep(1); #{");
+        let created = create(&db, &package("1.0.0", &slow), None, source::USER)
+            .await
+            .unwrap();
+        let edited = SCRIPT.replace("uname -r", "uname -a");
+        let edit = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            update(&db, created.id, &package("1.0.1", &edited)).await
+        };
+        let (tested, updated) = tokio::join!(run_tests(&db, created.id), edit);
+        updated.unwrap();
+        assert!(tested.is_err(), "o resultado é do código antigo");
+        let now = find(&db, created.id).await.unwrap();
+        assert_eq!(now.status, status::DRAFT);
+        assert_eq!(now.last_test_ok, None);
     }
 }

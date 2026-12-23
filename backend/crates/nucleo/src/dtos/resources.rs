@@ -92,6 +92,28 @@ pub struct MonitorInput {
     pub status: Option<String>,
 }
 
+/// Corpo do `PUT` de um monitor: o [`MonitorInput`] e os vínculos que vieram
+/// como `null` explícito, que desvinculam em vez de significar "não mexi".
+#[derive(Debug, Default)]
+pub struct MonitorUpdate {
+    pub input: MonitorInput,
+    pub clear_device: bool,
+    pub clear_probe: bool,
+}
+
+impl<'de> Deserialize<'de> for MonitorUpdate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let body = serde_json::Value::deserialize(deserializer)?;
+        let is_null = |key: &str| body.get(key).is_some_and(serde_json::Value::is_null);
+        let (clear_device, clear_probe) = (is_null("deviceId"), is_null("probeId"));
+        Ok(Self {
+            input: serde_json::from_value(body).map_err(serde::de::Error::custom)?,
+            clear_device,
+            clear_probe,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeInput {
@@ -189,6 +211,8 @@ pub struct AlertRuleScopeQuery {
 pub struct InstabilityQuery {
     pub hours: Option<i64>,
     pub scope_key: Option<String>,
+    /// Quantos alvos do ranking interessam; ausente devolve todos.
+    pub limit: Option<usize>,
 }
 
 /// `POST /api/alerts/:id/silence`. O frontend manda `minutes`; `durationMinutes`
@@ -280,6 +304,16 @@ pub struct DashboardLayoutInput {
 pub struct PaginationQuery {
     pub page: Option<u64>,
     pub limit: Option<u64>,
+}
+
+/// `GET /api/devices/:id/metrics` — paginação e filtro por métrica.
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceMetricsQuery {
+    pub page: Option<u64>,
+    pub limit: Option<u64>,
+    /// Um nome de métrica, ou vários separados por vírgula.
+    pub name: Option<String>,
 }
 
 /// `GET /api/monitors/:id/uptime` — janela de horas para cálculo de uptime.

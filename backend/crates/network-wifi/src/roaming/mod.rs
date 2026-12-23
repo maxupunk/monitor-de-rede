@@ -56,6 +56,9 @@ pub const ROAMED_EVENT: &str = "wifi:roamed";
 const HISTORY_DEFAULT: u64 = 50;
 const HISTORY_MAX: u64 = 200;
 
+/// Largura de `*_device_name` no histórico.
+const DEVICE_NAME_MAX: usize = 120;
+
 /// Quem esteve em ping-pong há menos que isto é reavaliado a cada rodada
 /// até estabilizar (o alerta precisa saber que ele parou de pular).
 const PING_PONG_MEMORY: Duration = Duration::hours(24);
@@ -144,7 +147,13 @@ pub async fn track_with_settings(
     let current = detect::locate(round);
     let roams = {
         let mut known = memory.known.lock().unwrap_or_else(PoisonError::into_inner);
-        detect::detect(&mut known, &current, now)
+        detect::detect(
+            &mut known,
+            &current,
+            &detect::read_devices(round),
+            detect::roam_gap(settings.background_interval_s),
+            now,
+        )
     };
     let flagged = flagged(&memory, &ctx.db, now).await?;
     if roams.is_empty() && flagged.is_empty() {
@@ -278,9 +287,31 @@ async fn count_in_window<C: ConnectionTrait>(
         .await?)
 }
 
+/// O nome do AP na largura da coluna: o do equipamento pode ser maior, e o
+/// PostgreSQL recusaria a rodada inteira por causa dele.
+fn column_name(name: &str) -> String {
+    name.chars().take(DEVICE_NAME_MAX).collect()
+}
+
+/// Outro processo da central já gravou esta troca: o mapa aberto nele leu os
+/// mesmos APs. É a última troca do aparelho, para o mesmo AP e posterior à
+/// última vez que este processo o viu no AP anterior.
+async fn already_recorded<C: ConnectionTrait>(db: &C, roam: &Roam) -> AppResult<bool> {
+    let seen_at: DateTime<FixedOffset> = roam.seen_at.into();
+    let last = wifi_roaming_events::Entity::find()
+        .filter(wifi_roaming_events::Column::Mac.eq(&roam.mac))
+        .filter(wifi_roaming_events::Column::CreatedAt.gt(seen_at))
+        .order_by_desc(wifi_roaming_events::Column::CreatedAt)
+        .order_by_desc(wifi_roaming_events::Column::Id)
+        .one(db)
+        .await?;
+    Ok(last.is_some_and(|last| last.to_device_id == Some(roam.to.device_id)))
+}
+
 /// Grava todas as trocas da rodada em uma única transação e devolve os eventos
 /// gravados junto com a nova contagem na janela de cada MAC (evitando nova
-/// consulta na avaliação de ping-pong).
+/// consulta na avaliação de ping-pong). AP apagado do cadastro nesse meio
+/// tempo fica só pelo nome.
 async fn record_batch(
     db: &DatabaseConnection,
     roams: &[Roam],
@@ -290,16 +321,32 @@ async fn record_batch(
     let txn = begin_write(db).await?;
     let mut recorded = Vec::with_capacity(roams.len());
     let mut counts = HashMap::with_capacity(roams.len());
+    let involved = roams
+        .iter()
+        .flat_map(|roam| [roam.from.device_id, roam.to.device_id]);
+    let registered: BTreeSet<i64> = devices::Entity::find()
+        .select_only()
+        .column(devices::Column::Id)
+        .filter(devices::Column::Id.is_in(involved.collect::<BTreeSet<i64>>()))
+        .into_tuple::<i64>()
+        .all(&txn)
+        .await?
+        .into_iter()
+        .collect();
+    let reference = |id: i64| registered.contains(&id).then_some(id);
     for roam in roams {
+        if already_recorded(&txn, roam).await? {
+            continue;
+        }
         let before = count_in_window(&txn, &roam.mac, settings, now).await?;
         let count_after = before + 1;
         let ping_pong = detect::is_ping_pong(count_after, settings.ping_pong_count);
         let row = wifi_roaming_events::ActiveModel {
             mac: Set(roam.mac.clone()),
-            from_device_id: Set(Some(roam.from.device_id)),
-            from_device_name: Set(roam.from.device_name.clone()),
-            to_device_id: Set(Some(roam.to.device_id)),
-            to_device_name: Set(roam.to.device_name.clone()),
+            from_device_id: Set(reference(roam.from.device_id)),
+            from_device_name: Set(column_name(&roam.from.device_name)),
+            to_device_id: Set(reference(roam.to.device_id)),
+            to_device_name: Set(column_name(&roam.to.device_name)),
             signal_before_dbm: Set(Some(roam.from.signal_dbm)),
             signal_after_dbm: Set(Some(roam.to.signal_dbm)),
             ping_pong: Set(ping_pong),

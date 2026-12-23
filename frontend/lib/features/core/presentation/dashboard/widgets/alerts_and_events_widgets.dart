@@ -4,12 +4,18 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
+import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/core/utils/latest_request.dart';
 import 'package:netmonitor_app/features/core/models/alert_models.dart';
 import 'package:netmonitor_app/features/core/models/dashboard_models.dart';
 import 'package:netmonitor_app/features/core/models/event_models.dart';
+import 'package:netmonitor_app/features/core/presentation/alerts/alert_dialogs.dart';
+import 'package:netmonitor_app/features/core/presentation/alerts/alert_presentation.dart';
+import 'package:netmonitor_app/features/core/presentation/dashboard/widgets/dashboard_data_gate.dart';
 import 'package:netmonitor_app/features/core/providers/alerts_provider.dart';
 import 'package:netmonitor_app/features/core/providers/events_provider.dart';
+import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -26,99 +32,98 @@ class ActiveAlertsWidget extends ConsumerWidget {
 
     return SectionCard(
       title: 'Alertas ativos',
-      subtitle: active.isEmpty
+      subtitle: !alerts.loaded
+          ? 'O estado dos alertas ainda não foi lido'
+          : active.isEmpty
           ? 'Nenhum incidente aberto no momento'
-          : '${attention.open} abertos · ${attention.headline}',
+          : '${countNoun(attention.open, 'aberto')} · ${attention.headline}',
       icon: Icons.notifications_active_outlined,
-      iconTone: attention.tone,
+      iconTone: alerts.loaded ? attention.tone : SemanticTone.info,
       trailing: TextButton(
         onPressed: () => context.go('/alerts'),
         child: const Text('Ver todos'),
       ),
-      child: active.isEmpty
-          ? const EmptyStateView(
-              title: 'Tudo tranquilo',
-              description: 'Sem alertas ativos agora.',
-              icon: Icons.check_circle_outline,
-              tone: SemanticTone.success,
-            )
-          : Column(
-              children: <Widget>[
-                for (final alert in active) ...<Widget>[
-                  NestedPanel(
-                    padding: const EdgeInsets.all(10),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Wrap(
-                                spacing: 6,
-                                runSpacing: 4,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: <Widget>[
-                                  SemanticChip(
-                                    label: switch (alert.severity) {
-                                      'critical' || 'error' => 'Crítico',
-                                      'warning' => 'Aviso',
-                                      _ => 'Info',
-                                    },
-                                    tone:
-                                        alert.severity == 'critical' ||
-                                            alert.severity == 'error'
-                                        ? SemanticTone.error
-                                        : (alert.severity == 'warning'
-                                              ? SemanticTone.warning
-                                              : SemanticTone.info),
-                                    compact: true,
-                                  ),
+      child: DashboardDataGate(
+        loaded: alerts.loaded,
+        error: alerts.listError,
+        onRetry: ref.read(alertsProvider.notifier).fetchActiveAlerts,
+        builder: (context) => active.isEmpty
+            ? const EmptyStateView(
+                title: 'Tudo tranquilo',
+                description: 'Sem alertas ativos agora.',
+                icon: Icons.check_circle_outline,
+                tone: SemanticTone.success,
+              )
+            : Column(
+                children: <Widget>[
+                  for (final alert in active) ...<Widget>[
+                    NestedPanel(
+                      padding: const EdgeInsets.all(10),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: <Widget>[
+                                    SemanticChip(
+                                      label: alertSeverityLabel(alert.severity),
+                                      tone: alertSeverityTone(alert.severity),
+                                      compact: true,
+                                    ),
+                                    Text(
+                                      alert.title,
+                                      style: context.textTheme.titleSmall
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                    ),
+                                  ],
+                                ),
+                                if (alert.message.isNotEmpty) ...<Widget>[
+                                  const SizedBox(height: 4),
                                   Text(
-                                    alert.title,
-                                    style: context.textTheme.titleSmall
-                                        ?.copyWith(fontWeight: FontWeight.w700),
+                                    alert.message,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: context.textTheme.bodySmall
+                                        ?.copyWith(
+                                          color: context
+                                              .colorScheme
+                                              .onSurfaceVariant,
+                                        ),
                                   ),
                                 ],
-                              ),
-                              if (alert.message.isNotEmpty) ...<Widget>[
                                 const SizedBox(height: 4),
                                 Text(
-                                  alert.message,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: context.textTheme.bodySmall?.copyWith(
+                                  formatRelativeTime(
+                                    alert.startedAt ?? alert.createdAt,
+                                  ),
+                                  style: context.textTheme.labelSmall?.copyWith(
                                     color: context.colorScheme.onSurfaceVariant,
                                   ),
                                 ),
                               ],
-                              const SizedBox(height: 4),
-                              Text(
-                                formatRelativeTime(
-                                  alert.startedAt ?? alert.createdAt,
-                                ),
-                                style: context.textTheme.labelSmall?.copyWith(
-                                  color: context.colorScheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
-                        ),
-                        if (auth.canWrite && alert.canAcknowledge)
-                          IconButton(
-                            tooltip: 'Reconhecer alerta',
-                            icon: const Icon(Icons.done_all, size: 20),
-                            onPressed: () => ref
-                                .read(alertsProvider.notifier)
-                                .acknowledgeAlert(alert.id),
-                          ),
-                      ],
+                          if (auth.canWrite && alert.canAcknowledge)
+                            AcknowledgeAlertButton(
+                              alertId: alert.id,
+                              compact: true,
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 8),
+                    const SizedBox(height: 8),
+                  ],
                 ],
-              ],
-            ),
+              ),
+      ),
     );
   }
 }
@@ -136,19 +141,28 @@ class EventDistributionWidget extends ConsumerStatefulWidget {
 
 class _EventDistributionWidgetState
     extends ConsumerState<EventDistributionWidget> {
+  final LatestRequest _request = LatestRequest();
   List<HourlyEventBucket> _buckets = const <HourlyEventBucket>[];
-  bool _loading = true;
+  bool _loaded = false;
+  String? _error;
   VoidCallback? _unsub;
 
   @override
   void initState() {
     super.initState();
     _load();
-    _unsub = ref.read(sseServiceProvider.notifier).onEvent(
-      <String>['alert:triggered', 'alert:updated', 'alert:resolved'],
-      (_, _) {
-        if (mounted) _load(silent: true);
-      },
+    final sse = ref.read(sseServiceProvider.notifier);
+    _unsub = sse.onEvent(
+      <String>[
+        'alert:triggered',
+        'alert:updated',
+        'alert:resolved',
+        'stream:connected',
+      ],
+      (_, _) =>
+          sse.scheduleRefresh('event-chart:${identityHashCode(this)}', () {
+            if (mounted) _load();
+          }),
     );
   }
 
@@ -163,7 +177,8 @@ class _EventDistributionWidgetState
       '5m' || '15m' || '1h' => 1,
       '6h' => 6,
       '12h' => 12,
-      '7d' => 168,
+      // O máximo que a central entrega.
+      '7d' => 48,
       _ => 24,
     };
   }
@@ -176,16 +191,22 @@ class _EventDistributionWidgetState
     }
   }
 
-  Future<void> _load({bool silent = false}) async {
-    if (!silent) setState(() => _loading = true);
-    final buckets = await ref
-        .read(eventsHistoryProvider.notifier)
-        .fetchHourlyDistribution(hours: _hours);
-    if (!mounted) return;
-    setState(() {
-      _buckets = buckets;
-      _loading = false;
-    });
+  Future<void> _load() async {
+    final ticket = _request.begin();
+    try {
+      final buckets = await ref
+          .read(eventsHistoryProvider.notifier)
+          .fetchHourlyDistribution(hours: _hours);
+      if (!mounted || !_request.isCurrent(ticket)) return;
+      setState(() {
+        _buckets = buckets;
+        _loaded = true;
+        _error = null;
+      });
+    } catch (err) {
+      if (!mounted || !_request.isCurrent(ticket)) return;
+      setState(() => _error = describeError(err));
+    }
   }
 
   @override
@@ -194,103 +215,118 @@ class _EventDistributionWidgetState
     final sem = context.semanticColors;
 
     return SectionCard(
-      title: 'Distribuição de eventos (24h)',
-      subtitle: 'Volume por hora nas últimas 24 horas',
+      title: 'Distribuição de eventos',
+      subtitle: _hours == 1
+          ? 'Alertas na última hora'
+          : 'Alertas por hora nas últimas $_hours horas',
       icon: Icons.bar_chart,
       iconTone: SemanticTone.info,
-      child: _loading && _buckets.isEmpty
-          ? const SizedBox(
-              height: 180,
-              child: LoadingStateView(message: 'Carregando...'),
-            )
-          : _buckets.isEmpty
-          ? const EmptyStateView(
-              title: 'Sem eventos no período',
-              description:
-                  'A distribuição horária aparecerá conforme eventos forem gravados.',
-              icon: Icons.bar_chart,
-            )
-          : SizedBox(
-              height: 190,
-              child: BarChart(
-                BarChartData(
-                  gridData: FlGridData(
-                    show: true,
-                    drawVerticalLine: false,
-                    getDrawingHorizontalLine: (_) => FlLine(
-                      color: scheme.outlineVariant.withValues(alpha: 0.6),
-                      strokeWidth: 1,
+      child: DashboardDataGate(
+        loaded: _loaded,
+        error: _error,
+        onRetry: _load,
+        builder: (context) => _buckets.every((b) => b.total == 0)
+            ? const EmptyStateView(
+                title: 'Sem eventos no período',
+                description: 'Nenhum alerta foi aberto nesse intervalo.',
+                icon: Icons.bar_chart,
+              )
+            : SizedBox(
+                height: 190,
+                child: BarChart(
+                  BarChartData(
+                    barTouchData: BarTouchData(
+                      touchTooltipData: BarTouchTooltipData(
+                        getTooltipItem: (group, _, _, _) {
+                          final b = _buckets[group.x];
+                          return BarTooltipItem(
+                            '${b.localHour}: ${countNoun(b.total, 'alerta')}\n'
+                            '${countNoun(b.critical, 'crítico')} · '
+                            '${countNoun(b.warning, 'aviso')}',
+                            TextStyle(color: scheme.onInverseSurface),
+                          );
+                        },
+                        getTooltipColor: (_) => scheme.inverseSurface,
+                      ),
                     ),
-                  ),
-                  borderData: FlBorderData(show: false),
-                  titlesData: FlTitlesData(
-                    topTitles: const AxisTitles(
-                      sideTitles: SideTitles(showTitles: false),
+                    gridData: FlGridData(
+                      show: true,
+                      drawVerticalLine: false,
+                      getDrawingHorizontalLine: (_) => FlLine(
+                        color: scheme.outlineVariant.withValues(alpha: 0.6),
+                        strokeWidth: 1,
+                      ),
                     ),
-                    rightTitles: const AxisTitles(
-                      sideTitles: SideTitles(showTitles: false),
-                    ),
-                    leftTitles: AxisTitles(
-                      sideTitles: SideTitles(
-                        showTitles: true,
-                        reservedSize: 32,
-                        getTitlesWidget: (v, _) => Text(
-                          formatInteger(v),
-                          style: TextStyle(
-                            fontSize: 10,
-                            color: scheme.onSurfaceVariant,
+                    borderData: FlBorderData(show: false),
+                    titlesData: FlTitlesData(
+                      topTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false),
+                      ),
+                      rightTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false),
+                      ),
+                      leftTitles: AxisTitles(
+                        sideTitles: SideTitles(
+                          showTitles: true,
+                          reservedSize: 32,
+                          getTitlesWidget: (v, _) => Text(
+                            formatInteger(v),
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: scheme.onSurfaceVariant,
+                            ),
                           ),
                         ),
                       ),
+                      bottomTitles: AxisTitles(
+                        sideTitles: SideTitles(
+                          showTitles: true,
+                          getTitlesWidget: (v, _) {
+                            final idx = v.toInt();
+                            if (idx < 0 || idx >= _buckets.length) {
+                              return const SizedBox.shrink();
+                            }
+                            if (_buckets.length > 8 && idx % 4 != 0) {
+                              return const SizedBox.shrink();
+                            }
+                            return Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                _buckets[idx].localHour,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
                     ),
-                    bottomTitles: AxisTitles(
-                      sideTitles: SideTitles(
-                        showTitles: true,
-                        getTitlesWidget: (v, _) {
-                          final idx = v.toInt();
-                          if (idx < 0 || idx >= _buckets.length) {
-                            return const SizedBox.shrink();
-                          }
-                          if (_buckets.length > 8 && idx % 4 != 0) {
-                            return const SizedBox.shrink();
-                          }
-                          return Padding(
-                            padding: const EdgeInsets.only(top: 4),
-                            child: Text(
-                              _buckets[idx].hour,
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: scheme.onSurfaceVariant,
+                    barGroups: <BarChartGroupData>[
+                      for (var i = 0; i < _buckets.length; i++)
+                        BarChartGroupData(
+                          x: i,
+                          barRods: <BarChartRodData>[
+                            BarChartRodData(
+                              toY: _buckets[i].total.toDouble(),
+                              color: _buckets[i].critical > 0
+                                  ? sem.error
+                                  : (_buckets[i].warning > 0
+                                        ? sem.warning
+                                        : sem.info),
+                              width: 8,
+                              borderRadius: const BorderRadius.vertical(
+                                top: Radius.circular(4),
                               ),
                             ),
-                          );
-                        },
-                      ),
-                    ),
+                          ],
+                        ),
+                    ],
                   ),
-                  barGroups: <BarChartGroupData>[
-                    for (var i = 0; i < _buckets.length; i++)
-                      BarChartGroupData(
-                        x: i,
-                        barRods: <BarChartRodData>[
-                          BarChartRodData(
-                            toY: _buckets[i].total.toDouble(),
-                            color: _buckets[i].critical > 0
-                                ? sem.error
-                                : (_buckets[i].warning > 0
-                                      ? sem.warning
-                                      : sem.info),
-                            width: 8,
-                            borderRadius: const BorderRadius.vertical(
-                              top: Radius.circular(4),
-                            ),
-                          ),
-                        ],
-                      ),
-                  ],
                 ),
               ),
-            ),
+      ),
     );
   }
 }
@@ -306,27 +342,63 @@ class UnstableTargetsWidget extends ConsumerStatefulWidget {
 
 class _UnstableTargetsWidgetState extends ConsumerState<UnstableTargetsWidget> {
   List<ScopeInstability> _items = const <ScopeInstability>[];
-  bool _loading = true;
+  final LatestRequest _request = LatestRequest();
+  bool _loaded = false;
+  String? _error;
+  VoidCallback? _unsub;
 
   @override
   void initState() {
     super.initState();
     _load();
+    final sse = ref.read(sseServiceProvider.notifier);
+    _unsub = sse.onEvent(
+      <String>['alert:triggered', 'alert:resolved', 'stream:connected'],
+      (_, _) => sse.scheduleRefresh('unstable:${identityHashCode(this)}', () {
+        if (mounted) _load();
+      }),
+    );
+  }
+
+  @override
+  void dispose() {
+    _unsub?.call();
+    super.dispose();
   }
 
   Future<void> _load() async {
-    final res = await ref
-        .read(alertsProvider.notifier)
-        .fetchInstability(hours: 24, limit: 6);
-    if (!mounted) return;
-    setState(() {
-      _items = res;
-      _loading = false;
-    });
+    final ticket = _request.begin();
+    try {
+      final res = await ref
+          .read(alertsProvider.notifier)
+          .fetchInstability(hours: 24);
+      if (!mounted || !_request.isCurrent(ticket)) return;
+      setState(() {
+        _items = res;
+        _loaded = true;
+        _error = null;
+      });
+    } catch (err) {
+      if (!mounted || !_request.isCurrent(ticket)) return;
+      setState(() => _error = describeError(err));
+    }
+  }
+
+  /// `monitor:12` / `device:3` da central viram o nome cadastrado.
+  String _targetName(MonitorsState refs, String scopeKey) {
+    final parts = scopeKey.split(':');
+    final id = parts.length == 2 ? int.tryParse(parts[1]) : null;
+    return switch (parts.first) {
+      'monitor' when id != null => describeScope(refs, monitorId: id),
+      'device' when id != null => describeScope(refs, deviceId: id),
+      'site' when id != null => describeScope(refs, siteId: id),
+      _ => scopeKey,
+    };
   }
 
   @override
   Widget build(BuildContext context) {
+    final refs = ref.watch(monitorsProvider);
     return SectionCard(
       title: 'Alvos instáveis (24h)',
       subtitle: 'Equipamentos ou monitores com maior oscilação',
@@ -334,39 +406,46 @@ class _UnstableTargetsWidgetState extends ConsumerState<UnstableTargetsWidget> {
       iconTone: _items.any((i) => i.flapping)
           ? SemanticTone.warning
           : SemanticTone.info,
-      child: _loading
-          ? const LoadingStateView(message: 'Analisando oscilações...')
-          : _items.isEmpty
-          ? const EmptyStateView(
-              title: 'Nenhuma oscilação detectada',
-              description:
-                  'Todos os alvos permaneceram estáveis nas últimas 24h.',
-              icon: Icons.verified_outlined,
-              tone: SemanticTone.success,
-            )
-          : Column(
-              children: withDividers(<Widget>[
-                for (final item in _items)
-                  ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(
-                      item.scopeKey,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
+      child: DashboardDataGate(
+        loaded: _loaded,
+        error: _error,
+        onRetry: _load,
+        builder: (context) => _items.isEmpty
+            ? const EmptyStateView(
+                title: 'Nenhuma oscilação detectada',
+                description:
+                    'Nenhum alvo caiu e voltou repetidas vezes nas últimas 24h.',
+                icon: Icons.verified_outlined,
+                tone: SemanticTone.success,
+              )
+            : Column(
+                children: withDividers(<Widget>[
+                  for (final item in _items.take(6))
+                    ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        _targetName(refs, item.scopeKey),
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: Text(
+                        '${countNoun(item.episodes, 'episódio')} · última: ${formatRelativeTime(item.lastProblemAt)}',
+                      ),
+                      trailing: SemanticChip(
+                        label: countNoun(
+                          item.oscillations,
+                          'oscilação',
+                          'oscilações',
+                        ),
+                        tone: item.flapping
+                            ? SemanticTone.error
+                            : SemanticTone.warning,
+                        compact: true,
+                      ),
                     ),
-                    subtitle: Text(
-                      '${countNoun(item.episodes, 'episódio')} · última: ${formatRelativeTime(item.lastProblemAt)}',
-                    ),
-                    trailing: SemanticChip(
-                      label: '${item.oscillations}x',
-                      tone: item.flapping
-                          ? SemanticTone.error
-                          : SemanticTone.warning,
-                      compact: true,
-                    ),
-                  ),
-              ]),
-            ),
+                ]),
+              ),
+      ),
     );
   }
 }
@@ -383,8 +462,8 @@ class EventsFeedWidget extends ConsumerWidget {
     return SectionCard(
       title: 'Feed de eventos ao vivo',
       subtitle: realtime.isConnected
-          ? 'Conectado via SSE'
-          : 'Aguardando conexão SSE...',
+          ? 'Atualizando em tempo real'
+          : 'Sem conexão em tempo real: tentando de novo...',
       icon: Icons.bolt_outlined,
       iconTone: realtime.isConnected
           ? SemanticTone.success

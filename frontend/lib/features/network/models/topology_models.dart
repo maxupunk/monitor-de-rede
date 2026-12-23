@@ -310,6 +310,69 @@ class TopologyEdgeModel {
     );
   }
 
+  /// Situação do enlace pelas duas pontas — a mesma regra de `edge_state.rs`:
+  /// equipamento fora do ar ou porta caída derruba o enlace. Com
+  /// [clearTrafficOnDown], a última leitura de tráfego sai junto na queda.
+  TopologyEdgeModel withEndpointStatuses({
+    String? sourceDeviceStatus,
+    String? targetDeviceStatus,
+    bool clearTrafficOnDown = false,
+  }) {
+    final devices = <String?>[
+      _norm(sourceDeviceStatus),
+      _norm(targetDeviceStatus),
+    ];
+    final interfaces = <String?>[
+      _norm(sourceInterfaceStatus),
+      _norm(targetInterfaceStatus),
+    ];
+    bool deviceUp(String? s) => s == 'online' || s == 'warning';
+    bool portDown(String? s) =>
+        s == 'down' || s == 'notpresent' || s == 'lowerlayerdown';
+    final String next;
+    if (devices.contains('offline') || interfaces.any(portDown)) {
+      next = 'down';
+    } else if (interfaces.any((s) => s == 'up' || s == 'dormant') ||
+        devices.every(deviceUp) ||
+        hasLiveTraffic) {
+      next = 'up';
+    } else {
+      next = 'unknown';
+    }
+    final clear = clearTrafficOnDown && next == 'down';
+    return TopologyEdgeModel(
+      id: id,
+      sourceDeviceId: sourceDeviceId,
+      targetDeviceId: targetDeviceId,
+      sourceDeviceName: sourceDeviceName,
+      targetDeviceName: targetDeviceName,
+      sourceInterfaceId: sourceInterfaceId,
+      targetInterfaceId: targetInterfaceId,
+      sourceInterfaceName: sourceInterfaceName,
+      targetInterfaceName: targetInterfaceName,
+      sourceInterfaceSpeed: sourceInterfaceSpeed,
+      targetInterfaceSpeed: targetInterfaceSpeed,
+      sourceInterfaceStatus: sourceInterfaceStatus,
+      targetInterfaceStatus: targetInterfaceStatus,
+      inBps: clear ? null : inBps,
+      outBps: clear ? null : outBps,
+      trafficBps: clear ? null : trafficBps,
+      trafficLabel: clear ? null : trafficLabel,
+      speedBps: speedBps,
+      utilization: clear ? null : utilization,
+      linkType: linkType,
+      discoveryMethod: discoveryMethod,
+      confidence: confidence,
+      confirmed: confirmed,
+      status: next,
+      stale: stale,
+      lastSeenAt: lastSeenAt,
+      trafficFromSource: !clear && trafficFromSource,
+    );
+  }
+
+  static String? _norm(String? status) => status?.trim().toLowerCase();
+
   static double? _minPositive(double? a, double? b) {
     final vals = <double>[if (a != null && a > 0) a, if (b != null && b > 0) b];
     if (vals.isEmpty) return null;

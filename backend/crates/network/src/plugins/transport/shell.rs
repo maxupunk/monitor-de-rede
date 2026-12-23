@@ -19,13 +19,16 @@ pub use netmonitor_core::devices::access::{
     SILENCIO, TETO_DA_SESSAO, TETO_DE_CONEXAO, TETO_POR_COMANDO,
 };
 
+/// Como começa a falha de quem não chegou a falar com o equipamento.
+pub const SEM_ACESSO: &str = "Não foi possível acessar o equipamento";
+
 /// Erro de rede vira mensagem de operador, não `Internal`.
 ///
 /// O que dá errado aqui é quase sempre coisa que o usuário resolve — porta
 /// fechada, senha errada, Telnet desabilitado. Um 500 com "erro interno"
 /// mandaria procurar no lugar errado.
 pub fn falha_de_acesso(detalhe: impl std::fmt::Display) -> AppError {
-    AppError::business_rule(format!("Não foi possível acessar o equipamento: {detalhe}"))
+    AppError::business_rule(format!("{SEM_ACESSO}: {detalhe}"))
 }
 
 pub mod ssh {

@@ -3,9 +3,14 @@
 use chrono::Utc;
 use serde_json::json;
 
+use super::truncate_chars;
 use crate::services::notifications::contracts::{
     ChannelRequest, HttpChannelSpec, NotificationMessage, Severity,
 };
+
+/// Limites do embed: acima deles o Discord recusa a mensagem com 400.
+const MAX_TITLE_CHARS: usize = 256;
+const MAX_BODY_CHARS: usize = 4_096;
 
 /// Cores do embed, em decimal, mantidas estáveis para o histórico do canal
 /// continuar visualmente coerente.
@@ -52,8 +57,8 @@ impl HttpChannelSpec for DiscordChannel {
             url: self.webhook_url.clone(),
             body: json!({
                 "embeds": [{
-                    "title": message.title,
-                    "description": message.body,
+                    "title": truncate_chars(&message.title, MAX_TITLE_CHARS),
+                    "description": truncate_chars(&message.body, MAX_BODY_CHARS),
                     "color": color,
                     "timestamp": Utc::now().to_rfc3339(),
                 }]
@@ -92,5 +97,22 @@ mod tests {
     #[test]
     fn sem_webhook_o_canal_nao_tenta() {
         assert!(!DiscordChannel::new("").is_configured());
+    }
+
+    #[test]
+    fn mensagem_longa_cabe_nos_limites_do_embed() {
+        let request =
+            DiscordChannel::new("https://discord.test/hook").build_request(&NotificationMessage {
+                title: "t".repeat(300),
+                body: "b".repeat(5_000),
+                severity: Severity::Warning,
+                metadata: json!({}),
+            });
+        let embed = &request.body["embeds"][0];
+        assert_eq!(embed["title"].as_str().unwrap().chars().count(), 256);
+        assert_eq!(
+            embed["description"].as_str().unwrap().chars().count(),
+            4_096
+        );
     }
 }

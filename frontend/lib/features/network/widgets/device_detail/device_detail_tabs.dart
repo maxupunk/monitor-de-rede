@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
@@ -5,34 +7,62 @@ import 'package:netmonitor_app/core/utils/device_presentation.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
+import 'package:netmonitor_app/features/network/providers/sites_networks_provider.dart';
 import 'package:netmonitor_app/features/network/providers/wifi_provider.dart';
 import 'package:netmonitor_app/features/network/widgets/diagnostics_dialogs.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi_qr_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
-class DeviceOverviewTab extends StatelessWidget {
+/// Pontos de uma métrica no tempo: a distância no eixo x é a real, e uma
+/// parada na coleta aparece como espaço, não como amostras coladas.
+List<MetricSeriesPoint> _metricPoints(
+  List<DeviceMetricModel> metrics,
+  Set<String> names, {
+  int? interfaceId,
+}) => <MetricSeriesPoint>[
+  for (final m in metrics)
+    if (names.contains(m.metricName) &&
+        (interfaceId == null || m.interfaceId == interfaceId))
+      if (parseDateOrNull(m.createdAt) case final at?)
+        MetricSeriesPoint(
+          x: at.millisecondsSinceEpoch.toDouble(),
+          y: m.metricValue,
+        ),
+];
+
+String Function(double) _timeAxis(List<List<MetricSeriesPoint>> series) {
+  final xs = series.expand((s) => s).map((p) => p.x);
+  final span = xs.isEmpty ? 0 : (xs.reduce(math.max) - xs.reduce(math.min));
+  return (x) => formatAxisTime(
+    DateTime.fromMillisecondsSinceEpoch(x.toInt()),
+    span.toInt(),
+  );
+}
+
+class DeviceOverviewTab extends ConsumerWidget {
   const DeviceOverviewTab({super.key, required this.detail});
 
   final DeviceDetailState detail;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final d = detail.device!;
-    final cpuPoints = <MetricSeriesPoint>[];
-    final memPoints = <MetricSeriesPoint>[];
-    for (final m in detail.metrics) {
-      if (m.metricName == 'cpu_usage' || m.metricName == 'cpuUsagePercent') {
-        cpuPoints.add(
-          MetricSeriesPoint(x: cpuPoints.length.toDouble(), y: m.metricValue),
-        );
-      } else if (m.metricName == 'memory_usage' ||
-          m.metricName == 'memoryUsagePercent') {
-        memPoints.add(
-          MetricSeriesPoint(x: memPoints.length.toDouble(), y: m.metricValue),
-        );
-      }
-    }
+    final cpuPoints = _metricPoints(detail.metrics, const <String>{
+      'cpu_usage',
+      'cpuUsagePercent',
+    });
+    final memPoints = _metricPoints(detail.metrics, const <String>{
+      'memory_usage',
+      'memoryUsagePercent',
+    });
+    final network = d.networkId == null
+        ? null
+        : ref
+              .watch(networksProvider)
+              .items
+              .where((n) => n.id == d.networkId)
+              .firstOrNull;
 
     final vendorModel = <String>[
       if (d.vendor != null) d.vendor!,
@@ -81,9 +111,9 @@ class DeviceOverviewTab extends StatelessWidget {
                   KeyValueRow(label: 'Site', value: d.site?.name ?? '—'),
                   KeyValueRow(
                     label: 'Rede IP',
-                    value: d.network != null
-                        ? '${d.network!.name} (${d.network!.cidr ?? ''})'
-                        : '—',
+                    value: network != null
+                        ? '${network.name} (${network.cidr})'
+                        : (d.network?.name ?? '—'),
                   ),
                   KeyValueRow(
                     label: 'Pai na hierarquia',
@@ -102,8 +132,13 @@ class DeviceOverviewTab extends StatelessWidget {
               icon: Icons.monitor_heart_outlined,
               iconTone: SemanticTone.success,
               child: detail.monitors.isEmpty
-                  ? const EmptyStateView(
-                      title: 'Nenhum monitor cadastrado',
+                  ? EmptyStateView(
+                      title:
+                          detail.failedSections.contains(
+                            DeviceDetailSection.monitors,
+                          )
+                          ? 'Monitores não carregados'
+                          : 'Nenhum monitor cadastrado',
                       icon: Icons.monitor_heart_outlined,
                     )
                   : Column(
@@ -123,15 +158,15 @@ class DeviceOverviewTab extends StatelessWidget {
                                   fontWeight: FontWeight.w700,
                                 ),
                               ),
-                              subtitle: Text(
-                                uptime != null
-                                    ? 'Uptime 24h: ${formatPercent(uptime.uptimePercentage)} · ${uptime.totalChecks} checks'
-                                    : 'Latência: ${formatLatency(m.latencyMs)}',
-                              ),
+                              subtitle: Text(switch (uptime) {
+                                null => 'Latência atual',
+                                _ when uptime.totalChecks == 0 =>
+                                  'Sem verificações nas últimas 24 h',
+                                _ =>
+                                  'Disponível ${formatPercent(uptime.uptimePercentage)} do tempo · ${countNoun(uptime.totalChecks, 'verificação', 'verificações')}',
+                              }),
                               trailing: Text(
-                                formatLatency(
-                                  uptime?.avgLatencyMs ?? m.latencyMs,
-                                ),
+                                formatLatency(m.latencyMs, fallback: '—'),
                                 style: const TextStyle(
                                   fontWeight: FontWeight.w700,
                                 ),
@@ -154,6 +189,10 @@ class DeviceOverviewTab extends StatelessWidget {
               minY: 0,
               maxY: 100,
               yFormatter: (v) => formatPercent(v, digits: 0),
+              xFormatter: _timeAxis(<List<MetricSeriesPoint>>[
+                cpuPoints,
+                memPoints,
+              ]),
               series: <MetricLineSeries>[
                 MetricLineSeries(
                   name: 'CPU %',
@@ -187,38 +226,69 @@ class DeviceInterfacesTab extends ConsumerWidget {
   final bool canWrite;
 
   void _openTrafficChart(BuildContext context, DeviceInterfaceModel iface) {
-    final rx = <MetricSeriesPoint>[];
-    final tx = <MetricSeriesPoint>[];
-    for (final m in detail.metrics) {
-      if (m.interfaceId != iface.id) continue;
-      if (m.metricName == 'inBps' || m.metricName == 'interface_in_bps') {
-        rx.add(MetricSeriesPoint(x: rx.length.toDouble(), y: m.metricValue));
-      } else if (m.metricName == 'outBps' ||
-          m.metricName == 'interface_out_bps') {
-        tx.add(MetricSeriesPoint(x: tx.length.toDouble(), y: m.metricValue));
-      }
-    }
-
     showAdaptiveFormSheet<void>(
       context: context,
       title: 'Tráfego · ${iface.displayName}',
       subtitle: 'RX/TX ao vivo (${formatLinkSpeed(iface.speed)})',
       maxWidth: 640,
-      builder: (_) => MetricLineChart(
-        height: 240,
-        yFormatter: (v) => formatBps(v),
-        series: <MetricLineSeries>[
-          MetricLineSeries(
-            name: 'Entrada (RX)',
-            points: rx,
-            tone: SemanticTone.success,
-          ),
-          MetricLineSeries(
-            name: 'Saída (TX)',
-            points: tx,
-            tone: SemanticTone.info,
-          ),
-        ],
+      builder: (_) => Consumer(
+        builder: (context, ref, _) {
+          final metrics = ref.watch(
+            deviceDetailProvider.select(
+              (s) => s.device?.id == device.id
+                  ? s.metrics
+                  : const <DeviceMetricModel>[],
+            ),
+          );
+          final rx = _metricPoints(metrics, const <String>{
+            'inBps',
+            'interface_in_bps',
+          }, interfaceId: iface.id);
+          final tx = _metricPoints(metrics, const <String>{
+            'outBps',
+            'interface_out_bps',
+          }, interfaceId: iface.id);
+          return MetricLineChart(
+            height: 240,
+            yFormatter: (v) => formatBps(v),
+            xFormatter: _timeAxis(<List<MetricSeriesPoint>>[rx, tx]),
+            emptyText: iface.isMonitored
+                ? 'Aguardando a primeira leitura de tráfego.'
+                : 'Ligue o monitoramento desta interface para ver o tráfego.',
+            series: <MetricLineSeries>[
+              MetricLineSeries(
+                name: 'Entrada (RX)',
+                points: rx,
+                tone: SemanticTone.success,
+              ),
+              MetricLineSeries(
+                name: 'Saída (TX)',
+                points: tx,
+                tone: SemanticTone.info,
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _setMonitoring(
+    BuildContext context,
+    WidgetRef ref,
+    DeviceInterfaceModel iface,
+    bool enabled,
+  ) async {
+    final ok = await ref
+        .read(deviceDetailProvider.notifier)
+        .setInterfaceMonitoring(device.id, iface.id, enabled);
+    if (ok || !context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Não foi possível alterar o monitoramento de ${iface.displayName}. '
+          '${ref.read(deviceDetailProvider).error ?? ''}',
+        ),
       ),
     );
   }
@@ -226,13 +296,21 @@ class DeviceInterfacesTab extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     if (detail.interfaces.isEmpty) {
+      final failed = detail.failedSections.contains(
+        DeviceDetailSection.interfaces,
+      );
       return SectionCard(
         title: 'Interfaces SNMP',
         icon: Icons.settings_ethernet,
         child: EmptyStateView(
-          title: 'Nenhuma interface descoberta',
-          description:
-              'Execute "Escanear SNMP" para descobrir e monitorar portas.',
+          title: failed
+              ? 'Interfaces não carregadas'
+              : 'Nenhuma interface descoberta',
+          description: failed
+              ? 'Use "Tentar novamente" no aviso acima.'
+              : device.snmpEnabled
+              ? 'Execute "Escanear SNMP" para descobrir e monitorar portas.'
+              : 'Ative o SNMP no cadastro deste equipamento para descobrir as portas.',
           icon: Icons.settings_ethernet,
           action: canWrite && device.snmpEnabled
               ? FilledButton.icon(
@@ -302,13 +380,14 @@ class DeviceInterfacesTab extends ConsumerWidget {
                                 )
                               : Switch(
                                   value: iface.isMonitored,
-                                  onChanged: (v) => ref
-                                      .read(deviceDetailProvider.notifier)
-                                      .setInterfaceMonitoring(
-                                        device.id,
-                                        iface.id,
-                                        v,
-                                      ),
+                                  onChanged: detail.updatingInterfaceId != null
+                                      ? null
+                                      : (v) => _setMonitoring(
+                                          context,
+                                          ref,
+                                          iface,
+                                          v,
+                                        ),
                                 ),
                       ],
                     ),
@@ -324,18 +403,21 @@ class DeviceInterfacesTab extends ConsumerWidget {
 }
 
 class DeviceEventsTab extends StatelessWidget {
-  const DeviceEventsTab({super.key, required this.events});
+  const DeviceEventsTab({super.key, required this.events, this.failed = false});
 
   final List<DeviceEventModel> events;
+
+  /// A lista não veio do servidor: vazio aqui não quer dizer "sem eventos".
+  final bool failed;
 
   @override
   Widget build(BuildContext context) {
     if (events.isEmpty) {
-      return const SectionCard(
+      return SectionCard(
         title: 'Eventos do Equipamento',
         icon: Icons.event_note_outlined,
         child: EmptyStateView(
-          title: 'Nenhum evento recente',
+          title: failed ? 'Eventos não carregados' : 'Nenhum evento recente',
           icon: Icons.event_available_outlined,
         ),
       );
@@ -356,7 +438,13 @@ class DeviceEventsTab extends StatelessWidget {
                 dense: true,
                 contentPadding: EdgeInsets.zero,
                 leading: SemanticChip(
-                  label: evt.severity.toUpperCase(),
+                  label: switch (evt.severity) {
+                    'critical' => 'Crítico',
+                    'error' => 'Erro',
+                    'warning' => 'Atenção',
+                    'info' => 'Informação',
+                    _ => evt.severity,
+                  },
                   tone: tone,
                   compact: true,
                 ),
@@ -407,10 +495,16 @@ class DeviceWifiTab extends ConsumerWidget {
                           .read(wifiClientsProvider.notifier)
                           .refresh(deviceId: device.id),
                 icon: const Icon(Icons.refresh, size: 18),
-                label: const Text('Atualizar AP'),
+                label: Text(
+                  wifi.requesting || snapshot?.status == 'reading'
+                      ? 'Lendo...'
+                      : 'Atualizar AP',
+                ),
               ),
           ],
         );
+        final failed = snapshot?.status == 'failed';
+        final problem = wifi.error ?? (failed ? snapshot!.error : null);
         return SectionCard(
           title: 'Clientes Wi-Fi · ${device.name}',
           subtitle: snapshot?.readAt != null
@@ -420,7 +514,23 @@ class DeviceWifiTab extends ConsumerWidget {
           iconTone: SemanticTone.plugin,
           trailing: isCompact ? null : actions,
           footer: isCompact ? actions : null,
-          child: snapshot == null || snapshot.stations.isEmpty
+          child: failed || problem != null
+              ? NestedPanel(
+                  tone: SemanticTone.error,
+                  child: Text(
+                    'Não foi possível ler os clientes deste AP: '
+                    '${problem ?? 'sem detalhe.'}',
+                  ),
+                )
+              : snapshot == null
+              ? const EmptyStateView(
+                  title: 'Ainda sem leitura deste AP',
+                  description:
+                      'Os clientes aparecem aqui assim que o AP for lido.',
+                  icon: Icons.wifi_find,
+                  tone: SemanticTone.plugin,
+                )
+              : snapshot.stations.isEmpty
               ? const EmptyStateView(
                   title: 'Nenhum cliente Wi-Fi conectado neste AP',
                   icon: Icons.wifi_off,
@@ -446,7 +556,7 @@ class DeviceWifiTab extends ConsumerWidget {
                           subtitle: Text(
                             '${st.mac}${st.ip != null ? ' · ${st.ip}' : ''}'
                             '${st.ssid != null ? ' · ${st.ssid}' : ''}'
-                            '${st.band != null ? ' (${st.band})' : ''}',
+                            '${st.band != null ? ' (${wifiBandLabel(st.band)})' : ''}',
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                           ),

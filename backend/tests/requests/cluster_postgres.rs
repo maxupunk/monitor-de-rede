@@ -290,3 +290,73 @@ async fn so_um_lider_e_outro_assume_quando_a_sessao_dele_cai() {
     }
     banco.apagar().await;
 }
+
+/// A fila de avisos em PostgreSQL: a consulta por subconsulta e a gravação do
+/// `metadata` em JSONB são o que o SQLite da suíte não confere.
+#[tokio::test]
+#[ignore = "precisa de PostgreSQL em NM_TEST_POSTGRES_URL"]
+async fn aviso_engolido_volta_para_a_fila_no_postgres() {
+    use netmonitor_core::models::{alert_events, alert_rules, notification_outbox};
+    use netmonitor_nucleo::services::notifications::revival;
+    use sea_orm::{ActiveModelTrait, Set};
+    use serde_json::json;
+
+    let Some(banco) = Banco::criar("avisos").await else {
+        return;
+    };
+    let db = banco.processo().await;
+    let agora = chrono::Utc::now();
+    let regra = alert_rules::ActiveModel {
+        name: Set("Queda".into()),
+        r#type: Set("custom".into()),
+        condition: Set(json!({ "field": "status", "operator": "eq", "value": "down" })),
+        severity: Set("critical".into()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let evento = alert_events::ActiveModel {
+        alert_rule_id: Set(Some(regra.id)),
+        scope_key: Set(Some("monitor:1".into())),
+        status: Set("active".into()),
+        severity: Set("critical".into()),
+        started_at: Set((agora - chrono::Duration::hours(1)).into()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let linha = notification_outbox::ActiveModel {
+        alert_rule_id: Set(Some(regra.id)),
+        scope_key: Set(Some("monitor:1".into())),
+        group_key: Set("site:0".into()),
+        kind: Set("problem".into()),
+        title: Set("Queda".into()),
+        body: Set("Fora do ar".into()),
+        severity: Set("critical".into()),
+        metadata: Set(json!({ "alertEventId": evento.id })),
+        status: Set("suppressed".into()),
+        suppress_reason: Set(Some("maintenance".into())),
+        inhibitable: Set(false),
+        deliver_after: Set(agora.into()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+
+    assert_eq!(revival::revive(&db, agora).await.unwrap(), 1);
+    let linha = notification_outbox::Entity::find_by_id(linha.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(linha.status, "pending");
+    assert_eq!(linha.suppress_reason, None);
+    assert_eq!(linha.metadata[revival::REVIVAL]["reason"], "maintenance");
+    assert_eq!(revival::events_of(&db, &[linha]).await.unwrap().len(), 1);
+
+    db.close().await.ok();
+    banco.apagar().await;
+}

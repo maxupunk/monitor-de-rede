@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/latest_request.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/models/diagnostics_models.dart';
 
@@ -507,8 +508,16 @@ class DnsPerformanceNotifier extends Notifier<DnsPerformanceState> {
   @override
   DnsPerformanceState build() => const DnsPerformanceState();
 
+  /// Histórico e benchmark disputam o mesmo cartão: vale o último pedido.
+  final LatestRequest _request = LatestRequest();
+
   Future<void> fetchPerformance({int hours = 24}) async {
-    state = state.copyWith(loading: true, clearError: true);
+    final ticket = _request.begin();
+    state = state.copyWith(
+      loading: true,
+      benchmarking: false,
+      clearError: true,
+    );
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -516,6 +525,7 @@ class DnsPerformanceNotifier extends Notifier<DnsPerformanceState> {
             '/dns/performance',
             queryParameters: <String, dynamic>{'hours': hours},
           );
+      if (!_request.isCurrent(ticket)) return;
       final map = asJsonMap(raw);
       state = state.copyWith(
         ranking: asJsonMapList(
@@ -531,6 +541,7 @@ class DnsPerformanceNotifier extends Notifier<DnsPerformanceState> {
         loading: false,
       );
     } catch (err) {
+      if (!_request.isCurrent(ticket)) return;
       state = state.copyWith(loading: false, error: describeError(err));
     }
   }
@@ -538,7 +549,12 @@ class DnsPerformanceNotifier extends Notifier<DnsPerformanceState> {
   Future<void> runBenchmark({
     Map<String, dynamic> payload = const <String, dynamic>{},
   }) async {
-    state = state.copyWith(benchmarking: true, clearError: true);
+    final ticket = _request.begin();
+    state = state.copyWith(
+      benchmarking: true,
+      loading: false,
+      clearError: true,
+    );
     try {
       final raw = await ref
           .read(apiClientProvider)
@@ -547,6 +563,7 @@ class DnsPerformanceNotifier extends Notifier<DnsPerformanceState> {
             data: payload,
             timeout: const Duration(seconds: 45),
           );
+      if (!_request.isCurrent(ticket)) return;
       final map = asJsonMap(raw);
       state = state.copyWith(
         ranking: asJsonMapList(
@@ -557,6 +574,7 @@ class DnsPerformanceNotifier extends Notifier<DnsPerformanceState> {
         benchmarking: false,
       );
     } catch (err) {
+      if (!_request.isCurrent(ticket)) return;
       state = state.copyWith(benchmarking: false, error: describeError(err));
     }
   }

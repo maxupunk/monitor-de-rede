@@ -47,10 +47,16 @@ pub async fn deliver<C: ConnectionTrait>(
     }
     match notice {
         Notice::Event { id, event, .. } => {
-            if id.is_some_and(|id| !seen.insert(id)) {
+            if id.is_some_and(|id| seen.contains(id)) {
                 return Ok(());
             }
-            if let Some(event) = resolve(db, id, event).await? {
+            // Só conta como entregue depois de carregado: com o banco fora
+            // aqui, a releitura da reconexão ainda precisa achar este id.
+            let event = resolve(db, id, event).await?;
+            if let Some(id) = id {
+                seen.insert(id);
+            }
+            if let Some(event) = event {
                 bus.publish_local(event);
             }
         }
@@ -88,13 +94,16 @@ pub async fn replay_since<C: ConnectionTrait>(
     since: DateTime<Utc>,
     seen: &mut RecentIds,
 ) -> AppResult<u64> {
-    let rows = event_outbox::Entity::find()
+    // Os mais recentes, entregues na ordem: numa lacuna maior que o teto, é o
+    // começo dela que já não interessa.
+    let mut rows = event_outbox::Entity::find()
         .filter(event_outbox_entity::Column::CreatedAt.gte(since - REPLAY_MARGIN))
         .filter(event_outbox_entity::Column::Origin.ne(bus.origin()))
-        .order_by_asc(event_outbox_entity::Column::Id)
+        .order_by_desc(event_outbox_entity::Column::Id)
         .limit(REPLAY_LIMIT)
         .all(db)
         .await?;
+    rows.reverse();
     let mut delivered = 0_u64;
     for row in rows {
         let event = row_event(row.r#type, row.payload, row.created_at.with_timezone(&Utc));
@@ -378,5 +387,56 @@ mod tests {
         assert_eq!(tab.try_recv().unwrap().event_type, "wifi:ap");
         assert!(tab.try_recv().is_err());
         assert_eq!(bus.current_snapshots().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn aviso_que_o_banco_nao_carregou_ainda_vale_na_releitura() {
+        let db = outbox().await;
+        let bus = EventBus::create();
+        let mut tab = bus.subscribe();
+        let mut seen = RecentIds::with_capacity(8);
+        let id = insert_row(&db, "outro", &event("device:status", 1), None)
+            .await
+            .unwrap();
+        let sem_banco = Database::connect("sqlite::memory:").await.unwrap();
+        let notice = Notice::Event {
+            origin: "outro".into(),
+            id: Some(id),
+            event: None,
+        };
+        deliver(&sem_banco, &bus, notice, &mut seen)
+            .await
+            .expect_err("a tabela não existe nesse banco");
+
+        replay_since(&db, &bus, Utc::now(), &mut seen)
+            .await
+            .unwrap();
+        assert_eq!(tab.try_recv().unwrap().event_type, "device:status");
+    }
+
+    #[tokio::test]
+    async fn lacuna_maior_que_o_teto_entrega_o_fim_dela() {
+        let db = outbox().await;
+        let bus = EventBus::create();
+        let mut tab = bus.subscribe();
+        let mut seen = RecentIds::with_capacity(RECENT_IDS);
+        let total = i64::try_from(REPLAY_LIMIT).unwrap() + 5;
+        for value in 0..total {
+            insert_row(&db, "outro", &event("a", value), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            replay_since(&db, &bus, Utc::now(), &mut seen)
+                .await
+                .unwrap(),
+            REPLAY_LIMIT
+        );
+        let mut valores = Vec::new();
+        while let Ok(event) = tab.try_recv() {
+            valores.push(event.payload["v"].as_i64().unwrap());
+        }
+        assert_eq!(valores.first(), Some(&5), "o começo é que fica de fora");
+        assert_eq!(valores.last(), Some(&(total - 1)));
     }
 }

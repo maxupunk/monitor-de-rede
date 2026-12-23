@@ -80,6 +80,7 @@ pub async fn run_client(
         report.set_rx(outcome.received, outcome.elapsed);
     }
     report.samples = outcome.samples;
+    report.interrupted = outcome.peer_left;
     Ok(report)
 }
 

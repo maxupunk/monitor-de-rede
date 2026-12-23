@@ -41,6 +41,7 @@ use super::{
         HealthSampler, HealthTarget, LinkTestHealthEvent, LinkTestHealthPhase,
         MAX_HEALTH_PER_DEVICE,
     },
+    janitor::CLEANUP_RETRY_MINUTES,
     model::{
         as_db, LinkTestFlow, LinkTestHealthSample, LinkTestLegKind, LinkTestRole, LinkTestSample,
         LinkTestSampleEvent, LinkTestSide, LinkTestSpec, LinkTestStage, LinkTestStageKey,
@@ -66,7 +67,7 @@ use netmonitor_network::throughput::{
     btest::{self, ArmedSession, BtestAuth},
     driver::DriveRequest,
     is_cancelled, sample_channel, Flow, TestDirection, TestProtocol, ThroughputEngine,
-    ThroughputSample, ThroughputSpec,
+    ThroughputReport, ThroughputSample, ThroughputSpec,
 };
 
 /// Amostras guardadas por sentido de uma perna.
@@ -365,6 +366,51 @@ fn measured_from_run(output: Option<Value>) -> Result<Measured, StageError> {
         ))
     } else {
         Ok(measured)
+    }
+}
+
+/// Quanto da duração pedida a medida precisa cobrir para valer.
+const MIN_COVERAGE: f64 = 0.5;
+/// O mesmo quando se **sabe** que a conexão caiu: só o finzinho perdido passa.
+const MIN_COVERAGE_INTERRUPTED: f64 = 0.9;
+
+/// Medida do motor nativo que terminou bem. A conexão que abriu e não passou
+/// nada, ou que caiu no começo, também termina "bem" — com uma média de zero
+/// ou do pedaço que durou. Nenhuma das duas é o resultado do enlace.
+fn measured_from_report(report: &ThroughputReport, duration_s: u8) -> Result<Measured, StageError> {
+    let measured = Measured {
+        tx_bps: report.tx_bps,
+        rx_bps: report.rx_bps,
+        retransmits: report.retransmits,
+    };
+    if measured.is_empty() {
+        return Err(StageError::Failed(
+            "a conexão de teste abriu, mas nenhum byte passou".to_owned(),
+        ));
+    }
+    let covered = [
+        (report.tx_bytes, report.tx_bps),
+        (report.rx_bytes, report.rx_bps),
+    ]
+    .into_iter()
+    .filter_map(|(bytes, bps)| {
+        let bps = bps.filter(|bps| *bps > 0.0 && bytes > 0)?;
+        Some(bytes as f64 * 8.0 / bps)
+    })
+    .reduce(f64::max);
+    let required = if report.interrupted {
+        MIN_COVERAGE_INTERRUPTED
+    } else {
+        MIN_COVERAGE
+    };
+    match covered {
+        Some(seconds) if seconds < f64::from(duration_s) * required => {
+            Err(StageError::Failed(format!(
+                "a conexão de teste caiu após {seconds:.1} s de {duration_s} s: a média desse \
+                 pedaço não vale como resultado"
+            )))
+        }
+        _ => Ok(measured),
     }
 }
 
@@ -870,7 +916,11 @@ impl Job {
                     action: serve_action,
                     params,
                     progress: None,
-                    cancel: self.reservation.cancel.clone(),
+                    // Token próprio, como no `stop`: interrompido no meio, o
+                    // equipamento ficaria mexido (btest sem autenticação) e
+                    // sem o `handle` que desfaz. Cancelado, o teste não mede
+                    // e segue direto para o encerramento.
+                    cancel: CancellationToken::new(),
                 };
                 match self.invoke(idx, &[key], call).await {
                     Ok(run) if run.status == RunStatus::Succeeded => {
@@ -1126,8 +1176,16 @@ impl Job {
                     cancel: self.reservation.cancel.clone(),
                 };
                 if let Served::Armed(session) = served {
-                    self.run_against_armed(idx, &keys, call, session, driver_side, seq)
-                        .await
+                    self.run_against_armed(
+                        idx,
+                        &keys,
+                        call,
+                        session,
+                        driver_side,
+                        seq,
+                        spec.duration_s,
+                    )
+                    .await
                 } else {
                     let (progress_tx, progress_rx) = mpsc::unbounded_channel::<ProgressSample>();
                     call.progress = Some(progress_tx);
@@ -1247,18 +1305,16 @@ impl Job {
             .await;
         drop(sink);
         drain(forwarder).await;
-        result
-            .map(|report| Measured {
-                tx_bps: report.tx_bps,
-                rx_bps: report.rx_bps,
-                retransmits: report.retransmits,
-            })
-            .map_err(|error| StageError::from_error(&error))
+        measured_from_report(
+            &result.map_err(|error| StageError::from_error(&error))?,
+            spec.duration_s,
+        )
     }
 
     /// O MikroTik dirige contra o servidor armado da central: a medida
     /// oficial é a do servidor (mesmo ponto de vista: o do cliente); a saída
     /// do plugin fica de reserva.
+    #[allow(clippy::too_many_arguments)]
     async fn run_against_armed(
         &mut self,
         idx: usize,
@@ -1267,6 +1323,7 @@ impl Job {
         session: &mut ArmedSession,
         driver_side: LinkTestSide,
         seq: u32,
+        duration_s: u8,
     ) -> Result<Measured, StageError> {
         let samples = std::mem::replace(&mut session.samples, mpsc::unbounded_channel().1);
         let forwarder = forward_samples(
@@ -1303,11 +1360,17 @@ impl Job {
             }
         }
         match (server, plugin) {
-            (Ok(report), _) => Ok(Measured {
-                tx_bps: report.tx_bps,
-                rx_bps: report.rx_bps,
-                retransmits: report.retransmits,
-            }),
+            (Ok(report), plugin) => {
+                measured_from_report(&report, duration_s).map_err(|error| match plugin {
+                    // Cancelado ou com falha no equipamento: o motivo dele
+                    // diz por que a medida parou.
+                    Ok(run) if run.status != RunStatus::Succeeded => {
+                        StageError::from_outcome(&run, "A medida")
+                    }
+                    Err(failure) => StageError::from_error(&failure),
+                    Ok(_) => error,
+                })
+            }
             (Err(error), Ok(run)) if run.status == RunStatus::Succeeded => {
                 measured_from_run(run.output).map_err(|_| StageError::from_error(&error))
             }
@@ -1387,8 +1450,8 @@ impl Job {
                             key,
                             LinkTestStepStatus::Failed,
                             Some(format!(
-                                "{message}; a limpeza fica pendente e é refeita no próximo início \
-                                 do servidor"
+                                "{message}; a limpeza fica pendente e é refeita sozinha, a cada \
+                                 {CLEANUP_RETRY_MINUTES} minutos, até dar certo"
                             )),
                         )
                         .await;
@@ -1671,5 +1734,21 @@ mod tests {
             port: 1,
         };
         assert!(ruim.socket().is_err());
+    }
+
+    fn report(seconds: u64, interrupted: bool) -> ThroughputReport {
+        ThroughputReport {
+            tx_bps: Some(8_000_000.0),
+            tx_bytes: seconds * 1_000_000,
+            interrupted,
+            ..ThroughputReport::empty(ThroughputEngine::Btest)
+        }
+    }
+
+    #[test]
+    fn queda_conhecida_exige_quase_toda_a_duracao() {
+        assert!(measured_from_report(&report(7, false), 10).is_ok());
+        assert!(measured_from_report(&report(7, true), 10).is_err());
+        assert!(measured_from_report(&report(10, true), 10).is_ok());
     }
 }

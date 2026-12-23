@@ -177,21 +177,21 @@ class PlaybookSummary {
 class QuickPingRtt {
   const QuickPingRtt({
     required this.minMs,
-    required this.avgMs,
-    required this.maxMs,
+    required this.p50Ms,
+    required this.p95Ms,
   });
 
   final double minMs;
-  final double avgMs;
-  final double maxMs;
+  final double p50Ms;
+  final double p95Ms;
 
   static QuickPingRtt? tryFromJson(Object? raw) {
     if (raw is! Map) return null;
     final json = Map<String, dynamic>.from(raw);
     return QuickPingRtt(
       minMs: parseDoubleOrNull(json['minMs']) ?? 0,
-      avgMs: parseDoubleOrNull(json['avgMs']) ?? 0,
-      maxMs: parseDoubleOrNull(json['maxMs']) ?? 0,
+      p50Ms: parseDoubleOrNull(json['p50Ms']) ?? 0,
+      p95Ms: parseDoubleOrNull(json['p95Ms']) ?? 0,
     );
   }
 }
@@ -226,12 +226,21 @@ class QuickPingReport {
   final String capacityNote;
   final String verdict;
 
+  /// Fila no caminho, como a tela mostra; nulo sem medida ou nível conhecido.
+  String? get queueingLabel => switch (queueingLevel) {
+    'ok' => 'Sem fila',
+    'moderado' => 'Moderada',
+    'alto' => 'Alta',
+    _ => null,
+  };
+
   factory QuickPingReport.fromJson(Map<String, dynamic> json) {
     final cap = json['capacity'];
+    final queueing = json['queueing'];
     String? capLabel;
     if (cap is Map) {
-      final minM = parseDoubleOrNull(cap['minMbps']);
-      final maxM = parseDoubleOrNull(cap['maxMbps']);
+      final minM = parseDoubleOrNull(cap['lowMbps']);
+      final maxM = parseDoubleOrNull(cap['highMbps']);
       if (minM != null && maxM != null) {
         capLabel =
             '${formatDecimal(minM, maxDigits: 0)}–${formatDecimal(maxM, maxDigits: 0)} Mbps';
@@ -250,7 +259,7 @@ class QuickPingReport {
       small: QuickPingRtt.tryFromJson(json['small']),
       large: QuickPingRtt.tryFromJson(json['large']),
       jitterMs: parseDoubleOrNull(json['jitterMs']),
-      queueingLevel: json['queueing']?.toString(),
+      queueingLevel: queueing is Map ? queueing['level'] as String? : null,
       deltaMinMs: parseDoubleOrNull(json['deltaMinMs']),
       capacityLabel: capLabel,
       capacityNote: (json['capacityNote'] as String?) ?? '',

@@ -110,6 +110,16 @@ fn next_run_utc(
     ))
 }
 
+/// De onde conta o intervalo depois de um disparo: do horário marcado, para o
+/// atraso de cada conferência (até um minuto) não se acumular; se o servidor
+/// ficou parado por um intervalo inteiro, de agora.
+fn anchor(row: &link_test_schedules::Model, now: DateTime<Utc>) -> DateTime<Utc> {
+    row.next_run_at
+        .map(|marked| marked.to_utc())
+        .filter(|marked| now - *marked < chrono::Duration::minutes(i64::from(row.interval_minutes)))
+        .unwrap_or(now)
+}
+
 /// O pedido de teste que o agendamento repete.
 #[must_use]
 pub fn request_of(row: &link_test_schedules::Model) -> LinkTestRequest {
@@ -355,6 +365,7 @@ pub async fn run_due(env: Arc<LinkTestEnv>, now: DateTime<Utc>) -> AppResult<usi
             active.update(&env.db).await?;
             continue;
         }
+        let next = next_run_utc(anchor(&row, now), row.interval_minutes, window);
         let request = request_of(&row);
         let requester = Requester {
             origin: LinkTestOrigin::Schedule,
@@ -365,8 +376,7 @@ pub async fn run_due(env: Arc<LinkTestEnv>, now: DateTime<Utc>) -> AppResult<usi
             Ok(_) => {
                 started += 1;
                 active.last_run_at = Set(Some(now.into()));
-                active.next_run_at =
-                    Set(Some(next_run_utc(now, row.interval_minutes, window).into()));
+                active.next_run_at = Set(Some(next.into()));
             }
             // Ocupado agora: tenta de novo em alguns minutos.
             Err(AppError::Conflict(reason)) => {
@@ -377,8 +387,7 @@ pub async fn run_due(env: Arc<LinkTestEnv>, now: DateTime<Utc>) -> AppResult<usi
             }
             Err(AppError::Internal(error)) => {
                 tracing::warn!(%error, schedule_id = row.id, "falha ao disparar agendamento de teste de enlace");
-                active.next_run_at =
-                    Set(Some(next_run_utc(now, row.interval_minutes, window).into()));
+                active.next_run_at = Set(Some(next.into()));
             }
             // O plano não roda (bloqueio, enlace apagado): o motivo vai ao
             // histórico, como um teste que falhou.
@@ -400,8 +409,7 @@ pub async fn run_due(env: Arc<LinkTestEnv>, now: DateTime<Utc>) -> AppResult<usi
                 active.last_run_at = Set(Some(now.into()));
                 active.last_test_id = Set(Some(failed.id));
                 active.last_status = Set(Some(as_db(&LinkTestStatus::Failed)));
-                active.next_run_at =
-                    Set(Some(next_run_utc(now, row.interval_minutes, window).into()));
+                active.next_run_at = Set(Some(next.into()));
             }
         }
         active.update(&env.db).await?;

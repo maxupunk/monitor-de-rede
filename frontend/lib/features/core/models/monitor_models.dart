@@ -63,6 +63,9 @@ class MonitorStats {
   final int totalChecks;
   final int upChecks;
 
+  /// Sem nenhuma checagem, o percentual não diz nada (o padrão é 100).
+  bool get hasData => totalChecks > 0;
+
   factory MonitorStats.fromJson(Map<String, dynamic> json) {
     return MonitorStats(
       avgLatency: parseDoubleOrNull(json['avgLatency']),
@@ -228,6 +231,7 @@ class MonitorModel {
       'traffic',
       'temperature',
       'disk',
+      'sensor',
     };
     return modes.contains(snmpMode);
   }
@@ -235,6 +239,10 @@ class MonitorModel {
   bool get isTrafficMonitor =>
       type == 'snmp' &&
       (snmpMode == 'interface_traffic' || snmpMode == 'traffic');
+
+  /// O resultado mais novo conhecido; os ids da central só crescem.
+  int get latestResultId =>
+      recentResults.fold(0, (max, r) => r.id > max ? r.id : max);
 
   String get normalizedStatus {
     if (!isEnabled) return 'disabled';
@@ -263,6 +271,7 @@ class MonitorModel {
     bool? isEnabled,
     String? lastCheckedAt,
     double? lastLatencyMs,
+    bool clearLastLatency = false,
     String? deviceName,
     String? probeName,
     List<MonitorResult>? recentResults,
@@ -290,7 +299,9 @@ class MonitorModel {
       status: status ?? this.status,
       isEnabled: isEnabled ?? this.isEnabled,
       lastCheckedAt: lastCheckedAt ?? this.lastCheckedAt,
-      lastLatencyMs: lastLatencyMs ?? this.lastLatencyMs,
+      lastLatencyMs: clearLastLatency
+          ? null
+          : (lastLatencyMs ?? this.lastLatencyMs),
       deviceName: deviceName ?? this.deviceName,
       probeName: probeName ?? this.probeName,
       recentResults: recentResults ?? this.recentResults,
@@ -382,6 +393,10 @@ class MonitorUptimeResponse {
   final int unknownChecks;
   final double? avgLatencyMs;
 
+  /// Alguma checagem do período teve veredito. Só com `unknown`, a central
+  /// devolve 100%, e isso não é disponibilidade.
+  bool get hasData => totalChecks - unknownChecks > 0;
+
   factory MonitorUptimeResponse.fromJson(Map<String, dynamic> json) {
     return MonitorUptimeResponse(
       monitorId: parseIntOrNull(json['monitorId']) ?? 0,
@@ -445,6 +460,13 @@ class DeviceRefOption {
   final String name;
   final String? ipAddress;
   final String? status;
+
+  DeviceRefOption copyWith({String? status}) => DeviceRefOption(
+    id: id,
+    name: name,
+    ipAddress: ipAddress,
+    status: status ?? this.status,
+  );
 
   factory DeviceRefOption.fromJson(Map<String, dynamic> json) {
     return DeviceRefOption(

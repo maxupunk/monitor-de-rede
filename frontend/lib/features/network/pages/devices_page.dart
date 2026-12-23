@@ -7,6 +7,7 @@ import 'package:netmonitor_app/core/utils/network_address_utils.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
 import 'package:netmonitor_app/features/network/providers/sites_networks_provider.dart';
+import 'package:netmonitor_app/features/network/widgets/device_delete_dialog.dart';
 import 'package:netmonitor_app/features/network/widgets/device_form_sheet.dart';
 import 'package:netmonitor_app/features/network/widgets/diagnostics_dialogs.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -42,9 +43,28 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
   }
 
   @override
+  void didUpdateWidget(covariant DevicesPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialSiteId != oldWidget.initialSiteId) {
+      _siteFilter = widget.initialSiteId;
+    }
+  }
+
+  @override
   void dispose() {
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _clearAllFilters() {
+    _searchCtrl.clear();
+    setState(() {
+      _statusFilter = 'all';
+      _typeFilter = 'all';
+      _siteFilter = null;
+      _networkFilter = null;
+      _vendorFilter = 'all';
+    });
   }
 
   Future<void> _openBatchParentSheet(List<DeviceModel> allDevices) async {
@@ -187,30 +207,18 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       final ok = await ref
           .read(devicesProvider.notifier)
           .batchSetParent(selectedIds.toList(growable: false), chosenParentId);
-      if (ok && mounted) {
+      if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Hierarquia atualizada em lote.')),
+          SnackBar(
+            content: Text(
+              ok
+                  ? 'Hierarquia atualizada em lote.'
+                  : 'Não foi possível atualizar a hierarquia. '
+                        '${ref.read(devicesProvider).error ?? ''}',
+            ),
+          ),
         );
       }
-    }
-  }
-
-  Future<void> _confirmDelete(DeviceModel device) async {
-    final ok = await showConfirmActionDialog(
-      context: context,
-      title: 'Excluir dispositivo',
-      message:
-          'Deseja remover "${device.name}" e todos os seus monitores associados?',
-      confirmLabel: 'Excluir',
-    );
-    if (!ok) return;
-    final deleted = await ref
-        .read(devicesProvider.notifier)
-        .deleteDevice(device.id);
-    if (deleted && mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('"${device.name}" removido.')));
     }
   }
 
@@ -236,7 +244,9 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       if (_typeFilter != 'all' && d.type != _typeFilter) return false;
       if (_siteFilter != null && d.siteId != _siteFilter) return false;
       if (_networkFilter != null && d.networkId != _networkFilter) return false;
-      if (_vendorFilter != 'all' && d.vendor != _vendorFilter) return false;
+      if (_vendorFilter != 'all' && d.vendor?.trim() != _vendorFilter) {
+        return false;
+      }
       if (query.isNotEmpty) {
         final haystack = [
           d.name,
@@ -271,7 +281,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
       ('online', 'Online (${state.onlineCount})'),
       ('offline', 'Offline (${state.offlineCount})'),
       ('warning', 'Atenção (${state.warningCount})'),
-      if (state.unknownCount > 0) ('unknown', 'Desc. (${state.unknownCount})'),
+      if (state.unknownCount > 0)
+        ('unknown', 'Sem dados (${state.unknownCount})'),
     ];
 
     final activeSiteName = _siteFilter != null
@@ -599,10 +610,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                       onTap: () => setState(() => _statusFilter = 'offline'),
                     ),
                     KpiCard(
-                      label: 'Atenção / Desc.',
-                      value: formatInteger(
-                        state.warningCount + state.unknownCount,
-                      ),
+                      label: 'Atenção',
+                      value: formatInteger(state.warningCount),
                       icon: Icons.warning_amber_outlined,
                       tone: SemanticTone.warning,
                       onTap: () => setState(() => _statusFilter = 'warning'),
@@ -611,27 +620,57 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                 ),
               ],
               const SizedBox(height: 12),
+              if (state.loadError != null &&
+                  state.items.isNotEmpty) ...<Widget>[
+                InlineErrorPanel(
+                  message:
+                      'Não foi possível atualizar a lista; os dados abaixo podem estar desatualizados. ${state.loadError}',
+                  onRetry: () =>
+                      ref.read(devicesProvider.notifier).fetchDevices(),
+                ),
+                const SizedBox(height: 12),
+              ],
               if (state.loading && state.items.isEmpty)
                 const LoadingStateView(message: 'Carregando dispositivos...')
-              else if (state.error != null && state.items.isEmpty)
+              else if (state.loadError != null && state.items.isEmpty)
                 ErrorStateView(
-                  message: state.error!,
+                  message: state.loadError!,
                   onRetry: () =>
                       ref.read(devicesProvider.notifier).fetchDevices(),
                 )
               else if (filtered.isEmpty)
                 EmptyStateView(
-                  title: 'Nenhum dispositivo encontrado',
+                  title: state.items.isEmpty
+                      ? 'Nenhum dispositivo cadastrado'
+                      : 'Nenhum dispositivo com esses filtros',
                   description: state.items.isEmpty
                       ? 'Cadastre seu primeiro equipamento ou execute uma descoberta de rede.'
                       : 'Ajuste os filtros para visualizar outros dispositivos.',
                   icon: Icons.devices_other_outlined,
-                  action: canWrite
-                      ? FilledButton.icon(
-                          onPressed: () =>
-                              showDeviceFormSheet(context: context),
-                          icon: const Icon(Icons.add),
-                          label: const Text('Novo Dispositivo'),
+                  action: state.items.isNotEmpty
+                      ? OutlinedButton.icon(
+                          onPressed: _clearAllFilters,
+                          icon: const Icon(Icons.filter_alt_off_outlined),
+                          label: const Text('Limpar filtros'),
+                        )
+                      : canWrite
+                      ? Wrap(
+                          alignment: WrapAlignment.center,
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: <Widget>[
+                            FilledButton.icon(
+                              onPressed: () => context.go('/discovery'),
+                              icon: const Icon(Icons.radar),
+                              label: const Text('Descobrir na rede'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: () =>
+                                  showDeviceFormSheet(context: context),
+                              icon: const Icon(Icons.add),
+                              label: const Text('Cadastrar manualmente'),
+                            ),
+                          ],
                         )
                       : null,
                 )
@@ -652,7 +691,8 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
                             context: context,
                             existing: device,
                           ),
-                          onDelete: () => _confirmDelete(device),
+                          onDelete: () =>
+                              confirmAndDeleteDevice(context, ref, device),
                         );
                       })
                       .toList(growable: false),
@@ -796,7 +836,7 @@ class _DeviceCard extends StatelessWidget {
                     child: Wrap(
                       spacing: 2,
                       children: <Widget>[
-                        if (device.hasIp && !device.isSystem)
+                        if (canWrite && device.hasIp && !device.isSystem)
                           IconButton(
                             tooltip: 'Ping rápido',
                             visualDensity: VisualDensity.compact,

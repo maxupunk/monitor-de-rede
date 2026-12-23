@@ -6,20 +6,20 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::vendors;
 use netmonitor_core::{
     alerts::contracts::AlertStatus,
     events::EventBus,
     models::_entities::{
-        alert_events, device_interfaces, devices, discovery_results, discovery_runs,
+        alert_events, device_interfaces, devices, discovery_results, discovery_runs, networks,
     },
     network_tools::{
         nat::can_inspect_l2,
         neighbor_cache::{self, NeighborEntry},
     },
-    shared::{errors::AppResult, transaction::begin_write},
+    shared::{cidr::is_ip_in_cidr, errors::AppResult, transaction::begin_write},
 };
 
 /// Tipo de anomalia identificada na camada de rede.
@@ -72,15 +72,62 @@ pub async fn analyze_network_conflicts(
         .filter(NeighborEntry::is_fresh)
         .collect();
 
+    conflicts_between(db, fresh, current_run).await
+}
+
+/// A avaliação sem o kernel: a tabela ARP de agora (`fresh`) e as varreduras
+/// gravadas.
+async fn conflicts_between(
+    db: &DatabaseConnection,
+    fresh: Vec<NeighborEntry>,
+    current_run: Option<i64>,
+) -> AppResult<Vec<NetworkConflict>> {
     // Complementa com a última varredura de cada rede (não um corte de 24h:
     // uma rede varrida menos de uma vez por dia não alterna o alerta entre
     // resolvido e recriado). A varredura é mais antiga que a tabela ARP: onde
     // as duas divergem, vale a tabela.
-    let scanned = latest_run_results_with_mac(db, current_run)
-        .await
-        .unwrap_or_default()
+    let mut by_run = BTreeMap::<i64, Vec<discovery_results::Model>>::new();
+    for result in latest_run_results_with_mac(db, current_run).await? {
+        by_run
+            .entry(result.discovery_run_id)
+            .or_default()
+            .push(result);
+    }
+    let network_of_run: HashMap<i64, i64> = discovery_runs::Entity::find()
+        .filter(discovery_runs::Column::Id.is_in(by_run.keys().copied()))
+        .all(db)
+        .await?
         .into_iter()
-        .filter_map(|disc| {
+        .map(|run| (run.id, run.network_id))
+        .collect();
+    let networks: HashMap<i64, networks::Model> = networks::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|network| (network.id, network))
+        .collect();
+    let remote: HashSet<i64> = networks
+        .values()
+        .filter(|network| network.probe_id.is_some())
+        .map(|network| network.id)
+        .collect();
+
+    let mut local = fresh.clone();
+    let mut conflicts = Vec::new();
+    // Da varredura mais nova para a mais antiga: em redes que se sobrepõem, a
+    // observação velha não contradiz a nova.
+    for (run_id, results) in by_run.into_iter().rev() {
+        let Some(network) = network_of_run.get(&run_id).and_then(|id| networks.get(id)) else {
+            continue;
+        };
+        // O segmento físico: a interface por onde a central vê essa rede, ou a
+        // própria rede quando nenhum vizinho dela está na tabela.
+        let interface = fresh
+            .iter()
+            .find(|neighbor| in_network(&neighbor.ip_address, &network.cidr))
+            .and_then(|neighbor| neighbor.interface.clone())
+            .unwrap_or_else(|| format!("rede {}", network.id));
+        let entries = results.into_iter().filter_map(|disc| {
             let mac = disc
                 .mac_address
                 .as_deref()
@@ -88,14 +135,60 @@ pub async fn analyze_network_conflicts(
             Some(NeighborEntry {
                 ip_address: disc.ip_address,
                 mac_address: mac,
-                interface: None,
+                interface: Some(interface.clone()),
                 state: Some("DISCOVERED".into()),
             })
         });
+        if remote.contains(&network.id) {
+            // Rede vista só pelo agente dela: outra camada 2, com os seus
+            // próprios IPs. Nunca se cruza com a da central.
+            let entries = neighbor_cache::dedup_neighbors(entries.collect());
+            for mut conflict in
+                evaluate_segment(db, &entries, |device| device.network_id == Some(network.id))
+                    .await?
+            {
+                conflict.id = format!("{}_rede_{}", conflict.id, network.id);
+                conflicts.push(conflict);
+            }
+        } else {
+            local = neighbor_cache::overlay_newer(local, entries);
+        }
+    }
+    let local = neighbor_cache::dedup_neighbors(local);
+    conflicts.extend(
+        evaluate_segment(db, &local, |device| {
+            device.network_id.is_none_or(|id| !remote.contains(&id))
+        })
+        .await?,
+    );
+    Ok(conflicts)
+}
 
-    let neighbors = neighbor_cache::overlay_newer(fresh, scanned);
-    let deduped = neighbor_cache::dedup_neighbors(neighbors);
-    evaluate_conflicts_pure(db, &deduped).await
+fn in_network(ip: &str, cidr: &str) -> bool {
+    ip.parse()
+        .is_ok_and(|ip| is_ip_in_cidr(ip, cidr).unwrap_or(false))
+}
+
+/// O mesmo MAC em mais de um IPv4 do **mesmo** segmento. IPv6 fica de fora
+/// (todo aparelho tem vários endereços por interface) e o roteador que atende
+/// cada VLAN com o mesmo MAC não é clone.
+fn duplicates_by_segment(neighbors: &[NeighborEntry]) -> BTreeMap<String, Vec<String>> {
+    let mut segments = BTreeMap::<Option<&str>, Vec<NeighborEntry>>::new();
+    for neighbor in neighbors {
+        if neighbor.ip_address.parse::<std::net::Ipv4Addr>().is_ok() {
+            segments
+                .entry(neighbor.interface.as_deref())
+                .or_default()
+                .push(neighbor.clone());
+        }
+    }
+    let mut duplicates = BTreeMap::new();
+    for entries in segments.values() {
+        for (mac, ips) in neighbor_cache::find_mac_duplicates(entries) {
+            duplicates.entry(mac).or_insert(ips);
+        }
+    }
+    duplicates
 }
 
 /// Os resultados com MAC da última run concluída de cada rede — ou de
@@ -130,10 +223,12 @@ async fn latest_run_results_with_mac(
         .await?)
 }
 
-/// Avalia conflitos contra uma lista de vizinhos (função isolada e testável).
-pub async fn evaluate_conflicts_pure(
+/// Avalia os vizinhos de uma camada 2 contra os dispositivos cadastrados nela
+/// (`in_segment`).
+async fn evaluate_segment(
     db: &DatabaseConnection,
     neighbors: &[NeighborEntry],
+    in_segment: impl Fn(&devices::Model) -> bool,
 ) -> AppResult<Vec<NetworkConflict>> {
     let mut conflicts = Vec::new();
     let now_str = Utc::now().to_rfc3339();
@@ -147,7 +242,7 @@ pub async fn evaluate_conflicts_pure(
 
     let mut device_by_ip: HashMap<String, devices::Model> = HashMap::new();
     let mut device_by_id: HashMap<i64, devices::Model> = HashMap::new();
-    for dev in all_devices {
+    for dev in all_devices.into_iter().filter(|dev| in_segment(dev)) {
         if let Some(ref ip) = dev.ip_address {
             if !ip.is_empty() {
                 device_by_ip.insert(ip.clone(), dev.clone());
@@ -158,7 +253,10 @@ pub async fn evaluate_conflicts_pure(
 
     let mut macs_by_device: HashMap<i64, Vec<String>> = HashMap::new();
     let mut device_by_mac: HashMap<String, i64> = HashMap::new();
-    for intf in all_interfaces {
+    for intf in all_interfaces
+        .into_iter()
+        .filter(|intf| device_by_id.contains_key(&intf.device_id))
+    {
         if let Some(ref raw_mac) = intf.mac_address {
             if let Some(mac) = neighbor_cache::normalize_mac(raw_mac) {
                 macs_by_device
@@ -208,7 +306,7 @@ pub async fn evaluate_conflicts_pure(
     }
 
     // 3. DETECÇÃO DE MAC DUPLICADO / CLONE DE MAC (Mesmo MAC ativo em múltiplos IPs)
-    let mac_duplicates = neighbor_cache::find_mac_duplicates(neighbors);
+    let mac_duplicates = duplicates_by_segment(neighbors);
     for (mac, ips) in mac_duplicates {
         let dev_id = device_by_mac.get(&mac).copied();
         let dev = dev_id.and_then(|id| device_by_id.get(&id));
@@ -355,7 +453,6 @@ mod tests {
     use super::*;
 
     use crate::migrations::{MigratorTrait, TestMigrator};
-    use netmonitor_core::models::_entities::networks;
 
     async fn db() -> DatabaseConnection {
         let mut options = sea_orm::ConnectOptions::new("sqlite::memory:".to_owned());
@@ -452,6 +549,114 @@ mod tests {
             .collect();
         macs.sort();
         assert_eq!(macs, ["aa:aa:aa:aa:aa:02", "aa:aa:aa:aa:aa:04"]);
+    }
+
+    fn vizinho(ip: &str, mac: &str, interface: &str) -> NeighborEntry {
+        NeighborEntry {
+            ip_address: ip.into(),
+            mac_address: mac.into(),
+            interface: Some(interface.into()),
+            state: Some("REACHABLE".into()),
+        }
+    }
+
+    async fn na_rede_do_probe(db: &DatabaseConnection, network_id: i64) {
+        let probe = netmonitor_core::models::_entities::probes::ActiveModel {
+            name: Set("Filial".into()),
+            token_hash: Set("hash".into()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        networks::ActiveModel {
+            id: Set(network_id),
+            probe_id: Set(Some(probe.id)),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+    }
+
+    /// Duas filiais usam 192.168.0.0/24: o .10 de uma não colide com o da outra.
+    #[tokio::test]
+    async fn mesma_faixa_em_sites_diferentes_nao_e_colisao() {
+        let db = db().await;
+        let matriz = network(&db, "192.168.0.0/24").await;
+        let filial = network(&db, "192.168.0.0/24").await;
+        na_rede_do_probe(&db, filial).await;
+        run_with(&db, matriz, "completed", "aa:aa:aa:aa:aa:01").await;
+        run_with(&db, filial, "completed", "aa:aa:aa:aa:aa:02").await;
+        let device = devices::ActiveModel {
+            name: Set("Servidor".into()),
+            r#type: Set("server".into()),
+            ip_address: Set(Some("192.168.0.10".into())),
+            network_id: Set(Some(matriz)),
+            status: Set("online".into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        device_interfaces::ActiveModel {
+            device_id: Set(device.id),
+            name: Set("eth0".into()),
+            mac_address: Set(Some("aa:aa:aa:aa:aa:01".into())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let conflicts = conflicts_between(&db, Vec::new(), None).await.unwrap();
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+    }
+
+    /// Faixas sobrepostas varridas em dias diferentes: vale a mais nova.
+    #[tokio::test]
+    async fn redes_sobrepostas_usam_a_varredura_mais_nova() {
+        let db = db().await;
+        let larga = network(&db, "192.168.0.0/16").await;
+        let estreita = network(&db, "192.168.0.0/24").await;
+        run_with(&db, larga, "completed", "aa:aa:aa:aa:aa:01").await;
+        run_with(&db, estreita, "completed", "aa:aa:aa:aa:aa:02").await;
+        let conflicts = conflicts_between(&db, Vec::new(), None).await.unwrap();
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+    }
+
+    /// Todo aparelho com IPv6 tem ao menos dois endereços no mesmo MAC, e um
+    /// roteador responde com o mesmo MAC em cada VLAN.
+    #[tokio::test]
+    async fn ipv6_e_vlans_nao_sao_mac_clonado() {
+        let db = db().await;
+        let mac = "aa:aa:aa:aa:aa:01";
+        let conflicts = conflicts_between(
+            &db,
+            vec![
+                vizinho("192.168.0.10", mac, "eth0"),
+                vizinho("fe80::a8aa:aaff:feaa:aa01", mac, "eth0"),
+                vizinho("2001:db8::10", mac, "eth0"),
+                vizinho("192.168.20.1", mac, "eth0.20"),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+
+        // Dois IPv4 no mesmo segmento continuam sendo avisados.
+        let conflicts = conflicts_between(
+            &db,
+            vec![
+                vizinho("192.168.0.10", mac, "eth0"),
+                vizinho("192.168.0.11", mac, "eth0"),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(conflicts.len(), 1);
     }
 
     #[test]

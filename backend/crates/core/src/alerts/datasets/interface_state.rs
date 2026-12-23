@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::{
     alerts::{
         contracts::AlertFacts,
-        fields::{self, interface_speed_transition, interface_status_transition},
+        fields::{self, interface_speed_transition},
     },
     monitoring::link_speed::{format_speed, normalize_speed},
 };
@@ -92,8 +92,10 @@ pub fn has_transition(dataset: &AlertFacts) -> bool {
 /// para cima). Sinaliza ao motor que os alertas abertos podem ser normalizados.
 #[must_use]
 pub fn is_recovery(dataset: &AlertFacts) -> bool {
-    dataset.get(fields::INTERFACE_STATUS_TRANSITION)
-        == Some(&json!(interface_status_transition::CAME_BACK))
+    // Voltar de `lowerLayerDown` ou `notPresent` é retorno tanto quanto de `down`.
+    let came_back = dataset.contains_key(fields::INTERFACE_STATUS_TRANSITION)
+        && dataset.get(fields::INTERFACE_OPER_STATUS) == Some(&json!("up"));
+    came_back
         || dataset.get(fields::INTERFACE_SPEED_TRANSITION)
             == Some(&json!(interface_speed_transition::UPGRADE))
 }
@@ -152,6 +154,7 @@ fn speed_of(dataset: &AlertFacts, key: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alerts::fields::interface_status_transition;
 
     fn facts<'a>(
         oper: Option<&'a str>,
@@ -187,6 +190,12 @@ mod tests {
     fn retorno_de_link_conta_como_recuperacao() {
         let dataset = build(&facts(Some("up"), Some("down"), None, None));
         assert!(is_recovery(&dataset));
+        for before in ["lowerLayerDown", "notPresent", "dormant"] {
+            let dataset = build(&facts(Some("up"), Some(before), None, None));
+            assert!(is_recovery(&dataset), "{before}");
+        }
+        let dataset = build(&facts(Some("notPresent"), Some("down"), None, None));
+        assert!(!is_recovery(&dataset));
     }
 
     #[test]

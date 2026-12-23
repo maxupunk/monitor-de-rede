@@ -20,12 +20,10 @@ pub async fn collect_profile_sensors(
         let raw_opt = values
             .get(&sensor.oid)
             .and_then(|v| v.as_ref())
-            .and_then(|v| v.number());
+            .and_then(|v| v.float());
 
         let (raw_value, value, formatted_value) = match raw_opt {
-            Some(num) => {
-                #[allow(clippy::cast_precision_loss)]
-                let raw = num as f64;
+            Some(raw) => {
                 let scaled = raw * sensor.scale;
                 let fmt = format_sensor_value(raw, scaled, &sensor.unit, sensor.states.as_ref());
                 (Some(raw), Some(scaled), fmt)

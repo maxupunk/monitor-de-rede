@@ -61,6 +61,12 @@ class _DnsServersCardState extends ConsumerState<DnsServersCard> {
           footer: isCompact && actions != null ? actions : null,
           child: state.loading && state.items.isEmpty
               ? const LoadingStateView(message: 'Carregando servidores DNS...')
+              : state.error != null && state.items.isEmpty
+              ? InlineErrorPanel(
+                  message: state.error!,
+                  onRetry: () =>
+                      ref.read(dnsServersProvider.notifier).fetchServers(),
+                )
               : state.items.isEmpty
               ? const EmptyStateView(
                   title: 'Nenhum servidor DNS cadastrado',
@@ -136,6 +142,7 @@ class _DnsServersDialogBodyState extends ConsumerState<_DnsServersDialogBody> {
   String _protocol = 'udp';
   bool _isDefault = true;
   int? _editingId;
+  String? _formError;
 
   @override
   void initState() {
@@ -166,6 +173,7 @@ class _DnsServersDialogBodyState extends ConsumerState<_DnsServersDialogBody> {
 
   void _resetForm() {
     setState(() {
+      _formError = null;
       _editingId = null;
       _nameCtrl.clear();
       _addressCtrl.clear();
@@ -177,8 +185,10 @@ class _DnsServersDialogBodyState extends ConsumerState<_DnsServersDialogBody> {
 
   Future<void> _save() async {
     if (_nameCtrl.text.trim().isEmpty || _addressCtrl.text.trim().isEmpty) {
+      setState(() => _formError = 'Informe o nome e o endereço do servidor.');
       return;
     }
+    setState(() => _formError = null);
     final payload = <String, dynamic>{
       'name': _nameCtrl.text.trim(),
       'address': _addressCtrl.text.trim(),
@@ -192,7 +202,41 @@ class _DnsServersDialogBodyState extends ConsumerState<_DnsServersDialogBody> {
     final ok = _editingId != null
         ? await notifier.updateServer(_editingId!, payload)
         : await notifier.createServer(payload);
-    if (ok && mounted) _resetForm();
+    if (!mounted) return;
+    if (ok) {
+      _resetForm();
+    } else {
+      setState(
+        () => _formError =
+            ref.read(dnsServersProvider).error ??
+            'Não foi possível salvar o servidor DNS.',
+      );
+    }
+  }
+
+  Future<void> _delete(DnsServerModel server) async {
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Excluir servidor DNS',
+      message:
+          'Excluir "${server.name}" da lista? Os monitores já criados para ele '
+          'continuam funcionando.',
+      confirmLabel: 'Excluir',
+    );
+    if (!confirmed || !mounted) return;
+    final ok = await ref
+        .read(dnsServersProvider.notifier)
+        .deleteServer(server.id);
+    if (!mounted) return;
+    if (!ok) {
+      setState(
+        () => _formError =
+            ref.read(dnsServersProvider).error ??
+            'Não foi possível excluir "${server.name}".',
+      );
+    } else if (_editingId == server.id) {
+      _resetForm();
+    }
   }
 
   @override
@@ -215,7 +259,11 @@ class _DnsServersDialogBodyState extends ConsumerState<_DnsServersDialogBody> {
                     ),
                   ),
                   AppDropdownFormField<String>(
-                    initialValue: _protocol,
+                    key: ValueKey<String>('dns-protocol-$_protocol'),
+                    initialValue:
+                        const <String>{'udp', 'tcp', 'doh'}.contains(_protocol)
+                        ? _protocol
+                        : null,
                     decoration: const InputDecoration(labelText: 'Protocolo'),
                     items: const <DropdownMenuItem<String>>[
                       DropdownMenuItem(
@@ -247,12 +295,22 @@ class _DnsServersDialogBodyState extends ConsumerState<_DnsServersDialogBody> {
                 ),
               ),
               const SizedBox(height: 8),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Incluir no benchmark padrão do dashboard'),
-                value: _isDefault,
-                onChanged: (v) => setState(() => _isDefault = v),
+              Material(
+                type: MaterialType.transparency,
+                child: SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Incluir no benchmark padrão do dashboard'),
+                  value: _isDefault,
+                  onChanged: (v) => setState(() => _isDefault = v),
+                ),
               ),
+              if (_formError != null) ...<Widget>[
+                Text(
+                  _formError!,
+                  style: TextStyle(color: context.colorScheme.error),
+                ),
+                const SizedBox(height: 8),
+              ],
               Wrap(
                 alignment: WrapAlignment.end,
                 spacing: 8,
@@ -310,9 +368,7 @@ class _DnsServersDialogBodyState extends ConsumerState<_DnsServersDialogBody> {
                 IconButton(
                   tooltip: 'Excluir',
                   icon: const Icon(Icons.delete_outline, size: 18),
-                  onPressed: () => ref
-                      .read(dnsServersProvider.notifier)
-                      .deleteServer(server.id),
+                  onPressed: state.saving ? null : () => _delete(server),
                 ),
               ],
             ),
@@ -358,6 +414,7 @@ class _DnsBatchMonitorBodyState extends ConsumerState<_DnsBatchMonitorBody> {
   bool _includePing = true;
   bool _executeNow = true;
   DnsBatchProvisionResponse? _result;
+  String? _provisionError;
 
   @override
   void initState() {
@@ -417,9 +474,14 @@ class _DnsBatchMonitorBodyState extends ConsumerState<_DnsBatchMonitorBody> {
           'includePing': _includePing,
           'executeNow': _executeNow,
         });
-    if (mounted && res != null) {
-      setState(() => _result = res);
-    }
+    if (!mounted) return;
+    setState(() {
+      _result = res;
+      _provisionError = res == null
+          ? ref.read(dnsPerformanceProvider).error ??
+                'Não foi possível criar os monitores.'
+          : null;
+    });
   }
 
   @override
@@ -521,6 +583,10 @@ class _DnsBatchMonitorBodyState extends ConsumerState<_DnsBatchMonitorBody> {
           value: _executeNow,
           onChanged: (v) => setState(() => _executeNow = v),
         ),
+        if (_provisionError != null) ...<Widget>[
+          NestedPanel(tone: SemanticTone.error, child: Text(_provisionError!)),
+          const SizedBox(height: 10),
+        ],
         if (_result != null) ...<Widget>[
           NestedPanel(
             tone: SemanticTone.success,
@@ -589,10 +655,16 @@ class _DnsLatencyCardState extends ConsumerState<DnsLatencyCard> {
             SemanticTone.warning,
           ];
           final points = <MetricSeriesPoint>[];
-          for (var i = 0; i < entry.value.points.length; i++) {
-            final ms = entry.value.points[i].latencyMs;
-            if (ms != null) {
-              points.add(MetricSeriesPoint(x: i.toDouble(), y: ms));
+          for (final point in entry.value.points) {
+            final ms = point.latencyMs;
+            final at = parseDateOrNull(point.timestamp);
+            if (ms != null && at != null) {
+              points.add(
+                MetricSeriesPoint(
+                  x: at.millisecondsSinceEpoch.toDouble(),
+                  y: ms,
+                ),
+              );
             }
           }
           return MetricLineSeries(
@@ -665,9 +737,18 @@ class _DnsLatencyCardState extends ConsumerState<DnsLatencyCard> {
                 .toList(growable: false),
           ),
           const SizedBox(height: 12),
+          if (state.error != null) ...<Widget>[
+            InlineErrorPanel(
+              message: state.error!,
+              onRetry: () => ref
+                  .read(dnsPerformanceProvider.notifier)
+                  .fetchPerformance(hours: _hours),
+            ),
+            const SizedBox(height: 12),
+          ],
           if (state.loading && state.ranking.isEmpty)
             const LoadingStateView(message: 'Medindo latência DNS...')
-          else if (state.ranking.isEmpty)
+          else if (state.ranking.isEmpty && state.error == null)
             EmptyStateView(
               title: 'Sem medições DNS ainda',
               description:
@@ -695,6 +776,10 @@ class _DnsLatencyCardState extends ConsumerState<DnsLatencyCard> {
                 series: chartSeries,
                 height: 160,
                 yFormatter: (v) => formatLatency(v),
+                xFormatter: (x) => formatAxisTime(
+                  DateTime.fromMillisecondsSinceEpoch(x.toInt()),
+                  state.windowHours * 3600 * 1000,
+                ),
               ),
             ],
           ],

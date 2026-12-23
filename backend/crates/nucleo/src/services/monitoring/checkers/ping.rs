@@ -54,16 +54,30 @@ enum PingLookupError {
     Dns(String),
 }
 
-async fn resolve_host(host: &str) -> Result<IpAddr, PingLookupError> {
+/// O endereço a pingar, entre os do nome: o primeiro que o processo consegue
+/// usar. Num host sem IPv6, o `AAAA` que o resolvedor põe na frente faria o
+/// alvo parecer inalcançável tendo um `A` que responde.
+fn pick_address(addresses: &[IpAddr], usable: impl Fn(IpAddr) -> bool) -> Option<IpAddr> {
+    addresses
+        .iter()
+        .copied()
+        .find(|ip| usable(*ip))
+        .or_else(|| addresses.first().copied())
+}
+
+async fn resolve_host(
+    host: &str,
+    usable: impl Fn(IpAddr) -> bool,
+) -> Result<IpAddr, PingLookupError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip);
     }
 
     match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((host, 0))).await {
-        Ok(Ok(mut addresses)) => addresses
-            .next()
-            .map(|address| address.ip())
-            .ok_or(PingLookupError::NoAddress),
+        Ok(Ok(addresses)) => {
+            let addresses: Vec<IpAddr> = addresses.map(|address| address.ip()).collect();
+            pick_address(&addresses, usable).ok_or(PingLookupError::NoAddress)
+        }
         Ok(Err(error)) => Err(PingLookupError::Dns(error.to_string())),
         Err(_) => Err(PingLookupError::Timeout),
     }
@@ -141,7 +155,7 @@ impl Checker for PingChecker {
     async fn execute(&self, config: Self::Config) -> CheckResult {
         let started_at = Utc::now();
         let host = config.host.clone();
-        let ip: IpAddr = match resolve_host(&host).await {
+        let ip: IpAddr = match resolve_host(&host, |ip| self.client.for_ip(ip).is_some()).await {
             Ok(ip) => ip,
             Err(error) => return check_result_from_lookup_error(started_at, &host, error),
         };
@@ -235,11 +249,12 @@ pub fn summarize(
     }
 }
 
+/// Sem socket não há medição: `unknown`, e não a queda do alvo.
 fn failed_result(started_at: chrono::DateTime<Utc>, host: &str, error: String) -> CheckResult {
     let finished_at = Utc::now();
     CheckResult {
         success: false,
-        status: MonitorStatus::Down,
+        status: MonitorStatus::Unknown,
         duration_ms: (finished_at - started_at).num_milliseconds().max(0),
         started_at,
         finished_at,
@@ -333,13 +348,29 @@ mod tests {
     #[tokio::test]
     async fn resolve_ip_literal_sem_consultar_dns() {
         assert_eq!(
-            resolve_host("192.0.2.10").await,
+            resolve_host("192.0.2.10", |_| true).await,
             Ok("192.0.2.10".parse::<IpAddr>().unwrap())
         );
         assert_eq!(
-            resolve_host("2001:db8::1").await,
+            resolve_host("2001:db8::1", |_| true).await,
             Ok("2001:db8::1".parse::<IpAddr>().unwrap())
         );
+    }
+
+    #[test]
+    fn sem_ipv6_o_nome_e_pingado_pelo_ipv4() {
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let v4: IpAddr = "192.0.2.10".parse().unwrap();
+        assert_eq!(pick_address(&[v6, v4], |ip| ip.is_ipv4()), Some(v4));
+        assert_eq!(pick_address(&[v6, v4], |_| true), Some(v6));
+        assert_eq!(pick_address(&[v6], |ip| ip.is_ipv4()), Some(v6));
+        assert_eq!(pick_address(&[], |_| true), None);
+    }
+
+    #[test]
+    fn falta_de_socket_nao_e_queda_do_alvo() {
+        let result = failed_result(Utc::now(), "alvo", "socket ICMPv6 indisponível".into());
+        assert_eq!(result.status, MonitorStatus::Unknown);
     }
 
     #[test]

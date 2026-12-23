@@ -30,6 +30,8 @@ pub const DEFAULT_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_SERVER_URL: &str = "http://localhost:3333";
 const AGENT_VERSION: &str = "1.0.0";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Quantos resultados guardados vão em cada reenvio.
+const FLUSH_BLOCK: usize = 100;
 
 #[derive(Debug, Clone, Default)]
 pub struct ProbeAgentOptions {
@@ -305,32 +307,51 @@ impl ProbeAgent {
         }
     }
 
+    /// Reenvia o que ficou guardado, em blocos.
+    ///
+    /// Um POST só com horas de medições passaria do limite de corpo e do tempo
+    /// da requisição — e, recusado, seria repetido inteiro a cada ciclo, sem
+    /// nunca esvaziar. Cada bloco aceito sai do arquivo na hora; na primeira
+    /// falha o resto espera o próximo ciclo.
     async fn flush_offline_buffer(&self) {
-        let pending = self.buffer.pending_results().await;
-        let pending_discovery = self.buffer.pending_discovery_results().await;
-        if pending.is_empty() && pending_discovery.is_empty() {
-            return;
-        }
-        let results: Vec<_> = pending
-            .iter()
-            .map(|item| {
-                json!({
-                    "monitorId": item.monitor_id,
-                    "taskId": item.task_id,
-                    "result": item.result,
+        let mut pending = self.buffer.pending_results().await;
+        let total = pending.len();
+        while !pending.is_empty() {
+            let block = pending.len().min(FLUSH_BLOCK);
+            let results: Vec<_> = pending[..block]
+                .iter()
+                .map(|item| {
+                    json!({
+                        "monitorId": item.monitor_id,
+                        "taskId": item.task_id,
+                        "result": item.result,
+                    })
                 })
-            })
-            .collect();
-        if self
-            .post(
-                "/api/probes/results",
-                &json!({ "results": results, "discoveryResults": pending_discovery }),
-            )
-            .await
-            .is_some()
+                .collect();
+            if self
+                .post("/api/probes/results", &json!({ "results": results }))
+                .await
+                .is_none()
+            {
+                return;
+            }
+            pending.drain(..block);
+            self.buffer.replace_pending_results(&pending).await;
+        }
+        if total > 0 {
+            tracing::info!(count = total, "buffer offline do probe reenviado");
+        }
+
+        let pending_discovery = self.buffer.pending_discovery_results().await;
+        if !pending_discovery.is_empty()
+            && self
+                .post(
+                    "/api/probes/results",
+                    &json!({ "discoveryResults": pending_discovery }),
+                )
+                .await
+                .is_some()
         {
-            tracing::info!(count = pending.len(), "buffer offline do probe reenviado");
-            self.buffer.clear_pending_results().await;
             self.buffer.clear_pending_discovery_results().await;
         }
     }
@@ -361,7 +382,22 @@ struct ProbeTaskBatch {
     discovery: Vec<ProbeDiscoveryTask>,
 }
 
+const EXECUTION_FAILURE_PREFIX: &str = "Falha na execução pelo probe: ";
+
+/// `true` quando o probe não chegou a medir (sem socket ICMP, configuração
+/// inválida): nada se sabe do alvo, e a queda seria falsa.
+pub(super) fn is_execution_failure(result: &CheckResult) -> bool {
+    result.status == MonitorStatus::Down
+        && result
+            .message
+            .as_deref()
+            .is_some_and(|message| message.starts_with(EXECUTION_FAILURE_PREFIX))
+}
+
 /// Observação de falha na execução pelo probe.
+///
+/// Sai `down` no fio, como sempre saiu; a central a grava como `unknown`
+/// ([`is_execution_failure`]), o que vale também para os agentes já instalados.
 pub(crate) fn failed_result(message: &str) -> CheckResult {
     let now = Utc::now();
     CheckResult {
@@ -370,7 +406,7 @@ pub(crate) fn failed_result(message: &str) -> CheckResult {
         started_at: now,
         finished_at: now,
         duration_ms: 0,
-        message: Some(format!("Falha na execução pelo probe: {message}")),
+        message: Some(format!("{EXECUTION_FAILURE_PREFIX}{message}")),
         metrics: Vec::new(),
         data: json!({ "error": message }),
     }
@@ -413,10 +449,66 @@ mod tests {
         assert_eq!(resolve_server_url(None), DEFAULT_SERVER_URL);
     }
 
+    /// Central de mentira: conta os itens de cada POST e aceita os primeiros
+    /// `aceitos`.
+    async fn central(aceitos: usize) -> (String, std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
+        let recebidos = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = recebidos.clone();
+        let app = axum::Router::new().route(
+            "/api/probes/results",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let log = log.clone();
+                async move {
+                    let mut log = log.lock().unwrap();
+                    log.push(body["results"].as_array().map_or(0, Vec::len));
+                    if log.len() > aceitos {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, recebidos)
+    }
+
+    #[tokio::test]
+    async fn o_buffer_e_reenviado_em_blocos_e_guarda_o_que_nao_foi_aceito() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, recebidos) = central(2).await;
+        let agent = ProbeAgent::new(ProbeAgentOptions {
+            server_url: Some(url),
+            probe_token: Some("t".into()),
+            buffer_path: Some(dir.path().join("buffer.json").display().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let itens = (0..250)
+            .map(|id| BufferedResult {
+                task_id: format!("task-{id}"),
+                monitor_id: id,
+                result: json!({}),
+                timestamp: String::new(),
+            })
+            .collect();
+        agent.buffer.save_results_offline(itens).await;
+
+        agent.flush_offline_buffer().await;
+
+        assert_eq!(*recebidos.lock().unwrap(), [100, 100, 50]);
+        let restante = agent.buffer.pending_results().await;
+        assert_eq!(restante.len(), 50, "só o bloco recusado continua guardado");
+        assert_eq!(restante[0].monitor_id, 200);
+    }
+
     #[test]
     fn falha_de_execucao_vira_observacao_e_nao_silencio() {
         let result = failed_result("conexão recusada");
         assert_eq!(result.status, MonitorStatus::Down);
+        assert!(is_execution_failure(&result));
         assert!(!result.success);
         assert_eq!(
             result.message.as_deref(),

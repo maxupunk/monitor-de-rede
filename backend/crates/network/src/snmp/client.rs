@@ -7,8 +7,8 @@ use std::{
 };
 
 use async_snmp::{
-    Auth, AuthProtocol, Client, ClientBuilder, EngineCache, Error as AsyncSnmpError, MasterKeys,
-    Oid, OidOrdering, PrivProtocol, Retry, UdpTransport, Value, WalkMode,
+    Auth, AuthProtocol, Client, ClientBuilder, EngineCache, Error as AsyncSnmpError, ErrorStatus,
+    MasterKeys, Oid, OidOrdering, PrivProtocol, Retry, UdpTransport, Value, WalkMode,
 };
 use futures::TryStreamExt;
 use sha2::{Digest, Sha256};
@@ -118,6 +118,18 @@ impl SnmpValue {
         }
     }
 
+    /// O número com sinal e casas decimais (`-5`, `24.7 °C`) — a leitura de
+    /// sensor. [`Self::number`] é para contador e índice, que são inteiros.
+    #[must_use]
+    pub fn float(&self) -> Option<f64> {
+        match self {
+            #[allow(clippy::cast_precision_loss)]
+            Self::Number(value) => Some(*value as f64),
+            Self::Text(value) => first_float(value),
+            Self::Bytes(bytes) => first_float(&String::from_utf8_lossy(bytes)),
+        }
+    }
+
     #[must_use]
     pub fn text(&self) -> String {
         match self {
@@ -159,7 +171,10 @@ pub enum SnmpError {
     Encode(String),
     #[error("Falha ao decodificar resposta SNMP: {0}")]
     Decode(String),
-    #[error("Tempo esgotado na consulta SNMP")]
+    #[error(
+        "Tempo esgotado na consulta SNMP: equipamento fora do ar, SNMP desligado ou credencial \
+         recusada"
+    )]
     Timeout,
     #[error("Erro de rede SNMP: {0}")]
     Network(String),
@@ -191,6 +206,8 @@ impl SnmpClient {
         }
     }
 
+    /// Lê os OIDs pedidos. As chaves são os textos recebidos; OID que o
+    /// agente não tem vem como `None`.
     pub async fn get(
         &self,
         oids: &[&str],
@@ -200,21 +217,34 @@ impl SnmpClient {
             .map(|oid| parse_oid(oid))
             .collect::<Result<Vec<_>, _>>()?;
         let client = self.client().await?;
-        let response = client.get_many(&parsed).await.map_err(map_error)?;
+        let response = match client.get_many(&parsed).await {
+            Ok(response) => response,
+            Err(error) if is_no_such_name(&error) => get_one_by_one(client, &parsed).await?,
+            Err(error) => return Err(map_error(error)),
+        };
+        // O agente devolve o OID canônico; quem pediu procura pelo texto que
+        // escreveu (com ponto inicial, por exemplo).
+        let requested: HashMap<String, &str> = parsed
+            .iter()
+            .map(ToString::to_string)
+            .zip(oids.iter().copied())
+            .collect();
         let mut values = oids
             .iter()
             .map(|oid| ((*oid).to_string(), None))
             .collect::<BTreeMap<_, _>>();
 
         for var_bind in response {
-            values.insert(var_bind.oid.to_string(), map_value(var_bind.value));
+            let oid = var_bind.oid.to_string();
+            let key = requested.get(&oid).map_or(oid, |text| (*text).to_string());
+            values.insert(key, map_value(var_bind.value));
         }
         Ok(values)
     }
 
     pub async fn walk(&self, base_oid: &str) -> Result<Vec<SnmpWalkEntry>, SnmpError> {
         let oid = parse_oid(base_oid)?;
-        let bulk_key = bulk_cache_key(&self.config.host, self.config.port);
+        let bulk_key = host_key(&self.config.host, self.config.port);
         if self.config.version != SnmpVersion::V1 && bulk_known_broken(&bulk_key) {
             return Ok(walk_entries(self.compatible_walk(oid).await?));
         }
@@ -269,6 +299,21 @@ impl SnmpClient {
         Ok(walk_entries(bindings))
     }
 
+    /// Este equipamento já respondeu a `ifXTable`? Então uma falha dela é
+    /// falha da coleta, não um agente antigo sem contadores de 64 bits.
+    #[must_use]
+    pub fn has_high_capacity(&self) -> bool {
+        host_noted(&HIGH_CAPACITY, &self.host_key())
+    }
+
+    pub fn note_high_capacity(&self) {
+        note_host(&HIGH_CAPACITY, &self.host_key());
+    }
+
+    fn host_key(&self) -> String {
+        host_key(&self.config.host, self.config.port)
+    }
+
     async fn client(&self) -> Result<&Client, SnmpError> {
         self.client
             .get_or_try_init(|| self.build_client(WalkMode::Auto, OidOrdering::Strict))
@@ -309,11 +354,48 @@ impl SnmpClient {
             .max_repetitions(20)
             .walk_mode(walk_mode)
             .oid_ordering(oid_ordering)
-            .max_walk_results(20_000)
+            .max_walk_results(MAX_WALK_RESULTS)
             .engine_cache(engine_cache());
         let transport = shared_transport(target.ip()).await?;
         builder.build_with(&transport).await.map_err(map_error)
     }
+}
+
+/// Teto de um walk. A biblioteca encerra **sem erro** ao atingi-lo, e uma
+/// tabela cortada passaria por completa: fica acima de uma `ifTable` de
+/// milhares de portas (22 colunas cada) e só contém um agente em laço.
+const MAX_WALK_RESULTS: usize = 200_000;
+
+/// No SNMPv1 um OID ausente derruba o pacote inteiro com `noSuchName`; do v2c
+/// em diante cada OID responde por si.
+fn is_no_such_name(error: impl AsRef<AsyncSnmpError>) -> bool {
+    matches!(
+        error.as_ref(),
+        AsyncSnmpError::Snmp {
+            status: ErrorStatus::NoSuchName,
+            ..
+        }
+    )
+}
+
+/// Refaz OID a OID o pacote recusado por [`is_no_such_name`]: os que existem
+/// valem, os outros ficam de fora.
+async fn get_one_by_one(
+    client: &Client,
+    oids: &[Oid],
+) -> Result<Vec<async_snmp::VarBind>, SnmpError> {
+    let mut found = Vec::new();
+    if oids.len() < 2 {
+        return Ok(found);
+    }
+    for oid in oids {
+        match client.get_many(std::slice::from_ref(oid)).await {
+            Ok(bindings) => found.extend(bindings),
+            Err(error) if is_no_such_name(&error) => {}
+            Err(error) => return Err(map_error(error)),
+        }
+    }
+    Ok(found)
 }
 
 fn walk_entries(bindings: Vec<async_snmp::VarBind>) -> Vec<SnmpWalkEntry> {
@@ -328,25 +410,38 @@ fn walk_entries(bindings: Vec<async_snmp::VarBind>) -> Vec<SnmpWalkEntry> {
         .collect()
 }
 
-/// Hosts cujo GETBULK não responde (mas o GETNEXT sim), com o instante da
-/// constatação. Limitado e com validade: o firmware pode ser atualizado.
-static BULK_BROKEN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-const BULK_BROKEN_MAX: usize = 1_024;
-const BULK_BROKEN_TTL: Duration = Duration::from_secs(60 * 60);
+/// O que se constatou de cada `host:porta`, com o instante. Limitado e com
+/// validade: o firmware pode ser atualizado.
+type HostNotes = OnceLock<Mutex<HashMap<String, Instant>>>;
 
-fn bulk_cache_key(host: &str, port: u16) -> String {
+/// Hosts cujo GETBULK não responde (mas o GETNEXT sim).
+static BULK_BROKEN: HostNotes = OnceLock::new();
+/// Hosts cuja `ifXTable` (contadores de 64 bits) já respondeu com dados.
+static HIGH_CAPACITY: HostNotes = OnceLock::new();
+const HOST_NOTES_MAX: usize = 1_024;
+const HOST_NOTE_TTL: Duration = Duration::from_secs(60 * 60);
+
+fn host_key(host: &str, port: u16) -> String {
     format!("{host}:{port}")
 }
 
 fn bulk_known_broken(key: &str) -> bool {
-    let Some(cache) = BULK_BROKEN.get() else {
+    host_noted(&BULK_BROKEN, key)
+}
+
+fn mark_bulk_broken(key: &str) {
+    note_host(&BULK_BROKEN, key);
+}
+
+fn host_noted(notes: &HostNotes, key: &str) -> bool {
+    let Some(cache) = notes.get() else {
         return false;
     };
     let Ok(mut guard) = cache.lock() else {
         return false;
     };
     match guard.get(key) {
-        Some(since) if since.elapsed() < BULK_BROKEN_TTL => true,
+        Some(since) if since.elapsed() < HOST_NOTE_TTL => true,
         Some(_) => {
             guard.remove(key);
             false
@@ -355,14 +450,14 @@ fn bulk_known_broken(key: &str) -> bool {
     }
 }
 
-fn mark_bulk_broken(key: &str) {
-    let cache = BULK_BROKEN.get_or_init(|| Mutex::new(HashMap::new()));
+fn note_host(notes: &HostNotes, key: &str) {
+    let cache = notes.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut guard) = cache.lock() else {
         return;
     };
-    if guard.len() >= BULK_BROKEN_MAX && !guard.contains_key(key) {
-        guard.retain(|_, since| since.elapsed() < BULK_BROKEN_TTL);
-        if guard.len() >= BULK_BROKEN_MAX {
+    if guard.len() >= HOST_NOTES_MAX && !guard.contains_key(key) {
+        guard.retain(|_, since| since.elapsed() < HOST_NOTE_TTL);
+        if guard.len() >= HOST_NOTES_MAX {
             if let Some(oldest) = guard
                 .iter()
                 .min_by_key(|(_, since)| **since)
@@ -559,14 +654,45 @@ fn first_number(value: &str) -> Option<u64> {
         .ok()
 }
 
+/// O primeiro número de um texto, com sinal e casas decimais.
+fn first_float(value: &str) -> Option<f64> {
+    let start = value.find(|character: char| character.is_ascii_digit())?;
+    let (before, rest) = value.split_at(start);
+    let mut seen_point = false;
+    let end = rest
+        .find(|character: char| match character {
+            '.' if !seen_point => {
+                seen_point = true;
+                false
+            }
+            other => !other.is_ascii_digit(),
+        })
+        .unwrap_or(rest.len());
+    let number: f64 = rest[..end].trim_end_matches('.').parse().ok()?;
+    // O hífen só é sinal no começo da palavra: `sala-5` não é menos cinco.
+    let negative = before
+        .strip_suffix('-')
+        .is_some_and(|head| head.is_empty() || head.ends_with([' ', '=', ':', '(']));
+    Some(if negative { -number } else { number })
+}
+
+/// Texto legível (com acento, e sem os NUL com que muito agente completa o
+/// campo) ou, no que não é texto, os bytes em hexadecimal.
 fn decode_text(bytes: &[u8]) -> String {
-    if bytes
+    let end = bytes
         .iter()
-        .all(|byte| byte.is_ascii_graphic() || byte.is_ascii_whitespace())
-    {
-        String::from_utf8_lossy(bytes).trim().to_string()
-    } else {
-        hex(bytes)
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |last| last + 1);
+    match std::str::from_utf8(&bytes[..end]) {
+        Ok(text)
+            if (end > 0 || bytes.is_empty())
+                && text.chars().all(|character| {
+                    !character.is_control() || character.is_ascii_whitespace()
+                }) =>
+        {
+            text.trim().to_string()
+        }
+        _ => hex(bytes),
     }
 }
 
@@ -691,16 +817,16 @@ mod tests {
 
     #[test]
     fn memoriza_host_sem_getbulk_com_limite() {
-        let key = bulk_cache_key("192.0.2.77", 1161);
+        let key = host_key("192.0.2.77", 1161);
         assert!(!bulk_known_broken(&key));
         mark_bulk_broken(&key);
         assert!(bulk_known_broken(&key));
-        assert!(!bulk_known_broken(&bulk_cache_key("192.0.2.77", 161)));
-        for index in 0..(BULK_BROKEN_MAX + 10) {
-            mark_bulk_broken(&bulk_cache_key("198.51.100.1", index as u16));
+        assert!(!bulk_known_broken(&host_key("192.0.2.77", 161)));
+        for index in 0..(HOST_NOTES_MAX + 10) {
+            mark_bulk_broken(&host_key("198.51.100.1", index as u16));
         }
         let len = BULK_BROKEN.get().unwrap().lock().unwrap().len();
-        assert!(len <= BULK_BROKEN_MAX);
+        assert!(len <= HOST_NOTES_MAX);
     }
 
     #[test]
@@ -899,5 +1025,52 @@ mod tests {
         assert!(values["1.3.6.1.2.1.1.1.0"].is_some());
         cancel.cancel();
         let _ = worker.await;
+    }
+
+    #[test]
+    fn texto_com_acento_e_texto_terminado_em_nulo_nao_viram_hexadecimal() {
+        assert_eq!(
+            SnmpValue::Bytes("Recepção".as_bytes().to_vec()).text(),
+            "Recepção"
+        );
+        assert_eq!(SnmpValue::Bytes(b"sw-01\0\0".to_vec()).text(), "sw-01");
+        assert_eq!(SnmpValue::Bytes(vec![0x00, 0xff]).text(), "00:ff");
+        assert_eq!(SnmpValue::Bytes(vec![0x01, 0x02]).text(), "01:02");
+    }
+
+    /// No SNMPv1 um OID ausente derruba o pacote inteiro com `noSuchName`.
+    #[tokio::test]
+    async fn oid_ausente_no_v1_nao_apaga_os_que_existem() {
+        use crate::snmp::test_agent::{text, TestAgent};
+        let agent = TestAgent::start(&[
+            ("1.3.6.1.2.1.1.1.0", text("switch")),
+            ("1.3.6.1.2.1.1.5.0", text("sw-01")),
+        ])
+        .await;
+        let values = agent
+            .client(SnmpVersion::V1)
+            .get(&[
+                "1.3.6.1.2.1.1.1.0",
+                "1.3.6.1.2.1.1.4.0",
+                "1.3.6.1.2.1.1.5.0",
+            ])
+            .await
+            .expect("os OIDs presentes continuam valendo");
+        assert!(values["1.3.6.1.2.1.1.1.0"].is_some());
+        assert!(values["1.3.6.1.2.1.1.4.0"].is_none());
+        assert!(values["1.3.6.1.2.1.1.5.0"].is_some());
+    }
+
+    /// Perfil próprio costuma trazer o OID com o ponto inicial.
+    #[tokio::test]
+    async fn oid_com_ponto_inicial_devolve_a_leitura() {
+        use crate::snmp::test_agent::{text, TestAgent};
+        let agent = TestAgent::start(&[("1.3.6.1.2.1.1.1.0", text("switch"))]).await;
+        let values = agent
+            .client(SnmpVersion::V2c)
+            .get(&[".1.3.6.1.2.1.1.1.0"])
+            .await
+            .unwrap();
+        assert!(values[".1.3.6.1.2.1.1.1.0"].is_some());
     }
 }

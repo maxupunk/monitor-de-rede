@@ -34,6 +34,27 @@ class _PluginSettingsFormState extends State<PluginSettingsForm> {
   final Set<String> _revealed = <String>{};
   final Set<String> _revealing = <String>{};
 
+  /// O último valor que cada campo de texto mandou para fora. Um valor
+  /// diferente dele veio de fora (senha revelada, opção trocada): o campo é
+  /// refeito para mostrá-lo, sem perder o foco enquanto se digita.
+  final Map<String, Object?> _typed = <String, Object?>{};
+  final Map<String, int> _generation = <String, int>{};
+
+  Key _textKey(PluginSchemaField field, Object? current, [String suffix = '']) {
+    if (_typed.containsKey(field.name) && _typed[field.name] != current) {
+      _generation[field.name] = (_generation[field.name] ?? 0) + 1;
+    }
+    _typed[field.name] = current;
+    return ValueKey<String>(
+      '${field.name}-${_generation[field.name] ?? 0}$suffix',
+    );
+  }
+
+  void _type(String name, Object? value) {
+    _typed[name] = value;
+    _updateValue(name, value);
+  }
+
   void _updateValue(String name, Object? value) {
     final next = Map<String, dynamic>.from(widget.values)..[name] = value;
     widget.onChanged(next);
@@ -153,6 +174,7 @@ class _PluginSettingsFormState extends State<PluginSettingsForm> {
     if (field.options != null && field.options!.isNotEmpty) {
       final hasMatch = field.options!.contains(current);
       return AppDropdownFormField<Object?>(
+        key: ValueKey<String>('${field.name}-${hasMatch ? current : ''}'),
         initialValue: hasMatch ? current : null,
         decoration: InputDecoration(
           labelText: '${field.label}${field.required ? ' *' : ''}',
@@ -205,16 +227,32 @@ class _PluginSettingsFormState extends State<PluginSettingsForm> {
       );
     }
 
+    if (field.kind == 'objects') {
+      final count = current is List ? current.length : 0;
+      return NestedPanel(
+        tone: SemanticTone.info,
+        child: Text(
+          '${field.label}: ${countNoun(count, 'item guardado', 'itens guardados')}. '
+          'Esta lista não pode ser editada aqui e será mantida como está.',
+        ),
+      );
+    }
+
     if (field.kind == 'list' || field.widget == 'tags') {
       final list = current is List
           ? current.map((e) => e.toString()).toList(growable: false)
           : const <String>[];
       return TextFormField(
+        key: _textKey(field, current),
         initialValue: list.join(', '),
         enabled: !widget.readOnly,
         decoration: InputDecoration(
           labelText: '${field.label}${field.required ? ' *' : ''}',
           helperText: field.hint ?? 'Separe itens por vírgula',
+        ),
+        validator: (raw) => validatePluginField(
+          field,
+          (raw ?? '').split(',').where((s) => s.trim().isNotEmpty).toList(),
         ),
         onChanged: (raw) {
           final parsed = raw
@@ -222,7 +260,7 @@ class _PluginSettingsFormState extends State<PluginSettingsForm> {
               .map((s) => s.trim())
               .where((s) => s.isNotEmpty)
               .toList(growable: false);
-          _updateValue(field.name, parsed);
+          _type(field.name, parsed);
         },
       );
     }
@@ -232,9 +270,7 @@ class _PluginSettingsFormState extends State<PluginSettingsForm> {
     final loadingReveal = _revealing.contains(field.name);
 
     return TextFormField(
-      key: ValueKey<String>(
-        '${field.name}-${visibleSecret ? 'visible' : 'masked'}',
-      ),
+      key: _textKey(field, current, visibleSecret ? '-visible' : '-masked'),
       initialValue: current?.toString() ?? '',
       enabled: !widget.readOnly,
       obscureText: isSecret && !visibleSecret,
@@ -284,7 +320,7 @@ class _PluginSettingsFormState extends State<PluginSettingsForm> {
             : null,
       ),
       validator: (v) => validatePluginField(field, v),
-      onChanged: (v) => _updateValue(field.name, v),
+      onChanged: (v) => _type(field.name, v),
     );
   }
 }

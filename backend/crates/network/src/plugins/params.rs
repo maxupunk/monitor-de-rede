@@ -490,6 +490,60 @@ pub fn for_each_secret(value: &mut Value, fields: &[SecretField], f: &mut dyn Fn
     }
 }
 
+/// Campo secreto que chegou com a máscara no lugar do valor (parâmetros
+/// copiados do histórico): executar gravaria os asteriscos como senha.
+///
+/// # Errors
+///
+/// O nome do campo, com o que fazer.
+pub fn reject_masked(schema: Option<&Value>, value: &Value) -> Result<(), String> {
+    let mut masked = false;
+    let mut copy = value.clone();
+    for field in secret_fields(schema) {
+        for_each_secret(&mut copy, std::slice::from_ref(&field), &mut |slot| {
+            masked |= slot.as_str() == Some(SECRET_MASK);
+        });
+        if masked {
+            let name = match field {
+                SecretField::Root(name) => name,
+                SecretField::Item { list, field } => format!("{list}.{field}"),
+            };
+            return Err(format!(
+                "`{name}` veio com a senha escondida ({SECRET_MASK}): digite o valor de novo"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Tira do valor guardado o que o esquema não tem mais (o plugin foi
+/// atualizado) e a cifra de um campo que deixou de ser secreto.
+pub fn prune_unknown(schema: &Value, value: &mut Value) {
+    fn prune(properties: Option<&Value>, map: &mut Map<String, Value>, is_item: bool) {
+        map.retain(|key, value| {
+            (is_item && key == ITEM_ID)
+                || (!value.is_object() && properties.is_some_and(|all| all.get(key).is_some()))
+        });
+    }
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    prune(schema.get("properties"), map, false);
+    for list in object_lists(Some(schema)) {
+        let properties = schema.pointer(&format!("/properties/{list}/items/properties"));
+        for item in map
+            .get_mut(&list)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(item) = item.as_object_mut() {
+                prune(properties, item, true);
+            }
+        }
+    }
+}
+
 /// Os valores em claro dos campos secretos — a lista que o runtime mascara no
 /// transcript e na saída. Textos curtos demais ficam de fora (mascarar "ab"
 /// apagaria pedaços de qualquer saída).

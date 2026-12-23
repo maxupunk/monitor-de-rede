@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -30,6 +31,7 @@ class DashboardState {
     this.clientIdSession = '',
     this.dismissedAreaSuggestions = const <ProductArea>{},
     this.error,
+    this.syncError,
   });
 
   final DashboardCatalog? catalog;
@@ -45,6 +47,10 @@ class DashboardState {
   final String clientIdSession;
   final Set<ProductArea> dismissedAreaSuggestions;
   final String? error;
+
+  /// Falha ao ler ou gravar o layout no servidor: sem ela, a tela diria
+  /// "Sincronizado" com a mudança só neste aparelho.
+  final String? syncError;
 
   ProductArea areaOfWidget(DashboardWidgetConfig widget) {
     return catalog?.findByType(widget.type)?.area ?? ProductArea.core;
@@ -94,6 +100,8 @@ class DashboardState {
     Set<ProductArea>? dismissedAreaSuggestions,
     String? error,
     bool clearError = false,
+    String? syncError,
+    bool clearSyncError = false,
   }) {
     return DashboardState(
       catalog: catalog ?? this.catalog,
@@ -112,12 +120,20 @@ class DashboardState {
       dismissedAreaSuggestions:
           dismissedAreaSuggestions ?? this.dismissedAreaSuggestions,
       error: clearError ? null : (error ?? this.error),
+      syncError: clearSyncError ? null : (syncError ?? this.syncError),
     );
   }
 }
 
 class DashboardNotifier extends Notifier<DashboardState> {
   Future<void>? _catalogFuture;
+  Future<bool>? _saving;
+
+  /// Há um layout deste aparelho: o do servidor só o troca com a escolha feita.
+  bool _hasLocalLayout = false;
+
+  /// O layout do servidor existe mas não foi lido: gravar agora o apagaria.
+  bool _serverUnread = false;
 
   @override
   DashboardState build() {
@@ -250,9 +266,11 @@ class DashboardNotifier extends Notifier<DashboardState> {
       err = describeError(e);
     }
 
+    _hasLocalLayout = localSaved != null;
+    final knownCatalog = catalog ?? state.catalog;
     final initialWidgets = localSaved != null
-        ? _mergeLayout(localSaved, catalog)
-        : _defaultWidgetsOf(catalog);
+        ? _mergeLayout(localSaved, knownCatalog)
+        : _defaultWidgetsOf(knownCatalog);
 
     state = state.copyWith(
       catalog: catalog,
@@ -265,6 +283,8 @@ class DashboardNotifier extends Notifier<DashboardState> {
     );
 
     await checkServerPrompt();
+    // Sem catálogo não há painel: a próxima visita tenta de novo.
+    if (state.catalog == null) _catalogFuture = null;
   }
 
   Future<List<DashboardWidgetConfig>?> fetchServerLayout() async {
@@ -273,33 +293,69 @@ class DashboardNotifier extends Notifier<DashboardState> {
       final res = await ref
           .read(apiClientProvider)
           .get<Map<String, dynamic>>('/dashboard/layout');
+      _serverUnread = false;
       final raw = res['layout'];
       if (raw is List && raw.isNotEmpty) {
         final parsed = _mergeLayout(raw, state.catalog);
-        if (state.syncMode == DashboardSyncMode.server) {
-          state = state.copyWith(
-            serverLayout: parsed,
-            widgets: parsed,
-            loadingServer: false,
-          );
-          await _saveLocalCache(parsed);
-        } else {
-          state = state.copyWith(serverLayout: parsed, loadingServer: false);
-        }
+        state = state.copyWith(
+          serverLayout: parsed,
+          loadingServer: false,
+          clearSyncError: true,
+        );
+        await _applyServerLayoutIfChosen(parsed);
         return parsed;
       }
-      state = state.copyWith(clearServerLayout: true, loadingServer: false);
+      state = state.copyWith(
+        clearServerLayout: true,
+        loadingServer: false,
+        clearSyncError: true,
+      );
       return null;
-    } catch (_) {
-      state = state.copyWith(loadingServer: false);
+    } catch (err) {
+      _serverUnread = true;
+      state = state.copyWith(
+        loadingServer: false,
+        syncError:
+            'O layout do servidor não pôde ser lido; o que você mudar agora '
+            'fica só neste aparelho. Motivo: ${describeError(err)}',
+      );
       return null;
+    }
+  }
+
+  Future<void> _applyServerLayoutIfChosen(
+    List<DashboardWidgetConfig> layout,
+  ) async {
+    if (!state.promptDismissed || state.syncMode != DashboardSyncMode.server) {
+      return;
+    }
+    state = state.copyWith(widgets: layout);
+    await _saveLocalCache(layout);
+  }
+
+  /// Refaz o que falhou: a leitura, se o servidor não foi lido; senão, a
+  /// gravação da mudança que ficou neste aparelho.
+  Future<void> retrySync() async {
+    if (_serverUnread) {
+      await checkServerPrompt();
+    } else {
+      await saveLayoutGlobally();
     }
   }
 
   Future<void> checkServerPrompt() async {
     final remote = await fetchServerLayout();
-    if (!state.promptDismissed && remote != null && remote.isNotEmpty) {
+    if (remote != null) await _offerServerLayout();
+  }
+
+  /// Só pergunta quando há o que perder: um aparelho sem layout próprio segue
+  /// o do servidor direto.
+  Future<void> _offerServerLayout() async {
+    if (state.promptDismissed) return;
+    if (_hasLocalLayout) {
       state = state.copyWith(showServerPrompt: true);
+    } else {
+      await setSyncMode(DashboardSyncMode.server);
     }
   }
 
@@ -309,42 +365,53 @@ class DashboardNotifier extends Notifier<DashboardState> {
   }
 
   Future<void> setSyncMode(DashboardSyncMode mode) async {
+    await _rememberSyncMode(mode);
+    final layout = state.serverLayout;
+    if (layout != null) await _applyServerLayoutIfChosen(layout);
+  }
+
+  Future<void> _rememberSyncMode(DashboardSyncMode mode) async {
     state = state.copyWith(syncMode: mode, promptDismissed: true);
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_syncModeStorageKey, mode.id);
       await prefs.setBool(_promptDismissedKey, true);
     } catch (_) {}
-
-    if (mode == DashboardSyncMode.server && state.serverLayout != null) {
-      state = state.copyWith(widgets: state.serverLayout);
-      await _saveLocalCache(state.serverLayout!);
-    }
   }
 
-  Future<bool> saveLayoutGlobally() async {
-    state = state.copyWith(savingGlobal: true);
+  /// Grava um pedido por vez: dois no ar podiam chegar trocados e deixar o
+  /// layout antigo no servidor.
+  Future<bool> saveLayoutGlobally() => _saving ??= _saveUntilCurrent();
+
+  Future<bool> _saveUntilCurrent() async {
+    state = state.copyWith(savingGlobal: true, clearSyncError: true);
     try {
-      final payload = state.widgets
-          .map((w) => w.toJson())
-          .toList(growable: false);
-      await ref
-          .read(apiClientProvider)
-          .post<dynamic>(
-            '/dashboard/layout',
-            data: <String, dynamic>{
-              'layout': payload,
-              'clientId': state.clientIdSession,
-            },
-          );
-      state = state.copyWith(
-        serverLayout: List<DashboardWidgetConfig>.from(state.widgets),
-        savingGlobal: false,
-      );
-      await setSyncMode(DashboardSyncMode.server);
+      List<DashboardWidgetConfig> sent;
+      do {
+        sent = state.widgets;
+        await ref
+            .read(apiClientProvider)
+            .post<dynamic>(
+              '/dashboard/layout',
+              data: <String, dynamic>{
+                'layout': sent.map((w) => w.toJson()).toList(growable: false),
+                'clientId': state.clientIdSession,
+              },
+            );
+      } while (!identical(sent, state.widgets));
+      _saving = null;
+      _serverUnread = false;
+      state = state.copyWith(serverLayout: sent, savingGlobal: false);
+      await _rememberSyncMode(DashboardSyncMode.server);
       return true;
-    } catch (_) {
-      state = state.copyWith(savingGlobal: false);
+    } catch (err) {
+      _saving = null;
+      state = state.copyWith(
+        savingGlobal: false,
+        syncError:
+            'O layout não foi salvo no servidor; a mudança está só neste '
+            'aparelho. Motivo: ${describeError(err)}',
+      );
       return false;
     }
   }
@@ -353,27 +420,19 @@ class DashboardNotifier extends Notifier<DashboardState> {
   void applyRemoteLayout(Map<String, dynamic> data) {
     final rawLayout = data['layout'];
     if (rawLayout is! List) return;
-    final remoteClientId = data['clientId']?.toString();
     final parsed = _mergeLayout(rawLayout, state.catalog);
+    _serverUnread = false;
     state = state.copyWith(serverLayout: parsed);
 
-    if (remoteClientId != null && remoteClientId == state.clientIdSession) {
-      if (state.syncMode == DashboardSyncMode.server) {
-        state = state.copyWith(widgets: parsed);
-        _saveLocalCache(parsed);
-      }
-      return;
-    }
+    // O eco da própria gravação pode chegar depois de outra edição: aplicá-lo
+    // desfaria o que acabou de ser mudado.
+    if (data['clientId']?.toString() == state.clientIdSession) return;
 
-    if (state.promptDismissed) {
-      if (state.syncMode == DashboardSyncMode.server) {
-        state = state.copyWith(widgets: parsed);
-        _saveLocalCache(parsed);
-      }
-      return;
-    }
-
-    state = state.copyWith(showServerPrompt: true);
+    unawaited(
+      state.promptDismissed
+          ? _applyServerLayoutIfChosen(parsed)
+          : _offerServerLayout(),
+    );
   }
 
   void toggleEditMode([bool? enabled]) {
@@ -392,7 +451,7 @@ class DashboardNotifier extends Notifier<DashboardState> {
   Future<void> _commitWidgets(List<DashboardWidgetConfig> next) async {
     state = state.copyWith(widgets: next);
     await _saveLocalCache(next);
-    if (state.syncMode == DashboardSyncMode.server) {
+    if (state.syncMode == DashboardSyncMode.server && !_serverUnread) {
       await saveLayoutGlobally();
     }
   }
@@ -513,6 +572,8 @@ class DashboardNotifier extends Notifier<DashboardState> {
   }
 
   Future<void> resetToDefaultLayout() async {
+    // Sem catálogo não há padrão: gravaria um painel vazio para todos.
+    if (state.catalog == null) return;
     await _commitWidgets(_defaultWidgetsOf(state.catalog));
   }
 }

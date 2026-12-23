@@ -79,17 +79,16 @@ pub fn aggregate(statuses: &[MonitorStatus], fallback: DeviceStatus) -> DeviceSt
     }
 }
 
-/// Recalcula o estado de um dispositivo a partir de seus monitores habilitados.
-pub async fn refresh_from_monitors(
-    ctx: &AppContext,
-    device: &devices::Model,
-    observed_status: Option<DeviceStatus>,
-    seen_at: Option<DateTime<Utc>>,
-) -> AppResult<DeviceStatusTransition> {
-    let rows = monitors::Entity::find_enabled_for_device(device.id)
-        .all(&ctx.db)
-        .await?;
-    let statuses: Vec<_> = rows
+/// O que os monitores habilitados dizem do dispositivo agora; sem conclusão,
+/// `fallback`. `None` quando não há monitor habilitado.
+async fn decide<C: ConnectionTrait>(
+    db: &C,
+    device_id: i64,
+    fallback: DeviceStatus,
+) -> AppResult<Option<DeviceStatus>> {
+    let statuses: Vec<_> = monitors::Entity::find_enabled_for_device(device_id)
+        .all(db)
+        .await?
         .iter()
         .map(|monitor| match monitor.status.as_str() {
             "up" => MonitorStatus::Up,
@@ -99,13 +98,81 @@ pub async fn refresh_from_monitors(
             _ => MonitorStatus::Unknown,
         })
         .collect();
-    let fallback = DeviceStatus::parse(&device.status);
-    let next = if statuses.is_empty() {
-        observed_status.unwrap_or(fallback)
-    } else {
-        aggregate(&statuses, fallback)
+    Ok((!statuses.is_empty()).then(|| aggregate(&statuses, fallback)))
+}
+
+/// Recalcula o estado de um dispositivo a partir de seus monitores habilitados.
+///
+/// A decisão parte da linha atual, não da que o chamador leu antes, e é
+/// conferida depois de gravada: entre ler os monitores e gravar o dispositivo,
+/// outra checagem pode ter mudado um deles e concluído que não havia nada a
+/// atualizar — o status decidido com a leitura velha ficaria até a próxima.
+pub async fn refresh_from_monitors(
+    ctx: &AppContext,
+    device: &devices::Model,
+    observed_status: Option<DeviceStatus>,
+    seen_at: Option<DateTime<Utc>>,
+) -> AppResult<DeviceStatusTransition> {
+    refresh(ctx, device, observed_status, seen_at).await
+}
+
+/// Recalcula o dispositivo que ganhou ou perdeu um monitor (reativado, pausado,
+/// excluído ou movido).
+///
+/// Sem nenhum monitor habilitado ninguém mais o mede, e o último estado —
+/// quase sempre a queda que levou à pausa — viraria permanente: ele volta a
+/// `unknown` até outra fonte (a coleta SNMP) observá-lo.
+///
+/// # Errors
+///
+/// Propaga erro do banco.
+pub async fn refresh_after_monitor_change(ctx: &AppContext, device_id: i64) -> AppResult<()> {
+    if let Some(device) = devices::Entity::find_by_id(device_id).one(&ctx.db).await? {
+        refresh(ctx, &device, Some(DeviceStatus::Unknown), None).await?;
+    }
+    Ok(())
+}
+
+async fn refresh(
+    ctx: &AppContext,
+    device: &devices::Model,
+    without_monitors: Option<DeviceStatus>,
+    seen_at: Option<DateTime<Utc>>,
+) -> AppResult<DeviceStatusTransition> {
+    let stored = DeviceStatus::parse(&device.status);
+    let mut transition = DeviceStatusTransition {
+        changed: false,
+        previous_status: stored,
+        status: stored,
     };
-    apply(ctx, device, next, seen_at).await
+    for _ in 0..CAS_ATTEMPTS {
+        let Some(row) = devices::Entity::find_by_id(device.id).one(&ctx.db).await? else {
+            break;
+        };
+        let current = DeviceStatus::parse(&row.status);
+        let next = decide(&ctx.db, device.id, current)
+            .await?
+            .or(without_monitors)
+            .unwrap_or(current);
+        if !transition.changed {
+            transition.previous_status = current;
+        }
+        transition.status = next;
+        // Já gravada a transição, esta volta só confere se ela ainda vale.
+        if next == current && (seen_at.is_none() || transition.changed) {
+            break;
+        }
+        if !try_swap(&ctx.db, &row, next, seen_at).await? {
+            continue;
+        }
+        if next == current {
+            break;
+        }
+        transition.changed = true;
+        let last_seen_at = seen_at.map(Into::into).or(row.last_seen_at);
+        publish_transition(ctx, &row, current, next, last_seen_at).await;
+    }
+    Ok(transition)
 }
 
 /// Persiste o estado decidido e publica `device:status` **apenas na transição**.

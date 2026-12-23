@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/utils/device_presentation.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/diagnostics_models.dart';
 import 'package:netmonitor_app/features/network/models/wifi_models.dart';
@@ -24,6 +25,8 @@ class _VendorRegistryCardState extends ConsumerState<VendorRegistryCard> {
   final _macCtrl = TextEditingController();
   MacVendorLookup? _lookupResult;
   bool _lookingUp = false;
+  String? _lookupError;
+  bool _refreshFailed = false;
 
   @override
   void initState() {
@@ -39,15 +42,34 @@ class _VendorRegistryCardState extends ConsumerState<VendorRegistryCard> {
     super.dispose();
   }
 
+  Future<void> _refreshRegistry() async {
+    final ok = await ref.read(vendorsProvider.notifier).refreshRegistry();
+    if (mounted) setState(() => _refreshFailed = !ok);
+  }
+
   Future<void> _testLookup() async {
-    setState(() => _lookingUp = true);
-    final res = await ref.read(vendorsProvider.notifier).lookup(_macCtrl.text);
-    if (mounted) {
+    if (_lookingUp) return;
+    final digits = _macCtrl.text.replaceAll(RegExp('[^0-9a-fA-F]'), '');
+    if (digits.length < 6) {
       setState(() {
-        _lookupResult = res;
-        _lookingUp = false;
+        _lookupResult = null;
+        _lookupError = 'Informe pelo menos 6 dígitos do MAC.';
       });
+      return;
     }
+    setState(() {
+      _lookingUp = true;
+      _lookupError = null;
+    });
+    final res = await ref.read(vendorsProvider.notifier).lookup(_macCtrl.text);
+    if (!mounted) return;
+    setState(() {
+      _lookupResult = res;
+      _lookupError = res == null
+          ? 'Não foi possível consultar este MAC agora. Tente de novo.'
+          : null;
+      _lookingUp = false;
+    });
   }
 
   @override
@@ -61,10 +83,7 @@ class _VendorRegistryCardState extends ConsumerState<VendorRegistryCard> {
         final isCompact = constraints.maxWidth < 520;
         final refreshButton = canWrite
             ? FilledButton.icon(
-                onPressed: state.refreshing
-                    ? null
-                    : () =>
-                          ref.read(vendorsProvider.notifier).refreshRegistry(),
+                onPressed: state.refreshing ? null : _refreshRegistry,
                 icon: state.refreshing
                     ? const SizedBox(
                         width: 16,
@@ -90,6 +109,15 @@ class _VendorRegistryCardState extends ConsumerState<VendorRegistryCard> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
+              if (state.error != null) ...<Widget>[
+                InlineErrorPanel(
+                  message: state.error!,
+                  onRetry: _refreshFailed
+                      ? _refreshRegistry
+                      : () => ref.read(vendorsProvider.notifier).fetchStatus(),
+                ),
+                const SizedBox(height: 12),
+              ],
               if (state.loading && status == null)
                 const LoadingStateView(message: 'Consultando base OUI...')
               else if (status != null) ...<Widget>[
@@ -148,6 +176,13 @@ class _VendorRegistryCardState extends ConsumerState<VendorRegistryCard> {
                   ),
                 ],
               ),
+              if (_lookupError != null) ...<Widget>[
+                const SizedBox(height: 10),
+                NestedPanel(
+                  tone: SemanticTone.error,
+                  child: Text(_lookupError!),
+                ),
+              ],
               if (_lookupResult != null) ...<Widget>[
                 const SizedBox(height: 10),
                 NestedPanel(
@@ -174,7 +209,7 @@ class _VendorRegistryCardState extends ConsumerState<VendorRegistryCard> {
                         ),
                       if (_lookupResult!.hintDeviceType != null)
                         Text(
-                          'Sugestão de tipo: ${_lookupResult!.hintDeviceType}',
+                          'Sugestão de tipo: ${deviceTypeLabel(_lookupResult!.hintDeviceType)}',
                         ),
                     ],
                   ),
@@ -198,22 +233,26 @@ class WifiSettingsCard extends ConsumerStatefulWidget {
 }
 
 class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
-  final _liveCtrl = TextEditingController(text: '5');
-  final _bgCtrl = TextEditingController(text: '60');
-  final _retentionCtrl = TextEditingController(text: '30');
-  final _pingPongCountCtrl = TextEditingController(text: '4');
-  final _pingPongWindowCtrl = TextEditingController(text: '10');
+  final _liveCtrl = TextEditingController();
+  final _bgCtrl = TextEditingController();
+  final _retentionCtrl = TextEditingController();
+  final _pingPongCountCtrl = TextEditingController();
+  final _pingPongWindowCtrl = TextEditingController();
+  Map<TextEditingController, String> _fieldErrors =
+      const <TextEditingController, String>{};
   String _environment = 'office';
   bool _hydrated = false;
 
   @override
   void initState() {
     super.initState();
-    Future<void>.microtask(() async {
-      await ref.read(wifiSettingsProvider.notifier).fetch();
-      if (!mounted) return;
-      _hydrate(ref.read(wifiSettingsProvider).settings);
-    });
+    Future<void>.microtask(_load);
+  }
+
+  Future<void> _load() async {
+    await ref.read(wifiSettingsProvider.notifier).fetch();
+    if (!mounted) return;
+    _hydrate(ref.read(wifiSettingsProvider).settings);
   }
 
   void _hydrate(WifiSettingsModel? s) {
@@ -241,15 +280,28 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
 
   Future<void> _save() async {
     final current = ref.read(wifiSettingsProvider).settings;
+    if (current == null) return;
+    final errors = <TextEditingController, String>{};
+    int read(TextEditingController ctrl, int min, int max) {
+      final value = int.tryParse(ctrl.text.trim());
+      if (value == null || value < min || value > max) {
+        errors[ctrl] = 'Use de $min a $max.';
+      }
+      return value ?? min;
+    }
+
+    // Os limites do servidor (`network-wifi/src/settings.rs`).
     final model = WifiSettingsModel(
-      liveIntervalS: int.tryParse(_liveCtrl.text.trim()) ?? 5,
-      backgroundIntervalS: int.tryParse(_bgCtrl.text.trim()) ?? 60,
+      liveIntervalS: read(_liveCtrl, 5, 300),
+      backgroundIntervalS: read(_bgCtrl, 60, 900),
       environment: _environment,
-      roamingRetentionDays: int.tryParse(_retentionCtrl.text.trim()) ?? 30,
-      pingPongCount: int.tryParse(_pingPongCountCtrl.text.trim()) ?? 4,
-      pingPongWindowMin: int.tryParse(_pingPongWindowCtrl.text.trim()) ?? 10,
-      apEnvironments: current?.apEnvironments ?? const <Map<String, dynamic>>[],
+      roamingRetentionDays: read(_retentionCtrl, 1, 365),
+      pingPongCount: read(_pingPongCountCtrl, 2, 30),
+      pingPongWindowMin: read(_pingPongWindowCtrl, 1, 120),
+      apEnvironments: current.apEnvironments,
     );
+    setState(() => _fieldErrors = errors);
+    if (errors.isNotEmpty) return;
     final ok = await ref.read(wifiSettingsProvider.notifier).save(model);
     if (ok && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -280,6 +332,8 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
           ? const LoadingStateView(
               message: 'Carregando configurações de Wi-Fi...',
             )
+          : state.settings == null && state.error != null
+          ? InlineErrorPanel(message: state.error!, onRetry: _load)
           : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
@@ -349,7 +403,8 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
                       controller: _liveCtrl,
                       enabled: canWrite,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
+                        errorText: _fieldErrors[_liveCtrl],
                         labelText: 'Cadência ao vivo (s)',
                         helperText: 'Com o Mapa Wi-Fi aberto',
                       ),
@@ -358,7 +413,8 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
                       controller: _bgCtrl,
                       enabled: canWrite,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
+                        errorText: _fieldErrors[_bgCtrl],
                         labelText: 'Segundo plano (s)',
                         helperText: 'Sem mapa aberto (alertas e roaming)',
                       ),
@@ -414,7 +470,8 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
                       controller: _retentionCtrl,
                       enabled: canWrite,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
+                        errorText: _fieldErrors[_retentionCtrl],
                         labelText: 'Retenção roaming (dias)',
                       ),
                     ),
@@ -422,7 +479,8 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
                       controller: _pingPongCountCtrl,
                       enabled: canWrite,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
+                        errorText: _fieldErrors[_pingPongCountCtrl],
                         labelText: 'Trocas ping-pong',
                       ),
                     ),
@@ -430,7 +488,8 @@ class _WifiSettingsCardState extends ConsumerState<WifiSettingsCard> {
                       controller: _pingPongWindowCtrl,
                       enabled: canWrite,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
+                        errorText: _fieldErrors[_pingPongWindowCtrl],
                         labelText: 'Janela (min)',
                       ),
                     ),

@@ -6,9 +6,10 @@ import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/core/models/alert_models.dart';
-import 'package:netmonitor_app/features/core/models/monitor_models.dart';
 import 'package:netmonitor_app/features/core/presentation/alerts/alert_dialogs.dart';
+import 'package:netmonitor_app/features/core/presentation/alerts/alert_presentation.dart';
 import 'package:netmonitor_app/features/core/presentation/logs/logs_page.dart';
+import 'package:netmonitor_app/features/core/presentation/monitors/monitor_actions.dart';
 import 'package:netmonitor_app/features/core/presentation/monitors/monitor_form_sheet.dart';
 import 'package:netmonitor_app/features/core/providers/alerts_provider.dart';
 import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
@@ -55,31 +56,25 @@ class _DeviceMonitorsTab extends ConsumerStatefulWidget {
 }
 
 class _DeviceMonitorsTabState extends ConsumerState<_DeviceMonitorsTab> {
-  List<MonitorModel> _items = const <MonitorModel>[];
-  bool _loading = true;
-
   @override
   void initState() {
     super.initState();
-    _load();
+    Future<void>.microtask(_load);
   }
 
+  /// A lista completa é a que o tempo real mantém: a aba só a recorta, em vez
+  /// de guardar uma cópia que ficaria parada.
   Future<void> _load() async {
-    setState(() => _loading = true);
-    final list = await ref
-        .read(monitorsProvider.notifier)
-        .fetchMonitors(deviceId: widget.deviceId);
-    if (!mounted) return;
-    setState(() {
-      _items = list;
-      _loading = false;
-    });
+    if (mounted) await ref.read(monitorsProvider.notifier).fetchMonitors();
   }
 
   @override
   Widget build(BuildContext context) {
     final auth = ref.watch(authProvider);
-    final runningId = ref.watch(monitorsProvider).runningId;
+    final state = ref.watch(monitorsProvider);
+    final items = state.monitors
+        .where((m) => m.deviceId == widget.deviceId)
+        .toList(growable: false);
 
     return RefreshIndicator(
       onRefresh: _load,
@@ -102,11 +97,18 @@ class _DeviceMonitorsTabState extends ConsumerState<_DeviceMonitorsTab> {
               ),
             ),
           const SizedBox(height: 10),
-          if (_loading)
-            const LoadingStateView(
-              message: 'Carregando monitores do dispositivo...',
-            )
-          else if (_items.isEmpty)
+          if (state.listError != null) ...<Widget>[
+            InlineErrorPanel(message: state.listError!, onRetry: _load),
+            const SizedBox(height: 8),
+          ],
+          if (!state.loaded)
+            if (state.listError == null)
+              const LoadingStateView(
+                message: 'Carregando monitores do dispositivo...',
+              )
+            else
+              const SizedBox.shrink()
+          else if (items.isEmpty)
             const EmptyStateView(
               title: 'Nenhum monitor vinculado',
               description:
@@ -114,7 +116,7 @@ class _DeviceMonitorsTabState extends ConsumerState<_DeviceMonitorsTab> {
               icon: Icons.monitor_heart_outlined,
             )
           else
-            for (final m in _items) ...<Widget>[
+            for (final m in items) ...<Widget>[
               Card(
                 elevation: 1,
                 shape: RoundedRectangleBorder(
@@ -122,20 +124,22 @@ class _DeviceMonitorsTabState extends ConsumerState<_DeviceMonitorsTab> {
                 ),
                 child: ListTile(
                   onTap: () => context.go('/monitors/${m.id}'),
-                  leading: StatusIndicator.fromStatus(
-                    m.normalizedStatus,
-                    compact: true,
-                  ),
                   title: Text(
                     m.name,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
-                  subtitle: Text(
-                    '${m.type.toUpperCase()} · ${m.target}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        '${monitorKindLabel(m.type)} · ${m.target}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      MonitorStatusBadge(monitor: m, compact: true),
+                    ],
                   ),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -144,7 +148,7 @@ class _DeviceMonitorsTabState extends ConsumerState<_DeviceMonitorsTab> {
                       if (auth.canWrite)
                         IconButton(
                           tooltip: 'Testar agora',
-                          icon: runningId == m.id
+                          icon: state.runningId == m.id
                               ? const SizedBox(
                                   width: 16,
                                   height: 16,
@@ -153,28 +157,9 @@ class _DeviceMonitorsTabState extends ConsumerState<_DeviceMonitorsTab> {
                                   ),
                                 )
                               : const Icon(Icons.play_arrow_outlined),
-                          onPressed: runningId == m.id
+                          onPressed: state.runningId == m.id
                               ? null
-                              : () async {
-                                  final ok = await ref
-                                      .read(monitorsProvider.notifier)
-                                      .runMonitor(m.id);
-                                  if (!context.mounted) return;
-                                  await _load();
-                                  if (!context.mounted) return;
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      content: Text(
-                                        ok
-                                            ? 'Verificação executada em "${m.name}".'
-                                            : (ref
-                                                      .read(monitorsProvider)
-                                                      .error ??
-                                                  'Falha ao executar verificação.'),
-                                      ),
-                                    ),
-                                  );
-                                },
+                              : () => runMonitorWithFeedback(context, ref, m),
                         ),
                     ],
                   ),
@@ -199,30 +184,41 @@ class _DeviceAlertRulesTab extends ConsumerStatefulWidget {
 }
 
 class _DeviceAlertRulesTabState extends ConsumerState<_DeviceAlertRulesTab> {
-  List<AlertRule> _rules = const <AlertRule>[];
-  bool _loading = true;
+  /// A lista do estado ainda pode ser a de outra tela até esta busca voltar.
+  bool _ready = false;
 
   @override
   void initState() {
     super.initState();
-    _load();
+    Future<void>.microtask(() async {
+      if (!mounted) return;
+      // O escopo aparece pelo nome do monitor.
+      if (!ref.read(monitorsProvider).loaded) {
+        ref.read(monitorsProvider.notifier).fetchMonitors();
+      }
+      await _load();
+    });
   }
 
   Future<void> _load() async {
-    setState(() => _loading = true);
-    final list = await ref
+    await ref
         .read(alertsProvider.notifier)
         .fetchAlertRules(deviceId: widget.deviceId, includeGlobal: true);
-    if (!mounted) return;
-    setState(() {
-      _rules = list;
-      _loading = false;
-    });
+    if (mounted) setState(() => _ready = true);
   }
+
+  String _scope(MonitorsState refs, AlertRule rule) =>
+      rule.monitorId == null && rule.deviceId == widget.deviceId
+      ? 'Este dispositivo'
+      : describeRuleScope(refs, rule);
 
   @override
   Widget build(BuildContext context) {
     final auth = ref.watch(authProvider);
+    final state = ref.watch(alertsProvider);
+    final refs = ref.watch(monitorsProvider);
+    final rules = state.alertRules;
+    final failure = _ready ? state.rulesError : null;
 
     return RefreshIndicator(
       onRefresh: _load,
@@ -261,9 +257,11 @@ class _DeviceAlertRulesTabState extends ConsumerState<_DeviceAlertRulesTab> {
               ],
             ),
           const SizedBox(height: 10),
-          if (_loading)
+          if (!_ready)
             const LoadingStateView(message: 'Carregando regras...')
-          else if (_rules.isEmpty)
+          else if (failure != null)
+            InlineErrorPanel(message: failure, onRetry: _load)
+          else if (rules.isEmpty)
             const EmptyStateView(
               title: 'Nenhuma regra de alerta',
               description:
@@ -271,13 +269,14 @@ class _DeviceAlertRulesTabState extends ConsumerState<_DeviceAlertRulesTab> {
               icon: Icons.rule_outlined,
             )
           else
-            for (final r in _rules) ...<Widget>[
+            for (final r in rules) ...<Widget>[
               Card(
                 elevation: 1,
                 shape: RoundedRectangleBorder(
                   borderRadius: AppTheme.borderRadius,
                 ),
                 child: ListTile(
+                  onTap: () => context.go('/alerts?tab=rules&ruleId=${r.id}'),
                   title: Text(
                     r.name,
                     maxLines: 2,
@@ -285,8 +284,11 @@ class _DeviceAlertRulesTabState extends ConsumerState<_DeviceAlertRulesTab> {
                     style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
                   subtitle: Text(
-                    '${r.condition.field} ${r.condition.operator} ${r.condition.value} · '
-                    '${r.deviceId == null ? 'Global' : 'Este dispositivo'}',
+                    isMuteLogRule(r)
+                        ? 'Sem expressão de log: não dispara · '
+                              '${_scope(refs, r)}'
+                        : '${describeAlertCondition(r.condition)} · '
+                              '${_scope(refs, r)}',
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),

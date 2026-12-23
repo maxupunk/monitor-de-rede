@@ -13,10 +13,10 @@ use netmonitor_core::{
     events::{EncodedEvent, EventAudience},
     roles::AreaAccess,
 };
-use sea_orm::{EntityTrait, QueryOrder, QuerySelect};
+use sea_orm::{DatabaseConnection, EntityTrait, QueryOrder, QuerySelect};
 use std::convert::Infallible;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 use crate::{
@@ -48,7 +48,10 @@ async fn index(
     let page = paginate(
         &ctx.db,
         alert_events::Entity::find()
-            .order_by_desc(crate::models::_entities::alert_events::Column::CreatedAt),
+            .order_by_desc(crate::models::_entities::alert_events::Column::CreatedAt)
+            // Desempate estável: sem ele, alertas do mesmo instante repetem ou
+            // somem na virada da página.
+            .order_by_desc(crate::models::_entities::alert_events::Column::Id),
         query.page.unwrap_or(1),
         query.limit.unwrap_or(20),
         |row| row,
@@ -69,6 +72,105 @@ struct StreamQuery {
     interest: Option<String>,
 }
 
+/// Um quadro da conexão: o JSON e se é o primeiro (que leva o `retry`).
+type Frame = (Arc<str>, bool);
+
+/// Envia o que esta conexão pode ver; `false` quando ela fechou.
+async fn send_admitted(
+    sender: &mpsc::Sender<Frame>,
+    audience: &mut EventAudience,
+    events: Vec<Arc<EncodedEvent>>,
+) -> bool {
+    for encoded in events {
+        if !audience.admits(&encoded.event) {
+            continue;
+        }
+        if sender
+            .send((Arc::clone(&encoded.json), false))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Leva o barramento até uma conexão SSE, enquanto ela estiver aberta.
+async fn relay(
+    db: &DatabaseConnection,
+    bus: &EventBus,
+    mut audience: EventAudience,
+    mut updates: broadcast::Receiver<Arc<EncodedEvent>>,
+    snapshots: Vec<Arc<EncodedEvent>>,
+    sender: &mpsc::Sender<Frame>,
+) {
+    let connected = EncodedEvent::new(DomainEvent {
+        event_type: "stream:connected".into(),
+        payload: serde_json::json!({}),
+        occurred_at: Utc::now().to_rfc3339(),
+    });
+    // `retry` vai junto do primeiro quadro (§11.1): o `EventSource` do
+    // navegador tem backoff próprio, e sem esta linha uma queda de rede
+    // pode deixar o painel mudo por muito mais do que os 3 s combinados.
+    if sender
+        .send((Arc::clone(&connected.json), true))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    // Estado inicial dos recursos em tempo real (Docker de cada host):
+    // chega logo após o `connected`, sem esperar o próximo ciclo.
+    if !send_admitted(sender, &mut audience, snapshots).await {
+        return;
+    }
+    loop {
+        let received = tokio::select! {
+            () = sender.closed() => return,
+            res = updates.recv() => res,
+        };
+        match received {
+            Ok(encoded) => {
+                if !audience.admits(&encoded.event) {
+                    continue;
+                }
+                if sender
+                    .send((Arc::clone(&encoded.json), false))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                let resync = EncodedEvent::new(DomainEvent {
+                    event_type: "stream:resync".into(),
+                    payload: serde_json::json!({ "skipped": skipped }),
+                    occurred_at: Utc::now().to_rfc3339(),
+                });
+                if sender
+                    .send((Arc::clone(&resync.json), false))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                // Entre os perdidos pode estar a mudança de acesso deste
+                // usuário ou o último estado de um recurso: os dois são
+                // refeitos agora, e não na próxima coleta.
+                let access = AreaAccess::load(db, audience.user_id()).await;
+                audience.set_access(access);
+                let snapshots = bus.current_encoded_snapshots();
+                if !send_admitted(sender, &mut audience, snapshots).await {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
 async fn stream(
     State(ctx): State<AppContext>,
     headers: HeaderMap,
@@ -87,76 +189,12 @@ async fn stream(
     // Papel por área (ADR 019): esta conexão só recebe o que o usuário pode
     // ver. Sem usuário identificado, só o Núcleo.
     let access = AreaAccess::load(&ctx.db, user_id).await;
-    let mut audience = EventAudience::new(user_id, access, AreaPolicies::from_context(&ctx));
-    let mut updates = bus.subscribe_encoded();
+    let audience = EventAudience::new(user_id, access, AreaPolicies::from_context(&ctx));
+    let updates = bus.subscribe_encoded();
     let snapshots = bus.current_encoded_snapshots();
-    let (sender, receiver) = mpsc::channel::<(Arc<str>, bool)>(32);
-    tokio::spawn(async move {
-        let connected = EncodedEvent::new(DomainEvent {
-            event_type: "stream:connected".into(),
-            payload: serde_json::json!({}),
-            occurred_at: Utc::now().to_rfc3339(),
-        });
-        // `retry` vai junto do primeiro quadro (§11.1): o `EventSource` do
-        // navegador tem backoff próprio, e sem esta linha uma queda de rede
-        // pode deixar o painel mudo por muito mais do que os 3 s combinados.
-        if sender
-            .send((Arc::clone(&connected.json), true))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        // Estado inicial dos recursos em tempo real (Docker de cada host):
-        // chega logo após o `connected`, sem esperar o próximo ciclo.
-        for snapshot in snapshots {
-            if !audience.admits(&snapshot.event) {
-                continue;
-            }
-            if sender
-                .send((Arc::clone(&snapshot.json), false))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-        loop {
-            let received = tokio::select! {
-                () = sender.closed() => return,
-                res = updates.recv() => res,
-            };
-            match received {
-                Ok(encoded) => {
-                    if !audience.admits(&encoded.event) {
-                        continue;
-                    }
-                    if sender
-                        .send((Arc::clone(&encoded.json), false))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    let resync = EncodedEvent::new(DomainEvent {
-                        event_type: "stream:resync".into(),
-                        payload: serde_json::json!({ "skipped": skipped }),
-                        occurred_at: Utc::now().to_rfc3339(),
-                    });
-                    if sender
-                        .send((Arc::clone(&resync.json), false))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-            }
-        }
-    });
+    let (sender, receiver) = mpsc::channel::<Frame>(32);
+    let db = ctx.db.clone();
+    tokio::spawn(async move { relay(&db, &bus, audience, updates, snapshots, &sender).await });
     let stream = ReceiverStream::new(receiver).map(move |(json, first)| {
         // Os guardas vivem com o stream: o navegador fechou, eles caem junto.
         let _presence = &presence;
@@ -183,6 +221,12 @@ async fn stream(
     headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
     Ok(response)
+}
+
+/// O começo da hora do instante.
+fn hour_floor(at: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+    use chrono::{DurationRound, TimeDelta};
+    at.duration_trunc(TimeDelta::hours(1)).unwrap_or(at)
 }
 
 /// `GET /api/events/hourly-distribution` — agregação de eventos por hora (padrão últimas 6h).
@@ -213,7 +257,7 @@ async fn hourly_distribution(
     }
 
     // 2. Consulta apenas `created_at` e `severity` criados no período (sem transferir JSON `data`)
-    let cutoff = now - Duration::hours(hours_count);
+    let cutoff = hour_floor(now) - Duration::hours(hours_count - 1);
     let rows: Vec<(sea_orm::prelude::DateTimeWithTimeZone, String)> = alert_events::Entity::find()
         .select_only()
         .column(crate::models::_entities::alert_events::Column::CreatedAt)
@@ -234,7 +278,9 @@ async fn hourly_distribution(
     // 3. Distribui os eventos nos baldes
     for (created_at, severity) in rows {
         let row_time = created_at.with_timezone(&Utc);
-        let hours_ago = (now - row_time).num_hours();
+        // Pela hora do relógio, que é o rótulo da barra: às 14h10, o alerta das
+        // 13h50 é das 13h, e não "da última hora".
+        let hours_ago = (hour_floor(now) - hour_floor(row_time)).num_hours();
 
         if hours_ago >= 0 && hours_ago < hours_count {
             let bin_idx = (hours_count - 1 - hours_ago) as usize;
@@ -269,4 +315,98 @@ pub fn routes() -> Routes {
         .add("/", get(index))
         .add("/stream", get(stream))
         .add("/hourly-distribution", get(hourly_distribution))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::users;
+    use netmonitor_core::{
+        areas::{Area, AreaPolicy, Consequence, Evidence},
+        roles::Role,
+    };
+    use sea_orm::{ActiveModelTrait, Set};
+
+    /// Só o que o público do SSE consulta: os eventos `vpn:` são da VPN.
+    struct SoVpn;
+
+    #[async_trait::async_trait]
+    impl AreaPolicy for SoVpn {
+        fn area(&self) -> Area {
+            Area::Vpn
+        }
+
+        async fn evidence(&self, _db: &DatabaseConnection) -> AppResult<Evidence> {
+            unreachable!("o SSE não consulta")
+        }
+
+        async fn consequences(&self, _db: &DatabaseConnection) -> AppResult<Vec<Consequence>> {
+            unreachable!("o SSE não consulta")
+        }
+
+        fn event_prefixes(&self) -> &'static [&'static str] {
+            &["vpn:"]
+        }
+    }
+
+    async fn banco() -> DatabaseConnection {
+        use crate::test_schema::{MigratorTrait, TestMigrator as Migrator};
+        let db = sea_orm::Database::connect(
+            sea_orm::ConnectOptions::new("sqlite::memory:".to_owned())
+                .max_connections(1)
+                .min_connections(1)
+                .to_owned(),
+        )
+        .await
+        .expect("banco");
+        Migrator::up(&db, None).await.expect("migrations");
+        db
+    }
+
+    #[tokio::test]
+    async fn conexao_que_perdeu_eventos_refaz_o_acesso_e_o_estado() {
+        let db = banco().await;
+        let user = users::ActiveModel {
+            email: Set("a@b.c".into()),
+            password: Set("x".into()),
+            name: Set("Ana".into()),
+            role: Set("viewer".into()),
+            active: Set(true),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("usuário");
+        let bus = EventBus::create();
+        // A conexão abriu quando a pessoa ainda via a VPN; hoje não vê mais.
+        let antigo = AreaAccess::new(Role::Viewer, [(Area::Vpn, Role::Viewer)].into());
+        let policies = AreaPolicies::new(vec![Box::new(SoVpn)]);
+        let audience = EventAudience::new(Some(user.id), antigo, policies);
+        let updates = bus.subscribe_encoded();
+        // Mais do que a fila aguenta, antes de a conexão ler: o aviso da
+        // mudança de acesso e o estado publicado agora ficam para trás.
+        bus.publish_snapshot("core:estado", "k", serde_json::json!({ "v": 1 }));
+        for _ in 0..1_100 {
+            bus.publish_ephemeral("vpn:peers", serde_json::json!({}));
+        }
+        let (sender, mut receiver) = mpsc::channel::<Frame>(8_192);
+        let leitor = bus.clone();
+        let tarefa =
+            tokio::spawn(
+                async move { relay(&db, &leitor, audience, updates, vec![], &sender).await },
+            );
+
+        let mut tipos = Vec::new();
+        let espera = std::time::Duration::from_secs(2);
+        while let Ok(Some((json, _))) = tokio::time::timeout(espera, receiver.recv()).await {
+            let event: serde_json::Value = serde_json::from_str(&json).unwrap();
+            tipos.push(event["type"].as_str().unwrap().to_string());
+        }
+        tarefa.abort();
+        assert_eq!(
+            tipos,
+            ["stream:connected", "stream:resync", "core:estado"],
+            "sem a VPN, e com o estado atual"
+        );
+    }
 }

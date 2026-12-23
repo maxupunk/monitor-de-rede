@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:netmonitor_app/core/auth/area_access.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
 import 'package:netmonitor_app/features/plugins/pages/plugin_app_page.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugin_apps_provider.dart';
@@ -255,6 +256,17 @@ class _FakeApps extends PluginAppsNotifier {
 
   static const _writes = <String>{'network', 'remove_network', 'radios'};
 
+  /// Falha das próximas chamadas ao servidor.
+  Object? failure;
+  int cancels = 0;
+
+  @override
+  Future<void> cancelBatch(int batchId) async {
+    cancels++;
+    final error = failure;
+    if (error != null) throw error;
+  }
+
   @override
   PluginAppsState build() => PluginAppsState(
     fleets: <int, FleetView>{
@@ -316,6 +328,8 @@ class _FakeApps extends PluginAppsNotifier {
     Map<String, dynamic> params = const <String, dynamic>{},
     Map<int, Map<String, dynamic>>? deviceParams,
   }) async {
+    final error = failure;
+    if (error != null) throw error;
     runs.add((
       action: action,
       deviceIds: deviceIds,
@@ -695,5 +709,55 @@ void main() {
     await tester.pumpAndSettle();
     final after = tester.element(find.byType(PluginSettingsForm));
     expect(identical(before, after), isTrue, reason: 'mesmo formulário');
+  });
+
+  testWidgets('falha ao aplicar aparece na própria revisão', (tester) async {
+    final apps = await _pump(tester);
+    await tester.tap(find.text('Editar').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Revisar alterações'));
+    await tester.pumpAndSettle();
+    apps.failure = const ApiException(
+      message: 'O agente remoto não está conectado.',
+      statusCode: 400,
+    );
+    await tester.tap(find.textContaining('Aplicar agora'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('O agente remoto não está conectado.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('falha ao cancelar o lote é mostrada, sem erro solto', (
+    tester,
+  ) async {
+    final apps = await _pump(tester);
+    await tester.tap(find.text('Editar').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Revisar alterações'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('Aplicar agora'));
+    await tester.pump(const Duration(milliseconds: 400));
+    apps.failure = const ApiException(
+      message: 'O lote já terminou.',
+      statusCode: 404,
+    );
+    await tester.tap(find.text('Cancelar lote'));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('O lote já terminou.'), findsOneWidget);
+  });
+
+  testWidgets('falha ao atualizar a frota é mostrada', (tester) async {
+    final apps = await _pump(tester);
+    apps.failure = const ApiException(
+      message: 'O plugin está desativado.',
+      statusCode: 400,
+    );
+    await tester.tap(find.text('Atualizar').first);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('O plugin está desativado.'), findsOneWidget);
   });
 }

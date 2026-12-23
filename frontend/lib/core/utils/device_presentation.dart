@@ -106,6 +106,7 @@ String wifiSignalGradeLabel(String? grade, {String fallback = '—'}) {
     'good' => 'bom',
     'fair' || 'medium' || 'moderate' => 'regular',
     'poor' || 'weak' || 'bad' => 'fraco',
+    'critical' => 'crítico',
     _ => raw,
   };
 }

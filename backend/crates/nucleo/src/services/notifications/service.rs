@@ -7,9 +7,37 @@ use super::{
         discord::DiscordChannel, email::EmailChannel, telegram::TelegramChannel,
         webhook::WebhookChannel, webpush::WebPushChannel,
     },
-    contracts::{NotificationChannel, NotificationMessage},
+    contracts::{ChannelOutcome, NotificationChannel, NotificationMessage},
     http_channel::HttpNotificationChannel,
 };
+
+/// O destino da mensagem, somados os canais.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Chegou a algum canal — ou não há canal nenhum a quem entregar.
+    Done,
+    /// Nenhum canal aceitou, e pelo menos um pode aceitar depois.
+    Retry,
+    /// Nenhum canal aceitou, e repetir não mudaria isso.
+    Rejected,
+}
+
+impl Delivery {
+    /// Um canal que recebeu basta: o operador foi avisado, e repetir por causa
+    /// dos outros duplicaria a mensagem em quem já a tem.
+    #[must_use]
+    pub fn of(outcomes: &[ChannelOutcome]) -> Self {
+        if outcomes.contains(&ChannelOutcome::Delivered) {
+            Self::Done
+        } else if outcomes.contains(&ChannelOutcome::Unreachable) {
+            Self::Retry
+        } else if outcomes.contains(&ChannelOutcome::Rejected) {
+            Self::Rejected
+        } else {
+            Self::Done
+        }
+    }
+}
 
 /// Despachante de notificações.
 ///
@@ -62,19 +90,28 @@ impl NotificationService {
     /// já está gravado no banco quando chegamos aqui — deixar a exceção subir
     /// desfaria o trabalho útil por causa do acessório.
     pub async fn notify(&self, ctx: &AppContext, message: &NotificationMessage) {
+        self.deliver(ctx, message).await;
+    }
+
+    /// Como [`Self::notify`], dizendo se vale repetir — para quem tem a mensagem
+    /// guardada (o outbox).
+    pub async fn deliver(&self, ctx: &AppContext, message: &NotificationMessage) -> Delivery {
         let deliveries =
             futures::future::join_all(self.channels.iter().map(|channel| async move {
-                let delivered = channel.send(ctx, message).await;
-                (channel.name(), delivered)
+                let outcome = channel.attempt(ctx, message).await;
+                (channel.name(), outcome)
             }))
             .await;
-        for (channel, delivered) in deliveries {
+        for (channel, outcome) in &deliveries {
             tracing::debug!(
                 channel,
-                delivered,
+                ?outcome,
                 title = %message.title,
                 "notificação processada"
             );
         }
+        let outcomes: Vec<ChannelOutcome> =
+            deliveries.into_iter().map(|(_, outcome)| outcome).collect();
+        Delivery::of(&outcomes)
     }
 }

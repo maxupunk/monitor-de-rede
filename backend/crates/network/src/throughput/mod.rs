@@ -133,6 +133,10 @@ pub struct ThroughputReport {
     #[ts(type = "number | null")]
     pub retransmits: Option<u64>,
     pub samples: Vec<ThroughputSample>,
+    /// O outro lado encerrou a conexão antes da duração pedida: a média é só
+    /// do pedaço que durou. Um agente anterior ao campo não o manda.
+    #[serde(default)]
+    pub interrupted: bool,
 }
 
 impl ThroughputReport {
@@ -147,6 +151,7 @@ impl ThroughputReport {
             rx_bytes: 0,
             retransmits: None,
             samples: Vec::new(),
+            interrupted: false,
         }
     }
 

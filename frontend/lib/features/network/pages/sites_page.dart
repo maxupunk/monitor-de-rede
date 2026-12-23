@@ -59,16 +59,42 @@ class _SitesPageState extends ConsumerState<SitesPage> {
   }
 
   Future<void> _confirmDelete(SiteModel site) async {
+    final linkedDevices = ref
+        .read(devicesProvider)
+        .items
+        .where((d) => d.siteId == site.id)
+        .length;
+    final linkedNetworks = ref
+        .read(networksProvider)
+        .items
+        .where((n) => n.siteId == site.id)
+        .length;
+    final linked = <String>[
+      if (linkedDevices > 0)
+        countNoun(linkedDevices, 'dispositivo', 'dispositivos'),
+      if (linkedNetworks > 0) countNoun(linkedNetworks, 'rede IP', 'redes IP'),
+    ];
+    final inUse = linked.isNotEmpty;
     final ok = await showConfirmActionDialog(
       context: context,
       title: 'Excluir site',
       message:
-          'Remover o site "${site.name}"? Dispositivos vinculados ficarão sem site.',
-      confirmLabel: 'Excluir',
+          'Excluir o site "${site.name}"'
+          '${inUse ? ' com ${linked.join(' e ')}' : ''}?\n\n'
+          'Os dispositivos e as redes IP deste site também são apagados, com '
+          'os monitores, o histórico e as regras de alerta deles. Esta ação '
+          'não pode ser desfeita.\n\n'
+          'Para manter algum, mude o site dele antes de excluir.',
+      confirmLabel: inUse ? 'Excluir tudo' : 'Excluir',
     );
     if (!ok || !mounted) return;
     final deleted = await ref.read(sitesProvider.notifier).deleteSite(site.id);
-    if (!deleted && mounted) {
+    if (!mounted) return;
+    if (deleted) {
+      // O servidor apagou junto o que era do site.
+      ref.read(devicesProvider.notifier).fetchDevices();
+      ref.read(networksProvider.notifier).fetchNetworks();
+    } else {
       final err = ref.read(sitesProvider).error;
       ScaffoldMessenger.of(
         context,
@@ -229,12 +255,32 @@ class _SitesPageState extends ConsumerState<SitesPage> {
                   ],
                 ),
               const SizedBox(height: 14),
+              if (state.loadError != null &&
+                  state.items.isNotEmpty) ...<Widget>[
+                InlineErrorPanel(
+                  message:
+                      'Não foi possível atualizar a lista: ${state.loadError}',
+                  onRetry: () => ref.read(sitesProvider.notifier).fetchSites(),
+                ),
+                const SizedBox(height: 12),
+              ],
               if (state.loading && state.items.isEmpty)
                 const LoadingStateView(message: 'Carregando sites...')
               else if (state.error != null && state.items.isEmpty)
                 ErrorStateView(
                   message: state.error!,
                   onRetry: () => ref.read(sitesProvider.notifier).fetchSites(),
+                )
+              else if (filtered.isEmpty && query.isNotEmpty)
+                EmptyStateView(
+                  title: 'Nenhum site corresponde à busca',
+                  description: 'Confira o texto digitado ou limpe a busca.',
+                  icon: Icons.search_off,
+                  action: FilledButton.tonalIcon(
+                    onPressed: () => setState(_searchCtrl.clear),
+                    icon: const Icon(Icons.close),
+                    label: const Text('Limpar busca'),
+                  ),
                 )
               else if (filtered.isEmpty)
                 EmptyStateView(
@@ -433,6 +479,7 @@ class _SiteFormBodyState extends ConsumerState<_SiteFormBody> {
   late final TextEditingController _locationCtrl;
   late final TextEditingController _descCtrl;
   bool _saving = false;
+  String? _saveError;
 
   @override
   void initState() {
@@ -453,8 +500,11 @@ class _SiteFormBodyState extends ConsumerState<_SiteFormBody> {
   }
 
   Future<void> _submit() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() => _saving = true);
+    if (_saving || !_formKey.currentState!.validate()) return;
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
     final payload = <String, dynamic>{
       'name': _nameCtrl.text.trim(),
       if (_locationCtrl.text.trim().isNotEmpty)
@@ -468,7 +518,13 @@ class _SiteFormBodyState extends ConsumerState<_SiteFormBody> {
               .updateSite(widget.existing!.id, payload)
         : await ref.read(sitesProvider.notifier).createSite(payload);
     if (!mounted) return;
-    setState(() => _saving = false);
+    setState(() {
+      _saving = false;
+      if (!ok) {
+        _saveError =
+            ref.read(sitesProvider).error ?? 'Não foi possível salvar o site.';
+      }
+    });
     if (ok) widget.onSaved();
   }
 
@@ -498,6 +554,10 @@ class _SiteFormBodyState extends ConsumerState<_SiteFormBody> {
             maxLines: 3,
             decoration: const InputDecoration(labelText: 'Descrição / Contato'),
           ),
+          if (_saveError != null) ...<Widget>[
+            const SizedBox(height: 12),
+            NestedPanel(tone: SemanticTone.error, child: Text(_saveError!)),
+          ],
           const SizedBox(height: 16),
           SymmetricalActionBar(
             children: <Widget>[

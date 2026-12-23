@@ -10,7 +10,7 @@
 //! Trabalha por `scope_key`, então serve tanto para monitores quanto para
 //! alvos sem monitor (interfaces e túneis, por exemplo).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use loco_rs::app::AppContext;
@@ -46,11 +46,20 @@ pub const DEFAULT_REASON: &str = "Monitoramento normalizado";
 /// antes de `scope_key` existir só têm a coluna preenchida, e tratá-los apenas
 /// pela chave os deixaria abertos para sempre na Central de Alertas.
 ///
+/// `still_matching` são as regras cuja condição bateu nesta mesma avaliação: o
+/// alvo voltou, mas o que elas vigiam (latência, perda) continua fora do
+/// normal, e o alerta delas fica aberto.
+///
 /// # Errors
 ///
 /// Propaga erro do banco. Falha de notificação **não** é erro: ver §8.9.
-pub async fn resolve_scope(ctx: &AppContext, scope_key: &str, reason: &str) -> AppResult<usize> {
-    run(ctx, scope_key, reason, true).await
+pub async fn resolve_scope(
+    ctx: &AppContext,
+    scope_key: &str,
+    reason: &str,
+    still_matching: &HashSet<i64>,
+) -> AppResult<usize> {
+    run(ctx, scope_key, reason, true, still_matching).await
 }
 
 /// Fechamento administrativo (monitor desativado ou removido): ignora a janela
@@ -64,7 +73,7 @@ pub async fn resolve_scope(ctx: &AppContext, scope_key: &str, reason: &str) -> A
 ///
 /// Propaga erro do banco.
 pub async fn close_scope(ctx: &AppContext, scope_key: &str, reason: &str) -> AppResult<usize> {
-    run(ctx, scope_key, reason, false).await
+    run(ctx, scope_key, reason, false, &HashSet::new()).await
 }
 
 /// Atalho para o alvo mais comum: os alertas abertos de um monitor.
@@ -89,6 +98,9 @@ pub async fn resolve_alerts_for_monitor(
 /// notificação, como qualquer recaída). Nenhum evento novo nasce aqui:
 /// `warning` nunca dispara uma regra cuja condição não bateu.
 ///
+/// `already_noted` são as regras que bateram nesta avaliação: o alerta delas já
+/// foi atualizado pelo motor, e contar de novo dobraria a recaída.
+///
 /// Devolve quantos eventos foram tocados.
 ///
 /// # Errors
@@ -98,8 +110,9 @@ pub async fn note_degraded_scope(
     ctx: &AppContext,
     scope_key: &str,
     kind: problem_kind::ProblemKind,
+    already_noted: &HashSet<i64>,
 ) -> AppResult<usize> {
-    let open = open_events_of(ctx, scope_key).await?;
+    let open = open_events_of(ctx, scope_key, already_noted).await?;
     if open.is_empty() {
         return Ok(0);
     }
@@ -171,10 +184,17 @@ pub async fn note_degraded_scope(
                     state_machine::LAST_PROBLEM_AT.into(),
                     json!(now.to_rfc3339()),
                 );
+                let silence_ended = silence::expired(&event, now);
                 let mut active: alert_events::ActiveModel = event.into();
                 active.data = Set(Some(Value::Object(data)));
-                active.update(&txn).await?;
+                if silence_ended {
+                    active.status = Set(AlertStatus::Active.as_str().into());
+                }
+                let saved = active.update(&txn).await?;
                 txn.commit().await?;
+                if silence_ended {
+                    feed::publish(ctx, "alert:updated", feed::event_payload(&saved)).await;
+                }
             }
             // Evento fechado não é tocado; `Resolve`/`EnterRecovering` não
             // aparecem neste caminho (`recovered` é falso aqui).
@@ -219,13 +239,19 @@ async fn notify_flapping(
     }
 }
 
-/// Os eventos abertos do escopo canônico.
-async fn open_events_of(ctx: &AppContext, scope_key: &str) -> AppResult<Vec<alert_events::Model>> {
-    Ok(alert_events::Entity::find()
+/// Os eventos abertos do escopo canônico, menos os das regras em `except`.
+async fn open_events_of(
+    ctx: &AppContext,
+    scope_key: &str,
+    except: &HashSet<i64>,
+) -> AppResult<Vec<alert_events::Model>> {
+    let mut open = alert_events::Entity::find()
         .filter(alert_events_entity::Column::ScopeKey.eq(scope_key))
         .filter(alert_events_entity::Column::Status.is_in(AlertStatus::OPEN))
         .all(&ctx.db)
-        .await?)
+        .await?;
+    open.retain(|event| event.alert_rule_id.is_none_or(|id| !except.contains(&id)));
+    Ok(open)
 }
 
 /// Tudo que a regra dita sobre um episódio: como ele fecha e como ele avisa.
@@ -300,8 +326,9 @@ async fn run(
     scope_key: &str,
     reason: &str,
     respect_windows: bool,
+    except: &HashSet<i64>,
 ) -> AppResult<usize> {
-    let open = open_events_of(ctx, scope_key).await?;
+    let open = open_events_of(ctx, scope_key, except).await?;
     if open.is_empty() {
         return Ok(0);
     }

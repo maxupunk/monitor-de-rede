@@ -493,6 +493,9 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
 
     _sseUnsubscribers.add(
       sse.onEvent(const <String>['monitor:result'], (data, _) {
+        // Um aviso por queda: sem isto, cada verificação de um monitor que
+        // continua fora repetia a notificação.
+        if (data['statusChanged'] == false) return;
         final status = data['status']?.toString();
         if (status == 'down' || status == 'offline') {
           final monitorName =

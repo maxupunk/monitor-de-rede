@@ -37,6 +37,10 @@ class DeviceRef {
   }
 }
 
+/// Campo apagado no cadastro volta como texto vazio: vale como ausente.
+String? _textOrNull(Object? raw) =>
+    raw is String && raw.trim().isNotEmpty ? raw : null;
+
 @immutable
 class DeviceModel {
   const DeviceModel({
@@ -123,10 +127,10 @@ class DeviceModel {
       parentId: parseIntOrNull(json['parentId']),
       name: (json['name'] as String?) ?? 'Sem nome',
       type: (json['type'] as String?) ?? 'other',
-      vendor: json['vendor'] as String?,
-      model: json['model'] as String?,
-      ipAddress: json['ipAddress'] as String?,
-      macAddress: json['macAddress'] as String?,
+      vendor: _textOrNull(json['vendor']),
+      model: _textOrNull(json['model']),
+      ipAddress: _textOrNull(json['ipAddress']),
+      macAddress: _textOrNull(json['macAddress']),
       isMonitored: (json['isMonitored'] as bool?) ?? true,
       status: (json['status'] as String?) ?? 'unknown',
       snmpEnabled: (json['snmpEnabled'] as bool?) ?? false,
@@ -458,7 +462,9 @@ class DeviceMetricModel {
       metricName: (json['metricName'] ?? json['name'] ?? '').toString(),
       metricValue: parseDoubleOrNull(json['metricValue'] ?? json['value']) ?? 0,
       unit: json['unit'] as String?,
-      createdAt: (json['createdAt'] ?? json['recordedAt'] ?? '').toString(),
+      createdAt: isoFromCentralTimestamp(
+        json['createdAt'] ?? json['recordedAt'],
+      ),
     );
   }
 }
@@ -506,6 +512,7 @@ class DeviceMonitorSummary {
   DeviceMonitorSummary copyWith({
     String? status,
     double? latencyMs,
+    bool clearLatency = false,
     String? lastCheckedAt,
   }) {
     return DeviceMonitorSummary(
@@ -515,7 +522,7 @@ class DeviceMonitorSummary {
       status: status ?? this.status,
       enabled: enabled,
       target: target,
-      latencyMs: latencyMs ?? this.latencyMs,
+      latencyMs: clearLatency ? null : (latencyMs ?? this.latencyMs),
       intervalSeconds: intervalSeconds,
       lastCheckedAt: lastCheckedAt ?? this.lastCheckedAt,
     );
@@ -547,7 +554,7 @@ class DeviceEventModel {
       eventType: (json['eventType'] as String?) ?? 'event',
       severity: (json['severity'] as String?) ?? 'info',
       message: (json['message'] as String?) ?? '',
-      createdAt: (json['createdAt'] as String?) ?? '',
+      createdAt: isoFromCentralTimestamp(json['createdAt']),
     );
   }
 }

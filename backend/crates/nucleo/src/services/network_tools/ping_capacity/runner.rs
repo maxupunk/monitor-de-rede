@@ -10,7 +10,7 @@ use surge_ping::{Client, PingIdentifier, PingSequence};
 use tokio_util::sync::CancellationToken;
 
 use super::estimator::{PingSamples, LARGE_PAYLOAD, SMALL_PAYLOAD};
-use crate::services::network_tools::icmp_probe::duration_to_ms;
+use crate::services::network_tools::icmp_probe::{duration_to_ms, is_echo_reply};
 
 /// Parâmetros da rodada. O padrão é o do spike: 80 pares a cada 20 ms
 /// (~100 pacotes/s, ~70 kbit/s, ~3,5 s) — leve para qualquer equipamento.
@@ -68,6 +68,9 @@ pub async fn collect_samples(
                 .ping(sequence, payload)
                 .await
                 .ok()
+                // O `surge-ping` entrega o erro ICMP do caminho ("host
+                // inacessível") como resposta: só o eco mede o equipamento.
+                .filter(|(packet, _)| is_echo_reply(packet))
                 .map(|(_, rtt)| duration_to_ms(rtt));
             answered |= rtt.is_some();
             if offset == 0 {

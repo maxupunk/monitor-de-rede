@@ -61,6 +61,15 @@ const MAX_CACHED_SSH_SESSIONS: usize = 128;
 /// (`LocalTransport::shared`) e não deve segurar conexões esquecidas.
 const SSH_SESSION_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 
+/// Quanto esperar um canal numa sessão que já estava aberta. O roteador que
+/// reiniciou não fecha a conexão antiga: ela só fica muda.
+const REUSED_CHANNEL_TIMEOUT: Duration = Duration::from_secs(4);
+/// Sinal de vida durante um comando calado (um download no roteador): sem
+/// ele, o teto de inatividade da sessão derrubaria a conexão no meio.
+const COMMAND_KEEPALIVE: Duration = Duration::from_secs(15);
+/// O código que o `ssh` devolve quando é a conexão que falha.
+pub(crate) const CONNECTION_LOST: i32 = 255;
+
 /// Uma entrada do pool com o último uso, para a ociosidade e a evicção.
 struct Pooled<V> {
     value: V,
@@ -161,7 +170,13 @@ impl LocalTransport {
         })
     }
 
-    async fn ssh_session(&self, endpoint: &Endpoint, login: &Login) -> AppResult<SshSession> {
+    /// Abre um canal, trocando a sessão guardada que não responde mais. O
+    /// comando ainda não foi enviado: tentar de novo não o repete.
+    async fn ssh_channel(
+        &self,
+        endpoint: &Endpoint,
+        login: &Login,
+    ) -> AppResult<(SshSession, russh::Channel<russh::client::Msg>)> {
         let ip = endpoint.ip().map_err(AppError::validation)?;
         let key = (
             ip,
@@ -169,6 +184,42 @@ impl LocalTransport {
             login.username.clone(),
             login_identity(login),
         );
+        let pooled = {
+            let mut sessions = self.ssh_sessions.lock().await;
+            pool_get(&mut sessions, &key, Instant::now(), |(handle, _)| {
+                !handle.is_closed()
+            })
+        };
+        if let Some(session) = pooled {
+            if let Ok(Ok(channel)) =
+                timeout(REUSED_CHANNEL_TIMEOUT, session.0.channel_open_session()).await
+            {
+                return Ok((session, channel));
+            }
+            let mut sessions = self.ssh_sessions.lock().await;
+            if sessions
+                .get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.value.0, &session.0))
+            {
+                sessions.remove(&key);
+            }
+        }
+        let session = self.ssh_session(key, endpoint, login).await?;
+        let channel = session
+            .0
+            .channel_open_session()
+            .await
+            .map_err(falha_de_acesso)?;
+        Ok((session, channel))
+    }
+
+    async fn ssh_session(
+        &self,
+        key: SessionKey,
+        endpoint: &Endpoint,
+        login: &Login,
+    ) -> AppResult<SshSession> {
+        let ip = key.0;
         let alive = |(handle, _): &SshSession| !handle.is_closed();
         {
             let mut sessions = self.ssh_sessions.lock().await;
@@ -200,19 +251,40 @@ impl LocalTransport {
         command: &str,
         on_line: Option<LineSink<'_>>,
     ) -> AppResult<DeviceIoReply> {
-        let (session, host_key) = self.ssh_session(endpoint, login).await?;
-        let mut channel = session
-            .channel_open_session()
-            .await
-            .map_err(falha_de_acesso)?;
+        let ((session, host_key), mut channel) = self.ssh_channel(endpoint, login).await?;
         channel
             .exec(true, command.as_bytes())
             .await
             .map_err(falha_de_acesso)?;
         let (mut stdout, mut stderr, mut exit_code) = (Vec::new(), Vec::new(), None);
         let mut lines = LineSplitter::default();
-        while let Some(message) = channel.wait().await {
+        let mut finished = false;
+        let mut keepalive = tokio::time::interval(COMMAND_KEEPALIVE);
+        keepalive.tick().await;
+        loop {
+            let message = tokio::select! {
+                message = channel.wait() => message,
+                _ = keepalive.tick() => {
+                    let _ = session.send_keepalive(true).await;
+                    continue;
+                }
+            };
+            let Some(message) = message else { break };
+            finished |= matches!(message, ChannelMsg::Eof | ChannelMsg::Close);
             match message {
+                ChannelMsg::Failure => {
+                    return Err(AppError::business_rule(
+                        "O equipamento recusou executar comandos por SSH.",
+                    ));
+                }
+                // Morto pelo sistema (falta de memória, por exemplo).
+                ChannelMsg::ExitSignal { signal_name, .. } => {
+                    exit_code = Some(CONNECTION_LOST);
+                    append_capped(
+                        &mut stderr,
+                        format!("o equipamento encerrou o comando ({signal_name:?})").as_bytes(),
+                    );
+                }
                 ChannelMsg::Data { data } => {
                     if let Some(on_line) = on_line {
                         lines.push(&data, on_line);
@@ -229,6 +301,15 @@ impl LocalTransport {
         }
         if let Some(on_line) = on_line {
             lines.flush(on_line);
+        }
+        // A conexão caiu sem o equipamento dizer que terminou: a saída pode
+        // estar pela metade, e o comando também.
+        if exit_code.is_none() && !finished {
+            exit_code = Some(CONNECTION_LOST);
+            append_capped(
+                &mut stderr,
+                "a conexão com o equipamento caiu antes de o comando terminar".as_bytes(),
+            );
         }
         let _ = channel.close().await;
         Ok(DeviceIoReply::Exec {
@@ -506,7 +587,14 @@ AAAEDv3xpp8fBhWhAcvTQ+b0Y4gcPVjhRxTQhYBMDhiXU/7g0vAFOwfz8VL8IF81Q2NCy6
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
             let command = String::from_utf8_lossy(data).to_string();
+            if command == "recusa" {
+                return session.channel_failure(channel);
+            }
             session.channel_success(channel)?;
+            if command == "cai" {
+                session.data(channel, b"metade".to_vec())?;
+                return session.disconnect(russh::Disconnect::ByApplication, "reboot", "");
+            }
             if command == "stream" {
                 // A saída chega em pedaços que não respeitam o fim da linha.
                 for chunk in ["tx: 1Mb", "ps\ntx: 2Mbps\n", "tx: 3Mbps"] {
@@ -654,5 +742,89 @@ AAAEDv3xpp8fBhWhAcvTQ+b0Y4gcPVjhRxTQhYBMDhiXU/7g0vAFOwfz8VL8IF81Q2NCy6
         assert_eq!(status, 200);
         assert_eq!(body, "tudo certo");
         assert!(headers.iter().any(|(k, v)| k == "x-teste" && v == "1"));
+    }
+
+    #[tokio::test]
+    async fn conexao_que_cai_no_meio_do_comando_nao_e_sucesso() {
+        let port = ssh_server().await;
+        let transport = LocalTransport::new("central").unwrap();
+        let DeviceIoReply::Exec {
+            stdout,
+            stderr,
+            exit_code,
+            ..
+        } = transport
+            .execute(&ssh_call(port, "s3nh4", "cai"))
+            .await
+            .unwrap()
+        else {
+            panic!("resposta de exec esperada");
+        };
+        assert_eq!(stdout, "metade");
+        assert_eq!(exit_code, Some(255));
+        assert!(stderr.contains("conexão"), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn comando_recusado_pelo_equipamento_falha_na_hora() {
+        let port = ssh_server().await;
+        let transport = LocalTransport::new("central").unwrap();
+        let error = timeout(
+            Duration::from_secs(3),
+            transport.execute(&ssh_call(port, "s3nh4", "recusa")),
+        )
+        .await
+        .expect("não espera o prazo inteiro")
+        .unwrap_err();
+        assert!(error.to_string().contains("recusou"), "{error}");
+    }
+
+    /// Repassa bytes ao servidor até ser congelado: as conexões abertas antes
+    /// param de responder sem fechar (o roteador reiniciou), as novas valem.
+    async fn freezable_proxy(target: u16) -> (u16, tokio::sync::watch::Sender<usize>) {
+        let (frozen, watcher) = tokio::sync::watch::channel(0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut index = 0;
+            while let Ok((mut client, _)) = listener.accept().await {
+                index += 1;
+                let mine = index;
+                let mut watcher = watcher.clone();
+                tokio::spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(("127.0.0.1", target))
+                        .await
+                        .unwrap();
+                    let frozen = async {
+                        let _ = watcher.wait_for(|frozen| *frozen >= mine).await;
+                    };
+                    let frozen = tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => false,
+                        () = frozen => true,
+                    };
+                    if frozen {
+                        // Aberta e muda, até o fim do teste.
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        (port, frozen)
+    }
+
+    #[tokio::test]
+    async fn sessao_morta_do_pool_e_trocada_por_uma_nova() {
+        let (port, frozen) = freezable_proxy(ssh_server().await).await;
+        let transport = LocalTransport::new("central").unwrap();
+        let mut call = ssh_call(port, "s3nh4", "uptime");
+        if let DeviceIoCall::SshExec { timeout_ms, .. } = &mut call {
+            *timeout_ms = 15_000;
+        }
+        transport.execute(&call).await.unwrap();
+        frozen.send(1).unwrap();
+        let DeviceIoReply::Exec { stdout, .. } = transport.execute(&call).await.unwrap() else {
+            panic!("resposta de exec esperada");
+        };
+        assert_eq!(stdout, "ran: uptime\n");
     }
 }

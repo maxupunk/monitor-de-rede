@@ -256,6 +256,8 @@ fn apply_tcp_observations(
     insert_data_field(result, "tcpConfirmation", json!("reachable"));
     result.status = MonitorStatus::Warning;
     result.success = true;
+    // O ICMP não respondeu: o zero que o checker anota não é latência.
+    result.metrics.retain(|metric| metric.name != "latency");
     result.message = Some(format!(
         "O host responde via TCP na porta {port}, mas não responde ao ICMP; o ICMP pode estar filtrado ou desativado."
     ));
@@ -313,13 +315,26 @@ mod tests {
             finished_at: now,
             duration_ms: 1_000,
             message: Some("Host inacessível".into()),
-            metrics: vec![CheckMetric {
-                name: "packet_loss".into(),
-                value: 100.0,
-                unit: "%".into(),
-            }],
+            metrics: ["latency", "packet_loss"]
+                .into_iter()
+                .zip([0.0, 100.0])
+                .map(|(name, value)| CheckMetric {
+                    name: name.into(),
+                    value,
+                    unit: String::new(),
+                })
+                .collect(),
             data: json!({ "failureKind": "icmp_no_reply", "resolvedIp": "127.0.0.1" }),
         }
+    }
+
+    #[test]
+    fn icmp_filtrado_nao_registra_latencia_zero() {
+        let mut result = ping_sem_resposta();
+        apply_tcp_observations(&mut result, &[(443, 1, observation(TcpProbeState::Open))]);
+        assert_eq!(result.status, MonitorStatus::Warning);
+        let nomes: Vec<_> = result.metrics.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(nomes, ["packet_loss"]);
     }
 
     fn observation(state: TcpProbeState) -> TcpProbeObservation {

@@ -11,6 +11,7 @@ import 'package:netmonitor_app/features/network/providers/wifi_provider.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_hub_empty_state.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_hub_fleet_tab.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_hub_logic.dart';
+import 'package:netmonitor_app/features/network/widgets/wifi/wifi_read_problems_panel.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_signal_map_view.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_station_logic.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi/wifi_station_sheets.dart';
@@ -222,7 +223,7 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
         ),
       if (_gradeFilter != 'all')
         ActiveFilterChipData(
-          label: 'Sinal: ${wifiSignalGradeLabel(_gradeFilter)}',
+          label: 'Sinal: ${wifiGradeLabel(_gradeFilter)}',
           onDeleted: () => setState(() => _gradeFilter = 'all'),
         ),
       if (_watchedOnly)
@@ -467,13 +468,13 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                             Padding(
                               padding: const EdgeInsets.only(right: 8),
                               child: SemanticChip(
-                                label:
-                                    '${w.name}${w.deviceName != null ? ' · ${w.deviceName}' : ''}',
-                                tone:
-                                    (w.state == 'online' ||
-                                        w.state == 'connected')
-                                    ? SemanticTone.success
-                                    : SemanticTone.error,
+                                label: wifiWatchedLabel(w),
+                                tone: switch (w.state) {
+                                  'online' ||
+                                  'connected' => SemanticTone.success,
+                                  'pending' => SemanticTone.info,
+                                  _ => SemanticTone.error,
+                                },
                                 icon: Icons.star,
                                 compact: true,
                               ),
@@ -482,6 +483,7 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                       ),
                     ),
                   ],
+                  WifiReadProblemsPanel(summaryOnly: _isMapTab),
                   const SizedBox(height: 8),
                 ],
               ),
@@ -628,6 +630,13 @@ class _WifiClientsPageState extends ConsumerState<WifiClientsPage>
                                         value: 'poor',
                                         child: Text(
                                           'Fraco',
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      DropdownMenuItem(
+                                        value: 'critical',
+                                        child: Text(
+                                          'Crítico',
                                           overflow: TextOverflow.ellipsis,
                                         ),
                                       ),

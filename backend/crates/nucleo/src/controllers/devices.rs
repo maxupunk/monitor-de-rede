@@ -17,11 +17,14 @@ use netmonitor_core::devices::snmp_cadence::{
     sync_monitor_intervals, DEFAULT_SNMP_POLL_INTERVAL_SECONDS,
 };
 use netmonitor_core::devices::snmp_credentials;
+use netmonitor_core::network_tools::neighbor_cache::normalize_mac;
 
 use crate::{
     dtos::{
-        devices::{DeviceEventItem, DeviceMetricItem, DevicePresenterItem, ParentRef, SiteRef},
-        resources::{BatchParentInput, DeviceInput, PaginationQuery},
+        devices::{
+            DeviceEventItem, DeviceMetricItem, DevicePresenterItem, NetworkRef, ParentRef, SiteRef,
+        },
+        resources::{BatchParentInput, DeviceInput, DeviceMetricsQuery, PaginationQuery},
     },
     models::{
         _entities::{
@@ -143,6 +146,19 @@ pub(crate) async fn present_many(
             .map(|row| (row.device_id, row))
             .collect()
     };
+    let network_ids: HashSet<i64> = rows.iter().filter_map(|row| row.network_id).collect();
+    let network_names: HashMap<i64, String> = if network_ids.is_empty() {
+        HashMap::new()
+    } else {
+        networks::Entity::find()
+            .filter(networks::Column::Id.is_in(network_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row.name))
+            .collect()
+    };
+    let macs = mac_addresses(db, rows.iter().map(|row| row.id).collect()).await?;
     // Três consultas fixas, independentes do tamanho da lista — pelo mesmo
     // motivo das de cima. A forma de acesso deduzida acompanha todo dispositivo
     // porque é ela que a tela mostra na opção "Automático": esconder a conclusão
@@ -158,6 +174,14 @@ pub(crate) async fn present_many(
                 device.parent_id.and_then(|id| parents.get(&id)),
                 &acessos,
             );
+            item.network = device
+                .network_id
+                .and_then(|id| Some((id, network_names.get(&id)?)))
+                .map(|(id, name)| NetworkRef {
+                    id: Some(id),
+                    name: name.clone(),
+                });
+            item.mac_address = macs.get(&device.id).cloned();
             if vpn == VpnLink::Include {
                 let peer_val = peers
                     .get(&device.id)
@@ -170,6 +194,36 @@ pub(crate) async fn present_many(
             item
         })
         .collect())
+}
+
+/// O MAC de cada dispositivo: o do cadastro (linha sem índice SNMP) ou, sem
+/// ele, o da porta de menor índice.
+async fn mac_addresses(
+    db: &sea_orm::DatabaseConnection,
+    device_ids: Vec<i64>,
+) -> AppResult<HashMap<i64, String>> {
+    if device_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut rows = device_interfaces::Entity::find()
+        .select_only()
+        .column(device_interfaces::Column::DeviceId)
+        .column(device_interfaces::Column::SnmpIndex)
+        .column(device_interfaces::Column::MacAddress)
+        .filter(device_interfaces::Column::DeviceId.is_in(device_ids))
+        .filter(device_interfaces::Column::MacAddress.is_not_null())
+        .into_tuple::<(i64, Option<i32>, Option<String>)>()
+        .all(db)
+        .await?;
+    // `None` ordena antes de qualquer índice.
+    rows.sort_by_key(|(device_id, index, _)| (*device_id, *index));
+    let mut macs = HashMap::new();
+    for (device_id, _, mac) in rows {
+        if let Some(mac) = mac.as_deref().and_then(normalize_mac) {
+            macs.entry(device_id).or_insert(mac);
+        }
+    }
+    Ok(macs)
 }
 
 fn corpo(
@@ -230,6 +284,8 @@ fn corpo(
         updated_at: device.updated_at.to_rfc3339(),
         site,
         parent,
+        network: None,
+        mac_address: None,
         system_key: device.system_key.clone(),
         is_system: system_device::is_protected(device),
         link_interface_id: device.link_interface_id,
@@ -296,45 +352,77 @@ fn require_name_type(input: &DeviceInput) -> AppResult<(&str, &str)> {
     Ok((name, kind))
 }
 
+/// Troca o endereço antigo pelo novo nos monitores que apontavam para ele. O
+/// resto da configuração (porta, pacotes, tempos) e o alvo que é outro ficam.
+async fn retarget_monitors(
+    db: &sea_orm::DatabaseConnection,
+    device_id: i64,
+    old_ip: &str,
+    new_ip: &str,
+) -> AppResult<()> {
+    let rows = monitors::Entity::find()
+        .filter(monitors::Column::DeviceId.eq(device_id))
+        .all(db)
+        .await?;
+    for row in rows {
+        let mut configuration = row.configuration.clone();
+        let Some(fields) = configuration.as_object_mut() else {
+            continue;
+        };
+        let mut changed = false;
+        for value in fields.values_mut() {
+            if value.as_str() == Some(old_ip) {
+                *value = serde_json::json!(new_ip);
+                changed = true;
+            }
+        }
+        if changed {
+            let mut active: monitors::ActiveModel = row.into();
+            active.configuration = Set(configuration);
+            active.update(db).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Mantém o ping do dispositivo coerente com o cadastro.
+///
+/// Na edição (`previous`), só o que **mudou** é levado ao monitor: ligar ou
+/// desligar o monitoramento, o endereço e o nome. O que o operador ajustou no
+/// próprio monitor não é desfeito por salvar uma descrição.
 async fn sync_device_monitor(
     db: &sea_orm::DatabaseConnection,
     device: &devices::Model,
+    previous: Option<&devices::Model>,
 ) -> AppResult<()> {
+    let address_changed = previous.is_some_and(|old| old.ip_address != device.ip_address);
+    if let (true, Some(old_ip), Some(new_ip)) = (
+        address_changed,
+        previous.and_then(|old| old.ip_address.as_deref()),
+        device.ip_address.as_deref(),
+    ) {
+        retarget_monitors(db, device.id, old_ip, new_ip).await?;
+    }
     let existing = monitors::Entity::find()
         .filter(monitors::Column::DeviceId.eq(device.id))
         .filter(monitors::Column::Type.eq("ping"))
+        .order_by_asc(monitors::Column::Id)
         .one(db)
         .await?;
     // Quem decide é o domínio, não este controller: o dispositivo do sistema
     // não é alcançado pela rede, e um dispositivo sem endereço não tem alvo a
     // checar. Nos dois casos, um ping provisionado aqui só poderia falhar —
     // era daqui que nascia o monitor com o **nome exibido** como host.
-    let alvo = reachability::auto_target(device)
+    let host = reachability::auto_target(device)
         .filter(|_| reachability::ensure_allowed_for_device(device, "ping").is_ok());
-    if device.is_monitored {
-        let Some(host) = alvo else {
-            // Sem alvo válido, um ping preexistente para de checar em vez de
-            // seguir marcando o equipamento como offline por um alvo inventado.
-            if let Some(row) = existing {
-                let mut active: monitors::ActiveModel = row.into();
-                active.enabled = Set(false);
-                active.update(db).await?;
-            }
-            return Ok(());
-        };
-        let configuration = serde_json::json!({ "host": host });
-        if let Some(row) = existing {
-            let mut active: monitors::ActiveModel = row.into();
-            active.enabled = Set(true);
-            active.name = Set(format!("Ping {}", device.name));
-            active.configuration = Set(configuration);
-            active.update(db).await?;
-        } else {
+
+    let Some(row) = existing else {
+        if let Some(host) = host.filter(|_| device.is_monitored) {
             monitors::ActiveModel {
                 device_id: Set(Some(device.id)),
                 r#type: Set("ping".into()),
                 name: Set(format!("Ping {}", device.name)),
-                configuration: Set(configuration),
+                configuration: Set(serde_json::json!({ "host": host })),
                 interval_seconds: Set(60),
                 timeout_seconds: Set(10),
                 retry_count: Set(3),
@@ -345,10 +433,176 @@ async fn sync_device_monitor(
             .insert(db)
             .await?;
         }
-    } else if let Some(row) = existing {
-        let mut active: monitors::ActiveModel = row.into();
-        active.enabled = Set(false);
-        active.update(db).await?;
+        return Ok(());
+    };
+
+    let toggled = previous.is_none_or(|old| old.is_monitored != device.is_monitored);
+    // Ganhou um endereço que não tinha: o ping parado por falta de alvo volta.
+    let gained_address =
+        address_changed && host.is_some() && previous.and_then(reachability::auto_target).is_none();
+    let mut configuration = row.configuration.clone();
+    if let (true, Some(host), Some(fields)) = (gained_address, &host, configuration.as_object_mut())
+    {
+        fields.insert("host".into(), serde_json::json!(host));
+    }
+    let enabled = if host.is_none() {
+        // Sem alvo válido, para de checar em vez de seguir marcando o
+        // equipamento como offline por um alvo inventado.
+        false
+    } else if toggled || (gained_address && device.is_monitored) {
+        device.is_monitored
+    } else {
+        row.enabled
+    };
+    let name = match previous {
+        Some(old) if row.name == format!("Ping {}", old.name) => format!("Ping {}", device.name),
+        _ => row.name.clone(),
+    };
+    if enabled == row.enabled && name == row.name && configuration == row.configuration {
+        return Ok(());
+    }
+    let mut active: monitors::ActiveModel = row.into();
+    active.enabled = Set(enabled);
+    active.name = Set(name);
+    active.configuration = Set(configuration);
+    active.update(db).await?;
+    Ok(())
+}
+
+/// O MAC que veio da tela: `None` não mexe, `Some(None)` apaga.
+fn declared_mac(input: Option<&str>) -> AppResult<Option<Option<String>>> {
+    match input.map(str::trim) {
+        None => Ok(None),
+        Some("") => Ok(Some(None)),
+        Some(text) => normalize_mac(text)
+            .map(|mac| Some(Some(mac)))
+            .ok_or_else(|| {
+                AppError::validation(format!(
+                    "Endereço MAC inválido: '{text}'. Use o formato aa:bb:cc:dd:ee:ff"
+                ))
+            }),
+    }
+}
+
+/// Grava, troca ou apaga o MAC do cadastro. As portas lidas por SNMP (com
+/// índice) têm o MAC delas e não são tocadas.
+async fn save_device_mac(
+    db: &sea_orm::DatabaseConnection,
+    device_id: i64,
+    mac: Option<String>,
+) -> AppResult<()> {
+    let rows = device_interfaces::Entity::find()
+        .filter(device_interfaces::Column::DeviceId.eq(device_id))
+        .filter(device_interfaces::Column::MacAddress.is_not_null())
+        .order_by_asc(device_interfaces::Column::Id)
+        .all(db)
+        .await?;
+    // O de uma porta já lida (o que a tela mostra e devolve igual) não vira um
+    // segundo registro.
+    let mut pending = mac.filter(|mac| {
+        !rows.iter().any(|row| {
+            row.snmp_index.is_some()
+                && row.mac_address.as_deref().and_then(normalize_mac).as_ref() == Some(mac)
+        })
+    });
+    for row in rows.into_iter().filter(|row| row.snmp_index.is_none()) {
+        let next = pending.take();
+        if row.mac_address != next {
+            let mut active: device_interfaces::ActiveModel = row.into();
+            active.mac_address = Set(next);
+            active.update(db).await?;
+        }
+    }
+    if let Some(mac) = pending {
+        crate::services::monitoring::ip_reconciliation::associate_device_mac(db, device_id, &mac)
+            .await?;
+    }
+    Ok(())
+}
+
+/// O endereço gravado a partir do que veio da tela: ausente mantém o atual,
+/// vazio limpa.
+fn declared_ip(input: Option<&str>, current: Option<String>) -> Option<String> {
+    match input.map(str::trim) {
+        None => current,
+        Some("") => None,
+        Some(ip) => Some(ip.to_owned()),
+    }
+}
+
+/// Dois dispositivos não dividem o mesmo IP na mesma rede. O índice único do
+/// banco já impede; aqui a recusa diz quem está com o endereço.
+async fn ensure_ip_is_free(
+    db: &sea_orm::DatabaseConnection,
+    network_id: Option<i64>,
+    ip: Option<&str>,
+    except: Option<i64>,
+) -> AppResult<()> {
+    let (Some(network_id), Some(ip)) = (network_id, ip) else {
+        return Ok(());
+    };
+    let mut query = devices::Entity::find()
+        .filter(devices::Column::NetworkId.eq(network_id))
+        .filter(devices::Column::IpAddress.eq(ip));
+    if let Some(id) = except {
+        query = query.filter(devices::Column::Id.ne(id));
+    }
+    match query.one(db).await? {
+        Some(owner) => Err(AppError::conflict(format!(
+            "Já existe um dispositivo com o IP {ip} nesta rede: '{}'",
+            owner.name
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn same_port(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (a, b) => a == b,
+    }
+}
+
+async fn interface_by_name(
+    db: &sea_orm::DatabaseConnection,
+    device_id: i64,
+    name: Option<&str>,
+) -> AppResult<Option<i64>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    Ok(device_interfaces::Entity::find()
+        .filter(device_interfaces::Column::DeviceId.eq(device_id))
+        .order_by_asc(device_interfaces::Column::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        .find(|interface| interface.name.eq_ignore_ascii_case(name))
+        .map(|interface| interface.id))
+}
+
+/// O pai existe e não descende de nenhum dos dispositivos que o receberiam.
+async fn ensure_no_cycle<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    children: &HashSet<i64>,
+    parent_id: i64,
+) -> AppResult<()> {
+    let mut visited = HashSet::new();
+    let mut cursor = Some(parent_id);
+    while let Some(ancestor_id) = cursor {
+        if children.contains(&ancestor_id) {
+            return Err(AppError::validation(
+                "A atribuição criaria um ciclo na hierarquia de dispositivos",
+            ));
+        }
+        if !visited.insert(ancestor_id) {
+            break;
+        }
+        let ancestor = devices::Entity::find_by_id(ancestor_id).one(db).await?;
+        if ancestor.is_none() && ancestor_id == parent_id {
+            return Err(AppError::not_found("Dispositivo pai não encontrado"));
+        }
+        cursor = ancestor.and_then(|device| device.parent_id);
     }
     Ok(())
 }
@@ -384,18 +638,25 @@ async fn infer_network_and_site(
         Err(_) => return (declared_network, declared_site),
     };
 
-    for net in all_networks {
-        if let Ok(range) = crate::services::shared::cidr::parse_discovery_cidr(&net.cidr) {
-            if let Ok(net_addr) = range.network_address.parse::<std::net::Ipv4Addr>() {
-                let cidr = Ipv4Cidr::new(net_addr, range.prefix);
-                if cidr.contains(ip) {
-                    let site = declared_site.or(net.site_id);
-                    return (Some(net.id), site);
-                }
-            }
-        }
+    // Faixas podem se sobrepor: primeiro a do site escolhido, depois a mais
+    // específica; no empate, a mais antiga.
+    let best = all_networks
+        .into_iter()
+        .filter_map(|net| {
+            let range = crate::services::shared::cidr::parse_discovery_cidr(&net.cidr).ok()?;
+            let address = range.network_address.parse::<std::net::Ipv4Addr>().ok()?;
+            Ipv4Cidr::new(address, range.prefix)
+                .contains(ip)
+                .then_some((net, range.prefix))
+        })
+        .max_by_key(|(net, prefix)| {
+            let same_site = declared_site.is_some() && net.site_id == declared_site;
+            (same_site, *prefix, std::cmp::Reverse(net.id))
+        });
+    match best {
+        Some((net, _)) => (Some(net.id), declared_site.or(net.site_id)),
+        None => (declared_network, declared_site),
     }
-    (declared_network, declared_site)
 }
 
 async fn store(
@@ -415,18 +676,21 @@ async fn store(
         snmp_enabled,
     )
     .await?;
+    let ip_address = declared_ip(input.ip_address.as_deref(), None);
     let (network_id, site_id) = infer_network_and_site(
         &ctx.db,
-        input.ip_address.as_deref(),
+        ip_address.as_deref(),
         input.network_id.flatten(),
         input.site_id.flatten(),
     )
     .await;
+    ensure_ip_is_free(&ctx.db, network_id, ip_address.as_deref(), None).await?;
+    let mac_address = declared_mac(input.mac_address.as_deref())?.flatten();
     let row = devices::ActiveModel {
         site_id: Set(site_id),
         network_id: Set(network_id),
         parent_id: Set(input.parent_id.flatten()),
-        ip_address: Set(input.ip_address),
+        ip_address: Set(ip_address),
         name: Set(name),
         r#type: Set(kind),
         vendor: Set(input.vendor),
@@ -466,19 +730,17 @@ async fn store(
     .await?;
     activate_plugins(&ctx, &row).await;
 
-    if let Some(mac) = input
-        .mac_address
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let _ = crate::services::monitoring::ip_reconciliation::associate_device_mac(
-            &ctx.db, row.id, mac,
-        )
-        .await;
+    if let Some(mac) = mac_address {
+        save_device_mac(&ctx.db, row.id, Some(mac)).await?;
     } else if let Some(ip) = &row.ip_address {
+        // O mais novo primeiro: o endereço pode ter passado por outro aparelho.
         if let Ok(Some(disc)) = discovery_results::Entity::find()
-            .filter(discovery_results::Column::IpAddress.eq(ip))
+            .filter(crate::services::monitoring::ip_reconciliation::seen_at(
+                ip,
+                row.network_id,
+            ))
             .filter(discovery_results::Column::MacAddress.is_not_null())
+            .order_by_desc(discovery_results::Column::Id)
             .one(&ctx.db)
             .await
         {
@@ -491,10 +753,13 @@ async fn store(
         }
     }
 
-    sync_device_monitor(&ctx.db, &row).await?;
+    sync_device_monitor(&ctx.db, &row, None).await?;
     if let Some(ip) = &row.ip_address {
         discovery_results::Entity::delete_many()
-            .filter(discovery_results::Column::IpAddress.eq(ip))
+            .filter(crate::services::monitoring::ip_reconciliation::seen_at(
+                ip,
+                row.network_id,
+            ))
             .exec(&ctx.db)
             .await?;
     }
@@ -599,16 +864,9 @@ async fn update(
         Some(opt) => opt,
         None => current.network_id,
     };
-    let (network_id, site_id) = infer_network_and_site(
-        &ctx.db,
-        input
-            .ip_address
-            .as_deref()
-            .or(current.ip_address.as_deref()),
-        network_id,
-        site_id,
-    )
-    .await;
+    let ip_address = declared_ip(input.ip_address.as_deref(), current.ip_address.clone());
+    let (network_id, site_id) =
+        infer_network_and_site(&ctx.db, ip_address.as_deref(), network_id, site_id).await;
     let parent_id = match input.parent_id {
         Some(opt) => opt,
         None => current.parent_id,
@@ -632,7 +890,16 @@ async fn update(
             network_id,
         },
     )?;
-    let access_mode = access_mode_declarado(input.access_mode.as_deref(), current.access_mode)?;
+    let mac_address = declared_mac(input.mac_address.as_deref())?;
+    let shown_mac = old_presented.mac_address.clone();
+    if ip_address != current.ip_address || network_id != current.network_id {
+        ensure_ip_is_free(&ctx.db, network_id, ip_address.as_deref(), Some(id)).await?;
+    }
+    if let Some(parent_id) = parent_id.filter(|_| parent_id != current.parent_id) {
+        ensure_no_cycle(&ctx.db, &HashSet::from([id]), parent_id).await?;
+    }
+    let access_mode =
+        access_mode_declarado(input.access_mode.as_deref(), current.access_mode.clone())?;
     let operating_system = sistema_declarado(
         input.operating_system.as_deref(),
         current.operating_system.clone(),
@@ -654,12 +921,21 @@ async fn update(
             Some(trimmed.to_string())
         }
     } else {
-        current.link_interface_name
+        current.link_interface_name.clone()
     };
     let link_interface_id = if !snmp_enabled {
         None
     } else if input.link_interface_id.is_some() {
         input.link_interface_id
+    } else if input.link_interface_name.is_some()
+        && !same_port(
+            link_interface_name.as_deref(),
+            current.link_interface_name.as_deref(),
+        )
+    {
+        // Só o nome mudou: o id é o da porta com esse nome, ou nenhum até a
+        // coleta encontrá-la — nunca o da porta anterior.
+        interface_by_name(&ctx.db, id, link_interface_name.as_deref()).await?
     } else {
         current.link_interface_id
     };
@@ -668,13 +944,13 @@ async fn update(
         site_id: Set(site_id),
         network_id: Set(network_id),
         parent_id: Set(parent_id),
-        ip_address: Set(input.ip_address.or(current.ip_address.clone())),
+        ip_address: Set(ip_address),
         name: Set(name),
         r#type: Set(kind),
-        vendor: Set(input.vendor.or(current.vendor)),
-        model: Set(input.model.or(current.model)),
-        serial_number: Set(input.serial_number.or(current.serial_number)),
-        description: Set(input.description.or(current.description)),
+        vendor: Set(input.vendor.or(current.vendor.clone())),
+        model: Set(input.model.or(current.model.clone())),
+        serial_number: Set(input.serial_number.or(current.serial_number.clone())),
+        description: Set(input.description.or(current.description.clone())),
         is_monitored: Set(input.is_monitored.unwrap_or(current.is_monitored)),
         snmp_enabled: Set(snmp_enabled),
         snmp_profile_id: Set(snmp_profile_id),
@@ -683,24 +959,20 @@ async fn update(
         operating_system: Set(operating_system),
         link_interface_id: Set(link_interface_id),
         link_interface_name: Set(link_interface_name),
-        status: Set(input.status.unwrap_or(current.status)),
+        // Quem escreve o estado é o monitoramento: regravar o lido desfaria uma
+        // transição ocorrida no meio da edição.
+        status: input.status.map(Set).unwrap_or_default(),
         ..Default::default()
     }
     .update(&ctx.db)
     .await?;
 
-    if let Some(mac) = input
-        .mac_address
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let _ = crate::services::monitoring::ip_reconciliation::associate_device_mac(
-            &ctx.db, row.id, mac,
-        )
-        .await;
+    // O formulário devolve o MAC que recebeu: igual não é edição.
+    if let Some(mac) = mac_address.filter(|mac| *mac != shown_mac) {
+        save_device_mac(&ctx.db, row.id, mac).await?;
     }
 
-    sync_device_monitor(&ctx.db, &row).await?;
+    sync_device_monitor(&ctx.db, &row, Some(&current)).await?;
     if row.operating_system != current.operating_system || row.ip_address != current.ip_address {
         activate_plugins(&ctx, &row).await;
     }
@@ -847,13 +1119,14 @@ fn metric_json(
         metric_value: row.value,
         unit: row.unit,
         created_at: row.recorded_at.format("%d/%m/%Y %H:%M:%S").to_string(),
+        recorded_at: row.recorded_at.to_rfc3339(),
     }
 }
 
 async fn metrics(
     State(ctx): State<AppContext>,
     Path(id): Path<i64>,
-    Query(query): Query<PaginationQuery>,
+    Query(query): Query<DeviceMetricsQuery>,
 ) -> AppResult<Response> {
     let device = devices::Entity::find_by_id(id)
         .one(&ctx.db)
@@ -877,8 +1150,20 @@ async fn metrics(
         .map(|interface| (interface.id, interface.name.clone()))
         .collect();
     let visible_interface_ids: Vec<i64> = interface_names.keys().copied().collect();
+    // Na consulta, antes do limite: filtradas depois, as taxas de um switch
+    // com muitas portas tomariam as linhas todas e sobrariam poucos pontos.
+    let names: Vec<&str> = query
+        .name
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let by_name = (!names.is_empty()).then(|| metrics_entity::Column::Name.is_in(names));
     let base = metrics_entity::Entity::find()
         .filter(metrics_entity::Column::DeviceId.eq(id))
+        .filter(sea_orm::Condition::all().add_option(by_name))
         .filter(if visible_interface_ids.is_empty() {
             metrics_entity::Column::InterfaceId.is_null()
         } else {
@@ -917,6 +1202,7 @@ fn event_json(row: alert_events::Model) -> DeviceEventItem {
             .message
             .unwrap_or_else(|| "Sem mensagem de detalhes".into()),
         created_at: row.created_at.format("%d/%m/%Y %H:%M:%S").to_string(),
+        occurred_at: row.created_at.to_rfc3339(),
     }
 }
 
@@ -1005,27 +1291,8 @@ async fn batch_parent(
 
     let txn = crate::services::shared::transaction::begin_write(&ctx.db).await?;
 
-    if let Some(pid) = input.parent_id {
-        let mut cursor = devices::Entity::find_by_id(pid)
-            .one(&txn)
-            .await?
-            .ok_or_else(|| AppError::not_found("Dispositivo pai não encontrado"))?
-            .parent_id;
-        let mut visited = HashSet::from([pid]);
-        while let Some(ancestor_id) = cursor {
-            if target_set.contains(&ancestor_id) {
-                return Err(AppError::validation(
-                    "A atribuição criaria um ciclo na hierarquia de dispositivos",
-                ));
-            }
-            if !visited.insert(ancestor_id) {
-                break;
-            }
-            cursor = devices::Entity::find_by_id(ancestor_id)
-                .one(&txn)
-                .await?
-                .and_then(|ancestor| ancestor.parent_id);
-        }
+    if let Some(parent_id) = input.parent_id {
+        ensure_no_cycle(&txn, &target_set, parent_id).await?;
     }
 
     let updated_count = devices::Entity::update_many()

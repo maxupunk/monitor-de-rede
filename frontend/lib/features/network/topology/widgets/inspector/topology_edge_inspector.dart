@@ -146,18 +146,18 @@ Future<void> showTopologyEdgeInspectorSheet({
   required VoidCallback onEditLink,
   required VoidCallback onDeleteLink,
 }) {
-  final edgeStatus = classifyEdgeStatus(edge);
   final linkKind = classifyLinkKind(edge.linkType);
   return showAdaptiveFormSheet<void>(
     context: context,
     title: isVirtualTopologyEdge(edge)
         ? 'Enlace de Hierarquia'
         : 'Enlace #${edge.id}',
-    subtitle: '${edgeStatus.label} · ${linkKind.label}',
+    subtitle: linkKind.label,
     builder: (ctx) => TopologyEdgeInspectorBody(
       edge: edge,
       allNodes: allNodes,
       canWrite: canWrite,
+      showStatus: true,
       onFocusNode: (node) {
         Navigator.of(ctx).pop();
         onFocusNode(node);
@@ -194,16 +194,23 @@ class TopologyEdgeInspectorBody extends ConsumerWidget {
     required this.onConfirmLink,
     required this.onEditLink,
     required this.onDeleteLink,
+    this.showStatus = false,
   });
 
   final TopologyEdgeModel edge;
   final List<TopologyNodeModel> allNodes;
   final bool canWrite;
+
+  /// Mostra a situação ao vivo — o painel do celular não a tem no cabeçalho.
+  final bool showStatus;
   final ValueChanged<TopologyNodeModel> onFocusNode;
   final VoidCallback onStartLinkTest;
   final VoidCallback onConfirmLink;
   final VoidCallback onEditLink;
   final VoidCallback onDeleteLink;
+
+  static String _rateLabel(double? bps) =>
+      bps == null ? 'Sem leitura' : formatBps(bps);
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -229,6 +236,16 @@ class TopologyEdgeInspectorBody extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        if (showStatus) ...<Widget>[
+          Align(
+            alignment: Alignment.centerLeft,
+            child: SemanticChip(
+              label: classifyEdgeStatus(liveEdge).label,
+              tone: classifyEdgeStatus(liveEdge).tone,
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
         NestedPanel(
           padding: const EdgeInsets.all(10),
           child: Row(
@@ -351,11 +368,11 @@ class TopologyEdgeInspectorBody extends ConsumerWidget {
                   liveEdge.outBps != null) ...<Widget>[
                 KeyValueRow(
                   label: 'Download (RX)',
-                  value: formatBps(liveEdge.inBps ?? 0),
+                  value: _rateLabel(liveEdge.inBps),
                 ),
                 KeyValueRow(
                   label: 'Upload (TX)',
-                  value: formatBps(liveEdge.outBps ?? 0),
+                  value: _rateLabel(liveEdge.outBps),
                 ),
               ] else if (trafficLabel != null)
                 KeyValueRow(label: 'Tráfego ao vivo', value: trafficLabel),

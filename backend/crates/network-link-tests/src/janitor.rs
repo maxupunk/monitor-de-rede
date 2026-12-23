@@ -1,14 +1,19 @@
-//! Limpeza no boot (ADR 015 §4): o processo caiu no meio de um teste.
+//! Limpeza do que um teste deixou de pé (ADR 015 §4): o `stop` que falhou
+//! ([`retry_cleanups`], na rotina) e o processo que caiu no meio de um teste
+//! ([`recover`], no boot).
 //!
 //! 1. Toda perna com limpeza pendente (`cleanup`, gravada antes de o
 //!    servidor ser usado) tem o `stop` do plugin chamado com o `handle`
 //!    guardado — o MikroTik volta a autenticar o `bandwidth-server`, o
 //!    `iperf3 -s` do OpenWrt é encerrado. Sem sucesso, a pendência fica para
-//!    o próximo boot.
+//!    a próxima passada da rotina.
 //! 2. Todo teste que constava como em curso vira `failed` com
 //!    [`INTERRUPTED`]; pernas e etapas por terminar também.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
+use sea_orm::EntityTrait;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -20,11 +25,17 @@ use super::{
     runner::PendingCleanup,
     schedules,
 };
-use netmonitor_core::shared::{errors::AppResult, transaction::begin_write};
+use netmonitor_core::{
+    models::{devices, link_test_legs},
+    shared::{errors::AppResult, transaction::begin_write},
+};
 use netmonitor_network::plugins::{
     invoke::{RunStatus, ServiceRunRequest},
     runs::Origin,
 };
+
+/// De quanto em quanto tempo a rotina refaz as limpezas pendentes.
+pub const CLEANUP_RETRY_MINUTES: i64 = 15;
 
 /// Erro dos testes interrompidos.
 pub const INTERRUPTED: &str = "interrompido pelo reinício do servidor";
@@ -46,7 +57,7 @@ async fn stop_one(env: &LinkTestEnv, cleanup: &PendingCleanup, test_id: i64) -> 
         origin: Origin::LinkTest,
         user_id: None,
         reason: Some(format!(
-            "Teste de enlace #{test_id}: limpeza após o reinício do servidor"
+            "Teste de enlace #{test_id}: limpeza do que ficou de pé"
         )),
         progress: None,
         cancel: Some(CancellationToken::new()),
@@ -77,6 +88,85 @@ pub async fn recover(env: &LinkTestEnv) -> AppResult<RecoverStats> {
     recover_before(env, Utc::now()).await
 }
 
+/// Refaz as limpezas pendentes dos testes que já terminaram — o equipamento
+/// estava fora do ar na hora do `stop`, por exemplo. Teste em curso, neste
+/// processo ou em outro, limpa o que é seu.
+///
+/// # Errors
+///
+/// Erro do banco.
+pub async fn retry_cleanups(env: &LinkTestEnv) -> AppResult<RecoverStats> {
+    let running: BTreeSet<i64> = repository::active(&env.db)
+        .await?
+        .into_iter()
+        .map(|test| test.id)
+        .collect();
+    let mut stats = RecoverStats::default();
+    for leg in repository::pending_cleanups(&env.db).await? {
+        if !running.contains(&leg.test_id) {
+            clean(env, leg.id, &mut stats).await?;
+        }
+    }
+    log_stats(stats);
+    Ok(stats)
+}
+
+/// Desfaz a pendência de uma perna. O equipamento fica reservado enquanto
+/// isso: desfazer durante outro teste derrubaria a medida dele.
+async fn clean(env: &LinkTestEnv, leg_id: i64, stats: &mut RecoverStats) -> AppResult<()> {
+    let Some(mut leg) = link_test_legs::Entity::find_by_id(leg_id)
+        .one(&env.db)
+        .await?
+    else {
+        return Ok(());
+    };
+    let Some(value) = leg.cleanup.clone() else {
+        return Ok(());
+    };
+    let cleanup = serde_json::from_value::<PendingCleanup>(value).ok();
+    // Ilegível ou de um equipamento apagado: não há como desfazer.
+    let registered = match &cleanup {
+        Some(cleanup) => devices::Entity::find_by_id(cleanup.device_id)
+            .one(&env.db)
+            .await?
+            .is_some(),
+        None => false,
+    };
+    let Some(cleanup) = cleanup.filter(|_| registered) else {
+        tracing::warn!(
+            leg_id,
+            "limpeza de teste de enlace descartada: equipamento apagado"
+        );
+        leg.cleanup = None;
+        repository::save_leg(&env.db, &leg).await?;
+        return Ok(());
+    };
+    let device = BTreeSet::from([cleanup.device_id]);
+    let Ok(_turn) = guard::reserve(&device, &|id| format!("O equipamento #{id}")) else {
+        stats.still_pending += 1;
+        return Ok(());
+    };
+    if stop_one(env, &cleanup, leg.test_id).await {
+        leg.cleanup = None;
+        repository::save_leg(&env.db, &leg).await?;
+        stats.stopped += 1;
+    } else {
+        stats.still_pending += 1;
+    }
+    Ok(())
+}
+
+fn log_stats(stats: RecoverStats) {
+    if stats != RecoverStats::default() {
+        tracing::info!(
+            encerrados = stats.stopped,
+            pendentes = stats.still_pending,
+            interrompidos = stats.interrupted,
+            "limpeza de testes de enlace"
+        );
+    }
+}
+
 /// Desfaz apenas pendências e testes ativos anteriores a `boot_time` que não
 /// estejam rodando neste processo — impede corrida quando `recover` roda em
 /// segundo plano enquanto a API já aceita novos testes.
@@ -89,26 +179,11 @@ pub async fn recover_before(
     boot_time: DateTime<Utc>,
 ) -> AppResult<RecoverStats> {
     let mut stats = RecoverStats::default();
-    for mut leg in repository::pending_cleanups(&env.db).await? {
+    for leg in repository::pending_cleanups(&env.db).await? {
         if guard::is_running(leg.test_id) || leg.created_at.to_utc() > boot_time {
             continue;
         }
-        let Some(cleanup) = leg
-            .cleanup
-            .clone()
-            .and_then(|value| serde_json::from_value::<PendingCleanup>(value).ok())
-        else {
-            leg.cleanup = None;
-            repository::save_leg(&env.db, &leg).await?;
-            continue;
-        };
-        if stop_one(env, &cleanup, leg.test_id).await {
-            leg.cleanup = None;
-            repository::save_leg(&env.db, &leg).await?;
-            stats.stopped += 1;
-        } else {
-            stats.still_pending += 1;
-        }
+        clean(env, leg.id, &mut stats).await?;
     }
 
     let now = Utc::now();
@@ -156,13 +231,6 @@ pub async fn recover_before(
         }
         stats.interrupted += 1;
     }
-    if stats != RecoverStats::default() {
-        tracing::info!(
-            encerrados = stats.stopped,
-            pendentes = stats.still_pending,
-            interrompidos = stats.interrupted,
-            "limpeza de testes de enlace interrompidos"
-        );
-    }
+    log_stats(stats);
     Ok(stats)
 }

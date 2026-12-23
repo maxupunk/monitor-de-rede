@@ -20,7 +20,10 @@ use crate::{
     services::network_tools::icmp_probe::{duration_to_ms, round_two},
 };
 
-const CLOUDFLARE_BASE: &str = "https://speed.cloudflare.com";
+/// Quanto cada sentido mede, no máximo. Num link lento o pacote inteiro não
+/// desce no prazo do cliente HTTP; a média do que passou na janela é a medida —
+/// falhar ali seria esconder justamente a internet lenta.
+const MEASURE_WINDOW: Duration = Duration::from_secs(15);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(25);
 static SPEEDTEST_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
@@ -48,6 +51,66 @@ fn shared_http_client() -> Result<&'static Client, reqwest::Error> {
         .timeout(CLIENT_TIMEOUT)
         .build()?;
     Ok(SPEEDTEST_HTTP_CLIENT.get_or_init(|| built))
+}
+
+/// Onde medir e por quanto tempo. Os testes apontam para o loopback.
+struct SpeedTestTarget {
+    base: String,
+    trace_url: String,
+    window: Duration,
+}
+
+impl Default for SpeedTestTarget {
+    fn default() -> Self {
+        Self {
+            base: "https://speed.cloudflare.com".into(),
+            trace_url: "https://1.1.1.1/cdn-cgi/trace".into(),
+            window: MEASURE_WINDOW,
+        }
+    }
+}
+
+/// Motivo de uma fase que não mediu. Vazio quando foi cancelamento: ninguém
+/// está mais ouvindo.
+type Phase<T> = Result<T, String>;
+
+const CANCELLED: String = String::new();
+
+/// A resposta de uma requisição do teste, ou o motivo em português.
+async fn request(
+    request: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+) -> Phase<reqwest::Response> {
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CANCELLED),
+        res = request.send() => res.map_err(|error| network_reason(&error))?,
+    };
+    let status = response.status();
+    if status.is_success() {
+        Ok(response)
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        Err("o servidor de medição limitou os testes deste endereço; espere alguns minutos".into())
+    } else {
+        Err(format!(
+            "o servidor de medição respondeu HTTP {}",
+            status.as_u16()
+        ))
+    }
+}
+
+fn network_reason(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "o servidor de medição não respondeu a tempo".into()
+    } else if error.is_connect() {
+        "não foi possível conectar ao servidor de medição".into()
+    } else {
+        "a conexão com o servidor de medição caiu no meio".into()
+    }
+}
+
+fn mbps(bytes: usize, elapsed: Duration) -> f64 {
+    (bytes as f64 * 8.0) / (elapsed.as_secs_f64().max(0.001) * 1_000_000.0)
 }
 
 async fn send_event(
@@ -126,6 +189,15 @@ pub async fn execute_wan_speedtest(
     profile_str: Option<&str>,
 ) -> Option<SpeedTestResult> {
     let profile = SpeedTestProfile::from_opt_str(profile_str);
+    measure(&SpeedTestTarget::default(), &sender, &cancel, profile).await
+}
+
+async fn measure(
+    target: &SpeedTestTarget,
+    sender: &mpsc::Sender<SpeedTestEvent>,
+    cancel: &CancellationToken,
+    profile: SpeedTestProfile,
+) -> Option<SpeedTestResult> {
     let client = match shared_http_client() {
         Ok(c) => c,
         Err(err) => {
@@ -138,83 +210,60 @@ pub async fn execute_wan_speedtest(
         }
     };
 
+    match measure_phases(client, target, sender, cancel, profile).await {
+        Ok(result) => Some(result),
+        Err(reason) => {
+            if !cancel.is_cancelled() {
+                let _ = sender.send(SpeedTestEvent::Error(reason)).await;
+            }
+            None
+        }
+    }
+}
+
+async fn measure_phases(
+    client: &Client,
+    target: &SpeedTestTarget,
+    sender: &mpsc::Sender<SpeedTestEvent>,
+    cancel: &CancellationToken,
+    profile: SpeedTestProfile,
+) -> Phase<SpeedTestResult> {
     // 1. Fase de Ping & Jitter
     let (ping_ms, jitter_ms, server_location) =
-        match measure_ping_jitter(client, &sender, &cancel, profile.ping_count()).await {
-            Some(res) => res,
-            None => {
-                if !cancel.is_cancelled() {
-                    let _ = sender
-                        .send(SpeedTestEvent::Error(
-                            "Falha ao medir latência com o servidor".into(),
-                        ))
-                        .await;
-                }
-                return None;
-            }
-        };
-
-    if cancel.is_cancelled() {
-        return None;
-    }
+        measure_ping_jitter(client, target, sender, cancel, profile.ping_count())
+            .await
+            .map_err(|reason| format!("Falha ao medir a latência: {reason}"))?;
 
     // 2. Fase de Download
-    let download_mbps = match measure_download(
+    let download_mbps = measure_download(
         client,
-        &sender,
-        &cancel,
-        ping_ms,
-        jitter_ms,
-        &server_location,
+        target,
+        sender,
+        cancel,
+        (ping_ms, jitter_ms),
+        server_location.as_deref(),
         profile.download_bytes(),
     )
     .await
-    {
-        Some(mbps) => mbps,
-        None => {
-            if !cancel.is_cancelled() {
-                let _ = sender
-                    .send(SpeedTestEvent::Error(
-                        "Falha durante o teste de download".into(),
-                    ))
-                    .await;
-            }
-            return None;
-        }
-    };
-
-    if cancel.is_cancelled() {
-        return None;
-    }
+    .map_err(|reason| format!("Falha durante o teste de download: {reason}"))?;
 
     // 3. Fase de Upload
-    let upload_mbps = match measure_upload(
+    let upload_mbps = measure_upload(
         client,
-        &sender,
-        &cancel,
+        target,
+        sender,
+        cancel,
         UploadOptions {
             ping_ms,
             jitter_ms,
             download_mbps,
-            location: &server_location,
+            location: server_location.as_deref(),
             bytes: profile.upload_bytes(),
             chunks: profile.upload_chunks(),
         },
     )
     .await
-    {
-        Some(mbps) => mbps,
-        None => {
-            if !cancel.is_cancelled() {
-                let _ = sender
-                    .send(SpeedTestEvent::Error(
-                        "Falha durante o teste de upload".into(),
-                    ))
-                    .await;
-            }
-            return None;
-        }
-    };
+    .map_err(|reason| format!("Falha durante o teste de upload: {reason}"))?;
 
     let result = SpeedTestResult {
         ping_ms: round_two(ping_ms),
@@ -222,7 +271,7 @@ pub async fn execute_wan_speedtest(
         download_mbps: round_two(download_mbps),
         upload_mbps: round_two(upload_mbps),
         server_name: Some("Cloudflare Edge Network".into()),
-        server_location: Some(server_location),
+        server_location,
         timestamp: Utc::now().to_rfc3339(),
     };
 
@@ -241,17 +290,18 @@ pub async fn execute_wan_speedtest(
         .await;
 
     let _ = sender.send(SpeedTestEvent::Complete(result.clone())).await;
-    Some(result)
+    Ok(result)
 }
 
 async fn measure_ping_jitter(
     client: &Client,
+    target: &SpeedTestTarget,
     sender: &mpsc::Sender<SpeedTestEvent>,
     cancel: &CancellationToken,
     ping_count: usize,
-) -> Option<(f64, f64, String)> {
+) -> Phase<(f64, f64, Option<String>)> {
     let mut latencies: Vec<f64> = Vec::with_capacity(ping_count);
-    let ping_url = format!("{CLOUDFLARE_BASE}/__down?bytes=0");
+    let ping_url = format!("{}/__down?bytes=0", target.base);
 
     if !send_event(
         sender,
@@ -270,34 +320,22 @@ async fn measure_ping_jitter(
     )
     .await
     {
-        return None;
+        return Err(CANCELLED);
     }
 
+    // A primeira requisição paga DNS, TCP e TLS: é a que abre a conexão que as
+    // medidas reaproveitam, não uma delas.
+    request(client.get(&ping_url), cancel).await?;
+
     for i in 0..ping_count {
-        if cancel.is_cancelled() {
-            return None;
-        }
-
         let start = Instant::now();
-        let resp = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return None,
-            res = client.get(&ping_url).send() => res.ok()?,
-        };
-        let elapsed = duration_to_ms(start.elapsed());
-
-        if resp.status().is_success() {
-            latencies.push(elapsed);
-        }
+        request(client.get(&ping_url), cancel).await?;
+        latencies.push(duration_to_ms(start.elapsed()));
 
         let pct = 5.0 + ((i + 1) as f64 / ping_count as f64) * 15.0;
-        let current_ping = if latencies.is_empty() {
-            None
-        } else {
-            Some(round_two(
-                latencies.iter().sum::<f64>() / latencies.len() as f64,
-            ))
-        };
+        let current_ping = Some(round_two(
+            latencies.iter().sum::<f64>() / latencies.len() as f64,
+        ));
 
         if !send_event(
             sender,
@@ -316,51 +354,41 @@ async fn measure_ping_jitter(
         )
         .await
         {
-            return None;
+            return Err(CANCELLED);
         }
 
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return None,
+            _ = cancel.cancelled() => return Err(CANCELLED),
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
-    }
-
-    if latencies.is_empty() {
-        return None;
     }
 
     let avg_ping = latencies.iter().sum::<f64>() / latencies.len() as f64;
     let jitter = calculate_jitter(&latencies);
 
     // Consulta PoP / cidade no trace
-    let location = fetch_cloudflare_location(client, cancel).await?;
+    let location = fetch_cloudflare_location(client, target, cancel).await;
 
-    Some((avg_ping, jitter, location))
+    Ok((avg_ping, jitter, location))
 }
 
-async fn fetch_cloudflare_location(client: &Client, cancel: &CancellationToken) -> Option<String> {
-    let trace_url = "https://1.1.1.1/cdn-cgi/trace";
-    let resp = tokio::select! {
+/// O PoP que atende este servidor; `None` quando ele não diz — sem chutar uma
+/// cidade.
+async fn fetch_cloudflare_location(
+    client: &Client,
+    target: &SpeedTestTarget,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let response = request(client.get(&target.trace_url), cancel).await.ok()?;
+    let text = tokio::select! {
         biased;
         _ = cancel.cancelled() => return None,
-        res = client.get(trace_url).send() => res.ok(),
+        res = response.text() => res.ok()?,
     };
-    if let Some(resp) = resp {
-        let text = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return None,
-            res = resp.text() => res.ok(),
-        };
-        if let Some(text) = text {
-            for line in text.lines() {
-                if let Some(colo) = line.strip_prefix("colo=") {
-                    return Some(match_colo_location(colo.trim()));
-                }
-            }
-        }
-    }
-    Some("São Paulo, BR".into())
+    text.lines()
+        .find_map(|line| line.strip_prefix("colo="))
+        .map(|colo| match_colo_location(colo.trim()))
 }
 
 fn match_colo_location(colo: &str) -> String {
@@ -379,45 +407,39 @@ fn match_colo_location(colo: &str) -> String {
 
 async fn measure_download(
     client: &Client,
+    target: &SpeedTestTarget,
     sender: &mpsc::Sender<SpeedTestEvent>,
     cancel: &CancellationToken,
-    ping_ms: f64,
-    jitter_ms: f64,
-    location: &str,
+    (ping_ms, jitter_ms): (f64, f64),
+    location: Option<&str>,
     download_bytes: usize,
-) -> Option<f64> {
-    let url = format!("{CLOUDFLARE_BASE}/__down?bytes={download_bytes}");
-    let resp = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return None,
-        res = client.get(&url).send() => res.ok()?,
-    };
-
-    if !resp.status().is_success() {
-        return None;
-    }
+) -> Phase<f64> {
+    let url = format!("{}/__down?bytes={download_bytes}", target.base);
+    let resp = request(client.get(&url), cancel).await?;
 
     let mut stream = resp.bytes_stream();
     let mut received_bytes: usize = 0;
     let start = Instant::now();
     let mut last_emit = Instant::now();
+    let window = tokio::time::sleep(target.window);
+    tokio::pin!(window);
 
     loop {
         let next_chunk = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return None,
+            _ = cancel.cancelled() => return Err(CANCELLED),
+            () = &mut window, if received_bytes > 0 => break,
             chunk = stream.next() => chunk,
         };
         let Some(chunk_res) = next_chunk else {
             break;
         };
 
-        let chunk = chunk_res.ok()?;
+        let chunk = chunk_res.map_err(|error| network_reason(&error))?;
         received_bytes += chunk.len();
 
         if last_emit.elapsed() >= Duration::from_millis(150) {
-            let elapsed_sec = start.elapsed().as_secs_f64().max(0.001);
-            let mbps = (received_bytes as f64 * 8.0) / (elapsed_sec * 1_000_000.0);
+            let mbps = mbps(received_bytes, start.elapsed());
             let pct = 20.0 + (received_bytes as f64 / download_bytes as f64).min(1.0) * 45.0;
 
             if !send_event(
@@ -432,43 +454,42 @@ async fn measure_download(
                     download_mbps: Some(round_two(mbps)),
                     upload_mbps: None,
                     server_name: Some("Cloudflare Edge Network".into()),
-                    server_location: Some(location.to_string()),
+                    server_location: location.map(str::to_string),
                 }),
             )
             .await
             {
-                return None;
+                return Err(CANCELLED);
             }
 
             last_emit = Instant::now();
         }
     }
 
-    let total_secs = start.elapsed().as_secs_f64().max(0.001);
-    let final_mbps = (received_bytes as f64 * 8.0) / (total_secs * 1_000_000.0);
-    Some(final_mbps)
+    Ok(mbps(received_bytes, start.elapsed()))
 }
 
 struct UploadOptions<'a> {
     ping_ms: f64,
     jitter_ms: f64,
     download_mbps: f64,
-    location: &'a str,
+    location: Option<&'a str>,
     bytes: usize,
     chunks: usize,
 }
 
 async fn measure_upload(
     client: &Client,
+    target: &SpeedTestTarget,
     sender: &mpsc::Sender<SpeedTestEvent>,
     cancel: &CancellationToken,
     opts: UploadOptions<'_>,
-) -> Option<f64> {
-    let url = format!("{CLOUDFLARE_BASE}/__up");
+) -> Phase<f64> {
+    let url = format!("{}/__up", target.base);
     let chunk_size = (opts.bytes / opts.chunks).max(1);
     let payload = Bytes::from(vec![0u8; chunk_size]);
-    let start = Instant::now();
     let mut sent_bytes: usize = 0;
+    let mut measured = None;
 
     if !send_event(
         sender,
@@ -482,33 +503,30 @@ async fn measure_upload(
             download_mbps: Some(round_two(opts.download_mbps)),
             upload_mbps: None,
             server_name: Some("Cloudflare Edge Network".into()),
-            server_location: Some(opts.location.to_string()),
+            server_location: opts.location.map(str::to_string),
         }),
     )
     .await
     {
-        return None;
+        return Err(CANCELLED);
     }
 
-    for i in 0..opts.chunks {
-        if cancel.is_cancelled() {
-            return None;
-        }
+    let start = Instant::now();
+    let window = tokio::time::sleep(target.window);
+    tokio::pin!(window);
 
-        let req = client.post(&url).body(payload.clone());
-        let resp = tokio::select! {
+    for i in 0..opts.chunks {
+        // O pedaço que não terminou na janela fica de fora: não se sabe quanto
+        // dele chegou.
+        tokio::select! {
             biased;
-            _ = cancel.cancelled() => return None,
-            res = req.send() => res.ok()?,
+            () = &mut window, if measured.is_some() => break,
+            sent = request(client.post(&url).body(payload.clone()), cancel) => sent?,
         };
 
-        if !resp.status().is_success() || cancel.is_cancelled() {
-            return None;
-        }
-
         sent_bytes += chunk_size;
-        let elapsed_sec = start.elapsed().as_secs_f64().max(0.001);
-        let current_mbps = (sent_bytes as f64 * 8.0) / (elapsed_sec * 1_000_000.0);
+        let current_mbps = mbps(sent_bytes, start.elapsed());
+        measured = Some(current_mbps);
         let pct = 68.0 + ((i + 1) as f64 / opts.chunks as f64) * 28.0;
 
         if !send_event(
@@ -523,18 +541,16 @@ async fn measure_upload(
                 download_mbps: Some(round_two(opts.download_mbps)),
                 upload_mbps: Some(round_two(current_mbps)),
                 server_name: Some("Cloudflare Edge Network".into()),
-                server_location: Some(opts.location.to_string()),
+                server_location: opts.location.map(str::to_string),
             }),
         )
         .await
         {
-            return None;
+            return Err(CANCELLED);
         }
     }
 
-    let elapsed_sec = start.elapsed().as_secs_f64().max(0.001);
-    let final_mbps = (sent_bytes as f64 * 8.0) / (elapsed_sec * 1_000_000.0);
-    Some(final_mbps)
+    measured.ok_or_else(|| "nenhum dado foi enviado".to_string())
 }
 
 /// Calcula o jitter delegando para a implementação canônica em `icmp_probe`.
@@ -565,5 +581,103 @@ mod tests {
         assert!(match_colo_location("GIG").contains("Rio de Janeiro"));
         assert!(match_colo_location("MIA").contains("Miami"));
         assert_eq!(match_colo_location("XYZ"), "Edge (XYZ)");
+    }
+
+    /// Um "servidor de medição" em loopback. `chunk_delay` é a pausa entre os
+    /// pedaços do download e a de cada upload: o link lento.
+    async fn local_target(chunk_delay: Duration, status: u16) -> SpeedTestTarget {
+        use axum::{
+            body::Body,
+            http::{Response, StatusCode},
+            routing::{get, post},
+            Router,
+        };
+        let status = StatusCode::from_u16(status).unwrap();
+        let down = move |axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+            let bytes: usize = query
+                .and_then(|query| query.strip_prefix("bytes=")?.parse().ok())
+                .unwrap_or(0);
+            if bytes == 0 {
+                return Response::builder().body(Body::empty()).unwrap();
+            }
+            let body = futures::stream::unfold(bytes, move |left| async move {
+                if left == 0 {
+                    return None;
+                }
+                tokio::time::sleep(chunk_delay).await;
+                let size = left.min(10_000);
+                Some((
+                    Ok::<_, std::convert::Infallible>(Bytes::from(vec![0_u8; size])),
+                    left - size,
+                ))
+            });
+            Response::builder()
+                .status(status)
+                .body(Body::from_stream(body))
+                .unwrap()
+        };
+        let app = Router::new()
+            .route("/__down", get(down))
+            .route(
+                "/__up",
+                post(move |body: Body| async move {
+                    let _ = axum::body::to_bytes(body, usize::MAX).await;
+                    tokio::time::sleep(chunk_delay).await;
+                }),
+            )
+            .route("/trace", get(|| async { "fl=1\nip=127.0.0.1\n" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        SpeedTestTarget {
+            trace_url: format!("{base}/trace"),
+            base,
+            window: Duration::from_millis(300),
+        }
+    }
+
+    async fn run_against(target: &SpeedTestTarget) -> (Option<SpeedTestResult>, Vec<String>) {
+        let (sender, mut receiver) = mpsc::channel(4_096);
+        let result = measure(
+            target,
+            &sender,
+            &CancellationToken::new(),
+            SpeedTestProfile::Simple,
+        )
+        .await;
+        drop(sender);
+        let mut errors = Vec::new();
+        while let Some(event) = receiver.recv().await {
+            if let SpeedTestEvent::Error(reason) = event {
+                errors.push(reason);
+            }
+        }
+        (result, errors)
+    }
+
+    #[tokio::test]
+    async fn link_lento_da_a_media_da_janela_em_vez_de_falhar() {
+        let target = local_target(Duration::from_millis(40), 200).await;
+        let (result, errors) = run_against(&target).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let result = result.expect("mediu");
+        assert!(result.download_mbps > 0.0 && result.download_mbps < 10.0);
+        assert!(result.upload_mbps > 0.0);
+        assert_eq!(
+            result.server_location, None,
+            "sem o PoP não se inventa uma cidade"
+        );
+    }
+
+    #[tokio::test]
+    async fn recusa_do_servidor_de_medicao_diz_o_motivo() {
+        let target = local_target(Duration::ZERO, 429).await;
+        let (result, errors) = run_against(&target).await;
+        assert!(result.is_none());
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0].contains("download") && errors[0].contains("limitou"),
+            "{errors:?}"
+        );
     }
 }

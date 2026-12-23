@@ -10,6 +10,8 @@ import 'package:netmonitor_app/features/network/providers/devices_provider.dart'
 import 'package:netmonitor_app/features/network/providers/link_tests_provider.dart';
 import 'package:netmonitor_app/features/network/providers/topology_provider.dart';
 import 'package:netmonitor_app/features/network/widgets/device_access_host.dart';
+import 'package:netmonitor_app/features/network/widgets/link_tests/link_test_telemetry_cards.dart'
+    show linkTestLoadWarning;
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -65,10 +67,23 @@ class _LinkTestWizardBodyState extends ConsumerState<LinkTestWizardBody> {
   int _planEpoch = 0;
   String? _lastAutoPlannedSignature;
 
+  /// O pedido que o plano na tela responde.
+  String? _planSignature;
+
   bool get _isResolvingAny =>
       _resolvingFixKey != null || _resolvingBatch || _accessModalOpen;
 
-  bool get _canPlan => switch (_kind) {
+  String? get _limitError {
+    final text = _limitCtrl.text.trim();
+    if (text.isEmpty) return null;
+    return (int.tryParse(text) ?? 0) > 0
+        ? null
+        : 'Use um número inteiro maior que zero.';
+  }
+
+  bool get _canPlan => _limitError == null && _hasRoute;
+
+  bool get _hasRoute => switch (_kind) {
     'link' => _linkId != null,
     'server' => _targetDeviceId != null,
     _ =>
@@ -202,7 +217,7 @@ class _LinkTestWizardBodyState extends ConsumerState<LinkTestWizardBody> {
   Future<LinkTestPlanModel?> _runPlan({bool clearFeedback = false}) async {
     if (!_canPlan) return null;
     final epoch = ++_planEpoch;
-    _lastAutoPlannedSignature = _requestSignature();
+    final signature = _lastAutoPlannedSignature = _requestSignature();
     setState(() {
       _planning = true;
       _error = null;
@@ -215,12 +230,15 @@ class _LinkTestWizardBodyState extends ConsumerState<LinkTestWizardBody> {
       if (!mounted || epoch != _planEpoch) return null;
       setState(() {
         _plan = plan;
+        _planSignature = signature;
         _planning = false;
       });
       return plan;
     } catch (err) {
       if (!mounted || epoch != _planEpoch) return null;
       setState(() {
+        // O plano anterior era de outro pedido: não vale para este.
+        if (_planSignature != signature) _plan = null;
         _error = _formatActionError(err);
         _planning = false;
       });
@@ -978,6 +996,7 @@ class _LinkTestWizardBodyState extends ConsumerState<LinkTestWizardBody> {
         const SizedBox(height: 12),
         if (_kind == 'link')
           AppDropdownFormField<int?>(
+            key: ValueKey<(String, String, int?)>((_kind, '_linkId', _linkId)),
             initialValue: edges.any((e) => e.id == _linkId) ? _linkId : null,
             decoration: const InputDecoration(labelText: 'Enlace da topologia'),
             items: edges
@@ -1002,6 +1021,11 @@ class _LinkTestWizardBodyState extends ConsumerState<LinkTestWizardBody> {
         else ...<Widget>[
           if (_kind != 'server') ...<Widget>[
             AppDropdownFormField<int?>(
+              key: ValueKey<(String, String, int?)>((
+                _kind,
+                '_sourceDeviceId',
+                _sourceDeviceId,
+              )),
               initialValue: sources.any((d) => d.id == _sourceDeviceId)
                   ? _sourceDeviceId
                   : null,
@@ -1036,6 +1060,11 @@ class _LinkTestWizardBodyState extends ConsumerState<LinkTestWizardBody> {
             const SizedBox(height: 10),
           ],
           AppDropdownFormField<int?>(
+            key: ValueKey<(String, String, int?)>((
+              _kind,
+              '_targetDeviceId',
+              _targetDeviceId,
+            )),
             initialValue: targets.any((d) => d.id == _targetDeviceId)
                 ? _targetDeviceId
                 : null,
@@ -1160,15 +1189,22 @@ class _LinkTestWizardBodyState extends ConsumerState<LinkTestWizardBody> {
           controller: _limitCtrl,
           keyboardType: TextInputType.number,
           onChanged: (_) {
+            setState(() {});
             _limitDebounce?.cancel();
             _limitDebounce = Timer(const Duration(milliseconds: 450), () {
               if (mounted) _triggerAutoPlanIfNeeded();
             });
           },
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
             labelText: 'Limite de banda opcional (Mbps)',
             hintText: 'Vazio = sem limite',
+            errorText: _limitError,
           ),
+        ),
+        const SizedBox(height: 10),
+        const NestedPanel(
+          tone: SemanticTone.warning,
+          child: Text(linkTestLoadWarning),
         ),
         if (_feedbackMessage != null) ...<Widget>[
           const SizedBox(height: 12),
@@ -1257,7 +1293,11 @@ class _LinkTestWizardBodyState extends ConsumerState<LinkTestWizardBody> {
             if (_plan?.isReady == true)
               FilledButton.icon(
                 key: const Key('link-test-start-btn'),
-                onPressed: (_starting || _planning || _isResolvingAny)
+                onPressed:
+                    (_starting ||
+                        _planning ||
+                        _isResolvingAny ||
+                        _planSignature != _requestSignature())
                     ? null
                     : _startTest,
                 icon: _starting

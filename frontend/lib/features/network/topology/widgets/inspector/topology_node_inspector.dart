@@ -288,7 +288,18 @@ class _MobileNodeInspectorSheetContentState
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        _NodeInspectorHeader(node: widget.node, onClose: widget.onClose),
+        Consumer(
+          builder: (_, ref, _) => _NodeInspectorHeader(
+            node:
+                ref
+                    .watch(topologyProvider)
+                    .nodes
+                    .where((n) => n.id == widget.node.id)
+                    .firstOrNull ??
+                widget.node,
+            onClose: widget.onClose,
+          ),
+        ),
         const Divider(height: 1),
         Expanded(
           child: SingleChildScrollView(
@@ -1000,7 +1011,7 @@ class _QuickPingInlineBanner extends StatelessWidget {
             runSpacing: 4,
             children: <Widget>[
               Text(
-                'RTT: ${formatLatency(report.small?.avgMs)}',
+                'RTT: ${formatLatency(report.small?.p50Ms)}',
                 style: context.textTheme.labelSmall?.copyWith(
                   fontWeight: FontWeight.w700,
                 ),

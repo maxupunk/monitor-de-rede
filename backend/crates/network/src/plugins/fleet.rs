@@ -22,8 +22,8 @@ use std::{
 use futures::StreamExt;
 use loco_rs::app::AppContext;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
 };
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
@@ -44,7 +44,10 @@ use crate::dtos::plugins::{
 use netmonitor_core::{
     events::EventBus,
     models::{device_plugin_installs, devices, plugin_batches, plugins},
-    shared::errors::{AppError, AppResult},
+    shared::{
+        errors::{AppError, AppResult},
+        transaction::begin_write,
+    },
 };
 
 pub const BATCH_EVENT: &str = "plugin:batch_updated";
@@ -308,22 +311,28 @@ async fn recent<C: ConnectionTrait>(
     limit: u64,
 ) -> AppResult<Vec<PluginBatchView>> {
     let manifest = manifest_of(plugin)?;
-    Ok(plugin_batches::Entity::find()
+    let now = chrono::Utc::now();
+    let mut views = Vec::new();
+    for batch in plugin_batches::Entity::find()
         .filter(plugin_batches::Column::PluginId.eq(plugin.id))
         .order_by_desc(plugin_batches::Column::Id)
         .limit(limit)
         .all(db)
         .await?
-        .iter()
-        .map(|batch| batch_view(batch, &manifest))
-        .collect())
+    {
+        views.push(batch_view(
+            &settle_if_lost(db, batch, now).await?,
+            &manifest,
+        ));
+    }
+    Ok(views)
 }
 
 /// # Errors
 ///
 /// Lote inexistente.
 pub async fn find_view<C: ConnectionTrait>(db: &C, batch_id: i64) -> AppResult<PluginBatchView> {
-    let batch = find_batch(db, batch_id).await?;
+    let batch = settle_if_lost(db, find_batch(db, batch_id).await?, chrono::Utc::now()).await?;
     let plugin = service::find(db, batch.plugin_id).await?;
     Ok(batch_view(&batch, &manifest_of(&plugin)?))
 }
@@ -360,6 +369,90 @@ fn member_params(common: &Value, own: Option<&Value>) -> Value {
         }
     }
     Value::Object(merged)
+}
+
+/// O pedido de cancelar vindo da tela: cancela o lote em andamento ou encerra
+/// o que um reinício deixou "rodando". `false` quando ele já acabou.
+///
+/// # Errors
+///
+/// Lote inexistente ou erro do banco.
+pub async fn request_cancel(
+    ctx: &AppContext,
+    batch_id: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AppResult<bool> {
+    if cancel(batch_id) {
+        return Ok(true);
+    }
+    let batch = find_batch(&ctx.db, batch_id).await?;
+    if batch.status != "running" {
+        return Ok(false);
+    }
+    let plugin = service::find(&ctx.db, batch.plugin_id).await?;
+    let settled = settle(&ctx.db, batch, Some("cancelled"), now).await?;
+    publish(ctx, &settled, &manifest_of(&plugin)?);
+    Ok(true)
+}
+
+/// Encerra um lote que ninguém mais acompanha: quem terminou fica como está,
+/// quem estava no meio falhou e quem não começou foi pulado.
+async fn settle<C: ConnectionTrait>(
+    db: &C,
+    batch: plugin_batches::Model,
+    status: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AppResult<plugin_batches::Model> {
+    let mut list: Vec<BatchDevice> =
+        serde_json::from_value(batch.devices.clone()).unwrap_or_default();
+    for item in &mut list {
+        match item.status.as_str() {
+            "running" => {
+                item.status = "failed".into();
+                item.error = Some(runs::INTERRUPTED.into());
+            }
+            "pending" => {
+                item.status = "skipped".into();
+                item.error = Some("o servidor foi reiniciado antes da vez dele".into());
+            }
+            _ => {}
+        }
+    }
+    let status = status.unwrap_or_else(|| {
+        if list.iter().any(|item| item.status == "succeeded") {
+            "partial"
+        } else {
+            "failed"
+        }
+    });
+    plugin_batches::Entity::update_many()
+        .set(plugin_batches::ActiveModel {
+            status: Set(status.to_owned()),
+            devices: Set(serde_json::to_value(&list).map_err(internal)?),
+            error: Set(Some(runs::INTERRUPTED.into())),
+            finished_at: Set(Some(now.into())),
+            updated_at: Set(now.into()),
+            ..Default::default()
+        })
+        .filter(plugin_batches::Column::Id.eq(batch.id))
+        .filter(plugin_batches::Column::Status.eq("running"))
+        .exec(db)
+        .await?;
+    find_batch(db, batch.id).await
+}
+
+async fn settle_if_lost<C: ConnectionTrait>(
+    db: &C,
+    batch: plugin_batches::Model,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AppResult<plugin_batches::Model> {
+    if batch.status == "running"
+        && runs::is_lost(batch.updated_at, now)
+        && !lock_cancellations().contains_key(&batch.id)
+    {
+        return settle(db, batch, None, now).await;
+    }
+    Ok(batch)
 }
 
 /// Dispara uma ação de frota. Roda em segundo plano; o andamento chega pelo
@@ -415,8 +508,11 @@ pub async fn start(ctx: &AppContext, plugin_id: i64, run: FleetRun) -> AppResult
             missing_access: None,
         })
         .collect();
-    // O banco guarda a máscara no lugar de parâmetro secreto.
     let schema = declared.params.as_ref();
+    for given in std::iter::once(&params).chain(device_params.values()) {
+        super::params::reject_masked(schema, given).map_err(AppError::validation)?;
+    }
+    // O banco guarda a máscara no lugar de parâmetro secreto.
     let mut stored = super::params::mask_secrets(schema, &params);
     if !device_params.is_empty() {
         let per_device: Map<String, Value> = device_params
@@ -494,6 +590,12 @@ struct Job {
     /// Uma gravação de andamento por vez, sempre do estado mais recente —
     /// membros terminando juntos não podem gravar fora de ordem.
     writer: tokio::sync::Mutex<()>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        lock_cancellations().remove(&self.batch.id);
+    }
 }
 
 struct BatchState {
@@ -622,8 +724,24 @@ impl Job {
         self.save(state).await;
     }
 
+    async fn consolidate(&self, reduce: &str, list: &[BatchDevice]) -> Result<Value, String> {
+        let describe = |error: AppError| error.to_string();
+        let package = service::package_of(&self.plugin).map_err(describe)?;
+        let effective = settings::effective(&self.ctx.db, &self.plugin, None)
+            .await
+            .map_err(describe)?;
+        let results = serde_json::to_value(list).map_err(|error| error.to_string())?;
+        runtime::reduce(
+            &package.script,
+            reduce,
+            results,
+            effective.value,
+            effective.secrets,
+        )
+        .await
+    }
+
     async fn finish(&self, state: &Mutex<BatchState>) -> AppResult<()> {
-        lock_cancellations().remove(&self.batch.id);
         let (mut batch, list) = {
             let guard = state
                 .lock()
@@ -644,18 +762,7 @@ impl Job {
             "partial".into()
         };
         if let Some(reduce) = self.action.reduce.as_deref().filter(|_| succeeded > 0) {
-            let package = service::package_of(&self.plugin)?;
-            let effective = settings::effective(&self.ctx.db, &self.plugin, None).await?;
-            let results = serde_json::to_value(&list).map_err(internal)?;
-            match runtime::reduce(
-                &package.script,
-                reduce,
-                results,
-                effective.value,
-                effective.secrets,
-            )
-            .await
-            {
+            match self.consolidate(reduce, &list).await {
                 Ok(result) => batch.result = Some(result),
                 Err(error) => {
                     batch.error = Some(format!("o consolidado falhou: {error}"));
@@ -679,8 +786,20 @@ impl Job {
 ///
 /// # Errors
 ///
-/// Lote sem ajuste pendente, ou ajuste fora do esquema do dispositivo.
-pub async fn apply_patch<C: ConnectionTrait>(
+/// Lote sem ajuste pendente, ou ajuste fora do esquema do dispositivo — nada
+/// é gravado: ou todos os equipamentos recebem o ajuste, ou nenhum.
+pub async fn apply_patch(
+    db: &DatabaseConnection,
+    batch_id: i64,
+    user_id: Option<i64>,
+) -> AppResult<PluginBatchView> {
+    let txn = begin_write(db).await?;
+    let view = apply_patch_in(&txn, batch_id, user_id).await?;
+    txn.commit().await?;
+    Ok(view)
+}
+
+async fn apply_patch_in<C: ConnectionTrait>(
     db: &C,
     batch_id: i64,
     user_id: Option<i64>,

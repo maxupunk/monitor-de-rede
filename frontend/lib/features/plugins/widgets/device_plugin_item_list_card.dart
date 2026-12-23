@@ -100,7 +100,12 @@ class _DevicePluginItemListCardState
   }
 
   void _ensureInitialLoad() {
-    if (_sourceActionName.isEmpty || widget.plugin.status != 'active') return;
+    // Ler o equipamento é do administrador: aos outros, só o que já foi lido.
+    if (!widget.isAdmin ||
+        _sourceActionName.isEmpty ||
+        widget.plugin.status != 'active') {
+      return;
+    }
     final view = ref.read(pluginsProvider).deviceViews[widget.deviceId];
     final runs = view?.runs ?? const <PluginRunView>[];
     final hasRunning =
@@ -123,7 +128,7 @@ class _DevicePluginItemListCardState
   }
 
   Future<void> _refreshList({bool sendServerQuery = false}) async {
-    if (_refreshing || _sourceActionName.isEmpty) return;
+    if (_refreshing || !widget.isAdmin || _sourceActionName.isEmpty) return;
     setState(() => _refreshing = true);
     try {
       final params = <String, dynamic>{};
@@ -297,7 +302,7 @@ class _DevicePluginItemListCardState
     final addAction = addSpec != null
         ? widget.plugin.actionByName(addSpec.action)
         : null;
-    final canAdd = addAction != null && (!addAction.isWrite || widget.isAdmin);
+    final canAdd = addAction != null && widget.isAdmin;
     final addLabel =
         addSpec?.title ??
         (widget.listSpec.itemName != null
@@ -307,7 +312,7 @@ class _DevicePluginItemListCardState
     final toolbarActions = widget.listSpec.toolbar
         .map(widget.plugin.actionByName)
         .whereType<PluginAction>()
-        .where((a) => !a.isWrite || widget.isAdmin)
+        .where((_) => widget.isAdmin)
         .toList(growable: false);
 
     final pluginColors = context.semanticColors.resolve(
@@ -361,18 +366,19 @@ class _DevicePluginItemListCardState
                   icon: const Icon(Icons.analytics_outlined, size: 18),
                   label: Text(tool.title),
                 ),
-              OutlinedButton.icon(
-                key: const ValueKey<String>('device-list-refresh-btn'),
-                onPressed: isLoading ? null : () => _refreshList(),
-                icon: isLoading
-                    ? const SizedBox(
-                        width: 15,
-                        height: 15,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.refresh, size: 18),
-                label: Text(isLoading ? 'Atualizando...' : 'Atualizar'),
-              ),
+              if (widget.isAdmin)
+                OutlinedButton.icon(
+                  key: const ValueKey<String>('device-list-refresh-btn'),
+                  onPressed: isLoading ? null : () => _refreshList(),
+                  icon: isLoading
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh, size: 18),
+                  label: Text(isLoading ? 'Atualizando...' : 'Atualizar'),
+                ),
             ],
           ),
           const SizedBox(height: 12),
@@ -492,19 +498,22 @@ class _DevicePluginItemListCardState
           else if (latestRun == null)
             EmptyStateView(
               title: 'Nenhuma leitura carregada ainda',
-              description:
-                  'Toque em "Atualizar" para consultar os registros diretamente no equipamento.',
+              description: widget.isAdmin
+                  ? 'Toque em "Atualizar" para consultar os registros diretamente no equipamento.'
+                  : 'Só um administrador lê o equipamento. Peça a ele para atualizar.',
               icon: Icons.sync_outlined,
               tone: SemanticTone.plugin,
-              action: FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  backgroundColor: pluginColors.foreground,
-                  foregroundColor: context.semanticColors.onPlugin,
-                ),
-                onPressed: isLoading ? null : () => _refreshList(),
-                icon: const Icon(Icons.refresh, size: 18),
-                label: const Text('Carregar agora'),
-              ),
+              action: !widget.isAdmin
+                  ? null
+                  : FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: pluginColors.foreground,
+                        foregroundColor: context.semanticColors.onPlugin,
+                      ),
+                      onPressed: isLoading ? null : () => _refreshList(),
+                      icon: const Icon(Icons.refresh, size: 18),
+                      label: const Text('Carregar agora'),
+                    ),
             )
           else if (allRows.isEmpty)
             EmptyStateView(

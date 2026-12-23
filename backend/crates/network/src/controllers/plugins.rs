@@ -580,8 +580,8 @@ async fn batch_show(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppRe
     Ok(format::json(fleet::find_view(&ctx.db, id).await?)?)
 }
 
-async fn batch_cancel(Path(id): Path<i64>) -> AppResult<Response> {
-    if fleet::cancel(id) {
+async fn batch_cancel(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
+    if fleet::request_cancel(&ctx, id, chrono::Utc::now()).await? {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(AppError::not_found("O lote já terminou."))
@@ -717,8 +717,8 @@ async fn run_show(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResu
     Ok(format::json(runs::find_view(&ctx.db, id).await?)?)
 }
 
-async fn run_cancel(Path(id): Path<i64>) -> AppResult<Response> {
-    if runs::cancel(id) {
+async fn run_cancel(State(ctx): State<AppContext>, Path(id): Path<i64>) -> AppResult<Response> {
+    if runs::request_cancel(&ctx, id, chrono::Utc::now()).await? {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(AppError::not_found("A execução já terminou."))

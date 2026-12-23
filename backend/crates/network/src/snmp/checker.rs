@@ -16,6 +16,8 @@ use netmonitor_core::{
     shared::errors::AppResult,
 };
 
+const OID_IF_DESCR: &str = "1.3.6.1.2.1.2.2.1.2";
+const OID_IF_NAME: &str = "1.3.6.1.2.1.31.1.1.1.1";
 const OID_IF_ADMIN_STATUS: &str = "1.3.6.1.2.1.2.2.1.7";
 const OID_IF_OPER_STATUS: &str = "1.3.6.1.2.1.2.2.1.8";
 const OID_IF_IN_OCTETS: &str = "1.3.6.1.2.1.2.2.1.10";
@@ -244,7 +246,7 @@ async fn sensor_metric(
     let raw_opt = values
         .get(oid)
         .and_then(|v| v.as_ref())
-        .and_then(|v| v.number());
+        .and_then(|v| v.float());
     let scale = config.scale.unwrap_or(1.0);
     let unit = config.unit.clone().unwrap_or_default();
     let sensor_name = config
@@ -253,34 +255,41 @@ async fn sensor_metric(
         .unwrap_or_else(|| "sensor_value".into());
 
     let (val, formatted) = match raw_opt {
-        Some(num) => {
-            #[allow(clippy::cast_precision_loss)]
-            let raw = num as f64;
+        Some(raw) => {
             let scaled = raw * scale;
             let fmt = format_sensor_value(raw, scaled, &unit, config.states.as_ref());
-            (scaled, fmt)
+            (Some(scaled), Some(fmt))
         }
         None => {
             let text = values
                 .get(oid)
                 .and_then(|v| v.as_ref())
                 .map(|v| v.text())
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| "Sem leitura".into());
-            (0.0, text)
+                .filter(|t| !t.is_empty());
+            (None, text)
         }
+    };
+    // Sem leitura nenhuma o sensor não está no ar, e zero seria uma medição
+    // inventada. Leitura em texto ("OK") vale como resposta, sem série.
+    let status = if formatted.is_some() {
+        MonitorStatus::Up
+    } else {
+        MonitorStatus::Down
     };
 
     Ok(SnmpObservation {
         metric: sensor_name.clone(),
-        status: MonitorStatus::Up,
-        metrics: vec![CheckMetric {
-            name: sensor_name,
-            value: val,
-            unit: unit.clone(),
-        }],
+        status,
+        metrics: val
+            .map(|value| CheckMetric {
+                name: sensor_name,
+                value,
+                unit: unit.clone(),
+            })
+            .into_iter()
+            .collect(),
         data: serde_json::json!({
-            "reading": formatted,
+            "reading": formatted.unwrap_or_else(|| "Sem leitura".into()),
             "unit": unit,
             "dataType": config.data_type.as_deref().unwrap_or("float"),
             "value": val,
@@ -382,24 +391,39 @@ async fn resolve_interface_index(
     client: &SnmpClient,
     config: &SnmpCheckerConfig,
 ) -> Result<i32, SnmpError> {
-    if let Some(index) = config.if_index.filter(|index| *index > 0) {
-        return Ok(index);
-    }
+    let configured = config.if_index.filter(|index| *index > 0);
     let Some(target_name) = config
         .if_name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        if let Some(index) = configured {
+            return Ok(index);
+        }
         return Err(SnmpError::InvalidConfig(
             "ifIndex ou ifName é obrigatório".into(),
         ));
     };
 
-    let (base_descr, x_name) = tokio::join!(
-        client.walk("1.3.6.1.2.1.2.2.1.2"),
-        client.walk("1.3.6.1.2.1.31.1.1.1.1")
-    );
+    // O índice não é identidade (RFC 2863): depois de um reboot ele pode ser de
+    // outra porta. Só vale direto quando o nome gravado confere.
+    if let Some(index) = configured {
+        let descr = format!("{OID_IF_DESCR}.{index}");
+        let name = format!("{OID_IF_NAME}.{index}");
+        let names = client.get(&[&descr, &name]).await?;
+        let mut known = names
+            .values()
+            .flatten()
+            .map(|value| value.text())
+            .peekable();
+        if known.peek().is_none() || known.any(|text| text.trim().eq_ignore_ascii_case(target_name))
+        {
+            return Ok(index);
+        }
+    }
+
+    let (base_descr, x_name) = tokio::join!(client.walk(OID_IF_DESCR), client.walk(OID_IF_NAME));
     let entries = x_name
         .unwrap_or_default()
         .into_iter()
@@ -490,5 +514,79 @@ mod tests {
         );
         assert_eq!(result.status, MonitorStatus::Down);
         assert!(!result.success);
+    }
+
+    use crate::snmp::test_agent::{text, TestAgent};
+    use async_snmp::Value;
+
+    async fn executa(agent: &TestAgent, extra: serde_json::Value) -> CheckResult {
+        let mut config = serde_json::json!({
+            "host": "127.0.0.1", "port": agent.port, "timeoutMs": 500
+        });
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        SnmpChecker
+            .execute(serde_json::from_value(config).unwrap())
+            .await
+    }
+
+    #[tokio::test]
+    async fn sensor_negativo_ou_decimal_nao_perde_sinal_nem_fracao() {
+        let agent = TestAgent::start(&[
+            ("1.3.6.1.4.1.9999.1.0", Value::Integer(-5)),
+            ("1.3.6.1.4.1.9999.2.0", text("24.7")),
+        ])
+        .await;
+        for (oid, esperado) in [
+            ("1.3.6.1.4.1.9999.1.0", -5.0),
+            ("1.3.6.1.4.1.9999.2.0", 24.7),
+        ] {
+            let result = executa(
+                &agent,
+                serde_json::json!({"metric": "sensor", "sensorKey": "temp", "oid": oid}),
+            )
+            .await;
+            assert_eq!(result.metrics[0].value, esperado, "{oid}");
+        }
+    }
+
+    /// Sensor sem leitura não é "0 e no ar": sairia do gráfico como medição.
+    #[tokio::test]
+    async fn sensor_sem_leitura_nao_inventa_zero() {
+        let agent = TestAgent::start(&[("1.3.6.1.4.1.9999.1.0", Value::Integer(5))]).await;
+        let result = executa(
+            &agent,
+            serde_json::json!({
+                "metric": "sensor", "sensorKey": "temp", "oid": "1.3.6.1.4.1.9999.7.0"
+            }),
+        )
+        .await;
+        assert_eq!(result.status, MonitorStatus::Down);
+        assert!(result.metrics.is_empty());
+    }
+
+    /// Depois de um reboot o índice gravado pode ser de outra porta.
+    #[tokio::test]
+    async fn indice_que_mudou_de_dono_e_reencontrado_pelo_nome() {
+        let agent = TestAgent::start(&[
+            ("1.3.6.1.2.1.2.2.1.2.3", text("ether3")),
+            ("1.3.6.1.2.1.2.2.1.2.9", text("pppoe-wan")),
+            ("1.3.6.1.2.1.2.2.1.7.3", Value::Integer(1)),
+            ("1.3.6.1.2.1.2.2.1.7.9", Value::Integer(1)),
+            ("1.3.6.1.2.1.2.2.1.8.3", Value::Integer(1)),
+            ("1.3.6.1.2.1.2.2.1.8.9", Value::Integer(2)),
+        ])
+        .await;
+        let result = executa(
+            &agent,
+            serde_json::json!({
+                "metric": "interface_status", "ifIndex": 3, "ifName": "pppoe-wan"
+            }),
+        )
+        .await;
+        assert_eq!(result.status, MonitorStatus::Down);
+        assert_eq!(result.data["ifIndex"], 9);
     }
 }

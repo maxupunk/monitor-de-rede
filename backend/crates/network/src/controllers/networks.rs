@@ -13,7 +13,10 @@ use netmonitor_core::{
 };
 
 use crate::{
-    discovery::{cidr_range::parse_cidr_range, queue::enqueue_network_scan},
+    discovery::{
+        cidr_range::parse_cidr_range,
+        queue::{enqueue_network_scan, next_scan_after},
+    },
     dtos::networks::NetworkInput,
 };
 
@@ -202,6 +205,15 @@ async fn update(
         .await?
         .ok_or_else(|| AppError::not_found("Rede não encontrada"))?;
     let old_response = present(&ctx.db, old.clone()).await?;
+    let scan_interval = input.scan_interval.unwrap_or(old.scan_interval);
+    // Intervalo novo conta da última varredura: sem isto, passar de semanal
+    // para horário só valeria depois da semana antiga.
+    let next_scan_at = match old.last_scan_at {
+        Some(last) if scan_interval != old.scan_interval => Set(Some(
+            next_scan_after(last.with_timezone(&chrono::Utc), scan_interval).into(),
+        )),
+        _ => sea_orm::ActiveValue::NotSet,
+    };
     let row = networks::ActiveModel {
         id: Set(old.id),
         site_id: Set(input.site_id),
@@ -212,7 +224,8 @@ async fn update(
         vlan: Set(input.vlan),
         dns_servers: Set(input.dns_servers),
         scan_enabled: Set(input.scan_enabled.unwrap_or(old.scan_enabled)),
-        scan_interval: Set(input.scan_interval.unwrap_or(old.scan_interval)),
+        scan_interval: Set(scan_interval),
+        next_scan_at,
         active: Set(input.active.unwrap_or(old.active)),
         ..Default::default()
     }

@@ -96,6 +96,7 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
   final Map<String, Set<SseEventListener>> _listeners =
       <String, Set<SseEventListener>>{};
   final Map<String, Timer> _pendingRefreshes = <String, Timer>{};
+  final Map<String, VoidCallback> _refreshActions = <String, VoidCallback>{};
   final Map<String, int> _interests = <String, int>{};
   final Set<SseClient> _customClients = <SseClient>{};
 
@@ -180,10 +181,12 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
 
   @override
   void scheduleRefresh(String key, VoidCallback action) {
-    _pendingRefreshes[key]?.cancel();
-    _pendingRefreshes[key] = Timer(_refreshDebounce, () {
+    // O prazo conta do primeiro evento: reiniciá-lo a cada um deixaria a tela
+    // parada enquanto os eventos chegassem sem pausa.
+    _refreshActions[key] = action;
+    _pendingRefreshes[key] ??= Timer(_refreshDebounce, () {
       _pendingRefreshes.remove(key);
-      action();
+      _refreshActions.remove(key)?.call();
     });
   }
 
@@ -269,6 +272,7 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
       timer.cancel();
     }
     _pendingRefreshes.clear();
+    _refreshActions.clear();
     for (final custom in List<SseClient>.from(_customClients)) {
       custom.dispose();
     }

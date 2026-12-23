@@ -287,6 +287,7 @@ String formatMeasuredValue(Object? value, {String? unit}) {
   if (unit == 'bytes' || unit == 'B') return formatBytes(numeric);
   if (unit == 'bps') return formatBps(numeric);
   if (unit == 'ms') return formatLatency(numeric);
+  if (unit == '%' || unit == 'percent') return formatPercent(numeric);
   return '$numeric${unit != null && unit.isNotEmpty ? ' $unit' : ''}';
 }
 

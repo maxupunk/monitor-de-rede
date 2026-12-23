@@ -730,7 +730,9 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
-        expect(find.text('Ativo · Cabo Ethernet'), findsOneWidget);
+        expect(find.text('Cabo Ethernet'), findsOneWidget);
+        // A situação é ao vivo e fica no corpo, não no subtítulo fixo.
+        expect(find.text('Ativo'), findsOneWidget);
         expect(find.text('Descoberto por MAC (FDB)'), findsOneWidget);
         expect(find.text('MAC / FDB'), findsNothing);
       },

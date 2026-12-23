@@ -16,18 +16,21 @@ use chrono::Utc;
 use loco_rs::app::AppContext;
 use netmonitor_core::memory::IdKeyedMemory;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, QueryTrait, Set,
 };
 
 use crate::{
-    models::_entities::{alert_events, device_interfaces, devices, discovery_results, monitors},
+    models::_entities::{
+        alert_events, device_interfaces, devices, discovery_results, discovery_runs, monitors,
+    },
     services::{
         events::EventBus,
         monitoring::{
             contracts::{CheckResult, MonitorStatus},
             runner::{run_monitor, RunOptions},
         },
-        network_tools::neighbor_cache::{self, normalize_mac},
+        network_tools::neighbor_cache::{self, normalize_mac, NeighborEntry},
         shared::{errors::AppResult, transaction::begin_write},
     },
 };
@@ -100,6 +103,23 @@ impl IdKeyedMemory for MacLearnCooldown {
 
 pub use netmonitor_core::network_tools::nat::can_inspect_l2;
 
+/// Os achados da descoberta neste endereço — só os da rede do dispositivo,
+/// quando ela é conhecida: filiais repetem a mesma faixa.
+#[must_use]
+pub fn seen_at(ip: &str, network_id: Option<i64>) -> sea_orm::Condition {
+    sea_orm::Condition::all()
+        .add(discovery_results::Column::IpAddress.eq(ip))
+        .add_option(network_id.map(|network_id| {
+            discovery_results::Column::DiscoveryRunId.in_subquery(
+                discovery_runs::Entity::find()
+                    .select_only()
+                    .column(discovery_runs::Column::Id)
+                    .filter(discovery_runs::Column::NetworkId.eq(network_id))
+                    .into_query(),
+            )
+        }))
+}
+
 /// Recupera todos os endereços MAC conhecidos associados a um dispositivo.
 pub async fn get_device_mac_addresses(
     db: &sea_orm::DatabaseConnection,
@@ -128,8 +148,9 @@ pub async fn get_device_mac_addresses(
         if let Some(device) = devices::Entity::find_by_id(device_id).one(db).await? {
             if let Some(ip) = device.ip_address.as_deref().filter(|s| !s.is_empty()) {
                 let discovery = discovery_results::Entity::find()
-                    .filter(discovery_results::Column::IpAddress.eq(ip))
+                    .filter(seen_at(ip, device.network_id))
                     .filter(discovery_results::Column::MacAddress.is_not_null())
+                    .order_by_desc(discovery_results::Column::Id)
                     .one(db)
                     .await?;
 
@@ -192,6 +213,35 @@ pub async fn associate_device_mac(
     Ok(())
 }
 
+/// `true` quando o monitor mede o próprio endereço cadastrado do dispositivo.
+///
+/// Um ping de fora (o 8.8.8.8 ligado ao roteador, ou um segundo IP dele) cair
+/// não diz que o equipamento trocou de endereço.
+fn watches_device_address(monitor: &monitors::Model, device_ip: &str) -> bool {
+    monitor
+        .configuration
+        .get("host")
+        .and_then(|host| host.as_str())
+        == Some(device_ip)
+}
+
+/// `true` quando a tabela ARP, lida depois do ping, diz que quem responde em
+/// `ip` tem um dos MACs do dispositivo.
+///
+/// Responder ao ping não basta: o candidato vindo de uma descoberta antiga pode
+/// ser hoje o endereço de outro equipamento, e o cadastro passaria a apontar
+/// para ele com a queda verdadeira escondida.
+fn answers_with_known_mac(neighbors: &[NeighborEntry], ip: &str, known_macs: &[String]) -> bool {
+    let mut seen = neighbors
+        .iter()
+        .filter(|entry| entry.ip_address == ip)
+        .peekable();
+    seen.peek().is_some()
+        && seen.all(|entry| {
+            normalize_mac(&entry.mac_address).is_some_and(|mac| known_macs.contains(&mac))
+        })
+}
+
 /// Tenta reconciliar o endereço IP de um dispositivo quando a checagem de alcance falha.
 ///
 /// Se o container estiver em modo `host` e o MAC do dispositivo for encontrado respondendo
@@ -229,6 +279,10 @@ pub async fn try_reconcile_device_ip_on_failure(
         Some(ip) => ip.to_string(),
         None => return Ok(None),
     };
+
+    if !watches_device_address(monitor, &current_ip) {
+        return Ok(None);
+    }
 
     // 4. Carrega os MACs conhecidos do dispositivo
     let known_macs = get_device_mac_addresses(&ctx.db, device_id).await?;
@@ -290,6 +344,20 @@ pub async fn try_reconcile_device_ip_on_failure(
         "potencial alteração de IP detectada via ARP; testando alcance do novo IP"
     );
 
+    let taken = devices::Entity::find()
+        .filter(devices::Column::IpAddress.eq(&new_ip))
+        .filter(devices::Column::Id.ne(device.id))
+        .count(&ctx.db)
+        .await?;
+    if taken > 0 {
+        tracing::warn!(
+            device_id = device.id,
+            new_ip = %new_ip,
+            "o novo IP já é de outro dispositivo cadastrado; mantendo falha"
+        );
+        return Ok(None);
+    }
+
     // 6. Testa alcance (ping) no novo IP antes de confirmar a alteração
     let ping_config = serde_json::json!({
         "host": new_ip,
@@ -316,6 +384,16 @@ pub async fn try_reconcile_device_ip_on_failure(
             device_id = device.id,
             new_ip = %new_ip,
             "novo IP detectado via ARP não respondeu ao ping; mantendo falha"
+        );
+        return Ok(None);
+    }
+
+    let neighbors = neighbor_cache::read_system_neighbors().await;
+    if !answers_with_known_mac(&neighbors, &new_ip, &known_macs) {
+        tracing::warn!(
+            device_id = device.id,
+            new_ip = %new_ip,
+            "quem responde no novo IP não tem o MAC do dispositivo; mantendo falha"
         );
         return Ok(None);
     }
@@ -466,6 +544,55 @@ mod tests {
     fn deteccao_de_modo_host_funciona() {
         // can_inspect_l2 deve retornar boolean determinístico
         let _ = can_inspect_l2();
+    }
+
+    fn vizinho(ip: &str, mac: &str) -> NeighborEntry {
+        NeighborEntry {
+            ip_address: ip.into(),
+            mac_address: mac.into(),
+            interface: None,
+            state: None,
+        }
+    }
+
+    #[test]
+    fn so_troca_o_ip_quando_quem_responde_e_o_mesmo_equipamento() {
+        let dele = "aa:bb:cc:00:00:01";
+        let conhecidos = [dele.to_string()];
+        let responde =
+            |tabela: &[NeighborEntry]| answers_with_known_mac(tabela, "192.0.2.9", &conhecidos);
+        assert!(responde(&[vizinho("192.0.2.9", "AA-BB-CC-00-00-01")]));
+        assert!(!responde(&[vizinho("192.0.2.9", "aa:bb:cc:00:00:99")]));
+        assert!(!responde(&[vizinho("192.0.2.8", dele)]), "sem entrada ARP");
+        assert!(!responde(&[
+            vizinho("192.0.2.9", dele),
+            vizinho("192.0.2.9", "aa:bb:cc:00:00:99")
+        ]));
+    }
+
+    #[test]
+    fn monitor_de_outro_alvo_nao_troca_o_ip_do_dispositivo() {
+        let agora = Utc::now();
+        let monitor = |host: &str| monitors::Model {
+            id: 1,
+            device_id: Some(1),
+            interface_id: None,
+            probe_id: None,
+            r#type: "ping".into(),
+            name: "ping".into(),
+            configuration: serde_json::json!({ "host": host }),
+            interval_seconds: 60,
+            timeout_seconds: 5,
+            retry_count: 0,
+            enabled: true,
+            next_run_at: None,
+            last_run_at: None,
+            status: "up".into(),
+            created_at: agora.into(),
+            updated_at: agora.into(),
+        };
+        assert!(watches_device_address(&monitor("192.0.2.1"), "192.0.2.1"));
+        assert!(!watches_device_address(&monitor("192.0.2.53"), "192.0.2.1"));
     }
 
     #[test]

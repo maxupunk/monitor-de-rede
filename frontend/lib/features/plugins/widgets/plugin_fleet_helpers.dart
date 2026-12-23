@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/plugins/models/plugin_models.dart';
 import 'package:netmonitor_app/features/plugins/providers/plugin_apps_provider.dart';
@@ -52,7 +53,13 @@ Future<void> refreshPluginFleetStatus(
       .where((m) => m.credentialsReady)
       .map((m) => m.deviceId)
       .toList(growable: false);
-  if (readyIds.isEmpty) return;
+  if (readyIds.isEmpty) {
+    throw const ApiException(
+      message:
+          'Nenhum equipamento com acesso: cadastre o acesso na aba Equipamentos.',
+      statusCode: 400,
+    );
+  }
   await ref
       .read(pluginAppsProvider.notifier)
       .runAction(

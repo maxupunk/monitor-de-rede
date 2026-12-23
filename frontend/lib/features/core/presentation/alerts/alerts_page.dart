@@ -8,7 +8,9 @@ import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/core/models/alert_models.dart';
 import 'package:netmonitor_app/features/core/presentation/alerts/alert_dialogs.dart';
+import 'package:netmonitor_app/features/core/presentation/alerts/alert_presentation.dart';
 import 'package:netmonitor_app/features/core/providers/alerts_provider.dart';
+import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -41,6 +43,10 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
 
   /// Alertas com "Verificar agora" em andamento: o botão mostra o progresso.
   final Set<int> _verifying = <int>{};
+  bool _verifyingAll = false;
+
+  /// Regras com a troca de ligada/desligada em andamento.
+  final Set<int> _togglingRules = <int>{};
 
   static const List<String> _tabs = <String>[
     'active',
@@ -60,15 +66,17 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
     );
     _tabController.addListener(() {
       if (!_tabController.indexIsChanging && _tabController.index == 3) {
-        final history = ref.read(alertsProvider).historyItems;
-        if (history.isEmpty) {
-          ref.read(alertsProvider.notifier).fetchHistory(page: 1);
-        }
+        _loadHistory();
+      }
+      if (!_tabController.indexIsChanging && _tabController.index == 2) {
+        _loadScopeNames();
       }
     });
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
+      if (_tabController.index == 3) _loadHistory();
+      if (_tabController.index == 2) _loadScopeNames();
       await Future.wait<void>(<Future<void>>[
         ref.read(alertsProvider.notifier).fetchActiveAlerts(),
         ref
@@ -141,11 +149,33 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
     super.dispose();
   }
 
-  SemanticTone _severityTone(String sev) => switch (sev.toLowerCase()) {
-    'critical' || 'error' => SemanticTone.error,
-    'warning' => SemanticTone.warning,
-    _ => SemanticTone.info,
-  };
+  void _loadHistory() {
+    final state = ref.read(alertsProvider);
+    if (state.historyLoaded || state.historyLoading) return;
+    ref.read(alertsProvider.notifier).fetchHistory();
+  }
+
+  /// Os nomes do escopo das regras (dispositivo, monitor e site).
+  void _loadScopeNames() {
+    final state = ref.read(monitorsProvider);
+    final notifier = ref.read(monitorsProvider.notifier);
+    if (!state.catalogsLoaded) notifier.fetchReferenceCatalogs();
+    if (!state.loaded && !state.loading) notifier.fetchMonitors();
+  }
+
+  void _notify(String message) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  void _clearFilters() {
+    _searchCtrl.clear();
+    setState(() {
+      _severityFilter = 'all';
+      _statusFilter = 'all';
+    });
+  }
 
   /// Os alertas desta tela: na aba de um equipamento, só os dele. A contagem
   /// das abas usa o mesmo recorte da lista.
@@ -174,9 +204,7 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
           if (widget.deviceId != null && a.deviceId != widget.deviceId) {
             return false;
           }
-          if (_severityFilter != 'all' && a.severity != _severityFilter) {
-            return false;
-          }
+          if (!a.matchesSeverity(_severityFilter)) return false;
           if (byStatus && !a.matchesStatusFilter(_statusFilter, now)) {
             return false;
           }
@@ -184,7 +212,8 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
             final match =
                 a.title.toLowerCase().contains(q) ||
                 a.message.toLowerCase().contains(q) ||
-                (a.deviceName?.toLowerCase().contains(q) ?? false);
+                a.originLabel.toLowerCase().contains(q) ||
+                (a.monitorName?.toLowerCase().contains(q) ?? false);
             if (!match) return false;
           }
           return true;
@@ -193,16 +222,55 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
   }
 
   Future<void> _verifyAll() async {
+    if (_verifyingAll) return;
+    setState(() => _verifyingAll = true);
     final res = await ref.read(alertsProvider.notifier).verifyAllAlerts();
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          res.message ??
-              'Verificação concluída (${res.resolvedCount} resolvido(s)).',
-        ),
-      ),
+    setState(() => _verifyingAll = false);
+    _notify(
+      res.message ??
+          'Verificação concluída: '
+              '${countNoun(res.resolvedCount, 'alerta resolvido', 'alertas resolvidos')}.',
     );
+  }
+
+  Future<void> _toggleRule(AlertRule rule, bool enabled) async {
+    setState(() => _togglingRules.add(rule.id));
+    // Só a chave: a central mantém o resto da regra como está.
+    final ok = await ref.read(alertsProvider.notifier).updateAlertRule(
+      rule.id,
+      <String, dynamic>{'enabled': enabled, 'isEnabled': enabled},
+    );
+    if (!mounted) return;
+    setState(() => _togglingRules.remove(rule.id));
+    if (!ok) {
+      _notify(
+        ref.read(alertsProvider).error ?? 'Não foi possível alterar a regra.',
+      );
+    }
+  }
+
+  Future<void> _deleteRule(AlertRule rule) async {
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Excluir regra?',
+      message:
+          'A regra "${rule.name}" e os alertas registrados por ela, inclusive '
+          'os do histórico, serão apagados. Para só parar de avisar, desligue '
+          'a regra.',
+      confirmLabel: 'Excluir',
+    );
+    if (!confirmed || !mounted) return;
+    final notifier = ref.read(alertsProvider.notifier);
+    final ok = await notifier.deleteAlertRule(rule.id);
+    if (!mounted) return;
+    _notify(
+      ok
+          ? 'Regra "${rule.name}" excluída.'
+          : ref.read(alertsProvider).error ??
+                'Não foi possível excluir a regra.',
+    );
+    if (ok) await notifier.refreshLoaded();
   }
 
   Widget _buildHeader(
@@ -216,7 +284,7 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
         ('all', 'Todas'),
         ('critical', 'Crítico'),
         ('warning', 'Aviso'),
-        ('info', 'Info'),
+        ('info', 'Informação'),
       ])
         FilterChip(
           selected: _severityFilter == v,
@@ -280,9 +348,10 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
                 },
                 itemBuilder: (_) => <PopupMenuEntry<String>>[
                   if (auth.canWrite) ...<PopupMenuEntry<String>>[
-                    const PopupMenuItem<String>(
+                    PopupMenuItem<String>(
                       value: 'verify',
-                      child: ListTile(
+                      enabled: !_verifyingAll,
+                      child: const ListTile(
                         dense: true,
                         contentPadding: EdgeInsets.zero,
                         leading: Icon(Icons.fact_check_outlined, size: 18),
@@ -349,9 +418,17 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
                 children: <Widget>[
                   if (auth.canWrite) ...<Widget>[
                     OutlinedButton.icon(
-                      onPressed: _verifyAll,
-                      icon: const Icon(Icons.fact_check_outlined, size: 18),
-                      label: const Text('Verificar todos'),
+                      onPressed: _verifyingAll ? null : _verifyAll,
+                      icon: _verifyingAll
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.fact_check_outlined, size: 18),
+                      label: Text(
+                        _verifyingAll ? 'Verificando…' : 'Verificar todos',
+                      ),
                     ),
                     OutlinedButton.icon(
                       onPressed: () => showAlertRuleCatalogSheet(
@@ -384,7 +461,7 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
         const SizedBox(height: 10),
         UnifiedFilterBar(
           searchController: _searchCtrl,
-          searchHint: 'Filtrar por título, mensagem ou dispositivo...',
+          searchHint: 'Filtrar por título, mensagem, dispositivo ou monitor...',
           onSearchChanged: (_) => setState(() {}),
           quickChips: severityChips,
         ),
@@ -507,8 +584,12 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
     final extraActions = AlertActionRegistry.visible(
       ref.watch(visibleAreasProvider),
     );
-    final clusters =
-        state.rcaSummary?.activeClusters ?? const <IncidentCluster>[];
+    final actives = _scoped(state.activeAlerts);
+    final hidden = actives.length - active.length;
+    // A análise é do ambiente todo: no recorte de um equipamento, confundiria.
+    final clusters = widget.deviceId != null
+        ? const <IncidentCluster>[]
+        : state.rcaSummary?.activeClusters ?? const <IncidentCluster>[];
 
     return RefreshIndicator(
       onRefresh: () async {
@@ -576,21 +657,46 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
               const SizedBox(height: 10),
             ],
           ],
-          if (state.loading && state.alertEvents.isEmpty)
+          if (state.listError != null) ...<Widget>[
+            InlineErrorPanel(
+              message: state.loaded
+                  ? 'A lista pode estar desatualizada: ${state.listError}'
+                  : 'Não foi possível carregar os alertas: ${state.listError}',
+              onRetry: ref.read(alertsProvider.notifier).fetchActiveAlerts,
+            ),
+            const SizedBox(height: 10),
+          ],
+          if (_filtering && hidden > 0) ...<Widget>[
+            NestedPanel(
+              tone: SemanticTone.info,
+              child: Wrap(
+                spacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  Text(
+                    '${countNoun(hidden, 'alerta fora do filtro', 'alertas fora do filtro')}.',
+                  ),
+                  TextButton(
+                    onPressed: _clearFilters,
+                    child: const Text('Limpar filtros'),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
+          if (!state.loaded && state.listError == null && actives.isEmpty)
             const LoadingStateView(message: 'Carregando alertas...')
-          else if (active.isEmpty && _filtering)
+          else if (active.isEmpty && hidden > 0)
             const EmptyStateView(
               title: 'Nenhum alerta com estes filtros',
-              description:
-                  'Há alertas ativos fora do filtro: limpe a busca ou troque o status e a severidade.',
               icon: Icons.filter_alt_off_outlined,
               tone: SemanticTone.info,
             )
-          else if (active.isEmpty)
+          else if (active.isEmpty && state.loaded)
             const EmptyStateView(
               title: 'Nenhum alerta ativo',
-              description:
-                  'Todos os dispositivos e monitores estão operando dentro do esperado.',
+              description: 'Nenhuma regra detectou problema no momento.',
               icon: Icons.check_circle_outline,
               tone: SemanticTone.success,
             )
@@ -598,11 +704,9 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
             for (final alert in active) ...<Widget>[
               _AlertEventCard(
                 alert: alert,
-                tone: _severityTone(alert.severity),
+                key: ValueKey<int>(alert.id),
+                tone: alertSeverityTone(alert.severity),
                 canWrite: auth.canWrite,
-                onAck: () => ref
-                    .read(alertsProvider.notifier)
-                    .acknowledgeAlert(alert.id),
                 verifying: _verifying.contains(alert.id),
                 onVerify: () => _verify(alert),
                 onClose: () => _confirmClose(alert),
@@ -631,14 +735,34 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
   Widget _buildResolvedTab(AlertsState state) {
     final resolved = _filterEvents(state.resolvedAlerts, byStatus: false);
     if (resolved.isEmpty) {
+      final hidden = _scoped(state.resolvedAlerts).length;
       return ListView(
         padding: const EdgeInsets.only(top: 12),
         physics: const AlwaysScrollableScrollPhysics(),
-        children: const <Widget>[
-          EmptyStateView(
-            title: 'Nenhum alerta resolvido recentemente',
-            icon: Icons.history,
-          ),
+        children: <Widget>[
+          if (!state.loaded && state.listError != null)
+            ErrorStateView(
+              message: state.listError!,
+              onRetry: ref.read(alertsProvider.notifier).fetchActiveAlerts,
+            )
+          else if (!state.loaded)
+            const LoadingStateView(message: 'Carregando alertas...')
+          else if (hidden > 0)
+            EmptyStateView(
+              title: 'Nenhum resolvido com estes filtros',
+              icon: Icons.filter_alt_off_outlined,
+              tone: SemanticTone.info,
+              action: OutlinedButton(
+                onPressed: _clearFilters,
+                child: const Text('Limpar filtros'),
+              ),
+            )
+          else
+            const EmptyStateView(
+              title: 'Nenhum alerta resolvido recentemente',
+              description: 'Os mais antigos ficam na aba Histórico.',
+              icon: Icons.history,
+            ),
         ],
       );
     }
@@ -651,7 +775,7 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
         return SectionCard(
           title: alert.title,
           subtitle:
-              'Resolvido ${formatRelativeTime(alert.resolvedAt)} · Duração: ${formatTimeSpan(alert.startedAt ?? alert.createdAt, alert.resolvedAt)}',
+              '${alert.originLabel} · Resolvido ${formatRelativeTime(alert.resolvedAt)} · Duração: ${formatTimeSpan(alert.startedAt ?? alert.createdAt, alert.resolvedAt)}',
           icon: Icons.check_circle_outline,
           iconTone: SemanticTone.success,
           child: Text(alert.message),
@@ -661,6 +785,7 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
   }
 
   Widget _buildRulesTab(AlertsState state, AuthState auth) {
+    final refs = ref.watch(monitorsProvider);
     final rules = state.alertRules
         .where((r) {
           if (widget.ruleId != null && r.id != widget.ruleId) return false;
@@ -675,23 +800,48 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
         padding: const EdgeInsets.only(top: 12),
         physics: const AlwaysScrollableScrollPhysics(),
         children: <Widget>[
-          EmptyStateView(
-            title: 'Nenhuma regra configurada',
-            description:
-                'Crie uma regra personalizada ou aplique regras prontas do catálogo.',
-            icon: Icons.rule_outlined,
-            action: auth.canWrite
-                ? FilledButton.icon(
-                    onPressed: () => showAlertRuleCatalogSheet(
-                      context: context,
-                      ref: ref,
-                      deviceId: widget.deviceId,
-                    ),
-                    icon: const Icon(Icons.auto_awesome_motion),
-                    label: const Text('Abrir catálogo'),
-                  )
-                : null,
-          ),
+          if (state.rulesError != null)
+            ErrorStateView(
+              message: state.rulesError!,
+              onRetry: () => ref
+                  .read(alertsProvider.notifier)
+                  .fetchAlertRules(deviceId: widget.deviceId),
+            )
+          else if (!state.rulesLoaded)
+            const LoadingStateView(message: 'Carregando regras...')
+          else if (state.alertRules.isNotEmpty)
+            EmptyStateView(
+              title: widget.ruleId != null
+                  ? 'Esta regra não existe mais'
+                  : 'Nenhuma regra com esta busca',
+              icon: Icons.filter_alt_off_outlined,
+              tone: SemanticTone.info,
+              action: OutlinedButton(
+                onPressed: () {
+                  _clearFilters();
+                  if (widget.ruleId != null) context.go('/alerts?tab=rules');
+                },
+                child: const Text('Ver todas as regras'),
+              ),
+            )
+          else
+            EmptyStateView(
+              title: 'Nenhuma regra configurada',
+              description:
+                  'Crie uma regra personalizada ou aplique regras prontas do catálogo.',
+              icon: Icons.rule_outlined,
+              action: auth.canWrite
+                  ? FilledButton.icon(
+                      onPressed: () => showAlertRuleCatalogSheet(
+                        context: context,
+                        ref: ref,
+                        deviceId: widget.deviceId,
+                      ),
+                      icon: const Icon(Icons.auto_awesome_motion),
+                      label: const Text('Abrir catálogo'),
+                    )
+                  : null,
+            ),
         ],
       );
     }
@@ -702,26 +852,20 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
       separatorBuilder: (_, _) => const SizedBox(height: 10),
       itemBuilder: (context, index) {
         final rule = rules[index];
+        final wait = rule.durationSeconds > 0
+            ? ' por ${formatDurationSeconds(rule.durationSeconds)}'
+            : '';
         return SectionCard(
           title: rule.name,
-          subtitle:
-              '${rule.condition.field} ${rule.condition.operator} ${rule.condition.value} · ${rule.durationSeconds}s',
+          subtitle: '${describeAlertCondition(rule.condition)}$wait',
           icon: Icons.rule_outlined,
-          iconTone: _severityTone(rule.severity),
+          iconTone: alertSeverityTone(rule.severity),
           trailing: auth.canWrite
               ? Switch(
                   value: rule.isEnabled,
-                  onChanged: (v) => ref
-                      .read(alertsProvider.notifier)
-                      .updateAlertRule(rule.id, <String, dynamic>{
-                        'name': rule.name,
-                        'type': rule.type,
-                        'severity': rule.severity,
-                        'condition': rule.condition.toJson(),
-                        'durationSeconds': rule.durationSeconds,
-                        'enabled': v,
-                        'isEnabled': v,
-                      }),
+                  onChanged: _togglingRules.contains(rule.id)
+                      ? null
+                      : (v) => _toggleRule(rule, v),
                 )
               : SemanticChip(
                   label: rule.isEnabled ? 'Ativa' : 'Inativa',
@@ -738,19 +882,24 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
             children: <Widget>[
               Wrap(
                 spacing: 6,
+                runSpacing: 6,
                 children: <Widget>[
                   SemanticChip(
-                    label: rule.severity.toUpperCase(),
-                    tone: _severityTone(rule.severity),
+                    label: alertSeverityLabel(rule.severity),
+                    tone: alertSeverityTone(rule.severity),
                     compact: true,
                   ),
                   SemanticChip(
-                    label: rule.deviceId != null
-                        ? 'Dispositivo #${rule.deviceId}'
-                        : 'Global',
-                    tone: SemanticTone.secondary,
+                    label: describeRuleScope(refs, rule),
+                    tone: SemanticTone.primary,
                     compact: true,
                   ),
+                  if (isMuteLogRule(rule))
+                    const SemanticChip(
+                      label: 'Sem expressão de log: não dispara',
+                      tone: SemanticTone.error,
+                      compact: true,
+                    ),
                 ],
               ),
               if (auth.canWrite)
@@ -767,19 +916,7 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
                       label: const Text('Editar'),
                     ),
                     TextButton.icon(
-                      onPressed: () async {
-                        final ok = await showConfirmActionDialog(
-                          context: context,
-                          title: 'Excluir regra?',
-                          message: 'A regra "${rule.name}" será removida.',
-                          confirmLabel: 'Excluir',
-                        );
-                        if (ok) {
-                          await ref
-                              .read(alertsProvider.notifier)
-                              .deleteAlertRule(rule.id);
-                        }
-                      },
+                      onPressed: () => _deleteRule(rule),
                       icon: Icon(
                         Icons.delete_outline,
                         size: 18,
@@ -800,7 +937,19 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
   }
 
   Widget _buildHistoryTab(AlertsState state) {
-    if (state.historyLoading && state.historyItems.isEmpty) {
+    final now = DateTime.now();
+    if (state.historyItems.isEmpty && state.historyError != null) {
+      return ListView(
+        padding: const EdgeInsets.only(top: 12),
+        children: <Widget>[
+          ErrorStateView(
+            message: state.historyError!,
+            onRetry: ref.read(alertsProvider.notifier).fetchHistory,
+          ),
+        ],
+      );
+    }
+    if (!state.historyLoaded && state.historyItems.isEmpty) {
       return ListView(
         padding: const EdgeInsets.only(top: 12),
         physics: const AlwaysScrollableScrollPhysics(),
@@ -814,16 +963,22 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
         padding: const EdgeInsets.only(top: 12),
         physics: const AlwaysScrollableScrollPhysics(),
         children: const <Widget>[
-          EmptyStateView(title: 'Histórico vazio', icon: Icons.history),
+          EmptyStateView(
+            title: 'Histórico vazio',
+            description:
+                'Os alertas abertos pelas regras ficam registrados aqui, '
+                'inclusive depois de resolvidos.',
+            icon: Icons.history,
+          ),
         ],
       );
     }
-    return ListView(
+    final list = ListView(
       padding: const EdgeInsets.only(top: 8, bottom: 24),
+      physics: const AlwaysScrollableScrollPhysics(),
       children: <Widget>[
         for (final item in state.historyItems) ...<Widget>[
           ListTile(
-            leading: StatusIndicator.fromStatus(item.status, compact: true),
             title: Text(
               item.title,
               maxLines: 2,
@@ -831,18 +986,35 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
               style: const TextStyle(fontWeight: FontWeight.w700),
             ),
             subtitle: Text(
+              '${alertSeverityLabel(item.severity)} · ${item.originLabel} · '
               '${formatDateTime(item.startedAt ?? item.createdAt)} · ${item.message}',
-              maxLines: 2,
+              maxLines: 3,
               overflow: TextOverflow.ellipsis,
             ),
-            trailing: SemanticChip(
-              label: item.severity.toUpperCase(),
-              tone: _severityTone(item.severity),
-              compact: true,
+            trailing: Builder(
+              builder: (_) {
+                final (label, tone) = alertStatusPresentation(
+                  item.effectiveStatus(now),
+                );
+                return SemanticChip(label: label, tone: tone, compact: true);
+              },
             ),
           ),
           const Divider(height: 1),
         ],
+        if (state.historyError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: InlineErrorPanel(
+              message: state.historyError!,
+              onRetry: () => ref
+                  .read(alertsProvider.notifier)
+                  .fetchHistory(
+                    page: (state.historyMeta?.currentPage ?? 0) + 1,
+                    append: true,
+                  ),
+            ),
+          ),
         if (state.historyMeta?.hasNext == true)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 12),
@@ -855,20 +1027,26 @@ class _AlertsPageState extends ConsumerState<AlertsPage>
                           page: state.historyMeta!.currentPage + 1,
                           append: true,
                         ),
-              child: const Text('Carregar mais'),
+              child: Text(
+                state.historyLoading ? 'Carregando…' : 'Carregar mais',
+              ),
             ),
           ),
       ],
+    );
+    return RefreshIndicator(
+      onRefresh: ref.read(alertsProvider.notifier).fetchHistory,
+      child: list,
     );
   }
 }
 
 class _AlertEventCard extends StatelessWidget {
   const _AlertEventCard({
+    super.key,
     required this.alert,
     required this.tone,
     required this.canWrite,
-    required this.onAck,
     required this.onVerify,
     required this.verifying,
     required this.onClose,
@@ -882,7 +1060,6 @@ class _AlertEventCard extends StatelessWidget {
   final AlertEvent alert;
   final SemanticTone tone;
   final bool canWrite;
-  final VoidCallback onAck;
   final VoidCallback onVerify;
   final bool verifying;
   final VoidCallback onClose;
@@ -897,15 +1074,11 @@ class _AlertEventCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final aiSummary = alert.aiSummary;
     final now = DateTime.now();
-    final (String statusLabel, SemanticTone statusTone) = switch (alert
-        .effectiveStatus(now)) {
-      'acknowledged' => ('Reconhecido', SemanticTone.info),
-      'silenced' => ('Silenciado', SemanticTone.caution),
-      'recovering' => ('Recuperando', SemanticTone.success),
-      'flapping' => ('Oscilando', SemanticTone.warning),
-      'resolved' => ('Resolvido', SemanticTone.success),
-      _ => ('Em alerta', tone),
-    };
+    final status = alert.effectiveStatus(now);
+    final (statusLabel, presentedTone) = alertStatusPresentation(status);
+    // Em alerta, o selo tem a cor da severidade.
+    final statusTone = status == 'active' ? tone : presentedTone;
+    final mutedUntil = alert.mutedUntil(now);
     const compactBtnPadding = EdgeInsets.symmetric(
       horizontal: 10,
       vertical: 10,
@@ -926,6 +1099,25 @@ class _AlertEventCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           if (alert.message.isNotEmpty) Text(alert.message),
+          if (mutedUntil != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Row(
+              children: <Widget>[
+                Icon(
+                  Icons.notifications_off_outlined,
+                  size: 16,
+                  color: context.semanticColors.warning,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Notificações suspensas até ${formatShortDateTime(mutedUntil)}',
+                    style: context.textTheme.bodySmall,
+                  ),
+                ),
+              ],
+            ),
+          ],
           if (alert.monitorId == null) ...<Widget>[
             const SizedBox(height: 8),
             Row(
@@ -981,15 +1173,9 @@ class _AlertEventCard extends StatelessWidget {
             primaryFullWidthWhenOdd: true,
             children: <Widget>[
               if (canWrite && alert.canAcknowledge)
-                FilledButton.tonalIcon(
+                AcknowledgeAlertButton(
+                  alertId: alert.id,
                   style: FilledButton.styleFrom(padding: compactBtnPadding),
-                  onPressed: onAck,
-                  icon: const Icon(Icons.done_all, size: 16),
-                  label: const Text(
-                    'Reconhecer',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
                 ),
               if (canWrite) ...<Widget>[
                 OutlinedButton.icon(
@@ -1018,20 +1204,16 @@ class _AlertEventCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                if (alert.canSilence(now))
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(padding: compactBtnPadding),
-                    onPressed: onSilence,
-                    icon: const Icon(
-                      Icons.notifications_off_outlined,
-                      size: 16,
-                    ),
-                    label: const Text(
-                      'Silenciar',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(padding: compactBtnPadding),
+                  onPressed: onSilence,
+                  icon: const Icon(Icons.notifications_off_outlined, size: 16),
+                  label: Text(
+                    mutedUntil == null ? 'Silenciar' : 'Alterar silêncio',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
+                ),
               ],
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(padding: compactBtnPadding),

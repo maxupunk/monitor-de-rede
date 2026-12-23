@@ -5,7 +5,13 @@ use surge_ping::{PingIdentifier, PingSequence};
 use tokio_util::sync::CancellationToken;
 
 use crate::discovery::{merger::DiscoveredHost, progress::Stage};
-use netmonitor_core::{network_tools::ping_client::PingClient, shared::errors::AppResult};
+use netmonitor_core::{
+    network_tools::{
+        icmp_probe::{duration_to_ms, is_echo_reply},
+        ping_client::PingClient,
+    },
+    shared::errors::AppResult,
+};
 
 /// Pings em voo ao mesmo tempo. O socket DGRAM é um só; o custo de cada eco a
 /// mais é um pacote, e o tempo da faixa é o timeout dividido por este número.
@@ -35,12 +41,13 @@ pub async fn scan(
                     () = cancel.cancelled() => return None,
                     result = pinger.ping(PingSequence(0), &[]) => result,
                 };
-                result.ok().map(|(_, rtt)| DiscoveredHost {
+                let (packet, rtt) = result.ok()?;
+                is_echo_reply(&packet).then(|| DiscoveredHost {
                     ip_address: ip.to_string(),
                     confidence: 50,
                     data: serde_json::json!({
                         "scanner": "icmp",
-                        "latencyMs": netmonitor_core::network_tools::icmp_probe::duration_to_ms(rtt),
+                        "latencyMs": duration_to_ms(rtt),
                     }),
                     ..Default::default()
                 })

@@ -36,6 +36,14 @@ ping vira `warning` com `reachabilityCause: icmp_filtered`; sem prova, continua
 `down`. A mensagem usa “filtrado ou desativado” porque a medição não distingue
 firewall de configuração do host e ICMP não possui portas.
 
+### Complemento: traceroute pela fila de erros
+
+No Linux, um socket ICMP `SOCK_DGRAM` só entrega ecos pela leitura comum: o
+"tempo esgotado" do roteador do caminho vai para a **fila de erros** do socket
+(`IP_RECVERR` + `MSG_ERRQUEUE`), também sem privilégio. É de lá que o
+traceroute lê cada salto (`network_tools/traceroute/error_queue.rs`); lendo só
+a resposta comum, todo salto intermediário aparecia como sem resposta.
+
 ## Evidência
 
 Container `debian:bookworm-slim`, usuário `app` (não-root), **sem** `cap_add`:

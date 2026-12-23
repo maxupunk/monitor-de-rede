@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/features/core/presentation/dashboard/widgets/dashboard_data_gate.dart';
 import 'package:netmonitor_app/features/core/providers/alerts_provider.dart';
 import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -22,6 +23,11 @@ class StatCardsWidget extends ConsumerWidget {
         .where((d) => (d.status ?? '').toLowerCase() == 'online')
         .length;
 
+    final watched = monitors.totalCount - monitors.disabledCount;
+    // Zero e "estável" só depois de ler: antes seria palpite.
+    String unread(String? error) =>
+        error == null ? 'Ainda sem leitura' : 'Falha na leitura';
+
     return ResponsiveGrid(
       xs: 2,
       sm: 2,
@@ -31,27 +37,38 @@ class StatCardsWidget extends ConsumerWidget {
       children: <Widget>[
         KpiCard(
           label: 'Dispositivos',
-          value: formatInteger(totalDevices),
-          subtitle: '$onlineDevices online',
+          value: monitors.catalogsLoaded ? formatInteger(totalDevices) : '—',
+          subtitle: monitors.catalogsLoaded
+              ? '$onlineDevices online'
+              : 'Ainda sem leitura',
           icon: Icons.devices_outlined,
           tone: SemanticTone.primary,
           onTap: () => context.go('/devices'),
         ),
         KpiCard(
-          label: 'Monitores ativos',
-          value: formatInteger(monitors.upCount),
-          subtitle: 'de ${formatInteger(monitors.totalCount)} monitorados',
+          label: 'Monitores online',
+          value: monitors.loaded ? formatInteger(monitors.upCount) : '—',
+          subtitle: !monitors.loaded
+              ? unread(monitors.listError)
+              : monitors.disabledCount > 0
+              ? 'de ${formatInteger(watched)} · '
+                    '${countNoun(monitors.disabledCount, 'pausado')}'
+              : 'de ${formatInteger(watched)} monitorados',
           icon: Icons.monitor_heart_outlined,
           tone: SemanticTone.success,
           onTap: () => context.go('/monitors?status=up'),
         ),
         KpiCard(
           label: 'Indisponíveis',
-          value: formatInteger(monitors.downCount),
-          subtitle: monitors.warningCount > 0
+          value: monitors.loaded ? formatInteger(monitors.downCount) : '—',
+          subtitle: !monitors.loaded
+              ? unread(monitors.listError)
+              : monitors.warningCount > 0
               ? '${monitors.warningCount} em atenção'
               : (monitors.downCount > 0
                     ? 'Exige verificação'
+                    : monitors.unknownCount > 0
+                    ? '${monitors.unknownCount} sem leitura'
                     : 'Sem degradação'),
           icon: Icons.error_outline,
           tone: monitors.downCount > 0 ? SemanticTone.error : SemanticTone.info,
@@ -59,10 +76,14 @@ class StatCardsWidget extends ConsumerWidget {
         ),
         KpiCard(
           label: 'Alertas abertos',
-          value: formatInteger(alerts.activeAlerts.length),
-          subtitle: attention.headline,
+          value: alerts.loaded
+              ? formatInteger(alerts.activeAlerts.length)
+              : '—',
+          subtitle: alerts.loaded
+              ? attention.headline
+              : unread(alerts.listError),
           icon: Icons.notifications_active_outlined,
-          tone: attention.tone,
+          tone: alerts.loaded ? attention.tone : SemanticTone.info,
           onTap: () => context.go('/alerts'),
         ),
       ],
@@ -85,149 +106,165 @@ class HealthGaugeWidget extends ConsumerWidget {
     final warning = active.where((m) => m.normalizedStatus == 'warning').length;
     final down = active.where((m) => m.normalizedStatus == 'down').length;
     final unknown = (total - up - warning - down).clamp(0, total);
-    final healthPct = total > 0 ? (up / total) * 100.0 : 100.0;
+    // Sem nenhuma medida não há saúde a mostrar, nem 100% nem 0%.
+    final healthPct = total > unknown ? (up / total) * 100.0 : null;
 
     final scheme = context.colorScheme;
     final sem = context.semanticColors;
-    final healthTone = healthPct >= 95
+    final healthTone = healthPct == null
+        ? SemanticTone.info
+        : healthPct >= 95
         ? SemanticTone.success
         : (healthPct >= 80 ? SemanticTone.warning : SemanticTone.error);
 
     return SectionCard(
       title: 'Saúde geral',
-      subtitle: total > 0
-          ? '$up de $total monitores ativos saudáveis'
-          : 'Nenhum monitor ativo cadastrado',
+      subtitle: !monitors.loaded
+          ? 'Os monitores ainda não foram lidos'
+          : total > 0
+          ? '$up de $total monitores online'
+          : 'Nenhum monitor ligado',
       icon: Icons.favorite_outline,
       iconTone: healthTone,
       trailing: SemanticChip(
-        label: formatPercent(healthPct, digits: 1),
+        label: healthPct == null ? '—' : formatPercent(healthPct, digits: 1),
         tone: healthTone,
         filled: true,
         compact: true,
       ),
-      child: total == 0
-          ? const EmptyStateView(
-              title: 'Sem monitores ativos',
-              description: 'Crie monitores para acompanhar a saúde da rede.',
-              icon: Icons.monitor_heart_outlined,
-            )
-          : LayoutBuilder(
-              builder: (context, constraints) {
-                final narrow = constraints.maxWidth < 330;
-                final gaugeSize = narrow ? 124.0 : 140.0;
-                final gauge = SizedBox(
-                  width: gaugeSize,
-                  height: gaugeSize,
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: <Widget>[
-                      PieChart(
-                        PieChartData(
-                          sectionsSpace: 2,
-                          centerSpaceRadius: narrow ? 36 : 42,
-                          sections: <PieChartSectionData>[
-                            if (up > 0)
-                              PieChartSectionData(
-                                value: up.toDouble(),
-                                color: sem.success,
-                                radius: 18,
-                                showTitle: false,
+      child: DashboardDataGate(
+        loaded: monitors.loaded,
+        error: monitors.listError,
+        onRetry: ref.read(monitorsProvider.notifier).fetchMonitors,
+        builder: (context) => total == 0
+            ? EmptyStateView(
+                title: 'Sem monitores ligados',
+                description: 'Crie monitores para acompanhar a saúde da rede.',
+                icon: Icons.monitor_heart_outlined,
+                action: OutlinedButton(
+                  onPressed: () => context.go('/monitors'),
+                  child: const Text('Abrir monitores'),
+                ),
+              )
+            : LayoutBuilder(
+                builder: (context, constraints) {
+                  final narrow = constraints.maxWidth < 330;
+                  final gaugeSize = narrow ? 124.0 : 140.0;
+                  final gauge = SizedBox(
+                    width: gaugeSize,
+                    height: gaugeSize,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: <Widget>[
+                        PieChart(
+                          PieChartData(
+                            sectionsSpace: 2,
+                            centerSpaceRadius: narrow ? 36 : 42,
+                            sections: <PieChartSectionData>[
+                              if (up > 0)
+                                PieChartSectionData(
+                                  value: up.toDouble(),
+                                  color: sem.success,
+                                  radius: 18,
+                                  showTitle: false,
+                                ),
+                              if (warning > 0)
+                                PieChartSectionData(
+                                  value: warning.toDouble(),
+                                  color: sem.warning,
+                                  radius: 18,
+                                  showTitle: false,
+                                ),
+                              if (down > 0)
+                                PieChartSectionData(
+                                  value: down.toDouble(),
+                                  color: sem.error,
+                                  radius: 18,
+                                  showTitle: false,
+                                ),
+                              if (unknown > 0)
+                                PieChartSectionData(
+                                  value: unknown.toDouble(),
+                                  color: scheme.outline,
+                                  radius: 18,
+                                  showTitle: false,
+                                ),
+                            ],
+                          ),
+                        ),
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Text(
+                              healthPct == null
+                                  ? '—'
+                                  : formatPercent(healthPct, digits: 0),
+                              style: context.textTheme.titleLarge?.copyWith(
+                                fontWeight: FontWeight.w800,
+                                color: scheme.onSurface,
                               ),
-                            if (warning > 0)
-                              PieChartSectionData(
-                                value: warning.toDouble(),
-                                color: sem.warning,
-                                radius: 18,
-                                showTitle: false,
+                            ),
+                            Text(
+                              'saúde',
+                              style: context.textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
                               ),
-                            if (down > 0)
-                              PieChartSectionData(
-                                value: down.toDouble(),
-                                color: sem.error,
-                                radius: 18,
-                                showTitle: false,
-                              ),
-                            if (unknown > 0)
-                              PieChartSectionData(
-                                value: unknown.toDouble(),
-                                color: scheme.outline,
-                                radius: 18,
-                                showTitle: false,
-                              ),
+                            ),
                           ],
                         ),
+                      ],
+                    ),
+                  );
+                  final legend = Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      _LegendRow(
+                        label: 'Online',
+                        count: up,
+                        tone: SemanticTone.success,
                       ),
-                      Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                            formatPercent(healthPct, digits: 0),
-                            style: context.textTheme.titleLarge?.copyWith(
-                              fontWeight: FontWeight.w800,
-                              color: scheme.onSurface,
-                            ),
-                          ),
-                          Text(
-                            'saúde',
-                            style: context.textTheme.labelSmall?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                );
-                final legend = Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    _LegendRow(
-                      label: 'Online',
-                      count: up,
-                      tone: SemanticTone.success,
-                    ),
-                    const SizedBox(height: 8),
-                    _LegendRow(
-                      label: 'Atenção',
-                      count: warning,
-                      tone: SemanticTone.warning,
-                    ),
-                    const SizedBox(height: 8),
-                    _LegendRow(
-                      label: 'Indisponível',
-                      count: down,
-                      tone: SemanticTone.error,
-                    ),
-                    if (unknown > 0) ...<Widget>[
                       const SizedBox(height: 8),
                       _LegendRow(
-                        label: 'Desconhecido',
-                        count: unknown,
-                        tone: SemanticTone.secondary,
+                        label: 'Atenção',
+                        count: warning,
+                        tone: SemanticTone.warning,
                       ),
-                    ],
-                  ],
-                );
-                if (narrow) {
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Center(child: gauge),
-                      const SizedBox(height: 12),
-                      legend,
+                      const SizedBox(height: 8),
+                      _LegendRow(
+                        label: 'Indisponível',
+                        count: down,
+                        tone: SemanticTone.error,
+                      ),
+                      if (unknown > 0) ...<Widget>[
+                        const SizedBox(height: 8),
+                        _LegendRow(
+                          label: 'Sem leitura',
+                          count: unknown,
+                          tone: SemanticTone.secondary,
+                        ),
+                      ],
                     ],
                   );
-                }
-                return Row(
-                  children: <Widget>[
-                    gauge,
-                    const SizedBox(width: 16),
-                    Expanded(child: legend),
-                  ],
-                );
-              },
-            ),
+                  if (narrow) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Center(child: gauge),
+                        const SizedBox(height: 12),
+                        legend,
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: <Widget>[
+                      gauge,
+                      const SizedBox(width: 16),
+                      Expanded(child: legend),
+                    ],
+                  );
+                },
+              ),
+      ),
     );
   }
 }

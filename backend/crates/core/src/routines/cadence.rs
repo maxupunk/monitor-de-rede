@@ -50,10 +50,13 @@ fn reserve<K: Eq + Hash>(
     if let Some(last_sweep_at) = last_sweep_at {
         sweep_if_due(&mut next, last_sweep_at, now);
     }
+    let interval = chrono::Duration::seconds(interval_seconds);
     match next.get(&key) {
-        Some(scheduled) if now < *scheduled => false,
+        // Marcado para além de um intervalo: o relógio recuou (ou o intervalo
+        // encurtou), e esperar o horário antigo pararia a rotina.
+        Some(scheduled) if now < *scheduled && *scheduled - now <= interval => false,
         _ => {
-            next.insert(key, now + chrono::Duration::seconds(interval_seconds));
+            next.insert(key, now + interval);
             true
         }
     }
@@ -168,6 +171,17 @@ mod tests {
         assert!(!cadencia.is_due(1, 15, inicio + chrono::Duration::seconds(5)));
         assert!(!cadencia.is_due(1, 15, inicio + chrono::Duration::seconds(14)));
         assert!(cadencia.is_due(1, 15, inicio + chrono::Duration::seconds(15)));
+    }
+
+    #[test]
+    fn relogio_que_recua_nao_para_a_rotina() {
+        let cadencia = DeviceCadence::default();
+        let adiantado = Utc::now();
+        assert!(cadencia.is_due(1, 60, adiantado));
+        let certo = adiantado - chrono::Duration::hours(3);
+        assert!(cadencia.is_due(1, 60, certo));
+        assert!(!cadencia.is_due(1, 60, certo + chrono::Duration::seconds(30)));
+        assert!(cadencia.is_due(1, 60, certo + chrono::Duration::seconds(60)));
     }
 
     #[test]

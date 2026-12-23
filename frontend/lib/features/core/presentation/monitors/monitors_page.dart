@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/core/models/monitor_models.dart';
+import 'package:netmonitor_app/features/core/presentation/monitors/monitor_actions.dart';
 import 'package:netmonitor_app/features/core/presentation/monitors/monitor_form_sheet.dart';
 import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -53,15 +54,17 @@ class _MonitorsPageState extends ConsumerState<MonitorsPage> {
     super.dispose();
   }
 
+  void _clearFilters() {
+    _searchCtrl.clear();
+    setState(() {
+      _statusFilter = 'all';
+      _typeFilter = null;
+      _deviceFilter = null;
+    });
+  }
+
   int get _secondaryFilterCount =>
       (_typeFilter != null ? 1 : 0) + (_deviceFilter != null ? 1 : 0);
-
-  String _typeLabel(String type) {
-    for (final (v, label) in kMonitorKinds) {
-      if (v == type) return label;
-    }
-    return type.toUpperCase();
-  }
 
   List<MonitorModel> _filtered(List<MonitorModel> all) {
     final q = _searchCtrl.text.trim().toLowerCase();
@@ -86,25 +89,13 @@ class _MonitorsPageState extends ConsumerState<MonitorsPage> {
         .toList(growable: false);
   }
 
-  Future<void> _deleteMonitor(MonitorModel monitor) async {
-    final confirmed = await showConfirmActionDialog(
-      context: context,
-      title: 'Excluir monitor?',
-      message:
-          'O monitor "${monitor.name}" e o histórico associado serão removidos.',
-      confirmLabel: 'Excluir',
-    );
-    if (!confirmed) return;
-    await ref.read(monitorsProvider.notifier).deleteMonitor(monitor.id);
-  }
-
   List<ActiveFilterChipData> _buildActiveChips(MonitorsState state) {
     final chips = <ActiveFilterChipData>[];
     if (_typeFilter != null) {
       chips.add(
         ActiveFilterChipData(
           icon: Icons.category_outlined,
-          label: _typeLabel(_typeFilter!),
+          label: monitorKindLabel(_typeFilter!),
           onDeleted: () => setState(() => _typeFilter = null),
         ),
       );
@@ -143,7 +134,38 @@ class _MonitorsPageState extends ConsumerState<MonitorsPage> {
           ('up', 'Online', state.upCount),
           ('warning', 'Atenção', state.warningCount),
           ('down', 'Fora do ar', state.downCount),
+          if (state.unknownCount > 0 || _statusFilter == 'unknown')
+            ('unknown', 'Sem leitura', state.unknownCount),
           ('disabled', 'Desativados', state.disabledCount),
+        ];
+        final typeOptions = <String>{
+          ...kMonitorKinds.map((k) => k.$1),
+          ...state.monitors.map((m) => m.type),
+          ?_typeFilter,
+        };
+        final kpis = <Widget>[
+          for (final (value, label, count) in statusItems)
+            KpiCard(
+              label: label,
+              value: state.loaded ? formatInteger(count) : '—',
+              icon: switch (value) {
+                'up' => Icons.check_circle_outline,
+                'warning' => Icons.warning_amber_rounded,
+                'down' => Icons.error_outline,
+                'unknown' => Icons.help_outline,
+                'disabled' => Icons.pause_circle_outline,
+                _ => Icons.monitor_heart_outlined,
+              },
+              tone: switch (value) {
+                'up' => SemanticTone.success,
+                'warning' => SemanticTone.warning,
+                'down' => SemanticTone.error,
+                'unknown' => SemanticTone.info,
+                'disabled' => SemanticTone.secondary,
+                _ => SemanticTone.primary,
+              },
+              onTap: () => setState(() => _statusFilter = value),
+            ),
         ];
 
         return RefreshIndicator(
@@ -279,10 +301,7 @@ class _MonitorsPageState extends ConsumerState<MonitorsPage> {
                           breakpoint: 480,
                           children: <Widget>[
                             AppDropdownFormField<String?>(
-                              initialValue:
-                                  kMonitorKinds.any((k) => k.$1 == _typeFilter)
-                                  ? _typeFilter
-                                  : null,
+                              initialValue: _typeFilter,
                               decoration: const InputDecoration(
                                 labelText: 'Tipo',
                               ),
@@ -294,11 +313,11 @@ class _MonitorsPageState extends ConsumerState<MonitorsPage> {
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
-                                for (final (v, label) in kMonitorKinds)
+                                for (final v in typeOptions)
                                   DropdownMenuItem<String?>(
                                     value: v,
                                     child: Text(
-                                      label,
+                                      monitorKindLabel(v),
                                       overflow: TextOverflow.ellipsis,
                                     ),
                                   ),
@@ -369,66 +388,55 @@ class _MonitorsPageState extends ConsumerState<MonitorsPage> {
                     if (showDesktopKpis) ...<Widget>[
                       const SizedBox(height: 12),
                       ResponsiveGrid(
-                        xs: 5,
-                        sm: 5,
-                        md: 5,
-                        lg: 5,
-                        xl: 5,
-                        children: <Widget>[
-                          KpiCard(
-                            label: 'Total',
-                            value: formatInteger(state.totalCount),
-                            icon: Icons.monitor_heart_outlined,
-                            tone: SemanticTone.primary,
-                            onTap: () => setState(() => _statusFilter = 'all'),
-                          ),
-                          KpiCard(
-                            label: 'Online',
-                            value: formatInteger(state.upCount),
-                            icon: Icons.check_circle_outline,
-                            tone: SemanticTone.success,
-                            onTap: () => setState(() => _statusFilter = 'up'),
-                          ),
-                          KpiCard(
-                            label: 'Atenção',
-                            value: formatInteger(state.warningCount),
-                            icon: Icons.warning_amber_rounded,
-                            tone: SemanticTone.warning,
-                            onTap: () =>
-                                setState(() => _statusFilter = 'warning'),
-                          ),
-                          KpiCard(
-                            label: 'Fora do ar',
-                            value: formatInteger(state.downCount),
-                            icon: Icons.error_outline,
-                            tone: SemanticTone.error,
-                            onTap: () => setState(() => _statusFilter = 'down'),
-                          ),
-                          KpiCard(
-                            label: 'Desativados',
-                            value: formatInteger(state.disabledCount),
-                            icon: Icons.pause_circle_outline,
-                            tone: SemanticTone.secondary,
-                            onTap: () =>
-                                setState(() => _statusFilter = 'disabled'),
-                          ),
-                        ],
+                        xs: kpis.length,
+                        sm: kpis.length,
+                        md: kpis.length,
+                        lg: kpis.length,
+                        xl: kpis.length,
+                        children: kpis,
                       ),
                     ],
+                    if (state.listError != null && state.monitors.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12),
+                        child: InlineErrorPanel(
+                          message:
+                              'A lista pode estar desatualizada: ${state.listError}',
+                          onRetry: ref
+                              .read(monitorsProvider.notifier)
+                              .fetchMonitors,
+                        ),
+                      ),
+                    if (showDesktopKpis && _statusFilter != 'all')
+                      Padding(
+                        padding: const EdgeInsets.only(top: 10),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: InputChip(
+                            label: Text(
+                              'Status: ${statusItems.where((s) => s.$1 == _statusFilter).firstOrNull?.$2 ?? _statusFilter}',
+                            ),
+                            onDeleted: () =>
+                                setState(() => _statusFilter = 'all'),
+                          ),
+                        ),
+                      ),
                     const SizedBox(height: 12),
                   ],
                 ),
               ),
-              if (state.loading && state.monitors.isEmpty)
+              if (state.monitors.isEmpty &&
+                  !state.loaded &&
+                  state.listError == null)
                 const SliverFillRemaining(
                   hasScrollBody: false,
                   child: LoadingStateView(message: 'Carregando monitores...'),
                 )
-              else if (state.error != null && state.monitors.isEmpty)
+              else if (state.listError != null && state.monitors.isEmpty)
                 SliverFillRemaining(
                   hasScrollBody: false,
                   child: ErrorStateView(
-                    message: state.error!,
+                    message: state.listError!,
                     onRetry: () =>
                         ref.read(monitorsProvider.notifier).fetchMonitors(),
                   ),
@@ -451,6 +459,11 @@ class _MonitorsPageState extends ConsumerState<MonitorsPage> {
                             icon: const Icon(Icons.add),
                             label: const Text('Novo monitor'),
                           )
+                        : state.monitors.isNotEmpty
+                        ? OutlinedButton(
+                            onPressed: _clearFilters,
+                            child: const Text('Limpar filtros'),
+                          )
                         : null,
                   ),
                 )
@@ -465,18 +478,17 @@ class _MonitorsPageState extends ConsumerState<MonitorsPage> {
                       canWrite: auth.canWrite,
                       running: state.runningId == monitor.id,
                       onOpenDetail: () => context.go('/monitors/${monitor.id}'),
-                      onRunNow: () => ref
-                          .read(monitorsProvider.notifier)
-                          .runMonitor(monitor.id),
-                      onToggleEnabled: () => ref
-                          .read(monitorsProvider.notifier)
-                          .toggleEnabled(monitor.id, !monitor.isEnabled),
+                      onRunNow: () =>
+                          runMonitorWithFeedback(context, ref, monitor),
+                      onToggleEnabled: () =>
+                          toggleMonitorWithFeedback(context, ref, monitor),
                       onEdit: () => showMonitorFormSheet(
                         context: context,
                         ref: ref,
                         existing: monitor,
                       ),
-                      onDelete: () => _deleteMonitor(monitor),
+                      onDelete: () =>
+                          deleteMonitorWithFeedback(context, ref, monitor),
                     );
                   },
                 ),
@@ -546,10 +558,7 @@ class _MonitorListCard extends StatelessWidget {
                           runSpacing: 4,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: <Widget>[
-                            StatusIndicator.fromStatus(
-                              monitor.normalizedStatus,
-                              compact: true,
-                            ),
+                            MonitorStatusBadge(monitor: monitor, compact: true),
                             Text(
                               monitor.name,
                               style: context.textTheme.titleSmall?.copyWith(
@@ -599,7 +608,9 @@ class _MonitorListCard extends StatelessWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          '${monitor.intervalSeconds}s · ${formatRelativeTime(monitor.lastCheckedAt)}',
+                          monitor.lastCheckedAt == null
+                              ? 'Ainda não verificado'
+                              : 'Verificado ${formatRelativeTime(monitor.lastCheckedAt)}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: context.textTheme.labelSmall?.copyWith(

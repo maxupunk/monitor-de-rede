@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 
 /// Tamanho nomeado de widget no Dashboard (paridade com `WIDGET_SIZES` em `dashboard.ts`).
@@ -262,8 +263,12 @@ class MonitorTimeSeriesPoint {
     required this.timestamp,
     required this.latency,
     required this.loss,
+    this.hasLatency = true,
   });
 
+  /// Houve resposta no intervalo. Sem ela a central manda `latency: 0`, que
+  /// não é uma medida.
+  final bool hasLatency;
   final String time;
   final int timestamp;
   final double latency;
@@ -275,6 +280,11 @@ class MonitorTimeSeriesPoint {
       timestamp: parseIntOrNull(json['timestamp']) ?? 0,
       latency: parseDoubleOrNull(json['latency']) ?? 0,
       loss: parseDoubleOrNull(json['loss']) ?? 0,
+      hasLatency:
+          json['monitorsDetail'] is! List ||
+          asJsonMapList(
+            json['monitorsDetail'],
+          ).any((m) => parseDoubleOrNull(m['latencyMs']) != null),
     );
   }
 }
@@ -323,13 +333,20 @@ class HourlyEventBucket {
     required this.warning,
     required this.info,
     required this.total,
+    this.startsAt,
   });
 
+  /// Começo da hora; o rótulo da central é em UTC.
+  final DateTime? startsAt;
   final String hour;
   final int critical;
   final int warning;
   final int info;
   final int total;
+
+  /// A hora no fuso de quem olha, como `21h`.
+  String get localHour =>
+      startsAt == null ? hour : '${startsAt!.hour.toString().padLeft(2, '0')}h';
 
   factory HourlyEventBucket.fromJson(Map<String, dynamic> json) {
     final crit =
@@ -346,6 +363,7 @@ class HourlyEventBucket {
       warning: warn,
       info: inf,
       total: tot,
+      startsAt: parseDateOrNull(json['timestamp']),
     );
   }
 }

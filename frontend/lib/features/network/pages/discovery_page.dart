@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/site_network_models.dart';
@@ -36,6 +37,7 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
   bool _autoStarted = false;
   bool _envBannerDismissed = false;
   bool _completedBannerDismissed = false;
+  bool _adopting = false;
 
   @override
   void initState() {
@@ -106,8 +108,9 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
   }
 
   Future<void> _checkConflicts() async {
-    await ref.read(discoveryProvider.notifier).checkConflicts();
-    if (!mounted) return;
+    final found = await ref.read(discoveryProvider.notifier).checkConflicts();
+    // A falha já aparece no topo da tela.
+    if (!mounted || found == null) return;
     _tabController.animateTo(2);
   }
 
@@ -117,7 +120,13 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
         .cleanup(olderThanDays: 7);
     if (mounted && removed != null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$removed execuções antigas removidas.')),
+        SnackBar(
+          content: Text(
+            removed == 0
+                ? 'Nenhuma varredura com mais de 7 dias para remover.'
+                : '${countNoun(removed, 'varredura antiga removida', 'varreduras antigas removidas')}.',
+          ),
+        ),
       );
     }
   }
@@ -152,7 +161,8 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
     List<StreamedDiscoveryHost> hosts,
     Set<String> selectedIps,
   ) async {
-    if (selectedIps.isEmpty) return;
+    if (selectedIps.isEmpty || _adopting) return;
+    setState(() => _adopting = true);
     final netId =
         ref.read(discoveryProvider).scan.networkId ?? _selectedNetworkId;
     final net = ref
@@ -160,7 +170,7 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
         .items
         .where((n) => n.id == netId)
         .firstOrNull;
-    final created = await ref
+    final result = await ref
         .read(discoveryProvider.notifier)
         .adoptHostsBatch(
           hosts: hosts,
@@ -169,11 +179,48 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
           siteId: net?.siteId,
         );
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '${countNoun(created, 'host adotado', 'hosts adotados')} no inventário.',
+    setState(() => _adopting = false);
+    if (result.failures.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '${countNoun(result.created, 'host adotado', 'hosts adotados')} no inventário.',
+          ),
         ),
+      );
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(
+          '${result.created} de ${result.total} equipamentos adotados',
+        ),
+        content: SizedBox(
+          width: 460,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                const Text('Estes ficaram de fora:'),
+                for (final failure in result.failures) ...<Widget>[
+                  const SizedBox(height: 8),
+                  NestedPanel(
+                    tone: SemanticTone.error,
+                    child: Text('${failure.host}: ${failure.reason}'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: <Widget>[
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Entendi'),
+          ),
+        ],
       ),
     );
   }
@@ -294,10 +341,18 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
   @override
   Widget build(BuildContext context) {
     final discovery = ref.watch(discoveryProvider);
-    final networks = ref.watch(networksProvider).items;
-    final managedIps = ref
-        .watch(devicesProvider)
-        .items
+    final networksState = ref.watch(networksProvider);
+    final networks = networksState.items;
+    final devicesState = ref.watch(devicesProvider);
+    final scanNetworkId = discovery.scan.networkId;
+    // O mesmo IP pode existir em redes diferentes.
+    final managedIps = devicesState.items
+        .where(
+          (d) =>
+              scanNetworkId == null ||
+              d.networkId == null ||
+              d.networkId == scanNetworkId,
+        )
         .map((d) => d.ipAddress?.trim())
         .whereType<String>()
         .toSet();
@@ -387,6 +442,16 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
                           setState(() => _envBannerDismissed = true),
                     ),
                   ],
+                  if (networksState.loadError != null) ...<Widget>[
+                    const SizedBox(height: 8),
+                    InlineErrorPanel(
+                      message:
+                          'Não foi possível carregar as redes: '
+                          '${networksState.loadError}',
+                      onRetry: () =>
+                          ref.read(networksProvider.notifier).fetchNetworks(),
+                    ),
+                  ],
                   if (discovery.error != null) ...<Widget>[
                     const SizedBox(height: 8),
                     NestedPanel(
@@ -426,6 +491,17 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
                 managedCount: managedCount,
                 managedIps: managedIps,
                 canWrite: canWrite,
+                adopting: _adopting,
+                inventoryError: devicesState.loadError,
+                onRetryInventory: () =>
+                    ref.read(devicesProvider.notifier).fetchDevices(),
+                onCreateNetwork:
+                    canWrite &&
+                        networks.isEmpty &&
+                        !networksState.loading &&
+                        networksState.loadError == null
+                    ? () => context.go('/networks')
+                    : null,
                 hostFilter: _hostFilter,
                 searchController: _hostSearchCtrl,
                 onSearchChanged: () => setState(() {}),
@@ -442,6 +518,7 @@ class _DiscoveryPageState extends ConsumerState<DiscoveryPage>
               ),
               DiscoveryConflictsTab(
                 conflicts: discovery.conflicts,
+                error: discovery.conflictsError,
                 onRefresh: () =>
                     ref.read(discoveryProvider.notifier).fetchConflicts(),
               ),

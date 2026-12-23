@@ -67,17 +67,27 @@ pub enum PortTier {
     VirtualBridge = 2,
 }
 
-/// Classifica o grau de especificidade física de uma porta pelo nome e `ifType`.
+/// Classifica o grau de especificidade física de uma porta pelo nome e `ifType`
+/// (o nome da IANA ou o número, que é como a coleta SNMP o grava).
 #[must_use]
 pub fn classify_port_tier(name: Option<&str>, if_type: Option<&str>) -> PortTier {
     if let Some(kind) = if_type.map(str::to_ascii_lowercase) {
         if matches!(
             kind.as_str(),
-            "bridge" | "softwareloopback" | "l3ipvlan" | "tunnel" | "propvirtual"
+            "bridge"
+                | "softwareloopback"
+                | "l3ipvlan"
+                | "tunnel"
+                | "propvirtual"
+                | "209"
+                | "24"
+                | "136"
+                | "131"
+                | "53"
         ) {
             return PortTier::VirtualBridge;
         }
-        if matches!(kind.as_str(), "l2vlan" | "ieee8023adlag") {
+        if matches!(kind.as_str(), "l2vlan" | "ieee8023adlag" | "135" | "161") {
             return PortTier::SubOrLag;
         }
     }
@@ -123,7 +133,7 @@ fn has_vlan_dot_suffix(name: &str) -> bool {
 /// Indica se a porta é uma interface sem fio (AP / estação Wi-Fi).
 #[must_use]
 pub fn is_wireless_port(name: Option<&str>, if_type: Option<&str>) -> bool {
-    if if_type.is_some_and(|kind| kind.eq_ignore_ascii_case("ieee80211")) {
+    if if_type.is_some_and(|kind| kind.eq_ignore_ascii_case("ieee80211") || kind == "71") {
         return true;
     }
     let Some(lower) = name.map(|value| value.trim().to_ascii_lowercase()) else {
@@ -925,6 +935,24 @@ mod tests {
     use chrono::{Duration, Utc};
 
     use super::*;
+
+    /// A coleta SNMP grava o `ifType` como número (`209` = bridge).
+    #[test]
+    fn tipo_numerico_do_snmp_classifica_a_porta() {
+        assert_eq!(
+            classify_port_tier(Some("LAN"), Some("209")),
+            PortTier::VirtualBridge
+        );
+        assert_eq!(
+            classify_port_tier(Some("clientes"), Some("135")),
+            PortTier::SubOrLag
+        );
+        assert_eq!(
+            classify_port_tier(Some("ether1"), Some("6")),
+            PortTier::Physical
+        );
+        assert!(is_wireless_port(Some("casa"), Some("71")));
+    }
     use crate::topology::fdb::FdbSourceKind;
 
     fn dev(id: i64, name: &str, device_type: &str, ip: Option<&str>) -> FdbDeviceInfo {

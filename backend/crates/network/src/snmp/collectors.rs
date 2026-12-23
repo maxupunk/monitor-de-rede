@@ -103,8 +103,37 @@ pub struct SnmpInterface {
 pub use netmonitor_core::classifier::interfaces::if_type_label;
 
 pub async fn collect_interfaces(client: &SnmpClient) -> Result<Vec<SnmpInterface>, SnmpError> {
+    let (base, extended) = walk_interface_tables(client).await?;
+    Ok(parse_interfaces(base, extended))
+}
+
+/// Lê a `ifTable` e a `ifXTable`.
+///
+/// Agente antigo não tem a `ifXTable`, e a falha dela é tolerada. Num
+/// equipamento que **já** a respondeu, porém, ela é erro: seguir só com a
+/// `ifTable` trocaria os contadores de 64 bits pelos de 32 e a coleta seguinte
+/// leria a diferença como um pico de tráfego.
+async fn walk_interface_tables(
+    client: &SnmpClient,
+) -> Result<
+    (
+        Vec<super::client::SnmpWalkEntry>,
+        Vec<super::client::SnmpWalkEntry>,
+    ),
+    SnmpError,
+> {
     let (base, extended) = tokio::join!(client.walk(OID_IF_TABLE), client.walk(OID_IF_X_TABLE));
-    Ok(parse_interfaces(base?, extended.unwrap_or_default()))
+    let extended = match extended {
+        Ok(entries) => {
+            if !entries.is_empty() {
+                client.note_high_capacity();
+            }
+            entries
+        }
+        Err(error) if client.has_high_capacity() => return Err(error),
+        Err(_) => Vec::new(),
+    };
+    Ok((base?, extended))
 }
 
 /// As interfaces e seus contadores pertencem às mesmas tabelas SNMP. Uma coleta
@@ -112,9 +141,7 @@ pub async fn collect_interfaces(client: &SnmpClient) -> Result<Vec<SnmpInterface
 pub async fn collect_interfaces_and_traffic(
     client: &SnmpClient,
 ) -> Result<(Vec<SnmpInterface>, Vec<InterfaceTraffic>), SnmpError> {
-    let (base, extended) = tokio::join!(client.walk(OID_IF_TABLE), client.walk(OID_IF_X_TABLE));
-    let base = base?;
-    let extended = extended.unwrap_or_default();
+    let (base, extended) = walk_interface_tables(client).await?;
     let interfaces = parse_interfaces(base.clone(), extended.clone());
     let traffic = parse_traffic(base, extended);
     Ok((interfaces, traffic))
@@ -170,7 +197,8 @@ pub fn parse_interfaces(
                 if_type: column(row, 3).and_then(|value| value.number()),
                 if_speed: high_speed.or_else(|| column(row, 5).and_then(|value| value.number())),
                 if_admin_status: column(row, 7).and_then(|value| value.number()).or(Some(1)),
-                if_oper_status: column(row, 8).and_then(|value| value.number()).or(Some(1)),
+                // Sem a coluna, o estado é desconhecido — nunca "no ar".
+                if_oper_status: column(row, 8).and_then(|value| value.number()),
                 mac_address: column(row, 6).and_then(|value| value.mac()),
                 is_monitored: false,
             }
@@ -341,8 +369,9 @@ pub struct InterfaceTraffic {
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrafficRates {
-    pub in_bps: f64,
-    pub out_bps: f64,
+    /// `None` quando os contadores não permitem afirmar uma taxa.
+    pub in_bps: Option<f64>,
+    pub out_bps: Option<f64>,
     pub reboot_detected: bool,
 }
 
@@ -417,8 +446,17 @@ pub fn parse_traffic(
 #[must_use]
 pub fn calculate_rates(previous: &InterfaceTraffic, current: &InterfaceTraffic) -> (f64, f64) {
     let rates = calculate_rates_detailed(previous, current, None, None);
-    (rates.in_bps, rates.out_bps)
+    (
+        rates.in_bps.unwrap_or_default(),
+        rates.out_bps.unwrap_or_default(),
+    )
 }
+
+/// Só depois de uma ausência deste tamanho o uptime é conferido contra a
+/// leitura anterior: no ciclo normal basta ele ter diminuído, e há agente que
+/// reporta o uptime em segundos.
+const LONG_GAP_SECONDS: f64 = 600.0;
+
 #[must_use]
 pub fn calculate_rates_detailed(
     previous: &InterfaceTraffic,
@@ -429,40 +467,48 @@ pub fn calculate_rates_detailed(
     let seconds = (current.recorded_at - previous.recorded_at).num_milliseconds() as f64 / 1_000.0;
     let reboot_detected = previous_uptime
         .zip(current_uptime)
-        .map(|(previous, current)| current < previous)
-        .unwrap_or(false);
+        .is_some_and(|(previous, current)| {
+            // Fora do ar por horas, o uptime novo pode já ter passado do
+            // antigo: o que denuncia é ele não cobrir o intervalo.
+            #[allow(clippy::cast_precision_loss)]
+            let uptime_seconds = current as f64 / 100.0;
+            current < previous || (seconds > LONG_GAP_SECONDS && uptime_seconds < seconds)
+        });
     if seconds <= 0.0 || reboot_detected || previous.counter_bits != current.counter_bits {
         return TrafficRates {
-            in_bps: 0.0,
-            out_bps: 0.0,
+            in_bps: None,
+            out_bps: None,
             reboot_detected,
         };
     }
     let counter_bits = current.counter_bits;
+    #[allow(clippy::cast_precision_loss)]
+    let rate = |previous: u64, current: u64| {
+        counter_diff(previous, current, counter_bits).map(|octets| octets as f64 * 8.0 / seconds)
+    };
     TrafficRates {
-        in_bps: counter_diff(previous.in_octets, current.in_octets, counter_bits) as f64 * 8.0
-            / seconds,
-        out_bps: counter_diff(previous.out_octets, current.out_octets, counter_bits) as f64 * 8.0
-            / seconds,
+        in_bps: rate(previous.in_octets, current.in_octets),
+        out_bps: rate(previous.out_octets, current.out_octets),
         reboot_detected,
     }
 }
-fn counter_diff(previous: u64, current: u64, counter_bits: u8) -> u64 {
+
+/// Octetos entre duas leituras; `None` quando a diferença não é tráfego
+/// (contador zerado, ou troca de largura entre as leituras).
+fn counter_diff(previous: u64, current: u64, counter_bits: u8) -> Option<u64> {
+    const U32_MAX: u64 = u32::MAX as u64;
     if current >= previous {
-        current - previous
+        let diff = current - previous;
+        // Leitura anterior de 32 bits (a `ifXTable` falhou naquela coleta) e a
+        // atual de 64: a parte alta do contador apareceria como tráfego.
+        (counter_bits < 64 || previous > U32_MAX || diff <= U32_MAX).then_some(diff)
     } else if counter_bits >= 64 {
         // Um contador de 64 bits só faz wrap legítimo perto de u64::MAX
         // (~1.15e18 bytes = 1 EiB); uma queda de valores menores é reset de
         // contador sem reboot (ex.: interface resetada), não wrap.
-        if previous >= (1_u64 << 60) {
-            current.wrapping_sub(previous)
-        } else {
-            0
-        }
-    } else if previous <= u64::from(u32::MAX) {
-        current + (u64::from(u32::MAX) + 1) - previous
+        (previous >= (1_u64 << 60)).then(|| current.wrapping_sub(previous))
     } else {
-        0
+        (previous <= U32_MAX).then(|| current + (U32_MAX + 1) - previous)
     }
 }
 
@@ -1182,8 +1228,8 @@ mod tests {
         assert_eq!(
             calculate_rates_detailed(&previous, &current, Some(10_000), Some(20)),
             TrafficRates {
-                in_bps: 0.0,
-                out_bps: 0.0,
+                in_bps: None,
+                out_bps: None,
                 reboot_detected: true,
             }
         );
@@ -1293,10 +1339,10 @@ mod tests {
     fn interface_sem_nome_recebe_rotulo_derivado_do_indice() {
         let interfaces = parse_interfaces([linha(5, 7, SnmpValue::Number(1_000))], []);
         assert_eq!(interfaces[0].if_name, "eth7");
-        // Sem as colunas de status, o padrão é "1" (up) nos dois para não
-        // inventar queda de link.
+        // Sem a coluna, o estado operacional é desconhecido: supor "up"
+        // esconderia a queda, supor "down" inventaria uma.
         assert_eq!(interfaces[0].if_admin_status, Some(1));
-        assert_eq!(interfaces[0].if_oper_status, Some(1));
+        assert_eq!(interfaces[0].if_oper_status, None);
     }
 
     /// As duas tabelas numeram colunas do zero cada uma: juntá-las num mapa só
@@ -1523,15 +1569,15 @@ mod tests {
     #[test]
     fn counter_diff_trata_reset_64bits_mismatch_e_wrap_legitimo() {
         // Reset de contador 64-bit sem reboot (ex.: interface zerada) não vira 2^64 bytes.
-        assert_eq!(counter_diff(5_000_000, 1_000, 64), 0);
+        assert_eq!(counter_diff(5_000_000, 1_000, 64), None);
         // Wrap legítimo próximo a u64::MAX funciona.
-        assert_eq!(counter_diff(u64::MAX - 99, 50, 64), 150);
+        assert_eq!(counter_diff(u64::MAX - 99, 50, 64), Some(150));
         // 32-bit com valor anterior maior que u32::MAX não causa underflow.
-        assert_eq!(counter_diff(u64::from(u32::MAX) + 500, 10, 32), 0);
+        assert_eq!(counter_diff(u64::from(u32::MAX) + 500, 10, 32), None);
         // Wrap legítimo de 32-bit funciona.
-        assert_eq!(counter_diff(u64::from(u32::MAX) - 9, 5, 32), 15);
+        assert_eq!(counter_diff(u64::from(u32::MAX) - 9, 5, 32), Some(15));
 
-        // Mistura de 64-bit com 32-bit devolve taxa zero em vez de lixo.
+        // Mistura de 64-bit com 32-bit não tem taxa a afirmar.
         let now = Utc::now();
         let prev = InterfaceTraffic {
             if_index: 1,
@@ -1552,8 +1598,7 @@ mod tests {
             recorded_at: now,
         };
         let rates = calculate_rates_detailed(&prev, &curr, None, None);
-        assert_eq!(rates.in_bps, 0.0);
-        assert_eq!(rates.out_bps, 0.0);
+        assert_eq!((rates.in_bps, rates.out_bps), (None, None));
     }
 
     #[test]
@@ -1835,5 +1880,67 @@ mod tests {
         assert_eq!(by_mac.get("aa:bb:cc:dd:ee:01"), Some(&None));
         assert_eq!(by_mac.get("aa:bb:cc:dd:ee:02"), Some(&None));
         assert_eq!(by_mac.get("aa:bb:cc:dd:ee:03"), Some(&Some(300)));
+    }
+
+    /// Uma falha pontual da `ifXTable` trocava os contadores de 64 bits pelos
+    /// de 32 e a coleta seguinte virava um pico de vários Gbps.
+    #[tokio::test]
+    async fn if_x_table_que_ja_respondeu_e_falha_nao_rebaixa_para_32_bits() {
+        use crate::snmp::test_agent::{text, TestAgent};
+        use async_snmp::Value;
+        let agent = TestAgent::start(&[
+            ("1.3.6.1.2.1.2.2.1.2.1", text("ether1")),
+            ("1.3.6.1.2.1.2.2.1.10.1", Value::Counter32(100)),
+            ("1.3.6.1.2.1.2.2.1.16.1", Value::Counter32(100)),
+            ("1.3.6.1.2.1.31.1.1.1.6.1", Value::Counter64(9_000_000_100)),
+            ("1.3.6.1.2.1.31.1.1.1.10.1", Value::Counter64(9_000_000_100)),
+        ])
+        .await;
+        let client = agent.client(crate::snmp::client::SnmpVersion::V2c);
+        let (_, traffic) = collect_interfaces_and_traffic(&client).await.unwrap();
+        assert_eq!(traffic[0].counter_bits, 64);
+
+        agent.break_branch(OID_IF_X_TABLE);
+        let client = agent.client(crate::snmp::client::SnmpVersion::V2c);
+        assert!(collect_interfaces_and_traffic(&client).await.is_err());
+    }
+
+    /// Agente que nunca teve a `ifXTable` continua servindo pela `ifTable`.
+    #[tokio::test]
+    async fn agente_que_sempre_recusou_a_if_x_table_continua_sendo_coletado() {
+        use crate::snmp::test_agent::{text, TestAgent};
+        let agent = TestAgent::start(&[("1.3.6.1.2.1.2.2.1.2.1", text("ether1"))]).await;
+        agent.break_branch(OID_IF_X_TABLE);
+        let client = agent.client(crate::snmp::client::SnmpVersion::V2c);
+        let (interfaces, _) = collect_interfaces_and_traffic(&client).await.unwrap();
+        assert_eq!(interfaces[0].if_name, "ether1");
+    }
+
+    /// A `ifXTable` falhou numa coleta e voltou na seguinte: a parte alta do
+    /// contador de 64 bits não é tráfego.
+    #[test]
+    fn leitura_de_32_bits_nao_vira_pico_na_volta_dos_64() {
+        let agora = Utc::now();
+        let leitura = |octets: u64, seconds: i64| InterfaceTraffic {
+            if_index: 1,
+            in_octets: octets,
+            out_octets: octets,
+            in_errors: 0,
+            out_errors: 0,
+            counter_bits: 64,
+            recorded_at: agora + chrono::Duration::seconds(seconds),
+        };
+        let anterior = leitura(9_000_000_000 % (1 << 32), 0);
+        assert_eq!(
+            calculate_rates(&anterior, &leitura(9_000_001_000, 10)),
+            (0.0, 0.0)
+        );
+    }
+
+    /// Estado que o agente não informou é desconhecido, não "no ar".
+    #[test]
+    fn estado_ausente_nao_vira_up() {
+        let interfaces = parse_interfaces([linha(2, 1, SnmpValue::Text("e1".into()))], []);
+        assert_eq!(interfaces[0].if_oper_status, None);
     }
 }

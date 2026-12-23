@@ -16,10 +16,11 @@ use netmonitor_core::alerts::{
 /// Onde o aparelho foi visto nesta leitura.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WifiClientPresence {
+    /// Sem `signal_dbm` e `health` quando o AP o lista sem medir o sinal.
     Connected {
         device_name: String,
-        signal_dbm: i32,
-        health: WifiHealth,
+        signal_dbm: Option<i32>,
+        health: Option<WifiHealth>,
         health_reason: Option<String>,
     },
     /// Leitura completa de todos os roteadores e o aparelho em nenhum.
@@ -45,8 +46,12 @@ pub fn build(facts: &WifiClientFacts<'_>) -> AlertFacts {
                 fields::WIFI_CLIENT_STATUS.into(),
                 json!(wifi_client_status::CONNECTED),
             );
-            dataset.insert(fields::WIFI_CLIENT_SIGNAL_DBM.into(), json!(signal_dbm));
-            dataset.insert(fields::WIFI_CLIENT_HEALTH.into(), json!(health));
+            if let Some(signal_dbm) = signal_dbm {
+                dataset.insert(fields::WIFI_CLIENT_SIGNAL_DBM.into(), json!(signal_dbm));
+            }
+            if let Some(health) = health {
+                dataset.insert(fields::WIFI_CLIENT_HEALTH.into(), json!(health));
+            }
         }
         WifiClientPresence::Offline { seconds } => {
             dataset.insert(
@@ -59,14 +64,13 @@ pub fn build(facts: &WifiClientFacts<'_>) -> AlertFacts {
     dataset
 }
 
-/// Conectado e sem problema de sinal: os alertas abertos podem fechar.
+/// Conectado: a queda acabou. Se o sinal continua ruim, quem segura o alerta
+/// de sinal aberto é a condição da regra dele, que segue batendo — tratar
+/// sinal ruim como "não voltou" deixaria o "fora do Wi-Fi" aberto para sempre
+/// num aparelho conectado.
 #[must_use]
 pub const fn is_recovery(presence: &WifiClientPresence) -> bool {
-    matches!(
-        presence,
-        WifiClientPresence::Connected { health, .. }
-            if !matches!(health, WifiHealth::Critical | WifiHealth::HighRetries)
-    )
+    matches!(presence, WifiClientPresence::Connected { .. })
 }
 
 /// Frase legível do que foi observado, usada como mensagem do alerta.
@@ -87,9 +91,12 @@ pub fn describe(facts: &WifiClientFacts<'_>) -> String {
         } => format!("{name} em {device_name}: {reason}."),
         WifiClientPresence::Connected {
             device_name,
-            signal_dbm,
+            signal_dbm: Some(signal_dbm),
             ..
         } => format!("{name} conectado em {device_name}, sinal de {signal_dbm} dBm."),
+        WifiClientPresence::Connected { device_name, .. } => {
+            format!("{name} conectado em {device_name}; o AP não informou o sinal.")
+        }
     }
 }
 
@@ -119,8 +126,8 @@ mod tests {
     fn conectado(health: WifiHealth, reason: Option<&str>) -> WifiClientPresence {
         WifiClientPresence::Connected {
             device_name: "AP Portaria".into(),
-            signal_dbm: -82,
-            health,
+            signal_dbm: Some(-82),
+            health: Some(health),
             health_reason: reason.map(str::to_owned),
         }
     }
@@ -161,11 +168,32 @@ mod tests {
     }
 
     #[test]
-    fn so_conectado_sem_problema_de_sinal_e_recuperacao() {
+    fn conectado_e_recuperacao_com_qualquer_sinal() {
         assert!(is_recovery(&conectado(WifiHealth::Healthy, None)));
-        assert!(is_recovery(&conectado(WifiHealth::PowerSave, None)));
-        assert!(is_recovery(&conectado(WifiHealth::Fair, None)));
-        assert!(!is_recovery(&conectado(WifiHealth::Critical, None)));
-        assert!(!is_recovery(&conectado(WifiHealth::HighRetries, None)));
+        assert!(is_recovery(&conectado(WifiHealth::HighRetries, None)));
+        assert!(is_recovery(&conectado(WifiHealth::Critical, None)));
+        assert!(!is_recovery(&WifiClientPresence::Offline { seconds: 30 }));
+    }
+
+    #[test]
+    fn conectado_sem_sinal_medido_nao_inventa_medida() {
+        let presence = WifiClientPresence::Connected {
+            device_name: "AP Portaria".into(),
+            signal_dbm: None,
+            health: None,
+            health_reason: None,
+        };
+        let facts = WifiClientFacts {
+            name: "Câmera Portaria",
+            presence: &presence,
+        };
+        let dataset = build(&facts);
+        assert_eq!(dataset[fields::WIFI_CLIENT_STATUS], json!("connected"));
+        assert!(!dataset.contains_key(fields::WIFI_CLIENT_SIGNAL_DBM));
+        assert!(!dataset.contains_key(fields::WIFI_CLIENT_HEALTH));
+        assert_eq!(
+            describe(&facts),
+            "Câmera Portaria conectado em AP Portaria; o AP não informou o sinal."
+        );
     }
 }

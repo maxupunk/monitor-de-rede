@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/areas/area_models.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
+import 'package:netmonitor_app/core/network/sse_client.dart';
+import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/link_test_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
@@ -39,8 +41,11 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
   String? _statusFilter;
   String? _kindFilter;
   int? _deviceFilter;
-  LinkTestModel? _compareA;
-  LinkTestModel? _compareB;
+  int? _compareA;
+  int? _compareB;
+  int? _dismissedId;
+  final Set<int> _cancelling = <int>{};
+  final Set<int> _runningSchedules = <int>{};
 
   @override
   void initState() {
@@ -141,7 +146,49 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
     );
   }
 
+  Future<void> _reloadPage({int page = 1}) => ref
+      .read(linkTestsProvider.notifier)
+      .fetchPage(
+        page: page,
+        deviceId: _deviceFilter,
+        status: _statusFilter,
+        kind: _kindFilter,
+      );
+
+  void _clearFilters() {
+    setState(() {
+      _deviceFilter = null;
+      _statusFilter = null;
+      _kindFilter = null;
+    });
+    _reloadPage();
+  }
+
+  Future<void> _openTest(int id) async {
+    final notifier = ref.read(linkTestsProvider.notifier);
+    setState(() => _dismissedId = null);
+    await notifier.fetchDetail(id);
+    if (mounted) notifier.focus(id);
+  }
+
+  void _toggleCompare(int id) {
+    setState(() {
+      if (_compareA == id) {
+        _compareA = _compareB;
+        _compareB = null;
+      } else if (_compareB == id) {
+        _compareB = null;
+      } else if (_compareA == null) {
+        _compareA = id;
+      } else {
+        _compareB = id;
+      }
+    });
+  }
+
   Future<void> _cancelFocusedTest(int testId) async {
+    if (!_cancelling.add(testId)) return;
+    setState(() {});
     try {
       await ref.read(linkTestsProvider.notifier).cancel(testId);
       if (mounted) {
@@ -159,10 +206,23 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
           ),
         );
       }
+    } finally {
+      _cancelling.remove(testId);
+      if (mounted) setState(() {});
     }
   }
 
   Future<void> _runScheduleNow(LinkTestScheduleModel sched) async {
+    if (_runningSchedules.contains(sched.id)) return;
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Executar agora',
+      message: 'Rodar "${sched.name}" agora? $linkTestLoadWarning',
+      confirmLabel: 'Executar',
+      tone: SemanticTone.primary,
+    );
+    if (!confirmed || !mounted || !_runningSchedules.add(sched.id)) return;
+    setState(() {});
     try {
       final id = await ref
           .read(linkTestsProvider.notifier)
@@ -183,6 +243,9 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
           ),
         ),
       );
+    } finally {
+      _runningSchedules.remove(sched.id);
+      if (mounted) setState(() {});
     }
   }
 
@@ -190,7 +253,9 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
     final ok = await showConfirmActionDialog(
       context: context,
       title: 'Excluir agendamento',
-      message: 'Remover "${sched.name}"?',
+      message:
+          'Remover "${sched.name}"? Os testes já feitos continuam no '
+          'histórico.',
       confirmLabel: 'Excluir',
     );
     if (!ok || !mounted) return;
@@ -219,7 +284,20 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
     final state = ref.watch(linkTestsProvider);
     final devices = ref.watch(devicesProvider).items;
     final canWrite = ref.watch(authProvider).canWrite;
-    final focused = state.focused ?? state.activeTests.firstOrNull;
+    final focused =
+        state.focused ??
+        state.activeTests.where((t) => t.id != _dismissedId).firstOrNull;
+    final compareA = state.tests[_compareA];
+    final compareB = state.tests[_compareB];
+    // Reconectou: o que terminou durante a queda não é reenviado.
+    ref.listen(sseServiceProvider.select((s) => s.connectionState), (
+      previous,
+      next,
+    ) {
+      if (next == SseConnectionState.connected && previous != next) {
+        ref.read(linkTestsProvider.notifier).resyncActive();
+      }
+    });
 
     final activeFilterCount =
         (_deviceFilter != null ? 1 : 0) +
@@ -356,16 +434,46 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                       test: focused,
                       state: state,
                       canWrite: canWrite,
-                      onClose: () =>
-                          ref.read(linkTestsProvider.notifier).focus(null),
+                      cancelling: _cancelling.contains(focused.id),
+                      onClose: () {
+                        setState(() => _dismissedId = focused.id);
+                        ref.read(linkTestsProvider.notifier).focus(null);
+                      },
                       onCancel: () => _cancelFocusedTest(focused.id),
                     ),
                   ],
-                  if (_compareA != null && _compareB != null) ...<Widget>[
+                  if (state.detailError != null) ...<Widget>[
+                    const SizedBox(height: 10),
+                    NestedPanel(
+                      tone: SemanticTone.error,
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(child: Text(state.detailError!)),
+                          IconButton(
+                            tooltip: 'Fechar aviso',
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () => ref
+                                .read(linkTestsProvider.notifier)
+                                .clearDetailError(),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  if (compareA != null && compareB == null) ...<Widget>[
+                    const SizedBox(height: 10),
+                    NestedPanel(
+                      tone: SemanticTone.primary,
+                      child: Text(
+                        'Escolha outro teste para comparar com #${compareA.id}',
+                      ),
+                    ),
+                  ],
+                  if (compareA != null && compareB != null) ...<Widget>[
                     const SizedBox(height: 10),
                     LinkTestComparisonCard(
-                      a: _compareA!,
-                      b: _compareB!,
+                      a: compareA,
+                      b: compareB,
                       onClear: () => setState(() {
                         _compareA = null;
                         _compareB = null;
@@ -462,6 +570,20 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                                     ),
                                   ),
                                   DropdownMenuItem<String?>(
+                                    value: 'queued',
+                                    child: Text(
+                                      'Na fila',
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  DropdownMenuItem<String?>(
+                                    value: 'partial',
+                                    child: Text(
+                                      'Parcial',
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  DropdownMenuItem<String?>(
                                     value: 'failed',
                                     child: Text(
                                       'Falhou',
@@ -540,18 +662,34 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                             status: _statusFilter,
                             kind: _kindFilter,
                           ),
-                      onClearFilters: () {
-                        setState(() {
-                          _deviceFilter = null;
-                          _statusFilter = null;
-                          _kindFilter = null;
-                        });
-                        ref.read(linkTestsProvider.notifier).fetchPage(page: 1);
-                      },
+                      onClearFilters: _clearFilters,
                       activeChips: activeChips,
                     ),
                     const SizedBox(height: 12),
-                    if (state.pageLoading && state.pageItems.isEmpty)
+                    if (state.pageError != null) ...<Widget>[
+                      InlineErrorPanel(
+                        message: state.pageError!,
+                        onRetry: () => _reloadPage(page: state.page),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                    if (state.pageError != null && state.pageItems.isEmpty)
+                      const SizedBox.shrink()
+                    else if (state.pageItems.isEmpty &&
+                        !state.pageLoading &&
+                        activeFilterCount > 0)
+                      EmptyStateView(
+                        title: 'Nenhum teste com estes filtros',
+                        description:
+                            'Mude ou limpe os filtros para ver outros testes.',
+                        icon: Icons.filter_alt_off_outlined,
+                        action: FilledButton.tonalIcon(
+                          onPressed: _clearFilters,
+                          icon: const Icon(Icons.filter_alt_off_outlined),
+                          label: const Text('Limpar filtros'),
+                        ),
+                      )
+                    else if (state.pageLoading && state.pageItems.isEmpty)
                       const LoadingStateView(
                         message: 'Carregando histórico de testes...',
                       )
@@ -576,14 +714,7 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                           margin: const EdgeInsets.only(bottom: 8),
                           child: InkWell(
                             borderRadius: AppTheme.borderRadius,
-                            onTap: () async {
-                              await ref
-                                  .read(linkTestsProvider.notifier)
-                                  .fetchDetail(test.id);
-                              ref
-                                  .read(linkTestsProvider.notifier)
-                                  .focus(test.id);
-                            },
+                            onTap: () => _openTest(test.id),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 12,
@@ -629,24 +760,26 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                                       ),
                                       IconButton(
                                         visualDensity: VisualDensity.compact,
-                                        tooltip: 'Comparar resultado',
-                                        icon: Icon(
-                                          (_compareA?.id == test.id ||
-                                                  _compareB?.id == test.id)
-                                              ? Icons.compare
-                                              : Icons.compare_arrows,
+                                        tooltip:
+                                            _compareA == test.id ||
+                                                _compareB == test.id
+                                            ? 'Tirar da comparação'
+                                            : 'Comparar resultado',
+                                        isSelected:
+                                            _compareA == test.id ||
+                                            _compareB == test.id,
+                                        color: context.colorScheme.primary,
+                                        icon: const Icon(
+                                          Icons.compare_arrows,
                                           size: 18,
                                         ),
-                                        onPressed: () {
-                                          setState(() {
-                                            if (_compareA == null ||
-                                                _compareA!.id == test.id) {
-                                              _compareA = test;
-                                            } else {
-                                              _compareB = test;
-                                            }
-                                          });
-                                        },
+                                        selectedIcon: Icon(
+                                          Icons.check_circle,
+                                          size: 18,
+                                          color: context.colorScheme.primary,
+                                        ),
+                                        onPressed: () =>
+                                            _toggleCompare(test.id),
                                       ),
                                     ],
                                   ),
@@ -660,18 +793,16 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                                       children: <Widget>[
                                         if (test.summary?.minForwardBps != null)
                                           SemanticChip(
-                                            label: formatBps(
-                                              test.summary!.minForwardBps,
-                                            ),
+                                            label:
+                                                'Ida ${formatBps(test.summary!.minForwardBps)}',
                                             icon: Icons.arrow_downward_rounded,
                                             tone: SemanticTone.success,
                                             compact: true,
                                           ),
                                         if (test.summary?.minReverseBps != null)
                                           SemanticChip(
-                                            label: formatBps(
-                                              test.summary!.minReverseBps,
-                                            ),
+                                            label:
+                                                'Volta ${formatBps(test.summary!.minReverseBps)}',
                                             icon: Icons.arrow_upward_rounded,
                                             tone: SemanticTone.info,
                                             compact: true,
@@ -699,6 +830,7 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                                           kind: _kindFilter,
                                         )
                                   : null,
+                              tooltip: 'Página anterior',
                               icon: const Icon(Icons.chevron_left),
                             ),
                             Text('Página ${state.page}'),
@@ -715,6 +847,7 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                                           kind: _kindFilter,
                                         )
                                   : null,
+                              tooltip: 'Próxima página',
                               icon: const Icon(Icons.chevron_right),
                             ),
                           ],
@@ -727,6 +860,18 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
               state.schedulesLoading && state.schedules.isEmpty
                   ? const LoadingStateView(
                       message: 'Carregando agendamentos...',
+                    )
+                  : state.schedulesError != null && state.schedules.isEmpty
+                  ? ListView(
+                      padding: const EdgeInsets.only(top: 10),
+                      children: <Widget>[
+                        InlineErrorPanel(
+                          message: state.schedulesError!,
+                          onRetry: () => ref
+                              .read(linkTestsProvider.notifier)
+                              .fetchSchedules(),
+                        ),
+                      ],
                     )
                   : state.schedules.isEmpty
                   ? ListView(
@@ -788,8 +933,9 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                                       Text(
                                         'A cada ${sched.intervalMinutes} min · ${linkTestKindLabel(sched.kind)}'
                                         '${sched.windowStart != null ? ' · Janela ${sched.windowStart}–${sched.windowEnd ?? ''}' : ''}'
-                                        '${sched.nextRunAt != null ? ' · Próxima: ${formatTimeUntil(sched.nextRunAt)}' : ''}',
-                                        maxLines: 2,
+                                        '${sched.enabled && sched.nextRunAt != null ? ' · Próxima: ${formatTimeUntil(sched.nextRunAt)}' : ''}'
+                                        '${sched.lastStatus != null ? ' · Última: ${linkTestStatusLabel(sched.lastStatus!)}${sched.lastRunAt != null ? ' ${formatRelativeTime(sched.lastRunAt)}' : ''}' : ''}',
+                                        maxLines: 3,
                                         overflow: TextOverflow.ellipsis,
                                         style: context.textTheme.bodySmall
                                             ?.copyWith(
@@ -801,6 +947,15 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                                     ],
                                   ),
                                 ),
+                                if (!sched.enabled)
+                                  const Padding(
+                                    padding: EdgeInsets.only(left: 8),
+                                    child: SemanticChip(
+                                      label: 'Pausado',
+                                      tone: SemanticTone.warning,
+                                      compact: true,
+                                    ),
+                                  ),
                                 if (canWrite)
                                   if (isCompact)
                                     PopupMenuButton<String>(
@@ -868,8 +1023,12 @@ class _LinkTestsPageState extends ConsumerState<LinkTestsPage>
                                         IconButton(
                                           tooltip: 'Executar agora',
                                           icon: const Icon(Icons.play_arrow),
-                                          onPressed: () =>
-                                              _runScheduleNow(sched),
+                                          onPressed:
+                                              _runningSchedules.contains(
+                                                sched.id,
+                                              )
+                                              ? null
+                                              : () => _runScheduleNow(sched),
                                         ),
                                         IconButton(
                                           tooltip: 'Editar',

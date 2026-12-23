@@ -142,8 +142,19 @@ impl ScanSessionService {
 
     /// Reserva atomicamente a sessão ao vivo se nenhuma varredura estiver ativa.
     pub async fn try_reserve(&self, network_id: i64) -> Option<CancellationToken> {
+        self.reserve(network_id, None).await
+    }
+
+    /// Como [`Self::try_reserve`], mas toma a sessão se quem a ocupa ainda é
+    /// `stale_run` — uma execução que não está mais usando a sessão.
+    pub async fn take_over(&self, network_id: i64, stale_run: i64) -> Option<CancellationToken> {
+        self.reserve(network_id, Some(stale_run)).await
+    }
+
+    async fn reserve(&self, network_id: i64, stale_run: Option<i64>) -> Option<CancellationToken> {
         let mut state = self.state.write().await;
-        if state.is_active() {
+        let stale = stale_run.is_some() && state.run_id == stale_run;
+        if state.is_active() && !stale {
             return None;
         }
         let token = CancellationToken::new();
@@ -167,10 +178,12 @@ impl ScanSessionService {
         self.publish(&state);
     }
     pub async fn cancel(&self) {
+        // A trava do estado vem primeiro, como na reserva: o token e o estado
+        // são sempre os da mesma varredura.
+        let mut state = self.state.write().await;
         if let Some(token) = self.cancel.write().await.take() {
             token.cancel();
         }
-        let mut state = self.state.write().await;
         if state.is_active() {
             state.status = "cancelled".into();
             state.phase = phase::IDLE.into();
@@ -179,8 +192,12 @@ impl ScanSessionService {
             self.publish(&state);
         }
     }
-    pub async fn wait_for_probe(&self) {
+    pub async fn wait_for_probe(&self, run_id: i64) {
         let mut state = self.state.write().await;
+        // Cancelada antes de chegar aqui: não volta a "aguardando".
+        if state.run_id != Some(run_id) || state.status != "running" {
+            return;
+        }
         state.status = "pending".into();
         state.phase = phase::PROBE.into();
         state.log("Aguardando execução pelo probe remoto.");
@@ -195,16 +212,20 @@ impl ScanSessionService {
             self.publish(&state);
         }
     }
-    pub async fn hosts(&self, hosts: &[DiscoveredHost]) {
+    pub async fn hosts(&self, run_id: i64, hosts: &[DiscoveredHost]) {
         let mut state = self.state.write().await;
+        if state.run_id != Some(run_id) {
+            return;
+        }
         state.hosts = hosts.to_vec();
         self.publish(&state);
     }
     /// Aplica vários eventos dos scanners e publica um quadro só.
-    async fn apply(&self, events: Vec<ScanEvent>) {
+    async fn apply(&self, run_id: i64, events: Vec<ScanEvent>) {
         let mut state = self.state.write().await;
-        // Evento atrasado de uma varredura cancelada não ressuscita a sessão.
-        if state.status != "running" {
+        // Evento atrasado de uma varredura cancelada não ressuscita a sessão nem
+        // pinta a que começou depois.
+        if state.run_id != Some(run_id) || state.status != "running" {
             return;
         }
         for event in events {
@@ -251,9 +272,15 @@ impl ScanSessionService {
         host.data[key] = value;
         self.publish(&state);
     }
-    pub async fn finish(&self, error: Option<String>) {
+    /// Encerra a sessão da execução `run_id` (`None`: reservada e ainda sem
+    /// execução). A varredura cancelada que termina depois de outra começar não
+    /// encerra a nova nem lhe tira o cancelamento.
+    pub async fn finish(&self, run_id: Option<i64>, error: Option<String>) {
+        let mut state = self.state.write().await;
+        if state.run_id != run_id {
+            return;
+        }
         {
-            let mut state = self.state.write().await;
             state.status = if error.is_some() {
                 "failed"
             } else if state.status == "cancelled" {
@@ -340,13 +367,21 @@ pub async fn start_scan(ctx: &AppContext, network_id: i64) -> AppResult<ScanStar
     {
         Ok(run) => run,
         Err(error) => {
-            session.finish(Some(error.to_string())).await;
+            session.finish(None, Some(error.to_string())).await;
             return Err(error.into());
         }
     };
     session.bind_run(run.id).await;
+    // A sessão já está tomada: falhar aqui não pode deixá-la presa.
+    if let Err(error) = super::queue::mark_scanned(&ctx.db, &network, Utc::now()).await {
+        tracing::warn!(%error, network_id = network.id, "data da varredura não registrada");
+    }
     if remote {
-        session.wait_for_probe().await;
+        session.wait_for_probe(run.id).await;
+        // Cancelada antes de a execução existir: o probe não pode recebê-la.
+        if cancel.is_cancelled() {
+            mark_cancelled(&ctx.db, run.id).await?;
+        }
     } else {
         let ctx = ctx.clone();
         let target = ScanTarget::new(network.cidr.clone()).with_gateway(network.gateway.as_deref());
@@ -414,7 +449,7 @@ pub async fn execute_run(
         Ok(_) => error.clone(),
         Err(db_err) => error.clone().or_else(|| Some(db_err.to_string())),
     };
-    session.finish(finish_error).await;
+    session.finish(Some(run_id), finish_error).await;
     update_result?;
 
     let (event, message) = match (&outcome, status) {
@@ -475,20 +510,25 @@ pub async fn cancel_scan(ctx: &AppContext) -> AppResult<()> {
     let run_id = session.state().await.run_id;
     session.cancel().await;
     if let Some(run_id) = run_id {
-        discovery_runs::Entity::update_many()
-            .col_expr(
-                RunColumn::Status,
-                sea_orm::sea_query::Expr::value("cancelled"),
-            )
-            .col_expr(
-                RunColumn::FinishedAt,
-                sea_orm::sea_query::Expr::value(Some(Utc::now())),
-            )
-            .filter(RunColumn::Id.eq(run_id))
-            .filter(RunColumn::Status.is_in(["pending", "running"]))
-            .exec(&ctx.db)
-            .await?;
+        mark_cancelled(&ctx.db, run_id).await?;
     }
+    Ok(())
+}
+
+async fn mark_cancelled<C: ConnectionTrait>(db: &C, run_id: i64) -> AppResult<()> {
+    discovery_runs::Entity::update_many()
+        .col_expr(
+            RunColumn::Status,
+            sea_orm::sea_query::Expr::value("cancelled"),
+        )
+        .col_expr(
+            RunColumn::FinishedAt,
+            sea_orm::sea_query::Expr::value(Some(Utc::now())),
+        )
+        .filter(RunColumn::Id.eq(run_id))
+        .filter(RunColumn::Status.is_in(["pending", "running"]))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
@@ -502,7 +542,7 @@ pub async fn run_discovery(
     // O merger consulta o fabricante de cada MAC na memória do processo.
     vendors::service::ensure_loaded(&ctx.db).await;
     let (reporter, events) = ScanReporter::channel();
-    let pump = tokio::spawn(pump_events(session.clone(), events));
+    let pump = tokio::spawn(pump_events(session.clone(), run_id, events));
     let ping = PingClient::from_context(ctx)
         .map_err(|error| reporter.log(format!("{error} A varredura segue sem ping.")))
         .ok();
@@ -518,7 +558,7 @@ pub async fn run_discovery(
     let _ = pump.await;
 
     let merged = outcome?;
-    session.hosts(&merged).await;
+    session.hosts(run_id, &merged).await;
     persist_results(&ctx.db, run_id, &merged).await?;
     super::decider_identity::spawn(ctx, run_id, merged.clone());
 
@@ -609,9 +649,11 @@ pub async fn complete_remote_discovery(
     let session = ScanSessionService::from_context(ctx)?;
     if session.state().await.run_id == Some(run_id) {
         if error.is_none() {
-            session.hosts(hosts).await;
+            session.hosts(run_id, hosts).await;
         }
-        session.finish(error.map(ToString::to_string)).await;
+        session
+            .finish(Some(run_id), error.map(ToString::to_string))
+            .await;
     }
     publish_run_event(
         ctx,
@@ -639,6 +681,7 @@ pub async fn complete_remote_discovery(
 /// [`PUBLISH_INTERVAL`]: os eventos que chegam no intervalo viram um quadro só.
 async fn pump_events(
     session: ScanSessionService,
+    run_id: i64,
     mut events: tokio::sync::mpsc::UnboundedReceiver<ScanEvent>,
 ) {
     while let Some(first) = events.recv().await {
@@ -646,7 +689,7 @@ async fn pump_events(
         while let Ok(next) = events.try_recv() {
             batch.push(next);
         }
-        session.apply(batch).await;
+        session.apply(run_id, batch).await;
         tokio::time::sleep(PUBLISH_INTERVAL).await;
     }
 }
@@ -792,4 +835,47 @@ pub async fn cleanup_runs<C: ConnectionTrait>(db: &C, days: i64) -> AppResult<u6
         .exec(db)
         .await?;
     Ok(result.rows_affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cancelar e escanear de novo na hora: a varredura cancelada ainda está
+    /// terminando e não pode encerrar nem pintar a que acabou de começar.
+    #[tokio::test]
+    async fn varredura_cancelada_nao_encerra_a_que_comecou_depois() {
+        let session = ScanSessionService::create(EventBus::create());
+        session.try_reserve(1).await.unwrap();
+        session.bind_run(10).await;
+        session.cancel().await;
+
+        let cancel = session.try_reserve(2).await.unwrap();
+        session.bind_run(11).await;
+        session
+            .apply(10, vec![ScanEvent::Log("atrasado".into())])
+            .await;
+        session.wait_for_probe(10).await;
+        session.finish(Some(10), None).await;
+
+        let state = session.state().await;
+        assert_eq!(state.status, "running");
+        assert_eq!(state.run_id, Some(11));
+        assert!(!state.logs.iter().any(|line| line == "atrasado"));
+
+        // E o botão "Cancelar" continua valendo para a nova.
+        session.cancel().await;
+        assert!(cancel.is_cancelled());
+    }
+
+    /// O cancelamento chegou antes de a run ser entregue ao probe.
+    #[tokio::test]
+    async fn aguardar_probe_nao_ressuscita_sessao_cancelada() {
+        let session = ScanSessionService::create(EventBus::create());
+        session.try_reserve(1).await.unwrap();
+        session.bind_run(10).await;
+        session.cancel().await;
+        session.wait_for_probe(10).await;
+        assert_eq!(session.state().await.status, "cancelled");
+    }
 }

@@ -1,11 +1,10 @@
-import 'dart:async';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
+import 'package:netmonitor_app/core/utils/network_address_utils.dart';
 import 'package:netmonitor_app/features/network/models/diagnostics_models.dart';
 import 'package:netmonitor_app/features/network/providers/diagnostics_provider.dart';
+import 'package:netmonitor_app/features/network/widgets/diagnostics/diagnostic_run.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -15,7 +14,7 @@ Future<void> showTracerouteDialog(BuildContext context, {String? initialHost}) {
   return showAdaptiveFormSheet<void>(
     context: context,
     title: 'Traceroute ICMP',
-    subtitle: 'Mapeamento de rota salto a salto em tempo real (NDJSON)',
+    subtitle: 'Cada equipamento no caminho até o destino, em tempo real',
     maxWidth: 680,
     builder: (_) => _TracerouteBody(initialHost: initialHost),
   );
@@ -30,13 +29,12 @@ class _TracerouteBody extends ConsumerStatefulWidget {
   ConsumerState<_TracerouteBody> createState() => _TracerouteBodyState();
 }
 
-class _TracerouteBodyState extends ConsumerState<_TracerouteBody> {
+class _TracerouteBodyState extends ConsumerState<_TracerouteBody>
+    with DiagnosticRun {
   late final TextEditingController _hostCtrl;
   int _maxHops = 30;
-  bool _running = false;
-  String? _error;
+  String _tracedHost = '';
   final List<TracerouteHop> _hops = <TracerouteHop>[];
-  VoidCallback? _cancel;
 
   @override
   void initState() {
@@ -46,44 +44,46 @@ class _TracerouteBodyState extends ConsumerState<_TracerouteBody> {
 
   @override
   void dispose() {
-    _cancel?.call();
     _hostCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _start() async {
-    if (_hostCtrl.text.trim().isEmpty) return;
-    setState(() {
-      _running = true;
-      _error = null;
-      _hops.clear();
-    });
-    try {
-      final stream = ref
-          .read(diagnosticsServiceProvider)
-          .streamTraceroute(
-            host: _hostCtrl.text.trim(),
-            maxHops: _maxHops,
-            onCancelAvailable: (c) => _cancel = c,
-          );
-      await for (final evt in stream) {
-        if (!mounted) break;
-        final type = evt['type'] as String?;
-        if (type == 'hop') {
-          setState(() => _hops.add(TracerouteHop.fromJson(evt)));
-        } else if (type == 'error') {
-          setState(
-            () => _error = (evt['message'] as String?) ?? 'Erro no traceroute.',
-          );
-        }
-      }
-    } catch (err) {
-      if (mounted) setState(() => _error = describeError(err));
-    } finally {
-      _cancel = null;
-      if (mounted) setState(() => _running = false);
+    final host = _hostCtrl.text.trim();
+    if (host.isEmpty) {
+      setState(() => runError = 'Informe o endereço IP ou o nome do destino.');
+      return;
     }
+    _hops.clear();
+    _tracedHost = host;
+    await guardRun(
+      () => readEvents(
+        ref
+            .read(diagnosticsServiceProvider)
+            .streamTraceroute(
+              host: host,
+              maxHops: _maxHops,
+              onCancelAvailable: onCancelAvailable,
+            ),
+        finalType: 'done',
+        onEvent: (type, event) {
+          if (type == 'hop') _hops.add(TracerouteHop.fromJson(event));
+        },
+      ),
+    );
   }
+
+  String _asText() => <String>[
+    'Rota até $_tracedHost',
+    for (final hop in _hops)
+      '${hop.hop}. ${hop.ip ?? 'sem resposta'}'
+          '${hop.hostname != null && hop.hostname != hop.ip ? ' (${hop.hostname})' : ''}'
+          ' - ${_hopLabel(hop)}',
+  ].join('\n');
+
+  static String _hopLabel(TracerouteHop hop) => hop.status == 'unreachable'
+      ? 'Inalcançável'
+      : formatLatency(hop.avgRttMs, fallback: 'Sem resposta');
 
   @override
   Widget build(BuildContext context) {
@@ -95,7 +95,7 @@ class _TracerouteBodyState extends ConsumerState<_TracerouteBody> {
           children: <Widget>[
             TextField(
               controller: _hostCtrl,
-              enabled: !_running,
+              enabled: !running,
               decoration: const InputDecoration(
                 labelText: 'Host ou IP destino',
                 hintText: 'Ex.: 8.8.8.8 ou cloudflare.com',
@@ -118,7 +118,7 @@ class _TracerouteBodyState extends ConsumerState<_TracerouteBody> {
                   child: Text('45', overflow: TextOverflow.ellipsis),
                 ),
               ],
-              onChanged: _running
+              onChanged: running
                   ? null
                   : (v) => setState(() => _maxHops = v ?? 30),
             ),
@@ -130,34 +130,40 @@ class _TracerouteBodyState extends ConsumerState<_TracerouteBody> {
           runSpacing: 8,
           children: <Widget>[
             FilledButton.icon(
-              onPressed: _running ? null : _start,
-              icon: _running
+              onPressed: running ? null : _start,
+              icon: running
                   ? const SizedBox(
                       width: 16,
                       height: 16,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.alt_route),
-              label: Text(_running ? 'Traçando...' : 'Iniciar Traceroute'),
+              label: Text(running ? 'Traçando...' : 'Iniciar Traceroute'),
             ),
-            if (_running)
+            if (running)
               OutlinedButton.icon(
-                onPressed: () => _cancel?.call(),
+                onPressed: stopRun,
                 icon: const Icon(Icons.stop),
                 label: const Text('Parar'),
               ),
           ],
         ),
-        if (_error != null) ...<Widget>[
-          const SizedBox(height: 12),
-          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
-        ],
+        ...runNotices(),
         if (_hops.isNotEmpty) ...<Widget>[
           const SizedBox(height: 14),
+          Text(
+            'Rota até $_tracedHost',
+            style: context.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 8),
           for (final hop in _hops) ...<Widget>[
             NestedPanel(
               tone: hop.status == 'reached'
                   ? SemanticTone.success
+                  : hop.status == 'unreachable'
+                  ? SemanticTone.error
                   : hop.status == 'timeout'
                   ? SemanticTone.warning
                   : null,
@@ -178,7 +184,7 @@ class _TracerouteBodyState extends ConsumerState<_TracerouteBody> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Text(
-                          hop.ip ?? '* (tempo esgotado)',
+                          hop.ip ?? 'Não respondeu',
                           style: context.textTheme.bodyMedium?.copyWith(
                             fontFamily: 'monospace',
                             fontWeight: FontWeight.w700,
@@ -193,10 +199,10 @@ class _TracerouteBodyState extends ConsumerState<_TracerouteBody> {
                     ),
                   ),
                   SemanticChip(
-                    label: hop.avgRttMs != null
-                        ? formatLatency(hop.avgRttMs)
-                        : 'Timeout',
-                    tone: hop.avgRttMs == null
+                    label: _hopLabel(hop),
+                    tone: hop.status == 'unreachable'
+                        ? SemanticTone.error
+                        : hop.avgRttMs == null
                         ? SemanticTone.warning
                         : hop.avgRttMs! < 30
                         ? SemanticTone.success
@@ -208,6 +214,7 @@ class _TracerouteBodyState extends ConsumerState<_TracerouteBody> {
             ),
             const SizedBox(height: 6),
           ],
+          if (!running) CopyResultButton(text: _asText),
         ],
       ],
     );
@@ -220,7 +227,7 @@ Future<void> showPortScanDialog(BuildContext context, {String? initialHost}) {
   return showAdaptiveFormSheet<void>(
     context: context,
     title: 'Varredura de Portas',
-    subtitle: 'Scanner TCP/UDP em tempo real (NDJSON)',
+    subtitle: 'Quais portas TCP ou UDP respondem em um endereço IP',
     maxWidth: 680,
     builder: (_) => _PortScanBody(initialHost: initialHost),
   );
@@ -235,7 +242,8 @@ class _PortScanBody extends ConsumerStatefulWidget {
   ConsumerState<_PortScanBody> createState() => _PortScanBodyState();
 }
 
-class _PortScanBodyState extends ConsumerState<_PortScanBody> {
+class _PortScanBodyState extends ConsumerState<_PortScanBody>
+    with DiagnosticRun {
   static const Map<String, List<int>> _presets = <String, List<int>>{
     'Comuns': <int>[
       21,
@@ -281,10 +289,8 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
   String _protocol = 'tcp';
   String _profile = 'fast';
   bool _onlyOpen = false;
-  bool _running = false;
-  String? _error;
+  String _scannedTarget = '';
   final List<PortScanItem> _items = <PortScanItem>[];
-  VoidCallback? _cancel;
 
   @override
   void initState() {
@@ -294,79 +300,85 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
 
   @override
   void dispose() {
-    _cancel?.call();
     _hostCtrl.dispose();
     _portsCtrl.dispose();
     super.dispose();
   }
 
-  List<int> _parsePorts(String text) {
+  /// Portas da lista (`22, 80, 8000-8010`) e o que não deu para entender.
+  static ({List<int> ports, List<String> invalid}) _parsePorts(String text) {
     final ports = <int>{};
-    for (final raw in text.split(RegExp(r'[\s,;]+'))) {
-      final token = raw.trim();
+    final invalid = <String>[];
+    bool valid(int? port) => port != null && port >= 1 && port <= 65535;
+    for (final token in text.split(RegExp(r'[\s,;]+'))) {
       if (token.isEmpty) continue;
-      if (token.contains('-')) {
-        final parts = token.split('-');
-        final start = int.tryParse(parts[0]);
-        final end = parts.length > 1 ? int.tryParse(parts[1]) : null;
-        if (start != null &&
-            end != null &&
-            start >= 1 &&
-            end <= 65535 &&
-            start <= end) {
-          for (var p = start; p <= end && ports.length < 1024; p++) {
-            ports.add(p);
-          }
-        }
-      } else {
-        final p = int.tryParse(token);
-        if (p != null && p >= 1 && p <= 65535) ports.add(p);
+      final parts = token.split('-');
+      final start = int.tryParse(parts.first);
+      final end = int.tryParse(parts.last);
+      if (parts.length > 2 || !valid(start) || !valid(end) || start! > end!) {
+        invalid.add(token);
+        continue;
+      }
+      for (var port = start; port <= end; port++) {
+        ports.add(port);
       }
     }
-    final list = ports.toList()..sort();
-    return list;
+    return (ports: ports.toList()..sort(), invalid: invalid);
   }
 
   Future<void> _start() async {
     final host = _hostCtrl.text.trim();
-    final ports = _parsePorts(_portsCtrl.text);
-    if (host.isEmpty || ports.isEmpty) {
-      setState(() => _error = 'Informe um host válido e ao menos uma porta.');
+    final (:ports, :invalid) = _parsePorts(_portsCtrl.text);
+    final problem = !isIpLiteral(host)
+        ? 'Informe um endereço IP válido (ex.: 192.168.0.10).'
+        : invalid.isNotEmpty
+        ? 'Não entendi: ${invalid.join(', ')}. Use portas de 1 a 65535 ou faixas como 8000-8010.'
+        : ports.isEmpty
+        ? 'Informe ao menos uma porta.'
+        : null;
+    if (problem != null) {
+      setState(() {
+        clearRun();
+        runError = problem;
+      });
       return;
     }
-    setState(() {
-      _running = true;
-      _error = null;
-      _items.clear();
-    });
-    try {
-      final stream = ref
-          .read(diagnosticsServiceProvider)
-          .streamPortScan(
-            host: host,
-            protocol: _protocol,
-            ports: ports,
-            profile: _profile,
-            onCancelAvailable: (c) => _cancel = c,
-          );
-      await for (final evt in stream) {
-        if (!mounted) break;
-        final type = evt['type'] as String?;
-        if (type == 'result') {
-          setState(() => _items.add(PortScanItem.fromJson(evt)));
-        } else if (type == 'error') {
-          setState(
-            () => _error = (evt['message'] as String?) ?? 'Erro na varredura.',
-          );
-        }
-      }
-    } catch (err) {
-      if (mounted) setState(() => _error = describeError(err));
-    } finally {
-      _cancel = null;
-      if (mounted) setState(() => _running = false);
-    }
+    _items.clear();
+    _scannedTarget = '$host (${_protocol.toUpperCase()})';
+    await guardRun(
+      () => readEvents(
+        ref
+            .read(diagnosticsServiceProvider)
+            .streamPortScan(
+              host: host,
+              protocol: _protocol,
+              ports: ports,
+              profile: _profile,
+              onCancelAvailable: onCancelAvailable,
+            ),
+        finalType: 'done',
+        onEvent: (type, event) {
+          if (type == 'result') _items.add(PortScanItem.fromJson(event));
+        },
+      ),
+    );
   }
+
+  static String _statusLabel(String status) => switch (status) {
+    'open' => 'Aberta',
+    'closed' => 'Fechada',
+    'filtered' => 'Sem resposta (filtrada)',
+    'open|filtered' => 'Aberta ou filtrada',
+    'error' => 'Erro',
+    _ => status,
+  };
+
+  String _asText() => <String>[
+    'Portas de $_scannedTarget',
+    for (final item in _items)
+      '${item.port}/${item.protocol} ${_statusLabel(item.status)}'
+          '${item.service != null ? ' (${item.service})' : ''}',
+  ].join('\n');
 
   @override
   Widget build(BuildContext context) {
@@ -385,8 +397,11 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
           children: <Widget>[
             TextField(
               controller: _hostCtrl,
-              enabled: !_running,
-              decoration: const InputDecoration(labelText: 'Host ou IP'),
+              enabled: !running,
+              decoration: const InputDecoration(
+                labelText: 'Endereço IP',
+                hintText: 'Ex.: 192.168.0.10',
+              ),
             ),
             AppDropdownFormField<String>(
               initialValue: _protocol,
@@ -401,7 +416,7 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
                   child: Text('UDP', overflow: TextOverflow.ellipsis),
                 ),
               ],
-              onChanged: _running
+              onChanged: running
                   ? null
                   : (v) => setState(() => _protocol = v ?? 'tcp'),
             ),
@@ -422,7 +437,7 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
                   child: Text('Completo', overflow: TextOverflow.ellipsis),
                 ),
               ],
-              onChanged: _running
+              onChanged: running
                   ? null
                   : (v) => setState(() => _profile = v ?? 'fast'),
             ),
@@ -431,7 +446,7 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
         const SizedBox(height: 10),
         TextField(
           controller: _portsCtrl,
-          enabled: !_running,
+          enabled: !running,
           decoration: const InputDecoration(
             labelText: 'Portas (lista ou faixa, ex: 22, 80, 8000-8010)',
           ),
@@ -444,7 +459,7 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
               .map((entry) {
                 return ActionChip(
                   label: Text(entry.key),
-                  onPressed: _running
+                  onPressed: running
                       ? null
                       : () => setState(
                           () => _portsCtrl.text = entry.value.join(', '),
@@ -460,13 +475,13 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: <Widget>[
             FilledButton.icon(
-              onPressed: _running ? null : _start,
+              onPressed: running ? null : _start,
               icon: const Icon(Icons.radar),
-              label: Text(_running ? 'Escaneando...' : 'Iniciar varredura'),
+              label: Text(running ? 'Escaneando...' : 'Iniciar varredura'),
             ),
-            if (_running)
+            if (running)
               OutlinedButton.icon(
-                onPressed: () => _cancel?.call(),
+                onPressed: stopRun,
                 icon: const Icon(Icons.stop),
                 label: const Text('Cancelar'),
               ),
@@ -477,12 +492,25 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
             ),
           ],
         ),
-        if (_error != null) ...<Widget>[
+        ...runNotices(),
+        if (_items.isNotEmpty) ...<Widget>[
           const SizedBox(height: 12),
-          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
-        ],
-        if (visible.isNotEmpty) ...<Widget>[
-          const SizedBox(height: 12),
+          Text(
+            'Portas de $_scannedTarget · ${countNoun(_items.length, 'verificada', 'verificadas')}',
+            style: context.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (visible.isEmpty)
+            NestedPanel(
+              tone: SemanticTone.info,
+              child: Text(
+                running
+                    ? 'Nenhuma porta aberta até agora.'
+                    : 'Nenhuma porta aberta entre as verificadas.',
+              ),
+            ),
           for (final item in visible) ...<Widget>[
             NestedPanel(
               tone: item.status == 'open' ? SemanticTone.success : null,
@@ -512,9 +540,11 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
                   ),
                   const SizedBox(width: 8),
                   SemanticChip(
-                    label: item.status,
+                    label: _statusLabel(item.status),
                     tone: item.status == 'open'
                         ? SemanticTone.success
+                        : item.status == 'error'
+                        ? SemanticTone.error
                         : item.status.contains('filtered')
                         ? SemanticTone.warning
                         : SemanticTone.secondary,
@@ -525,6 +555,7 @@ class _PortScanBodyState extends ConsumerState<_PortScanBody> {
             ),
             const SizedBox(height: 6),
           ],
+          if (!running) CopyResultButton(text: _asText),
         ],
       ],
     );

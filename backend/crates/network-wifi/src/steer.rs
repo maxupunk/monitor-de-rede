@@ -134,10 +134,12 @@ pub async fn steer(
         )
     })?;
     let network = pick_network(&target.networks, &ssid, current.band).ok_or_else(|| {
-        AppError::business_rule(format!(
-            "{} não transmite a rede {ssid} (ou não informou o BSSID e o canal dela).",
-            target.device_name
-        ))
+        collector::inconclusive(&target).unwrap_or_else(|| {
+            AppError::business_rule(format!(
+                "{} não transmite a rede {ssid} (ou não informou o BSSID e o canal dela).",
+                target.device_name
+            ))
+        })
     })?;
     let report = neighbor_report(network)
         .ok_or_else(|| AppError::business_rule("O canal do AP de destino não é válido."))?;

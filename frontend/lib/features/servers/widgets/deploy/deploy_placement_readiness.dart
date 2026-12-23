@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
-import 'package:netmonitor_app/features/servers/widgets/inline_error_panel.dart';
+import 'package:netmonitor_app/shared/widgets/inline_error_panel.dart';
 import 'package:netmonitor_app/features/servers/widgets/readiness_check_tile.dart';
 
 /// A conferência do servidor + projeto escolhidos, no assistente e na edição

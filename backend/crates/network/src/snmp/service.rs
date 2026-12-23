@@ -136,6 +136,10 @@ pub struct SnmpPollResult {
     pub reboot_detected: bool,
     #[serde(default)]
     pub interface_rates: HashMap<i32, (Option<f64>, Option<f64>)>,
+    /// Linha de `device_interfaces` → `ifIndex` nesta leitura: a identidade
+    /// da porta já resolvida, para o monitor vinculado a ela.
+    #[serde(skip)]
+    pub interface_indexes: HashMap<i64, i32>,
 }
 /// Nomes dos monitores criados pela tela de descoberta. São a chave que liga o
 /// que o usuário marcou no diálogo ao que já existe no banco, então mudá-los
@@ -238,19 +242,33 @@ pub async fn scan(config: SnmpConfig) -> AppResult<SnmpScanResult> {
     scan_with_profiles(config, &super::profiles::builtin_profiles()).await
 }
 
+/// Prazo de um coletor: um agente que responde cada PDU no limite do tempo
+/// levaria muitos minutos numa tabela grande e seguraria os outros
+/// equipamentos do ciclo.
+const COLLECTOR_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
+
+async fn within_deadline<T>(
+    collector: impl std::future::Future<Output = Result<T, SnmpError>>,
+) -> Result<T, SnmpError> {
+    tokio::time::timeout(COLLECTOR_DEADLINE, collector)
+        .await
+        .unwrap_or(Err(SnmpError::Timeout))
+}
+
 pub async fn scan_with_profiles(
     config: SnmpConfig,
     profiles: &[super::profiles::SnmpDeviceProfile],
 ) -> AppResult<SnmpScanResult> {
     let client = super::client::SnmpClient::new(config);
-    let (system, interfaces_and_traffic, cpu, memory, neighbors) = tokio::join!(
-        collect_system(&client),
-        collect_interfaces_and_traffic(&client),
-        collect_cpu(&client),
-        collect_memory(&client),
-        collect_lldp(&client)
+    // Primeiro a pergunta barata: equipamento fora do ar responde por ela, sem
+    // pagar o tempo esgotado de cada tabela.
+    let system = collect_system(&client).await.map_err(map_error)?;
+    let (interfaces_and_traffic, cpu, memory, neighbors) = tokio::join!(
+        within_deadline(collect_interfaces_and_traffic(&client)),
+        within_deadline(collect_cpu(&client)),
+        within_deadline(collect_memory(&client)),
+        within_deadline(collect_lldp(&client))
     );
-    let system = system.map_err(map_error)?;
     let mut collector_errors = std::collections::BTreeMap::new();
     let (interfaces, traffic) = match interfaces_and_traffic {
         Ok(value) => value,
@@ -472,6 +490,15 @@ const CADEIA: &[Extrator] = &[
     ),
 ];
 
+/// O índice foi herdado por outra porta? MAC ou tipo conhecidos dos dois lados
+/// e diferentes negam o casamento que só o número sugere.
+fn portas_diferentes(row: &device_interfaces::Model, source: &SnmpInterface) -> bool {
+    let mac = sinal_mac(row.mac_address.as_deref()).zip(sinal_mac(source.mac_address.as_deref()));
+    let kind = sinal(row.r#type.as_deref()).zip(source.if_type.map(|kind| kind.to_string()));
+    mac.is_some_and(|(before, now)| before != now)
+        || kind.is_some_and(|(before, now)| before != now)
+}
+
 /// Índice `valor → chave` contendo só os valores que aparecem uma única vez.
 fn apenas_unicos<T: Copy, I: IntoIterator<Item = (String, T)>>(pares: I) -> HashMap<String, T> {
     let mut unicos: HashMap<String, T> = HashMap::new();
@@ -494,7 +521,8 @@ impl InterfaceMatcher {
         let mut pendentes: Vec<usize> = (0..varredura.len()).collect();
         let mut casados = HashMap::new();
 
-        for (do_banco, da_varredura) in CADEIA {
+        for (passo, (do_banco, da_varredura)) in CADEIA.iter().enumerate() {
+            let so_o_indice = passo + 1 == CADEIA.len();
             if pendentes.is_empty() || disponiveis.is_empty() {
                 break;
             }
@@ -513,6 +541,13 @@ impl InterfaceMatcher {
                 let Some(&id) = no_banco.get(&valor) else {
                     continue;
                 };
+                if so_o_indice
+                    && disponiveis
+                        .get(&id)
+                        .is_some_and(|row| portas_diferentes(row, &varredura[pos]))
+                {
+                    continue;
+                }
                 let Some(row) = disponiveis.remove(&id) else {
                     continue;
                 };
@@ -552,6 +587,7 @@ pub async fn poll_device(
             links_resolved: 0,
             reboot_detected: false,
             interface_rates: HashMap::new(),
+            interface_indexes: HashMap::new(),
         });
     }
     apply_reading(ctx, device, scan, Some(config)).await
@@ -580,7 +616,8 @@ pub async fn apply_reading(
         .filter(device_interfaces_entity::Column::DeviceId.eq(device.id))
         .all(&ctx.db)
         .await?;
-    let mut conhecidas = InterfaceMatcher::resolve(existing_interfaces, &scan.interfaces);
+    let mut conhecidas = InterfaceMatcher::resolve(existing_interfaces.clone(), &scan.interfaces);
+    let ausentes = interfaces_ausentes(existing_interfaces, &conhecidas, &scan);
 
     let traffic_by_index: HashMap<i32, &InterfaceTraffic> = scan
         .traffic
@@ -601,8 +638,27 @@ pub async fn apply_reading(
         .await?;
         synced_list.push((interface.if_index, saved));
     }
+    for chunk in ausentes.chunks(500) {
+        device_interfaces::Entity::update_many()
+            .col_expr(
+                device_interfaces_entity::Column::OperStatus,
+                sea_orm::sea_query::Expr::value("down"),
+            )
+            .filter(
+                device_interfaces_entity::Column::Id
+                    .is_in(chunk.iter().map(|interface| interface.id)),
+            )
+            .exec(&sync_txn)
+            .await?;
+    }
     sync_txn.commit().await?;
 
+    let disabled_on_device: std::collections::HashSet<i32> = scan
+        .interfaces
+        .iter()
+        .filter(|source| source.if_admin_status.map(status_label) == Some("down"))
+        .map(|source| source.if_index)
+        .collect();
     let mut interfaces = std::collections::BTreeMap::new();
     let mut previous_octets = HashMap::new();
     for (if_index, saved) in synced_list {
@@ -610,8 +666,11 @@ pub async fn apply_reading(
             previous_octets.insert(if_index, reading);
         }
         // Só interface administrativamente habilitada é avaliada: uma porta
-        // que o operador desligou não pode gerar alerta de queda de link.
-        if saved.interface.admin_status.as_deref() == Some("up") {
+        // que o operador desligou, aqui ou no próprio equipamento, não pode
+        // gerar alerta de queda de link.
+        if saved.interface.admin_status.as_deref() == Some("up")
+            && !disabled_on_device.contains(&if_index)
+        {
             interface_monitoring::evaluate_interface_state(
                 ctx,
                 device,
@@ -623,6 +682,14 @@ pub async fn apply_reading(
         }
         interfaces.insert(if_index, saved.interface);
     }
+    interface_monitoring::close_unobserved(
+        ctx,
+        device.id,
+        &interfaces,
+        &disabled_on_device,
+        Utc::now(),
+    )
+    .await?;
     if let Some(ref link_name) = device.link_interface_name {
         if let Some(matching) = interfaces
             .values()
@@ -682,6 +749,21 @@ pub async fn apply_reading(
         }));
     }
 
+    // A porta que sumiu sai uma vez no quadro, para a tela aberta não a manter
+    // no ar com a última taxa.
+    iface_payloads.extend(ausentes.iter().map(|interface| {
+        serde_json::json!({
+            "id": interface.id,
+            "ifIndex": interface.snmp_index,
+            "name": interface.name,
+            "inBps": null,
+            "outBps": null,
+            "operStatus": "down",
+            "adminStatus": interface.admin_status,
+            "speed": interface.speed,
+        })
+    }));
+
     let metrics_recorded = record_metrics_bulk(&ctx.db, pending_metrics).await?;
 
     if let Ok(bus) = EventBus::from_context(ctx) {
@@ -721,6 +803,10 @@ pub async fn apply_reading(
     // fora do tempo medido do monitor SNMP (`poll_device_monitors`, M6), ou de
     // forma aguardada em processos de vida curta (CLI / `scheduler_run`, B6).
     let interfaces_synced = interfaces.len();
+    let interface_indexes = interfaces
+        .iter()
+        .map(|(if_index, interface)| (interface.id, *if_index))
+        .collect();
     if let Some(config) = fdb_config {
         topology::fdb::service::schedule_device_fdb_collection(
             ctx,
@@ -737,7 +823,27 @@ pub async fn apply_reading(
         links_resolved,
         reboot_detected,
         interface_rates,
+        interface_indexes,
     })
+}
+
+/// As interfaces gravadas que esta leitura não trouxe e que ainda constam no
+/// ar (a PPPoE que caiu, o túnel removido). Vazio quando a tabela não veio:
+/// falha de coleta não derruba porta nenhuma.
+fn interfaces_ausentes(
+    gravadas: Vec<device_interfaces::Model>,
+    conhecidas: &InterfaceMatcher,
+    scan: &SnmpScanResult,
+) -> Vec<device_interfaces::Model> {
+    if scan.interfaces.is_empty() {
+        return Vec::new();
+    }
+    let vistas = conhecidas.matched_ids();
+    gravadas
+        .into_iter()
+        .filter(|row| row.snmp_index.is_some() && !vistas.contains(&row.id))
+        .filter(|row| row.oper_status.as_deref() != Some("down"))
+        .collect()
 }
 
 /// Coleta o dispositivo com a credencial efetiva ([`device_config`]). Todo
@@ -850,6 +956,15 @@ fn resolve_monitor_if_index(monitor: &monitors::Model, poll: &SnmpPollResult) ->
         .and_then(serde_json::Value::as_str)
         .or_else(|| monitor.name.strip_prefix("Interface "));
 
+    // O vínculo com a porta já passou pela cadeia de identidade: segue a porta
+    // renomeada ou renumerada.
+    if let Some(index) = monitor
+        .interface_id
+        .and_then(|id| poll.interface_indexes.get(&id))
+    {
+        return Some(*index);
+    }
+
     if let (Some(index), Some(name)) = (configured_index, configured_name) {
         if poll.scan.interfaces.iter().any(|i| {
             i.if_index == index
@@ -879,15 +994,17 @@ fn resolve_monitor_if_index(monitor: &monitors::Model, poll: &SnmpPollResult) ->
         }
     }
 
-    if let Some(index) = configured_index {
-        if poll.scan.traffic.iter().any(|t| t.if_index == index)
-            || poll.scan.interfaces.iter().any(|i| i.if_index == index)
-        {
-            return Some(index);
-        }
-    }
-
-    configured_index
+    // O nome não está mais no equipamento e o índice hoje é de outra porta:
+    // medi-la diria que está tudo no ar enquanto a monitorada sumiu.
+    let named = configured_name.is_some_and(|name| !name.trim().is_empty());
+    configured_index.filter(|index| {
+        !named
+            || !poll
+                .scan
+                .interfaces
+                .iter()
+                .any(|interface| interface.if_index == *index)
+    })
 }
 
 fn monitor_result_from_poll(
@@ -901,12 +1018,15 @@ fn monitor_result_from_poll(
     let metric = config
         .get("metric")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or(if if_index.is_some() {
+        .unwrap_or(if if_index.is_some() || config.get("ifIndex").is_some() {
             "interface_status"
         } else {
             "uptime"
         });
+    let failed_collector =
+        metric_collector(metric).and_then(|collector| poll.scan.collector_errors.get(collector));
     let (status, message, data) = match metric {
+        _ if failed_collector.is_some() => unread_measurement_result(failed_collector),
         // `usagePercent`/`usedPercent` soltos, que estas linhas publicavam
         // antes, estavam **fora** do vocabulário do motor: não havia regra
         // possível sobre eles. Trocá-los pelas chaves de saúde de dispositivo
@@ -956,10 +1076,12 @@ fn monitor_result_from_poll(
                 .find(|interface| interface.if_index == index)
         }) {
             Some(interface) => {
-                let status = interface_monitor_status(
-                    interface.if_admin_status.unwrap_or(1),
-                    interface.if_oper_status.unwrap_or(1),
-                );
+                let admin = interface.if_admin_status.unwrap_or(1);
+                let status = match interface.if_oper_status {
+                    Some(oper) => interface_monitor_status(admin, oper),
+                    None if admin == 2 => MonitorStatus::Disabled,
+                    None => MonitorStatus::Unknown,
+                };
                 (
                     status,
                     "Estado da interface coletado".to_string(),
@@ -1083,6 +1205,32 @@ fn monitor_result_from_poll(
         metrics,
         data,
     }
+}
+
+/// O coletor de que cada métrica depende.
+fn metric_collector(metric: &str) -> Option<&'static str> {
+    match metric {
+        "traffic" | "interface_traffic" | "interface_status" | "status" => {
+            Some(INTERFACES_COLLECTOR)
+        }
+        "cpu_usage" => Some("cpu"),
+        "memory_usage" => Some("memory"),
+        "sensor" => Some("sensors"),
+        _ => None,
+    }
+}
+
+/// O equipamento respondeu, mas a leitura de que o monitor depende falhou: não
+/// se sabe o estado — e não saber não é queda.
+fn unread_measurement_result(
+    detail: Option<&String>,
+) -> (MonitorStatus, String, serde_json::Value) {
+    let detail = detail.map_or("", String::as_str);
+    (
+        MonitorStatus::Unknown,
+        format!("O equipamento respondeu, mas esta leitura SNMP falhou agora: {detail}"),
+        serde_json::json!({ "reason": "collector_failed", "error": detail }),
+    )
 }
 
 fn missing_measurement_result(measurement: &str) -> (MonitorStatus, String, serde_json::Value) {
@@ -1822,6 +1970,7 @@ fn build_traffic_metrics(
     }
     let pending = [("inBps", rates.in_bps), ("outBps", rates.out_bps)]
         .into_iter()
+        .filter_map(|(name, value)| value.map(|value| (name, value)))
         .map(|(name, value)| PendingMetric {
             device_id,
             interface_id: Some(interface_id),
@@ -2497,6 +2646,7 @@ mod tests {
             metrics_recorded: 1,
             links_resolved: 0,
             reboot_detected: false,
+            interface_indexes: HashMap::new(),
             interface_rates: HashMap::new(),
         };
 
@@ -2620,5 +2770,144 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored.len(), 180);
+    }
+
+    /// Contador zerado sem reboot: não há taxa a afirmar — nem pico, nem "0 bps".
+    #[test]
+    fn contador_zerado_sem_reboot_vira_lacuna_e_nao_zero() {
+        let agora = Utc::now();
+        let anterior = OctetReading {
+            in_octets: 9_000_000,
+            out_octets: 9_000_000,
+            recorded_at: agora - chrono::Duration::seconds(15),
+        };
+        let (pendentes, _) = build_traffic_metrics(
+            1,
+            7,
+            &trafego(10, 9_001_500, agora),
+            Some(anterior),
+            None,
+            None,
+        );
+        let series: Vec<&str> = pendentes.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(series, vec!["outBps"]);
+    }
+
+    /// Fora do ar por horas e religado: o uptime já passou do anterior, mas o
+    /// equipamento reiniciou depois da última leitura.
+    #[test]
+    fn reboot_durante_queda_longa_e_reconhecido() {
+        let agora = Utc::now();
+        let anterior = OctetReading {
+            in_octets: 4_000_000_000,
+            out_octets: 4_000_000_000,
+            recorded_at: agora - chrono::Duration::hours(10),
+        };
+        let mut atual = trafego(10, 10, agora);
+        atual.counter_bits = 32;
+        // Uptime anterior: 1 min; atual: 5 h (em centésimos de segundo).
+        let (pendentes, reboot) =
+            build_traffic_metrics(1, 7, &atual, Some(anterior), Some(6_000), Some(1_800_000));
+        assert!(reboot);
+        assert!(pendentes.is_empty());
+    }
+
+    /// O índice foi herdado por outra porta: MAC ou tipo diferentes negam.
+    #[test]
+    fn indice_nao_casa_portas_de_mac_ou_tipo_diferentes() {
+        assert_eq!(
+            casa(
+                vec![linha_completa(
+                    1,
+                    Some(5),
+                    "ether5",
+                    None,
+                    Some("00:11:22:33:44:55")
+                )],
+                vec![origem(5, "sfp1", None, Some("00:11:22:33:44:99"))],
+            ),
+            vec![None]
+        );
+        let mut linha = linha_de_teste(1, Some(5), "pppoe-wan");
+        linha.r#type = Some("23".into());
+        let mut nova = interface_de_teste(5, "vlan10");
+        nova.if_type = Some(135);
+        assert_eq!(casa(vec![linha], vec![nova]), vec![None]);
+    }
+
+    fn monitor_de_teste(configuration: serde_json::Value) -> monitors::Model {
+        monitors::Model {
+            id: 19,
+            interface_id: None,
+            name: "Interface pppoe-wan".into(),
+            r#type: "snmp".into(),
+            configuration,
+            device_id: Some(1),
+            probe_id: None,
+            interval_seconds: 60,
+            timeout_seconds: 5,
+            retry_count: 3,
+            enabled: true,
+            status: "up".into(),
+            last_run_at: None,
+            next_run_at: None,
+            created_at: Utc::now().fixed_offset(),
+            updated_at: Utc::now().fixed_offset(),
+        }
+    }
+
+    fn poll_de_teste(scan: SnmpScanResult) -> SnmpPollResult {
+        SnmpPollResult {
+            scan,
+            interfaces_synced: 0,
+            metrics_recorded: 0,
+            links_resolved: 0,
+            reboot_detected: false,
+            interface_rates: HashMap::new(),
+            interface_indexes: HashMap::new(),
+        }
+    }
+
+    /// A PPPoE caiu e o índice dela foi para outra interface: o monitor não
+    /// pode passar a medir a outra e dizer que está tudo no ar.
+    #[test]
+    fn interface_que_sumiu_nao_e_medida_pela_que_herdou_o_indice() {
+        let monitor = monitor_de_teste(serde_json::json!({
+            "ifIndex": 19, "ifName": "pppoe-wan", "metric": "interface_status"
+        }));
+        let poll = poll_de_teste(SnmpScanResult {
+            snmp_responded: true,
+            interfaces: vec![interface_de_teste(19, "wg-filial")],
+            ..Default::default()
+        });
+        let result = monitor_result_from_poll(&monitor, &poll, Utc::now(), Utc::now());
+        assert_eq!(result.status, MonitorStatus::Down);
+    }
+
+    /// A leitura das interfaces falhou: não se sabe se a porta caiu.
+    #[test]
+    fn falha_do_coletor_nao_vira_queda_do_monitor() {
+        let mut scan = SnmpScanResult {
+            snmp_responded: true,
+            ..Default::default()
+        };
+        for coletor in ["interfaces", "cpu", "memory", "sensors"] {
+            scan.collector_errors
+                .insert(coletor.into(), "tempo esgotado".into());
+        }
+        let poll = poll_de_teste(scan);
+        for metric in [
+            "interface_status",
+            "traffic",
+            "cpu_usage",
+            "memory_usage",
+            "sensor",
+        ] {
+            let monitor = monitor_de_teste(serde_json::json!({
+                "ifIndex": 19, "ifName": "pppoe-wan", "metric": metric, "sensorKey": "t"
+            }));
+            let result = monitor_result_from_poll(&monitor, &poll, Utc::now(), Utc::now());
+            assert_eq!(result.status, MonitorStatus::Unknown, "{metric}");
+        }
     }
 }

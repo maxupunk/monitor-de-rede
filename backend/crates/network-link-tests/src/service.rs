@@ -17,7 +17,7 @@ use super::{
     plan,
     repository::{self, Requester},
     runner::{Job, CANCELLED_TEXT},
-    view,
+    schedules, view,
 };
 use netmonitor_core::{
     models::link_tests,
@@ -178,6 +178,9 @@ pub async fn cancel(env: &LinkTestEnv, id: i64) -> AppResult<LinkTest> {
             }
         }
         txn.commit().await?;
+        if let Some(schedule_id) = test.schedule_id {
+            schedules::record_result(env, schedule_id, id, LinkTestStatus::Cancelled).await?;
+        }
     }
     let detail = repository::detail(&env.db, id).await?;
     if !guard::is_running(id) {

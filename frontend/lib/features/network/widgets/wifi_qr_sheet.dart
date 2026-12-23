@@ -18,10 +18,12 @@ String buildWifiQrPayload({
       .replaceAll('\\', r'\\')
       .replaceAll(';', r'\;')
       .replaceAll(',', r'\,')
-      .replaceAll(':', r'\:');
+      .replaceAll(':', r'\:')
+      .replaceAll('"', r'\"');
 
   final effectiveSec = password.isEmpty ? 'nopass' : security;
-  return 'WIFI:T:$effectiveSec;S:${esc(ssid)};P:${esc(password)};H:${hidden ? 'true' : 'false'};;';
+  final secret = effectiveSec == 'nopass' ? '' : esc(password);
+  return 'WIFI:T:$effectiveSec;S:${esc(ssid)};P:$secret;H:${hidden ? 'true' : 'false'};;';
 }
 
 /// Abre o sheet de QR Code Wi-Fi (suporta revelação efêmera `reveals: true` para admins, sem persistir senha).
@@ -104,9 +106,14 @@ class _WifiQrBodyState extends ConsumerState<_WifiQrBody> {
             action: widget.revealAction!,
             ssid: _ssidCtrl.text,
           );
-      if (mounted && secret != null) {
-        setState(() => _passCtrl.text = secret);
-      }
+      if (!mounted) return;
+      setState(() {
+        if (secret == null || secret.isEmpty) {
+          _revealError = 'O equipamento não devolveu a senha desta rede.';
+        } else {
+          _passCtrl.text = secret;
+        }
+      });
     } catch (err) {
       if (mounted) setState(() => _revealError = describeError(err));
     } finally {
@@ -118,7 +125,8 @@ class _WifiQrBodyState extends ConsumerState<_WifiQrBody> {
   Widget build(BuildContext context) {
     final isAdmin = ref.watch(authProvider).canManagePlugins;
     final ssid = _ssidCtrl.text.trim();
-    final qrData = ssid.isNotEmpty
+    final missingPassword = _security != 'nopass' && _passCtrl.text.isEmpty;
+    final qrData = ssid.isNotEmpty && !missingPassword
         ? buildWifiQrPayload(
             ssid: ssid,
             password: _passCtrl.text,
@@ -217,7 +225,7 @@ class _WifiQrBodyState extends ConsumerState<_WifiQrBody> {
             label: Text(
               _revealing
                   ? 'Consultando equipamento...'
-                  : 'Revelar senha atual (efêmero)',
+                  : 'Buscar a senha no equipamento',
             ),
           ),
         ],
@@ -234,15 +242,20 @@ class _WifiQrBodyState extends ConsumerState<_WifiQrBody> {
               onPressed: () => copyToClipboardWithFeedback(
                 context,
                 qrData,
-                message: 'Payload Wi-Fi copiado.',
+                message: 'Código da rede copiado.',
               ),
               icon: const Icon(Icons.copy, size: 16),
-              label: const Text('Copiar string Wi-Fi'),
+              label: const Text('Copiar código da rede'),
             ),
           ),
         ] else
-          const EmptyStateView(
-            title: 'Informe o SSID para gerar o QR Code',
+          EmptyStateView(
+            title: ssid.isEmpty
+                ? 'Informe o nome da rede para gerar o QR Code'
+                : 'Informe a senha da rede para gerar o QR Code',
+            description: ssid.isEmpty
+                ? null
+                : 'Se a rede não tem senha, escolha "Aberta (sem senha)".',
             icon: Icons.qr_code_2,
             tone: SemanticTone.plugin,
           ),

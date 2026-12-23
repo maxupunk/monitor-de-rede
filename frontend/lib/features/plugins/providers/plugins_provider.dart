@@ -177,6 +177,8 @@ class PluginsNotifier extends Notifier<PluginsState> {
     int? refreshDeviceId,
   }) async {
     final detail = await _repo.updatePlugin(id, pkg);
+    // Editar tira o plugin do ar: o aplicativo sai do menu junto.
+    await ref.read(pluginAppsProvider.notifier).fetchApps();
     return _afterChange(detail, refreshDeviceId: refreshDeviceId);
   }
 
@@ -194,6 +196,7 @@ class PluginsNotifier extends Notifier<PluginsState> {
     state = state.copyWith(
       library: state.library.where((p) => p.id != id).toList(growable: false),
     );
+    await ref.read(pluginAppsProvider.notifier).fetchApps();
     if (refreshDeviceId != null) await loadDevice(refreshDeviceId);
   }
 
@@ -243,17 +246,49 @@ class PluginsNotifier extends Notifier<PluginsState> {
 
   // --- Dispositivo ---
 
+  PluginRunView? _knownRun(int deviceId, int runId) =>
+      _recentFinished[runId] ?? state.runById(deviceId, runId);
+
+  /// O que chega depois pode ser mais velho: uma resposta HTTP pedida antes do
+  /// fim, ou o aviso de início fora de ordem. Execução terminada não volta a
+  /// "em andamento", e os passos já recebidos não somem.
+  PluginRunView _newest(PluginRunView? known, PluginRunView incoming) {
+    if (known == null || incoming.isFinished) return incoming;
+    if (known.isFinished) return known;
+    return known.transcript.length > incoming.transcript.length
+        ? incoming.copyWith(transcript: known.transcript)
+        : incoming;
+  }
+
+  void _storeView(int deviceId, DevicePluginsView view) {
+    final listed = view.runs.map((run) => run.id).toSet();
+    final newest = view.runs.fold<int>(
+      0,
+      (max, run) => run.id > max ? run.id : max,
+    );
+    final runs = <PluginRunView>[
+      // Começou depois de a resposta ser montada.
+      for (final run
+          in state.deviceViews[deviceId]?.runs ?? const <PluginRunView>[])
+        if (run.id > newest && !listed.contains(run.id)) run,
+      for (final run in view.runs) _newest(_knownRun(deviceId, run.id), run),
+    ];
+    state = state.copyWith(
+      deviceViews: <int, DevicePluginsView>{
+        ...state.deviceViews,
+        deviceId: view.copyWith(
+          runs: List<PluginRunView>.unmodifiable(runs.take(_runsLimit)),
+        ),
+      },
+    );
+  }
+
   Future<void> loadDevice(int deviceId) async {
     state = state.copyWith(deviceLoading: true, clearError: true);
     try {
       final view = await _repo.fetchDevicePlugins(deviceId);
-      state = state.copyWith(
-        deviceViews: <int, DevicePluginsView>{
-          ...state.deviceViews,
-          deviceId: view,
-        },
-        deviceLoading: false,
-      );
+      _storeView(deviceId, view);
+      state = state.copyWith(deviceLoading: false);
     } catch (err) {
       state = state.copyWith(
         deviceLoading: false,
@@ -267,23 +302,13 @@ class PluginsNotifier extends Notifier<PluginsState> {
 
   Future<void> installPlugin(int deviceId, int pluginId) async {
     final view = await _repo.installOnDevice(deviceId, pluginId);
-    state = state.copyWith(
-      deviceViews: <int, DevicePluginsView>{
-        ...state.deviceViews,
-        deviceId: view,
-      },
-    );
+    _storeView(deviceId, view);
     await ref.read(pluginAppsProvider.notifier).fetchApps();
   }
 
   Future<void> uninstallPlugin(int deviceId, int pluginId) async {
     final view = await _repo.uninstallFromDevice(deviceId, pluginId);
-    state = state.copyWith(
-      deviceViews: <int, DevicePluginsView>{
-        ...state.deviceViews,
-        deviceId: view,
-      },
-    );
+    _storeView(deviceId, view);
     await ref.read(pluginAppsProvider.notifier).fetchApps();
   }
 
@@ -352,7 +377,8 @@ class PluginsNotifier extends Notifier<PluginsState> {
   Future<void> cancelRun(int runId) => _repo.cancelRun(runId);
 
   Future<PluginRunView> fetchRun(int runId) async {
-    final run = await _repo.fetchRun(runId);
+    final fetched = await _repo.fetchRun(runId);
+    final run = _newest(_knownRun(fetched.deviceId, runId), fetched);
     state = state.copyWith(
       looseRuns: <int, PluginRunView>{...state.looseRuns, run.id: run},
     );
@@ -367,8 +393,15 @@ class PluginsNotifier extends Notifier<PluginsState> {
     _finishWaiters
         .putIfAbsent(runId, () => <Completer<PluginRunView>>[])
         .add(completer);
-    final current = await fetchRun(runId);
-    if (current.isFinished) _settleRun(current);
+    try {
+      final current = await fetchRun(runId);
+      if (current.isFinished) _settleRun(current);
+    } catch (_) {
+      final waiters = _finishWaiters[runId]?..remove(completer);
+      if (waiters != null && waiters.isEmpty) _finishWaiters.remove(runId);
+      // O fim pode ter chegado pelo SSE enquanto a leitura falhava.
+      if (!completer.isCompleted) rethrow;
+    }
     return completer.future;
   }
 
@@ -387,22 +420,58 @@ class PluginsNotifier extends Notifier<PluginsState> {
   Future<void> respondApproval(String key, {required bool approved}) async {
     try {
       await _repo.respondApproval(key, approved: approved);
-    } finally {
-      state = state.copyWith(
-        pendingApprovals: state.pendingApprovals
-            .where((a) => a.key != key)
-            .toList(growable: false),
-      );
+    } on ApiException catch (err) {
+      // Só sai da fila o que o servidor não espera mais desta pessoa: numa
+      // falha de rede o acesso continua parado, à espera da resposta.
+      if (err.isNotFound || err.isForbidden) _dropApproval(key);
+      rethrow;
     }
+    _dropApproval(key);
+  }
+
+  void _dropApproval(String key) {
+    state = state.copyWith(
+      pendingApprovals: state.pendingApprovals
+          .where((a) => a.key != key)
+          .toList(growable: false),
+    );
   }
 
   // --- Handlers SSE (7 eventos de plugins + stream:connected) ---
 
+  /// O SSE (re)conectou: os pedidos pendentes voltam pelo snapshot, e o que
+  /// estava em andamento é relido **uma vez** — o fim pode ter passado
+  /// enquanto a conexão estava fora.
   void resetApprovals() {
     state = state.copyWith(pendingApprovals: const <PluginApprovalRequest>[]);
+    unawaited(_resyncRunning());
+    unawaited(ref.read(pluginAppsProvider.notifier).resyncRunning());
   }
 
-  void _upsertRun(PluginRunView run) {
+  Future<void> _resyncRunning() async {
+    final pending = <int>{
+      ..._finishWaiters.keys,
+      for (final view in state.deviceViews.values)
+        for (final run in view.runs)
+          if (!run.isFinished) run.id,
+      for (final run in state.looseRuns.values)
+        if (!run.isFinished) run.id,
+    };
+    await Future.wait<void>(
+      pending.map((runId) async {
+        try {
+          final run = await _repo.fetchRun(runId);
+          if (!ref.mounted) return;
+          run.isFinished ? _finishRun(run) : _upsertRun(run);
+        } catch (_) {
+          // Continua como está: o próximo aviso ou reconexão resolve.
+        }
+      }),
+    );
+  }
+
+  void _upsertRun(PluginRunView incoming) {
+    final run = _newest(_knownRun(incoming.deviceId, incoming.id), incoming);
     var nextLoose = state.looseRuns;
     if (nextLoose.containsKey(run.id)) {
       nextLoose = <int, PluginRunView>{...nextLoose, run.id: run};
@@ -481,7 +550,11 @@ class PluginsNotifier extends Notifier<PluginsState> {
   void applyRunFinished(Map<String, dynamic> data) {
     final raw = data['run'];
     if (raw is! Map) return;
-    var finished = PluginRunView.fromJson(asJsonMap(raw));
+    _finishRun(PluginRunView.fromJson(asJsonMap(raw)));
+  }
+
+  void _finishRun(PluginRunView run) {
+    var finished = run;
     final prev = state.runById(finished.deviceId, finished.id);
     if (finished.pluginName == null && prev?.pluginName != null) {
       finished = finished.copyWith(pluginName: prev!.pluginName);

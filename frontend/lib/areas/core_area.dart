@@ -7,7 +7,7 @@ import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/navigation/nav_models.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
-import 'package:netmonitor_app/features/core/models/alert_models.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/features/core/presentation/alerts/alerts_page.dart';
 import 'package:netmonitor_app/features/core/presentation/audit/audit_page.dart';
 import 'package:netmonitor_app/features/core/presentation/backup/backup_page.dart';
@@ -30,6 +30,21 @@ import 'package:netmonitor_app/features/core/providers/logs_provider.dart';
 import 'package:netmonitor_app/features/core/providers/maintenance_windows_provider.dart';
 import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
 import 'package:netmonitor_app/features/core/providers/scheduled_tasks_provider.dart';
+
+void _scheduleCoreResync(Ref ref, SseBus bus) {
+  bus.scheduleRefresh(
+    'core_alerts_resync',
+    ref.read(alertsProvider.notifier).refreshLoaded,
+  );
+  bus.scheduleRefresh(
+    'core_monitors_resync',
+    ref.read(monitorsProvider.notifier).refreshLoaded,
+  );
+  bus.scheduleRefresh(
+    'maintenance_windows',
+    ref.read(maintenanceWindowsProvider.notifier).refreshIfLoaded,
+  );
+}
 
 int _extractAlertId(Map<String, dynamic> data) =>
     parseIntOrNull(data['id'] ?? data['alertEventId']) ?? 0;
@@ -403,6 +418,17 @@ final AreaContribution coreArea = AreaContribution(
   deviceDetailTabs: buildCoreDeviceDetailTabs(),
   shellOverlays: <WidgetBuilder>[(_) => const OnboardingShellOverlay()],
   sseBuilder: (ref) => <String, SseRoute>{
+    // O que mudou com o stream fora do ar não é reenviado: ao voltar (ou ao
+    // perder eventos), o que já estava em alguma tela é lido de novo, uma vez.
+    for (final type in const <String>['stream:connected', 'stream:resync'])
+      type: SseRoute(
+        ephemeral: true,
+        handle: (_, _, bus) => _scheduleCoreResync(ref, bus),
+      ),
+    'device:status': SseRoute(
+      handle: (data, _, _) =>
+          ref.read(monitorsProvider.notifier).applyDeviceStatus(data),
+    ),
     'areas:updated': SseRoute(
       handle: (data, _, _) => ref.read(areasProvider.notifier).apply(data),
     ),
@@ -416,8 +442,9 @@ final AreaContribution coreArea = AreaContribution(
     'monitor:result': SseRoute(
       handle: (data, _, _) {
         final notifier = ref.read(monitorsProvider.notifier);
-        notifier.applyRealtimeResult(data);
-        notifier.applyRealtimeMetrics(data);
+        if (notifier.applyRealtimeResult(data)) {
+          notifier.applyRealtimeMetrics(data);
+        }
       },
     ),
     'metric:recorded': SseRoute(
@@ -433,13 +460,8 @@ final AreaContribution coreArea = AreaContribution(
       handle: (data, event, bus) {
         final notifier = ref.read(alertsProvider.notifier);
         bus.scheduleRefresh('alerts', notifier.fetchActiveAlerts);
-        notifier.upsertAlertEvent(
-          AlertEvent.fromJson(<String, dynamic>{
-            ...data,
-            'createdAt':
-                data['createdAt'] ?? data['startedAt'] ?? event.timestamp,
-          }),
-        );
+        bus.scheduleRefresh('alerts_rca', notifier.refreshRootCauseIfLoaded);
+        notifier.applyRealtimeAlert(data, receivedAt: event.timestamp);
       },
     ),
     'alert:decider_triage': SseRoute(
@@ -469,18 +491,20 @@ final AreaContribution coreArea = AreaContribution(
       },
     ),
     'alert:updated': SseRoute(
-      handle: (data, _, _) => ref
+      handle: (data, event, _) => ref
           .read(alertsProvider.notifier)
-          .upsertAlertEvent(AlertEvent.fromJson(data)),
+          .applyRealtimeAlert(data, receivedAt: event.timestamp),
     ),
     'alert:resolved': SseRoute(
-      handle: (data, _, _) => ref
-          .read(alertsProvider.notifier)
-          .patchAlertEvent(
-            _extractAlertId(data),
-            status: 'resolved',
-            resolvedAt: data['resolvedAt'] as String?,
-          ),
+      handle: (data, _, bus) {
+        final notifier = ref.read(alertsProvider.notifier);
+        bus.scheduleRefresh('alerts_rca', notifier.refreshRootCauseIfLoaded);
+        notifier.patchAlertEvent(
+          _extractAlertId(data),
+          status: 'resolved',
+          resolvedAt: data['resolvedAt'] as String?,
+        );
+      },
     ),
     'alert:acknowledged': SseRoute(
       handle: (data, _, _) => ref
@@ -500,16 +524,18 @@ final AreaContribution coreArea = AreaContribution(
             silencedUntil: data['silencedUntil'] as String?,
           ),
     ),
-    'alert_rule:created': SseRoute(
-      handle: (data, _, _) => ref
-          .read(alertsProvider.notifier)
-          .upsertAlertRule(AlertRule.fromJson(data)),
-    ),
-    'alert_rule:updated': SseRoute(
-      handle: (data, _, _) => ref
-          .read(alertsProvider.notifier)
-          .upsertAlertRule(AlertRule.fromJson(data)),
-    ),
+    for (final type in const <String>[
+      'alert_rule:created',
+      'alert_rule:updated',
+    ])
+      type: SseRoute(
+        handle: (data, _, bus) {
+          final notifier = ref.read(alertsProvider.notifier);
+          if (notifier.applyRealtimeRule(data)) {
+            bus.scheduleRefresh('alert_rules', notifier.refreshRulesIfLoaded);
+          }
+        },
+      ),
     'alert_rule:deleted': SseRoute(
       handle: (data, _, _) {
         final id = (data['id'] as num?)?.toInt();
@@ -523,7 +549,7 @@ final AreaContribution coreArea = AreaContribution(
     'maintenance_windows:updated': SseRoute(
       handle: (_, _, bus) {
         final notifier = ref.read(maintenanceWindowsProvider.notifier);
-        bus.scheduleRefresh('maintenance_windows', notifier.fetchWindows);
+        bus.scheduleRefresh('maintenance_windows', notifier.refreshIfLoaded);
       },
     ),
     'backup_plan:updated': SseRoute(

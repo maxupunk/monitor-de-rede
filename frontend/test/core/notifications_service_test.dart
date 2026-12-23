@@ -535,6 +535,20 @@ void main() {
             timestamp: '2026-11-23T20:00:01Z',
           ),
         );
+        // Continua fora: é a mesma queda, já avisada na virada.
+        sse.dispatchForTest(
+          const SseEvent(
+            type: 'monitor:result',
+            data: <String, dynamic>{
+              'monitorId': 7,
+              'name': 'Link Antigo',
+              'status': 'down',
+              'previousStatus': 'down',
+              'statusChanged': false,
+            },
+            timestamp: '2026-11-23T20:00:01Z',
+          ),
+        );
         sse.dispatchForTest(
           const SseEvent(
             type: 'monitor:result',

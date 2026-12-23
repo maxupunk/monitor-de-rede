@@ -72,18 +72,30 @@ pub async fn send_push(
         .body(encrypted_body)
         .send()
         .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Erro de rede ao enviar Web Push: {e}")))?;
+        .map_err(|e| {
+            AppError::Internal(anyhow::anyhow!(
+                "Erro de rede ao enviar Web Push: {}",
+                e.without_url()
+            ))
+        })?;
 
+    // Só o servidor vai ao log: o caminho do endereço é o que permite enviar
+    // ao navegador inscrito.
+    let parsed = reqwest::Url::parse(endpoint).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(reqwest::Url::host_str)
+        .unwrap_or_default();
     let status = res.status();
     if status.is_success() {
-        debug!(endpoint, %status, "Web Push entregue ao Push Service com sucesso");
+        debug!(host, %status, "Web Push entregue ao Push Service com sucesso");
         Ok(PushOutcome::Success)
     } else if status == reqwest::StatusCode::GONE || status == reqwest::StatusCode::NOT_FOUND {
-        debug!(endpoint, %status, "Subscrição Web Push expirada ou cancelada");
+        debug!(host, %status, "Subscrição Web Push expirada ou cancelada");
         Ok(PushOutcome::Expired)
     } else {
         let err_body = res.text().await.unwrap_or_default();
-        warn!(endpoint, %status, err_body = %err_body, "Push Service rejeitou a requisição");
+        warn!(host, %status, err_body = %err_body, "Push Service rejeitou a requisição");
         Err(AppError::Internal(anyhow::anyhow!(
             "Push Service retornou status {}: {}",
             status,

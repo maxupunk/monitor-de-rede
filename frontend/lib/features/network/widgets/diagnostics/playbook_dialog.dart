@@ -1,11 +1,10 @@
-import 'dart:async';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:netmonitor_app/core/utils/error_utils.dart';
+import 'package:netmonitor_app/core/utils/network_address_utils.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/models/diagnostics_models.dart';
 import 'package:netmonitor_app/features/network/providers/diagnostics_provider.dart';
+import 'package:netmonitor_app/features/network/widgets/diagnostics/diagnostic_run.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -35,14 +34,12 @@ class _DiagnosticPlaybookBody extends ConsumerStatefulWidget {
 }
 
 class _DiagnosticPlaybookBodyState
-    extends ConsumerState<_DiagnosticPlaybookBody> {
+    extends ConsumerState<_DiagnosticPlaybookBody>
+    with DiagnosticRun {
   late String _playbookType;
   late final TextEditingController _targetCtrl;
-  bool _running = false;
-  String? _error;
   final List<PlaybookStepResult> _steps = <PlaybookStepResult>[];
   PlaybookSummary? _summary;
-  VoidCallback? _cancel;
 
   @override
   void initState() {
@@ -55,64 +52,67 @@ class _DiagnosticPlaybookBodyState
 
   @override
   void dispose() {
-    _cancel?.call();
     _targetCtrl.dispose();
     super.dispose();
   }
 
+  void _clearResult() {
+    clearRun();
+    _steps.clear();
+    _summary = null;
+  }
+
   Future<void> _run() async {
-    setState(() {
-      _running = true;
-      _error = null;
-      _steps.clear();
-      _summary = null;
-    });
-    try {
-      final target = _targetCtrl.text.trim();
-      final deviceIp = widget.device?.ipAddress?.trim();
-      final useDeviceId =
-          widget.device != null &&
-          (deviceIp == null || deviceIp.isEmpty || target == deviceIp);
-      final stream = ref
-          .read(diagnosticsServiceProvider)
-          .streamPlaybook(
-            playbookType: _playbookType,
-            target: target,
-            deviceId: useDeviceId ? widget.device?.id : null,
-            onCancelAvailable: (c) => _cancel = c,
-          );
-      await for (final evt in stream) {
-        if (!mounted) break;
-        final type = evt['type'] as String?;
-        if (type == 'step' && evt['step'] is Map) {
-          final step = PlaybookStepResult.fromJson(asJsonMap(evt['step']));
-          setState(() {
+    final target = _targetCtrl.text.trim();
+    final deviceIp = widget.device?.ipAddress?.trim();
+    final useDeviceId =
+        widget.device != null &&
+        (deviceIp == null || deviceIp.isEmpty || target == deviceIp);
+    if (_playbookType == 'device_reachability' &&
+        !useDeviceId &&
+        !isIpLiteral(target)) {
+      setState(() {
+        _clearResult();
+        runError = 'Informe um endereço IP válido (ex.: 192.168.0.10).';
+      });
+      return;
+    }
+    _clearResult();
+    await guardRun(
+      () => readEvents(
+        ref
+            .read(diagnosticsServiceProvider)
+            .streamPlaybook(
+              playbookType: _playbookType,
+              target: target,
+              deviceId: useDeviceId ? widget.device?.id : null,
+              onCancelAvailable: onCancelAvailable,
+            ),
+        finalType: 'done',
+        onEvent: (type, event) {
+          if (type == 'step' && event['step'] is Map) {
+            final step = PlaybookStepResult.fromJson(asJsonMap(event['step']));
             final idx = _steps.indexWhere((s) => s.stepIndex == step.stepIndex);
             if (idx >= 0) {
               _steps[idx] = step;
             } else {
               _steps.add(step);
             }
-          });
-        } else if (type == 'summary' && evt['summary'] is Map) {
-          setState(
-            () =>
-                _summary = PlaybookSummary.fromJson(asJsonMap(evt['summary'])),
-          );
-        } else if (type == 'error') {
-          setState(
-            () => _error =
-                (evt['message'] as String?) ?? 'Erro ao executar playbook.',
-          );
-        }
-      }
-    } catch (err) {
-      if (mounted) setState(() => _error = describeError(err));
-    } finally {
-      _cancel = null;
-      if (mounted) setState(() => _running = false);
-    }
+          } else if (type == 'summary' && event['summary'] is Map) {
+            _summary = PlaybookSummary.fromJson(asJsonMap(event['summary']));
+          }
+        },
+      ),
+    );
   }
+
+  String _asText() => <String>[
+    if (_summary != null) 'Veredito: ${_summary!.diagnosis}',
+    for (final step in _steps)
+      '${step.stepIndex + 1}. ${step.stepName}: ${step.message ?? step.description}',
+    if (_summary != null)
+      for (final rec in _summary!.recommendations) '- $rec',
+  ].join('\n');
 
   SemanticTone _toneOf(String status) => switch (status) {
     'success' => SemanticTone.success,
@@ -145,19 +145,24 @@ class _DiagnosticPlaybookBodyState
               ),
             ),
           ],
-          onChanged: _running
+          onChanged: running
               ? null
               : (v) {
-                  if (v != null) setState(() => _playbookType = v);
+                  if (v == null || v == _playbookType) return;
+                  // O resultado na tela é do outro diagnóstico.
+                  setState(() {
+                    _playbookType = v;
+                    _clearResult();
+                  });
                 },
         ),
         if (_playbookType == 'device_reachability') ...<Widget>[
           const SizedBox(height: 10),
           TextField(
             controller: _targetCtrl,
-            enabled: !_running,
+            enabled: !running,
             decoration: const InputDecoration(
-              labelText: 'IP ou Host alvo',
+              labelText: 'Endereço IP do alvo',
               hintText: 'Ex.: 192.168.1.1',
             ),
           ),
@@ -168,28 +173,25 @@ class _DiagnosticPlaybookBodyState
           runSpacing: 8,
           children: <Widget>[
             FilledButton.icon(
-              onPressed: _running ? null : _run,
-              icon: _running
+              onPressed: running ? null : _run,
+              icon: running
                   ? const SizedBox(
                       width: 16,
                       height: 16,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.play_arrow),
-              label: Text(_running ? 'Executando...' : 'Executar Playbook'),
+              label: Text(running ? 'Executando...' : 'Executar Playbook'),
             ),
-            if (_running)
+            if (running)
               OutlinedButton.icon(
-                onPressed: () => _cancel?.call(),
+                onPressed: stopRun,
                 icon: const Icon(Icons.stop),
                 label: const Text('Abortar'),
               ),
           ],
         ),
-        if (_error != null) ...<Widget>[
-          const SizedBox(height: 12),
-          NestedPanel(tone: SemanticTone.error, child: Text(_error!)),
-        ],
+        ...runNotices(),
         if (_steps.isNotEmpty) ...<Widget>[
           const SizedBox(height: 14),
           for (final step in _steps) ...<Widget>[
@@ -261,6 +263,10 @@ class _DiagnosticPlaybookBodyState
               ],
             ),
           ),
+        ],
+        if ((_steps.isNotEmpty || _summary != null) && !running) ...<Widget>[
+          const SizedBox(height: 8),
+          CopyResultButton(text: _asText),
         ],
       ],
     );

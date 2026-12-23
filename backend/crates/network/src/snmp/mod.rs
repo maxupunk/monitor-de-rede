@@ -8,3 +8,5 @@ pub mod decider_interfaces;
 pub mod interface_monitoring;
 pub mod profiles;
 pub mod service;
+#[cfg(test)]
+mod test_agent;

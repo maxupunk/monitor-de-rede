@@ -15,7 +15,7 @@ use crate::{
     services::shared::errors::AppResult,
 };
 
-use super::rollup::{truncate_to_hour, unrolled_since};
+use super::rollup::{measured_latency, truncate_to_hour, unrolled_since};
 
 /// Estatísticas consolidadas de uptime para um monitor em uma janela de tempo.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,16 +73,20 @@ impl UptimeStats {
     }
 
     fn recalculate_uptime(&mut self) {
-        self.uptime_percentage = if self.total_checks == 0 {
-            100.0
-        } else {
-            let decisive = self.up_checks + self.down_checks;
-            if decisive == 0 {
-                100.0
-            } else {
-                (self.up_checks as f64 * 1000.0 / decisive as f64).round() / 10.0
-            }
-        };
+        self.uptime_percentage = uptime_percentage(self.up_checks, self.down_checks);
+    }
+}
+
+/// Disponibilidade sobre as checagens conclusivas, com uma casa decimal.
+///
+/// Degradado e inconclusivo não contam como queda; sem nenhuma conclusiva, 100.
+#[must_use]
+pub fn uptime_percentage(up_checks: i64, down_checks: i64) -> f64 {
+    let decisive = up_checks + down_checks;
+    if decisive == 0 {
+        100.0
+    } else {
+        (up_checks as f64 * 1000.0 / decisive as f64).round() / 10.0
     }
 }
 
@@ -147,7 +151,7 @@ where
             "down" => partial_stats.down_checks += 1,
             _ => partial_stats.unknown_checks += 1,
         }
-        if let Some(latency) = row.latency_ms.filter(|value| value.is_finite()) {
+        if let Some(latency) = measured_latency(&row.status, row.latency_ms) {
             latency_sum += latency;
             latency_count += 1;
         }

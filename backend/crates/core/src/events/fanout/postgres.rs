@@ -53,6 +53,10 @@ const QUEUE: usize = 4_096;
 /// Silêncio na escuta antes de conferir a conexão.
 pub const KEEPALIVE: Duration = Duration::from_secs(30);
 
+/// Quanto esperar a resposta dessa conferência. Numa conexão meio-aberta o
+/// `SELECT 1` não falha: fica esperando, e a escuta morria calada.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Espera entre tentativas de reabrir a escuta.
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 
@@ -198,13 +202,20 @@ async fn listen_forever(db: DatabaseConnection, bus: EventBus) {
                 }
                 // Silêncio: confere a conexão pela própria escuta (o
                 // `try_recv` é cancel-safe).
-                Err(_) => match sqlx::query("SELECT 1").execute(&mut listener).await {
-                    Ok(_) => healthy_at = Some(Utc::now()),
-                    Err(error) => {
-                        tracing::warn!(%error, "escuta dos avisos sem resposta; reabrindo");
-                        break;
+                Err(_) => {
+                    let probe = sqlx::query("SELECT 1").execute(&mut listener);
+                    match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+                        Ok(Ok(_)) => healthy_at = Some(Utc::now()),
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "escuta dos avisos sem resposta; reabrindo");
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::warn!("escuta dos avisos pendurada; reabrindo");
+                            break;
+                        }
                     }
-                },
+                }
             }
         }
         tokio::time::sleep(RECONNECT_BACKOFF).await;

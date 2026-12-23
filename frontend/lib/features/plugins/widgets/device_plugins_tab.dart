@@ -365,6 +365,7 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
                   Expanded(child: Text(_actionError!)),
                   IconButton(
                     visualDensity: VisualDensity.compact,
+                    tooltip: 'Fechar aviso',
                     icon: const Icon(Icons.close, size: 16),
                     onPressed: () => setState(() => _actionError = null),
                   ),
@@ -425,7 +426,7 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
           else if (_section == 'credentials')
             _buildCredentialsSection(context, view, isAdmin)
           else
-            _buildHistorySection(context, view),
+            _buildHistorySection(context, view, isAdmin),
         ],
       ),
     );
@@ -460,7 +461,7 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
     return SectionCard(
       title: 'Credenciais de acesso',
       subtitle:
-          'Senhas nunca são exibidas; SSH suporta chave dedicada (ADR 016).',
+          'As senhas nunca são mostradas. No SSH, dá para usar uma chave só do NetMonitor.',
       icon: Icons.vpn_key_outlined,
       iconTone: SemanticTone.plugin,
       trailing: isCompact ? null : configureBtn,
@@ -527,7 +528,9 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
                             Text(
                               cred.dedicated
                                   ? 'Chave dedicada SSH (${dedicatedUser.isNotEmpty ? dedicatedUser : effectiveUser})'
-                                  : 'Armazenamento: ${cred.storage}${cred.sessionActive ? ' · Sessão ativa' : ''}',
+                                  : cred.sessionActive
+                                  ? 'A senha fica guardada só por um tempo e depois é pedida de novo.'
+                                  : 'A senha será pedida no próximo uso.',
                               style: context.textTheme.bodySmall?.copyWith(
                                 color: context.colorScheme.onSurfaceVariant,
                               ),
@@ -626,7 +629,11 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
     );
   }
 
-  Widget _buildHistorySection(BuildContext context, DevicePluginsView view) {
+  Widget _buildHistorySection(
+    BuildContext context,
+    DevicePluginsView view,
+    bool isAdmin,
+  ) {
     if (view.runs.isEmpty) {
       return const EmptyStateView(
         title: 'Nenhuma execução recente',
@@ -664,6 +671,21 @@ class _DevicePluginsTabState extends ConsumerState<DevicePluginsTab> {
                   ),
                   childrenPadding: const EdgeInsets.all(14),
                   children: <Widget>[
+                    if (isAdmin && !run.isFinished) ...<Widget>[
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: OutlinedButton(
+                          onPressed: () => _runPluginOp(
+                            () => ref
+                                .read(pluginsProvider.notifier)
+                                .cancelRun(run.id),
+                            successMessage: 'Pedido para parar enviado.',
+                          ),
+                          child: const Text('Parar'),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
                     if (run.error != null) ...<Widget>[
                       NestedPanel(
                         tone: SemanticTone.error,

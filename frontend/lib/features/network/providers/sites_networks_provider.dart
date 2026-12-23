@@ -13,22 +13,28 @@ class SitesState {
   const SitesState({
     this.items = const <SiteModel>[],
     this.loading = false,
+    this.loadError,
     this.error,
   });
 
   final List<SiteModel> items;
   final bool loading;
+
+  /// Falha ao carregar a lista; a de uma ação fica só em [error].
+  final String? loadError;
   final String? error;
 
   SitesState copyWith({
     List<SiteModel>? items,
     bool? loading,
+    String? loadError,
     String? error,
     bool clearError = false,
   }) {
     return SitesState(
       items: items ?? this.items,
       loading: loading ?? this.loading,
+      loadError: clearError ? null : (loadError ?? this.loadError),
       error: clearError ? null : (error ?? this.error),
     );
   }
@@ -49,7 +55,12 @@ class SitesNotifier extends Notifier<SitesState> {
         loading: false,
       );
     } catch (err) {
-      state = state.copyWith(loading: false, error: describeError(err));
+      final message = describeError(err);
+      state = state.copyWith(
+        loading: false,
+        loadError: message,
+        error: message,
+      );
     }
   }
 
@@ -111,11 +122,15 @@ class NetworksState {
     this.items = const <NetworkModel>[],
     this.loading = false,
     this.scanningId,
+    this.loadError,
     this.error,
   });
 
   final List<NetworkModel> items;
   final bool loading;
+
+  /// Falha ao carregar a lista; a de uma ação fica só em [error].
+  final String? loadError;
   final int? scanningId;
   final String? error;
 
@@ -124,10 +139,12 @@ class NetworksState {
     bool? loading,
     int? scanningId,
     bool clearScanningId = false,
+    String? loadError,
     String? error,
     bool clearError = false,
   }) {
     return NetworksState(
+      loadError: clearError ? null : (loadError ?? this.loadError),
       items: items ?? this.items,
       loading: loading ?? this.loading,
       scanningId: clearScanningId ? null : (scanningId ?? this.scanningId),
@@ -151,7 +168,12 @@ class NetworksNotifier extends Notifier<NetworksState> {
         loading: false,
       );
     } catch (err) {
-      state = state.copyWith(loading: false, error: describeError(err));
+      final message = describeError(err);
+      state = state.copyWith(
+        loading: false,
+        loadError: message,
+        error: message,
+      );
     }
   }
 
@@ -227,22 +249,27 @@ class ProbesState {
   const ProbesState({
     this.items = const <ProbeModel>[],
     this.loading = false,
+    this.loaded = false,
     this.testingId,
     this.error,
   });
 
   final List<ProbeModel> items;
   final bool loading;
+
+  /// A lista já foi lida: só então vazia é "nenhuma sonda".
+  final bool loaded;
   final int? testingId;
   final String? error;
 
-  int get onlineCount => items.where((p) => p.status == 'online').length;
+  int get onlineCount => items.where((p) => p.isOnline).length;
   int get offlineCount => items.where((p) => p.status == 'offline').length;
   int get revokedCount => items.where((p) => p.status == 'revoked').length;
 
   ProbesState copyWith({
     List<ProbeModel>? items,
     bool? loading,
+    bool? loaded,
     int? testingId,
     bool clearTestingId = false,
     String? error,
@@ -251,6 +278,7 @@ class ProbesState {
     return ProbesState(
       items: items ?? this.items,
       loading: loading ?? this.loading,
+      loaded: loaded ?? this.loaded,
       testingId: clearTestingId ? null : (testingId ?? this.testingId),
       error: clearError ? null : (error ?? this.error),
     );
@@ -270,26 +298,39 @@ class ProbesNotifier extends Notifier<ProbesState> {
           raw,
         ).map(ProbeModel.fromJson).toList(growable: false),
         loading: false,
+        loaded: true,
       );
     } catch (err) {
       state = state.copyWith(loading: false, error: describeError(err));
     }
   }
 
-  Future<bool> testProbe(int probeId) async {
-    state = state.copyWith(testingId: probeId, clearError: true);
+  /// A central não chama a sonda: responde 200 com o que sabe pelo sinal de
+  /// vida, e `alive: false` quando ela parou.
+  Future<({bool alive, String message})> testProbe(int probeId) async {
+    state = state.copyWith(testingId: probeId);
     try {
-      await ref.read(apiClientProvider).post<dynamic>('/probes/$probeId/test');
-      return true;
+      final raw = asJsonMap(
+        await ref
+            .read(apiClientProvider)
+            .post<dynamic>('/probes/$probeId/test'),
+      );
+      final alive = raw['alive'] == true;
+      return (
+        alive: alive,
+        message:
+            raw['message']?.toString() ??
+            (alive ? 'A sonda está respondendo.' : 'A sonda não respondeu.'),
+      );
     } catch (err) {
-      state = state.copyWith(error: describeError(err));
-      return false;
+      return (alive: false, message: describeError(err));
     } finally {
       state = state.copyWith(clearTestingId: true);
     }
   }
 
-  Future<bool> revokeProbe(int probeId) async {
+  /// `null` quando revogou; senão, o motivo da falha.
+  Future<String?> revokeProbe(int probeId) async {
     try {
       await ref
           .read(apiClientProvider)
@@ -299,10 +340,9 @@ class ProbesNotifier extends Notifier<ProbesState> {
             .map((p) => p.id == probeId ? p.copyWith(status: 'revoked') : p)
             .toList(growable: false),
       );
-      return true;
+      return null;
     } catch (err) {
-      state = state.copyWith(error: describeError(err));
-      return false;
+      return describeError(err);
     }
   }
 
@@ -332,6 +372,17 @@ final probesProvider = NotifierProvider<ProbesNotifier, ProbesState>(
 
 // ── Discovery ─────────────────────────────────────────────────────────────────
 
+/// O que aconteceu com cada equipamento de uma adoção em lote.
+@immutable
+class BatchAdoptResult {
+  const BatchAdoptResult({required this.created, required this.failures});
+
+  final int created;
+  final List<({String host, String reason})> failures;
+
+  int get total => created + failures.length;
+}
+
 @immutable
 class DiscoveryState {
   const DiscoveryState({
@@ -342,6 +393,7 @@ class DiscoveryState {
     this.loading = false,
     this.starting = false,
     this.loadingConflicts = false,
+    this.conflictsError,
     this.error,
   });
 
@@ -352,6 +404,9 @@ class DiscoveryState {
   final bool loading;
   final bool starting;
   final bool loadingConflicts;
+
+  /// A última busca de conflitos falhou: a lista em tela não é confiável.
+  final String? conflictsError;
   final String? error;
 
   bool get isScanning => starting || scan.isActive;
@@ -364,6 +419,8 @@ class DiscoveryState {
     bool? loading,
     bool? starting,
     bool? loadingConflicts,
+    String? conflictsError,
+    bool clearConflictsError = false,
     String? error,
     bool clearError = false,
   }) {
@@ -375,6 +432,9 @@ class DiscoveryState {
       loading: loading ?? this.loading,
       starting: starting ?? this.starting,
       loadingConflicts: loadingConflicts ?? this.loadingConflicts,
+      conflictsError: clearConflictsError
+          ? null
+          : (conflictsError ?? this.conflictsError),
       error: clearError ? null : (error ?? this.error),
     );
   }
@@ -423,13 +483,18 @@ class DiscoveryNotifier extends Notifier<DiscoveryState> {
           raw,
         ).map(NetworkConflictModel.fromJson).toList(growable: false),
         loadingConflicts: false,
+        clearConflictsError: true,
       );
-    } catch (_) {
-      state = state.copyWith(loadingConflicts: false);
+    } catch (err) {
+      state = state.copyWith(
+        loadingConflicts: false,
+        conflictsError: describeError(err),
+      );
     }
   }
 
-  Future<int> checkConflicts() async {
+  /// Quantos conflitos existem agora, ou `null` se a verificação falhou.
+  Future<int?> checkConflicts() async {
     state = state.copyWith(loadingConflicts: true, clearError: true);
     try {
       final raw = await ref
@@ -439,14 +504,18 @@ class DiscoveryNotifier extends Notifier<DiscoveryState> {
       final parsed = asJsonMapList(
         map['conflicts'],
       ).map(NetworkConflictModel.fromJson).toList(growable: false);
-      state = state.copyWith(conflicts: parsed, loadingConflicts: false);
+      state = state.copyWith(
+        conflicts: parsed,
+        loadingConflicts: false,
+        clearConflictsError: true,
+      );
       return parsed.length;
     } catch (err) {
       state = state.copyWith(
         loadingConflicts: false,
         error: describeError(err),
       );
-      return 0;
+      return null;
     }
   }
 
@@ -466,14 +535,14 @@ class DiscoveryNotifier extends Notifier<DiscoveryState> {
     }
   }
 
-  Future<int> adoptHostsBatch({
+  Future<BatchAdoptResult> adoptHostsBatch({
     required List<StreamedDiscoveryHost> hosts,
     required Set<String> selectedIps,
     int? networkId,
     int? siteId,
   }) async {
-    if (selectedIps.isEmpty) return 0;
     var created = 0;
+    final failures = <({String host, String reason})>[];
     final devicesNotifier = ref.read(devicesProvider.notifier);
     for (final host in hosts) {
       if (!selectedIps.contains(host.ipAddress)) continue;
@@ -492,9 +561,17 @@ class DiscoveryNotifier extends Notifier<DiscoveryState> {
           'snmpProfileId': ?host.snmpProfileId,
         },
       });
-      if (res != null) created++;
+      if (res != null) {
+        created++;
+      } else {
+        failures.add((
+          host: host.bestName,
+          reason:
+              ref.read(devicesProvider).error ?? 'Não foi possível cadastrar.',
+        ));
+      }
     }
-    return created;
+    return BatchAdoptResult(created: created, failures: failures);
   }
 
   Future<bool> cancelScan() async {
@@ -541,6 +618,7 @@ class DiscoveryNotifier extends Notifier<DiscoveryState> {
         conflicts: asJsonMapList(
           data['conflicts'],
         ).map(NetworkConflictModel.fromJson).toList(growable: false),
+        clearConflictsError: true,
       );
     } else {
       fetchConflicts();

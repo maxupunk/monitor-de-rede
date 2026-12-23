@@ -53,6 +53,10 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
   late TextEditingController _usageCtrl;
   late TextEditingController _testsCtrl;
 
+  /// O que já está gravado: um plugin novo passa a existir no primeiro
+  /// "Salvar", mesmo que os testes depois falhem — salvar de novo o atualiza.
+  late PluginDetail? _saved = widget.existing;
+
   bool _exclusive = false;
   bool _saving = false;
   bool _previewing = false;
@@ -80,9 +84,9 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
               'actions': <Map<String, dynamic>>[
                 <String, dynamic>{
                   'id': 'detect',
-                  'label': 'Detectar equipamento',
-                  'kind': 'read',
-                  'params': <dynamic>[],
+                  'title': 'Detectar equipamento',
+                  'effect': 'read',
+                  'output': 'kv',
                 },
               ],
             },
@@ -97,12 +101,25 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
     _usageCtrl = TextEditingController(
       text:
           pkg?.usage ??
-          '# Uso\n\nDescreva o que este plugin consulta ou altera.',
+          '## Detectar equipamento\n\nDescreva o que este plugin consulta ou altera.',
     );
     _testsCtrl = TextEditingController(
       text: encoder.convert(
         pkg?.tests ??
-            <String, dynamic>{'unit': <dynamic>[], 'functional': <dynamic>[]},
+            <String, dynamic>{
+              'unit': <dynamic>[
+                <String, dynamic>{
+                  'action': 'detect',
+                  'expect': <String, dynamic>{'compatible': true},
+                },
+              ],
+              'functional': <dynamic>[
+                <String, dynamic>{
+                  'action': 'detect',
+                  'expectKeys': <String>['compatible'],
+                },
+              ],
+            },
       ),
     );
     _exclusive = widget.exclusiveDeviceId != null;
@@ -179,7 +196,8 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
     });
     try {
       PluginDetail detail;
-      if (widget.existing == null) {
+      final saved = _saved;
+      if (saved == null) {
         detail = await ref
             .read(pluginsProvider.notifier)
             .createPlugin(
@@ -191,11 +209,12 @@ class _PluginEditorBodyState extends ConsumerState<_PluginEditorBody>
         detail = await ref
             .read(pluginsProvider.notifier)
             .updatePlugin(
-              widget.existing!.summary.id,
+              saved.summary.id,
               pkg,
               refreshDeviceId: widget.exclusiveDeviceId,
             );
       }
+      _saved = detail;
       if (runTestsAfter) {
         await ref
             .read(pluginsProvider.notifier)

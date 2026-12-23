@@ -441,7 +441,8 @@ async fn end_to_end(
             Some(path) => full_route(env, &path).await?,
             None => {
                 warnings.push(format!(
-                    "Não há caminho conhecido no mapa entre {} e {}: a medição roda assim mesmo,                      sem o desenho do caminho",
+                    "Não há caminho conhecido no mapa entre {} e {}: a medição roda assim mesmo, \
+                     sem o desenho do caminho",
                     origin.view.name, destination.view.name
                 ));
                 Route::default()

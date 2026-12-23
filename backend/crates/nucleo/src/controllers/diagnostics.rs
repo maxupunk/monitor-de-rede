@@ -101,6 +101,10 @@ async fn traceroute(Json(input): Json<TracerouteInput>) -> AppResult<Response> {
                 "avgRttMs": h.avg_rtt_ms,
                 "status": h.status
             }),
+            TracerouteEvent::Error(message) => serde_json::json!({
+                "type": "error",
+                "message": message
+            }),
             TracerouteEvent::Done => serde_json::json!({ "type": "done" }),
         };
         Ok::<Bytes, Infallible>(Bytes::from(line.to_string() + "\n"))
@@ -218,7 +222,11 @@ async fn lan_download(Query(query): Query<LanDownloadQuery>) -> AppResult<Respon
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, total_bytes.to_string())
-        .header(header::CACHE_CONTROL, "no-cache, no-store")
+        // Os bytes são todos iguais: comprimidos (o middleware da API ou o
+        // proxy), 25 MB viram uns 25 KB e a tela mostraria a velocidade do
+        // gzip, não a da rede.
+        .header(header::CONTENT_ENCODING, "identity")
+        .header(header::CACHE_CONTROL, "no-cache, no-store, no-transform")
         .body(Body::from_stream(stream))
         .map_err(|err| AppError::Internal(err.into()))
 }

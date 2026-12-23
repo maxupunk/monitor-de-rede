@@ -55,6 +55,8 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 libc = { version = "0.2" }
 
 [dev-dependencies]
+# `start_paused` nos testes de prazo da liderança.
+tokio = { workspace = true, features = ["test-util"] }
 loco-rs = { workspace = true, features = ["testing"] }
 tower = { version = "0.5", features = ["util"] }
 serial_test = { version = "4.0" }

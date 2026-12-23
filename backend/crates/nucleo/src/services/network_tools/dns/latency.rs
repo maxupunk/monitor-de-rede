@@ -156,9 +156,9 @@ pub fn parse_server_address(raw: &str) -> AppResult<(String, u16)> {
     // Um único ':' é host:port; mais de um é IPv6 sem colchetes.
     if raw.matches(':').count() == 1 {
         if let Some((host, port)) = raw.rsplit_once(':') {
-            if let Ok(port) = parse_port(port) {
-                return Ok((host.to_string(), port));
-            }
+            // Porta ruim é erro aqui: tratada como parte do nome, viraria uma
+            // falha de resolução que não diz o que corrigir.
+            return Ok((host.to_string(), parse_port(port)?));
         }
     }
     Ok((raw.to_string(), DEFAULT_DNS_PORT))
@@ -177,7 +177,7 @@ pub async fn measure_dns_lookup(options: DnsLookupOptions) -> DnsLookupSample {
         let query = wire::encode_query(&options.hostname, options.record_type)?;
         let timeout = Duration::from_millis(options.timeout_ms.clamp(200, 15_000));
         let (elapsed, message) = match options.protocol {
-            DnsProtocol::Udp => udp(&server, &query, timeout).await?,
+            DnsProtocol::Udp => udp_with_tcp_fallback(&server, &query, timeout).await?,
             DnsProtocol::Tcp => tcp(&server, &query, timeout).await?,
             DnsProtocol::Doh => doh(&server, &query, timeout).await?,
             DnsProtocol::System => system_lookup(&options.hostname, timeout).await?,
@@ -187,9 +187,11 @@ pub async fn measure_dns_lookup(options: DnsLookupOptions) -> DnsLookupSample {
     .await;
     match result {
         Ok((elapsed, message)) => {
-            let failed_rcode = matches!(
+            // NXDOMAIN é resposta: o servidor sabe que o nome não existe. Os
+            // demais códigos dizem que ele não respondeu à pergunta.
+            let failed_rcode = !matches!(
                 message.metadata.response_code,
-                ResponseCode::ServFail | ResponseCode::Refused | ResponseCode::FormErr
+                ResponseCode::NoError | ResponseCode::NXDomain
             );
             let response_msg = wire::response_message(&message);
             DnsLookupSample {
@@ -256,6 +258,26 @@ async fn udp(server: &str, query: &[u8], timeout: Duration) -> AppResult<(Durati
     })
     .await
     .map_err(|_| AppError::BusinessRule("Tempo esgotado na consulta DNS".into()))?
+}
+/// Resposta que não coube no datagrama (bit TC) é refeita por TCP, como manda
+/// a RFC 7766. O tempo é o das duas consultas: é o que o cliente espera. Se o
+/// TCP não passar, vale a resposta cortada, que segue marcada como `truncated`.
+async fn udp_with_tcp_fallback(
+    server: &str,
+    query: &[u8],
+    timeout: Duration,
+) -> AppResult<(Duration, Message)> {
+    let (elapsed, message) = udp(server, query, timeout).await?;
+    if !message.metadata.truncation {
+        return Ok((elapsed, message));
+    }
+    match tcp(server, query, timeout).await {
+        Ok((more, full)) => Ok((elapsed + more, full)),
+        Err(error) => {
+            tracing::debug!(%error, server, "resposta DNS truncada e TCP indisponível");
+            Ok((elapsed, message))
+        }
+    }
 }
 async fn tcp(server: &str, query: &[u8], timeout: Duration) -> AppResult<(Duration, Message)> {
     let (host, port) = parse_server_address(server)?;
@@ -406,6 +428,106 @@ mod tests {
             parse_server_address("2001:db8::1").unwrap(),
             ("2001:db8::1".into(), 53)
         );
+    }
+
+    #[test]
+    fn porta_invalida_e_dita_e_nao_vira_nome() {
+        assert!(matches!(
+            parse_server_address("1.1.1.1:99999"),
+            Err(AppError::Validation(_))
+        ));
+        assert_eq!(
+            parse_server_address("dns.local:5353").unwrap(),
+            ("dns.local".into(), 5353)
+        );
+    }
+
+    /// Responde à consulta com o código e o bit TC pedidos; `answers` são
+    /// registros A.
+    fn reply(query: &[u8], code: ResponseCode, truncated: bool, answers: u8) -> Vec<u8> {
+        use hickory_proto::rr::{rdata::A, RData, Record};
+        let query = wire::decode_message(query).unwrap();
+        let mut message = Message::response(query.metadata.id, OpCode::Query);
+        message.metadata.response_code = code;
+        message.metadata.truncation = truncated;
+        let name = query.queries[0].name().clone();
+        message.add_query(query.queries[0].clone());
+        for last in 1..=answers {
+            message.add_answer(Record::from_rdata(
+                name.clone(),
+                60,
+                RData::A(A::new(192, 0, 2, last)),
+            ));
+        }
+        message.to_vec().unwrap()
+    }
+
+    async fn lookup(port: u16) -> DnsLookupSample {
+        measure_dns_lookup(DnsLookupOptions {
+            hostname: "exemplo.test".into(),
+            record_type: RecordType::A,
+            server: Some(format!("127.0.0.1:{port}")),
+            protocol: DnsProtocol::Udp,
+            doh_url: None,
+            timeout_ms: 2_000,
+        })
+        .await
+    }
+
+    /// Um servidor UDP que devolve sempre a mesma resposta.
+    async fn udp_server(code: ResponseCode, truncated: bool, answers: u8) -> u16 {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 1_024];
+            while let Ok((read, from)) = socket.recv_from(&mut buf).await {
+                let message = reply(&buf[..read], code, truncated, answers);
+                let _ = socket.send_to(&message, from).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn resposta_truncada_e_refeita_por_tcp() {
+        // Sem TCP do outro lado, vale a cortada — e ela se declara cortada.
+        let cut = lookup(udp_server(ResponseCode::NoError, true, 0).await).await;
+        assert!(cut.truncated && cut.answers.is_empty());
+
+        // A porta sorteada para o UDP pode estar tomada ou reservada no TCP.
+        let (port, listener) = loop {
+            let port = udp_server(ResponseCode::NoError, true, 0).await;
+            if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                break (port, listener);
+            }
+        };
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let size = stream.read_u16().await.unwrap();
+            let mut query = vec![0; usize::from(size)];
+            stream.read_exact(&mut query).await.unwrap();
+            let message = reply(&query, ResponseCode::NoError, false, 40);
+            stream
+                .write_u16(u16::try_from(message.len()).unwrap())
+                .await
+                .unwrap();
+            stream.write_all(&message).await.unwrap();
+        });
+        let full = lookup(port).await;
+        assert!(full.success && !full.truncated, "{full:?}");
+        assert_eq!(full.answers.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn servidor_que_nao_atende_a_consulta_nao_conta_como_sucesso() {
+        let missing = lookup(udp_server(ResponseCode::NXDomain, false, 0).await).await;
+        assert!(missing.success, "NXDOMAIN é resposta");
+        assert_eq!(missing.message, "Nome de domínio não encontrado");
+        for code in [ResponseCode::NotImp, ResponseCode::NotAuth] {
+            let refused = lookup(udp_server(code, false, 0).await).await;
+            assert!(!refused.success, "{code:?}");
+            assert!(refused.error.is_some());
+        }
     }
 
     #[test]

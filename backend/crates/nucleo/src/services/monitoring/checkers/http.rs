@@ -15,8 +15,12 @@ pub struct HttpConfig {
     pub url: String,
     #[serde(default = "default_method")]
     pub method: String,
-    #[serde(default = "default_codes")]
-    pub accepted_status_codes: Vec<u16>,
+    /// Lista explícita de códigos aceitos.
+    #[serde(default)]
+    pub accepted_status_codes: Option<Vec<u16>>,
+    /// O código esperado que o formulário do monitor grava.
+    #[serde(default)]
+    pub expected_status: Option<u16>,
     #[serde(default = "default_validate_certificate")]
     pub validate_certificate: bool,
     #[serde(default = "default_timeout_ms")]
@@ -28,9 +32,7 @@ pub struct HttpConfig {
 fn default_method() -> String {
     "GET".into()
 }
-fn default_codes() -> Vec<u16> {
-    vec![200, 201, 202, 204, 301, 302]
-}
+const DEFAULT_CODES: [u16; 6] = [200, 201, 202, 204, 301, 302];
 const fn default_validate_certificate() -> bool {
     true
 }
@@ -38,15 +40,57 @@ const fn default_timeout_ms() -> u64 {
     10_000
 }
 
-static DEFAULT_CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
-static DANGEROUS_CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
-
-fn default_client() -> &'static Result<Client, reqwest::Error> {
-    DEFAULT_CLIENT.get_or_init(|| Client::builder().build())
+impl HttpConfig {
+    /// Os códigos que contam como sucesso.
+    ///
+    /// O 200 é o valor de fábrica do formulário e quer dizer "sucesso", então
+    /// mantém a lista padrão; qualquer outro código foi uma escolha e vale
+    /// sozinho (um 401 esperado não aceita um 200, que seria a porta aberta).
+    fn accepted_codes(&self) -> Vec<u16> {
+        match (&self.accepted_status_codes, self.expected_status) {
+            (Some(codes), expected) => codes.iter().copied().chain(expected).collect(),
+            (None, Some(code)) if code != 200 => vec![code],
+            (None, _) => DEFAULT_CODES.to_vec(),
+        }
+    }
 }
 
-fn dangerous_client() -> &'static Result<Client, reqwest::Error> {
-    DANGEROUS_CLIENT.get_or_init(|| Client::builder().danger_accept_invalid_certs(true).build())
+/// Um cliente por combinação de validação do certificado e redirecionamento.
+static CLIENTS: [OnceLock<Result<Client, reqwest::Error>>; 4] = [const { OnceLock::new() }; 4];
+
+fn client(
+    validate_certificate: bool,
+    follow_redirects: bool,
+) -> &'static Result<Client, reqwest::Error> {
+    let slot = usize::from(validate_certificate) + 2 * usize::from(follow_redirects);
+    CLIENTS[slot].get_or_init(|| {
+        let mut builder = Client::builder()
+            .danger_accept_invalid_certs(!validate_certificate)
+            // Cada checagem abre a sua conexão: reaproveitar a anterior
+            // esconderia o DNS que mudou, o certificado que venceu e o
+            // servidor que parou de aceitar conexões novas.
+            .pool_max_idle_per_host(0);
+        if !follow_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        builder.build()
+    })
+}
+
+/// O erro com as causas: o texto do `reqwest` sozinho ("error sending
+/// request") não diz se foi DNS, certificado ou conexão recusada.
+fn describe(error: &reqwest::Error) -> String {
+    let error = error as &dyn std::error::Error;
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(current) = cause {
+        let text = current.to_string();
+        if !message.contains(&text) {
+            message = format!("{message}: {text}");
+        }
+        cause = current.source();
+    }
+    message
 }
 
 /// Implementação HTTP baseada em `reqwest` com TLS Rustls.
@@ -60,12 +104,10 @@ impl Checker for HttpChecker {
         let started_at = Utc::now();
         let method_upper = config.method.trim().to_ascii_uppercase();
         let method = Method::from_bytes(method_upper.as_bytes()).unwrap_or(Method::GET);
-        let client_source = if config.validate_certificate {
-            default_client()
-        } else {
-            dangerous_client()
-        };
-        let client = match client_source {
+        let accepted_codes = config.accepted_codes();
+        // Quem espera só redirecionamento quer ver o 3xx, não o destino dele.
+        let follow_redirects = !accepted_codes.iter().all(|code| (300..400).contains(code));
+        let client = match client(config.validate_certificate, follow_redirects) {
             Ok(client) => client.clone(),
             Err(error) => {
                 return failed_result(started_at, &config, method.as_str(), error.to_string())
@@ -97,7 +139,7 @@ impl Checker for HttpChecker {
                     .canonical_reason()
                     .unwrap_or("")
                     .to_string();
-                let accepted = config.accepted_status_codes.contains(&status_code);
+                let accepted = accepted_codes.contains(&status_code);
                 CheckResult {
                     success: accepted,
                     status: if accepted {
@@ -127,7 +169,7 @@ impl Checker for HttpChecker {
                     data: serde_json::json!({ "statusCode": status_code, "statusText": status_text }),
                 }
             }
-            Err(error) => failed_result(started_at, &config, method.as_str(), error.to_string()),
+            Err(error) => failed_result(started_at, &config, method.as_str(), describe(&error)),
         }
     }
 }
@@ -166,16 +208,71 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    #[tokio::test]
-    #[serial]
-    async fn clientes_http_sao_cacheados() {
-        let default_a = default_client();
-        let default_b = default_client();
-        assert!(std::ptr::eq(default_a, default_b));
+    #[test]
+    fn clientes_http_sao_cacheados() {
+        assert!(std::ptr::eq(client(true, true), client(true, true)));
+        assert!(!std::ptr::eq(client(true, true), client(false, true)));
+        assert!(!std::ptr::eq(client(true, true), client(true, false)));
+    }
 
-        let dangerous_a = dangerous_client();
-        let dangerous_b = dangerous_client();
-        assert!(std::ptr::eq(dangerous_a, dangerous_b));
+    async fn verificar(status_line: &str, extra: serde_json::Value) -> CheckResult {
+        let mut config = serde_json::json!({
+            "url": spawn_local_server(status_line, "x").await, "timeoutMs": 1_000
+        });
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        HttpChecker
+            .execute(serde_json::from_value(config).unwrap())
+            .await
+    }
+
+    #[tokio::test]
+    async fn o_codigo_esperado_do_formulario_e_respeitado() {
+        let esperado = |code: u16| serde_json::json!({ "expectedStatus": code });
+        let nao_autorizado = "HTTP/1.1 401 Unauthorized";
+        assert_eq!(
+            verificar(nao_autorizado, esperado(401)).await.status,
+            MonitorStatus::Up
+        );
+        assert_eq!(
+            verificar("HTTP/1.1 200 OK", esperado(401)).await.status,
+            MonitorStatus::Warning
+        );
+        assert_eq!(
+            verificar(nao_autorizado, esperado(200)).await.status,
+            MonitorStatus::Warning
+        );
+        // O 200 de fábrica continua aceitando os outros sucessos.
+        assert_eq!(
+            verificar("HTTP/1.1 204 No Content", esperado(200))
+                .await
+                .status,
+            MonitorStatus::Up
+        );
+    }
+
+    #[tokio::test]
+    async fn redirecionamento_esperado_nao_e_seguido() {
+        let redireciona = "HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:1/";
+        let result = verificar(redireciona, serde_json::json!({ "expectedStatus": 301 })).await;
+        assert_eq!(result.status, MonitorStatus::Up, "{:?}", result.message);
+        let seguido = verificar(redireciona, serde_json::json!({})).await;
+        assert_eq!(seguido.status, MonitorStatus::Down);
+    }
+
+    #[tokio::test]
+    async fn a_falha_diz_a_causa() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let config = serde_json::json!({ "url": format!("http://{addr}/"), "timeoutMs": 3_000 });
+        let result = HttpChecker
+            .execute(serde_json::from_value(config).unwrap())
+            .await;
+        let message = result.message.unwrap();
+        assert!(message.contains("tcp connect error"), "{message}");
     }
 
     #[tokio::test]
@@ -185,7 +282,8 @@ mod tests {
         let config = HttpConfig {
             url,
             method: "GET".into(),
-            accepted_status_codes: vec![200],
+            accepted_status_codes: Some(vec![200]),
+            expected_status: None,
             validate_certificate: true,
             timeout_ms: 1_000,
             headers: BTreeMap::new(),
@@ -209,7 +307,8 @@ mod tests {
         let config = HttpConfig {
             url,
             method: "GET".into(),
-            accepted_status_codes: vec![200],
+            accepted_status_codes: Some(vec![200]),
+            expected_status: None,
             validate_certificate: true,
             timeout_ms: 1_000,
             headers: BTreeMap::new(),

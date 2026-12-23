@@ -5,6 +5,7 @@
 //! ([`netmonitor_core::routines`]) e pelos grupos de monitores
 //! ([`netmonitor_core::monitoring::MonitorGroups`]).
 
+pub mod due;
 pub mod maintenance_runner;
 pub mod monitor_executor;
 
@@ -20,4 +21,6 @@ pub const ROLLUP_INTERVAL_SECONDS: i64 = 3_600;
 pub use maintenance_runner::{
     dispatch_notifications, rollup_monitor_results_if_due, run_data_pruner_if_due,
 };
-pub use monitor_executor::{execute_one, run_local_confirming_failure, MAX_RETRIES};
+pub use monitor_executor::{
+    execute_one, measure_on_probe, run_local_confirming_failure, MAX_RETRIES,
+};

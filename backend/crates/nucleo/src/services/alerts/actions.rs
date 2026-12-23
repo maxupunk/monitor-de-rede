@@ -87,6 +87,34 @@ pub async fn silence(
     Ok(saved)
 }
 
+/// Retira o silêncio antes do prazo e publica `alert:updated`. O booleano diz se
+/// havia silêncio a retirar; alerta resolvido fica como está.
+///
+/// # Errors
+///
+/// Propaga erro do banco.
+pub async fn unsilence(
+    ctx: &AppContext,
+    event: alert_events::Model,
+) -> AppResult<(alert_events::Model, bool)> {
+    let txn = begin_write(&ctx.db).await?;
+    let current = alert_events::Entity::find_by_id(event.id)
+        .one(&txn)
+        .await?
+        .unwrap_or(event);
+    let lifted = if current.status == AlertStatus::Resolved.as_str() {
+        None
+    } else {
+        silence::lift_silence(&txn, &current).await?
+    };
+    txn.commit().await?;
+    let Some(saved) = lifted else {
+        return Ok((current, false));
+    };
+    feed::publish(ctx, "alert:updated", feed::event_payload(&saved)).await;
+    Ok((saved, true))
+}
+
 /// Encerra o alerta à mão e publica `alert:resolved`.
 ///
 /// É a saída para o alerta que a central não tem como reverificar — o de

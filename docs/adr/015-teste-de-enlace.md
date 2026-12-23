@@ -160,8 +160,11 @@ sessão é de uso único e expira (TTL padrão 90 s). O compose publica
   `authenticate=no`. `stop` desfaz exatamente o que o `handle` diz.
 - **Limpeza garantida**: o orquestrador grava o `handle` pendente no banco
   **antes** de usar o servidor e chama `stop` em toda saída (sucesso, falha,
-  cancelamento). No boot, pernas interrompidas com limpeza pendente são
-  desfeitas.
+  cancelamento). O cancelamento não interrompe um `serve` em curso: sem o
+  `handle` não haveria como desfazer. No boot, pernas interrompidas com
+  limpeza pendente são desfeitas; o `stop` que falhou (equipamento fora do ar)
+  é refeito por uma rotina a cada 15 minutos, da perna mais nova para a mais
+  velha, com o equipamento reservado.
 - `iperf3 -s` no OpenWrt/Linux sobe em segundo plano numa porta escolhida pelo
   orquestrador (5201–5299) e o `stop` encerra pelo PID devolvido no `handle`.
 

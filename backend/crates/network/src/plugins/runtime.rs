@@ -73,7 +73,12 @@ const LIVE_GRACE: Duration = Duration::from_secs(30);
 const MAX_SAMPLES_PER_SECOND: u32 = 20;
 /// Taxa acima disto (10 Tbit/s) é leitura errada, não amostra.
 const MAX_BPS: f64 = 1e13;
-const CANCELLED: &str = "execução cancelada pelo operador";
+pub(super) const CANCELLED: &str = "execução cancelada pelo operador";
+pub(super) const OUT_OF_TIME: &str = "a execução passou do tempo limite";
+/// Prazo do consolidado de uma frota: cálculo puro, sem equipamento.
+const REDUCE_DEADLINE: Duration = Duration::from_secs(60);
+/// De quanto em quanto tempo o `sleep` do script confere se deve parar.
+const SLEEP_SLICE: Duration = Duration::from_millis(50);
 const PASSWORD_PLACEHOLDER: &str = "{{password}}";
 const USERNAME_PLACEHOLDER: &str = "{{username}}";
 
@@ -441,7 +446,11 @@ pub async fn reduce(
     let function = function.to_owned();
     let output = tokio::task::spawn_blocking(move || {
         let ast: AST = compile_cached(&script)?;
-        let engine = sandboxed_engine(Limits::default(), None);
+        let limits = Limits {
+            deadline: REDUCE_DEADLINE,
+            ..Limits::default()
+        };
+        let engine = sandboxed_engine(limits, None);
         let results = rhai::serde::to_dynamic(&results).map_err(|error| error.to_string())?;
         let settings = rhai::serde::to_dynamic(&settings).map_err(|error| error.to_string())?;
         let mut scope = Scope::new();
@@ -452,7 +461,31 @@ pub async fn reduce(
     })
     .await
     .map_err(|error| format!("o cálculo do script falhou: {error}"))??;
-    Ok(mask_json(output, &secrets))
+    Ok(mask_json(output, &masked_forms(secrets)))
+}
+
+/// Cada segredo e as formas em que ele aparece num comando ou numa resposta:
+/// entre aspas do shell (`'joao'\''s'`), dentro de um JSON e numa URL. Do mais
+/// longo para o mais curto — um segredo que começa como outro não pode deixar
+/// o resto à mostra.
+fn masked_forms(secrets: Vec<String>) -> Vec<String> {
+    let mut forms: Vec<String> = secrets
+        .into_iter()
+        .filter(|secret| !secret.is_empty())
+        .flat_map(|secret| {
+            let json = Value::String(secret.clone()).to_string();
+            let shell = shell_quote(&secret);
+            [
+                json[1..json.len() - 1].to_owned(),
+                shell[1..shell.len() - 1].to_owned(),
+                url_encode(&secret),
+                secret,
+            ]
+        })
+        .collect();
+    forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    forms.dedup();
+    forms
 }
 
 fn mask_text(text: &str, secrets: &[String]) -> String {
@@ -524,9 +557,32 @@ fn sandboxed_engine(limits: Limits, inner: Option<Arc<Inner>>) -> Engine {
     engine.disable_symbol("eval");
     register_utils(&mut engine);
 
+    let stop: Arc<dyn Fn() -> Option<String> + Send + Sync> = if let Some(inner) = &inner {
+        let inner = inner.clone();
+        Arc::new(move || inner.should_stop())
+    } else {
+        let until = Instant::now() + limits.deadline;
+        Arc::new(move || (Instant::now() > until).then(|| OUT_OF_TIME.into()))
+    };
+    let progress = stop.clone();
+    engine.on_progress(move |_| progress().map(Dynamic::from));
+    // O `sleep` nativo do Rhai para a thread inteira, surdo ao prazo e ao
+    // cancelamento: este dorme aos poucos.
+    let seconds_stop = stop.clone();
+    engine.register_fn("sleep", move |seconds: i64| {
+        sleep_until_stopped(
+            Duration::from_secs(u64::try_from(seconds).unwrap_or(0)),
+            &*seconds_stop,
+        )
+    });
+    engine.register_fn("sleep", move |seconds: f64| {
+        sleep_until_stopped(
+            Duration::try_from_secs_f64(seconds).unwrap_or_default(),
+            &*stop,
+        )
+    });
+
     if let Some(inner) = inner {
-        let progress = inner.clone();
-        engine.on_progress(move |_| progress.should_stop().map(Dynamic::from));
         let printer = inner.clone();
         engine.on_print(move |text| printer.log(text));
         let debugger = inner;
@@ -557,6 +613,22 @@ fn sandboxed_engine(limits: Limits, inner: Option<Arc<Inner>>) -> Engine {
 }
 
 type RhaiResult<T> = Result<T, Box<EvalAltResult>>;
+
+/// Dorme `total`, acordando para conferir `stop`. O erro é o mesmo da
+/// interrupção do sandbox: o `try` do script não o captura.
+fn sleep_until_stopped(total: Duration, stop: &dyn Fn() -> Option<String>) -> RhaiResult<()> {
+    let started = Instant::now();
+    loop {
+        if let Some(reason) = stop() {
+            return Err(EvalAltResult::ErrorTerminated(reason.into(), rhai::Position::NONE).into());
+        }
+        let left = total.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(SLEEP_SLICE));
+    }
+}
 
 fn fail<T>(message: impl Into<String>) -> RhaiResult<T> {
     Err(message.into().into())
@@ -742,8 +814,8 @@ impl Inner {
         Self {
             context,
             runtime: tokio::runtime::Handle::current(),
-            credential_secrets,
-            secrets,
+            credential_secrets: masked_forms(credential_secrets),
+            secrets: masked_forms(secrets),
             transcript: Mutex::default(),
             cookies: Mutex::default(),
             started,
@@ -817,7 +889,7 @@ impl Inner {
             .deadline
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (Instant::now() > deadline).then(|| "a execução passou do tempo limite".into())
+        (Instant::now() > deadline).then(|| OUT_OF_TIME.into())
     }
 
     fn extend_deadline(&self, by: Duration) {
@@ -2240,6 +2312,63 @@ mod tests {
             let error = outcome.output.unwrap_err();
             assert!(error.contains("leitura"), "{method}: {error}");
             assert_eq!(outcome.transcript[0].kind, "denied");
+        }
+    }
+
+    #[tokio::test]
+    async fn sleep_do_script_respeita_o_prazo_e_o_cancelamento() {
+        let script = "fn tp_run(device, params) { try { sleep(6); } catch { } 1 }";
+        let mut ctx = context(vec![], Effect::Read);
+        ctx.limits.deadline = Duration::from_millis(200);
+        let started = Instant::now();
+        let error = execute(script, "tp_run", json!({}), ctx)
+            .await
+            .output
+            .unwrap_err();
+        assert!(error.contains("tempo limite"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let ctx = context(vec![], Effect::Read);
+        let cancel = ctx.cancel.clone();
+        let started = Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        });
+        let error = execute(
+            "fn tp_run(device, params) { sleep(6.0); 1 }",
+            "tp_run",
+            json!({}),
+            ctx,
+        )
+        .await
+        .output
+        .unwrap_err();
+        assert!(error.contains("cancelada"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn segredo_escapado_para_o_shell_json_ou_url_tambem_e_mascarado() {
+        let script = r#"fn tp_run(device, params) {
+            let senha = params.key;
+            print("shell " + shell_quote(senha));
+            print("json " + json_encode(#{ k: senha }));
+            print("url " + url_encode(senha));
+            print("puro " + senha);
+        }"#;
+        let mut ctx = context(vec![], Effect::Read);
+        let senha = r#"joao's "casa" 123"#;
+        ctx.extras.secrets = vec!["joao".into(), senha.into()];
+        let outcome = execute(script, "tp_run", json!({ "key": senha }), ctx).await;
+        let text = outcome
+            .transcript
+            .iter()
+            .map(|entry| entry.output.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for piece in ["joao", "casa", "123"] {
+            assert!(!text.contains(piece), "vazou `{piece}`: {text}");
         }
     }
 }
