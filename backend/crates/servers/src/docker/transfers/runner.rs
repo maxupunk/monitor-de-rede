@@ -2167,7 +2167,7 @@ async fn stop_target(
         return (left, Ok(target.ok()));
     }
     left.idle
-        .push("a pasta do projeto (o compose e o .env) e as redes dele".into());
+        .extend([PROJECT_NETWORKS.to_string(), PROJECT_DIR.to_string()]);
     let project = &transfer.target_project;
     let cleared = match &target {
         Err(error) => Err(error.to_string()),
@@ -2196,6 +2196,40 @@ async fn stop_target(
             (left, Err(alive))
         }
     }
+}
+
+/// As redes que o compose criou para o projeto no destino.
+const PROJECT_NETWORKS: &str = "as redes do projeto";
+/// A pasta da stack no destino.
+const PROJECT_DIR: &str = "a pasta do projeto (o compose e o .env, com as senhas)";
+
+/// Apaga a pasta que a migração gravou no destino, com os containers dela já
+/// fora. Devolve o que ficou, para o aviso: a origem já voltou, e uma sobra
+/// parada não muda o desfecho.
+async fn discard_dir(
+    transfer: &docker_transfers::Model,
+    target: &DockerHost,
+    console: &mut TransferConsole,
+) -> Option<String> {
+    let left = match target
+        .stacks
+        .discard_stack(&transfer.target_project, transfer.id)
+        .await
+    {
+        Ok(outcome) if outcome.remaining.is_empty() => {
+            console
+                .line("Destino: pasta do projeto apagada (o compose e o .env)")
+                .await;
+            return None;
+        }
+        Ok(outcome) => format!(
+            "na pasta do projeto, o que não é da migração ({})",
+            outcome.remaining.join(", ")
+        ),
+        Err(error) => format!("{PROJECT_DIR}: {error}"),
+    };
+    console.line(format!("Destino: ficou {left}")).await;
+    Some(left)
 }
 
 /// Os volumes e as redes que a migração criou e que ficam por ora.
@@ -2249,6 +2283,11 @@ async fn clear_rest(
             Err(DockerError::NotFound) => {}
             Err(error) => left.ours.push(format!("rede {network} ({error})")),
         }
+    }
+    if progress.target_started {
+        left.idle.retain(|item| item != PROJECT_DIR);
+        left.idle
+            .extend(discard_dir(transfer, target, console).await);
     }
     None
 }
@@ -2996,9 +3035,11 @@ async fn perform(
                     "a origem voltou, mas no destino ficou {error}. Tente de novo"
                 )));
             }
+            let mut idle = vec![PROJECT_NETWORKS.to_string()];
+            idle.extend(discard_dir(transfer, &target, console).await);
             let left = Leftovers {
                 unsure: sweep.unmarked,
-                idle: vec!["a pasta do projeto (o compose e o .env) e as redes dele".into()],
+                idle,
                 ..Leftovers::default()
             }
             .text();

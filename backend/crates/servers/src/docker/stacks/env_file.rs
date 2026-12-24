@@ -14,6 +14,11 @@ use super::super::DockerError;
 
 pub const FILE_NAME: &str = ".env";
 
+/// Como começa o nome do temporário de `file_name`.
+pub(super) fn temporary_prefix(file_name: &str) -> String {
+    format!(".{file_name}.netmonitor-")
+}
+
 /// Grava `content` em `dir/.env`.
 ///
 /// # Errors
@@ -36,7 +41,11 @@ pub async fn write_file(dir: &Path, relative: &str, content: &str) -> Result<(),
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
-    let temporary = parent.join(format!(".{file_name}.netmonitor-{}", uuid::Uuid::new_v4()));
+    let temporary = parent.join(format!(
+        "{}{}",
+        temporary_prefix(&file_name),
+        uuid::Uuid::new_v4()
+    ));
     let failed = |error: std::io::Error| {
         DockerError::Validation(format!("Não foi possível gravar {relative}: {error}"))
     };

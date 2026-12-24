@@ -37,24 +37,13 @@ fn filled(value: Option<String>) -> Option<String> {
 }
 
 /// A mensagem casa com a busca (já em minúsculas)? A frase em qualquer lugar,
-/// como no `LIKE` da tabela, ou todas as palavras em qualquer ordem, a última
-/// por prefixo, como no índice de texto.
+/// ou todas as palavras em qualquer ordem, como na tabela
+/// ([`super::search::LikeSearch`]).
 fn mentions(message: &str, search: &str) -> bool {
     let message = message.to_lowercase();
-    if message.contains(search) {
-        return true;
-    }
-    let Some(words) = plain_words(search) else {
-        return false;
-    };
-    let tokens: HashSet<&str> = message
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .collect();
-    words.split_last().is_some_and(|(last, others)| {
-        others.iter().all(|word| tokens.contains(word))
-            && tokens.iter().any(|token| token.starts_with(*last))
-    })
+    message.contains(search)
+        || plain_words(search)
+            .is_some_and(|words| words.into_iter().all(|word| message.contains(word)))
 }
 
 impl TailFilter {
@@ -210,8 +199,11 @@ mod tests {
             .matches(&entry(None, None))
         };
         assert!(casa("link ether1"));
-        assert!(casa("down Interf"), "a última palavra vale por prefixo");
-        assert!(!casa("interf down"), "só a última");
+        assert!(
+            casa("interf down"),
+            "pedaço de palavra vale em qualquer posição"
+        );
+        assert!(casa("own ther1"));
         assert!(!casa("link ether2"), "todas precisam estar na mensagem");
         // Com pontuação vale só a frase.
         assert!(!casa("link, ether1"));

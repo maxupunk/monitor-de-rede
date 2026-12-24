@@ -241,7 +241,10 @@
      para isso. A origem nunca é derrubada nem removida sem o operador:
      derrubar a deixa guardada (política de reinício `no`, containers e
      volumes intactos) e remover de vez exige o nome digitado. Toda falha
-     devolve a origem. O compose e o `.env` da migração ficam cifrados. O
+     devolve a origem. O compose e o `.env` da migração ficam cifrados na
+     central, e a pasta dela no destino sai quando ela é desfeita, só por
+     `DockerCall::StackDiscard` (sem caminho no pedido, com a marca da migração
+     conferida no compose). O
      `rsync` (`Command::VolumeSync`) roda só em auxiliares **sem rede**,
      ligados às pontes pela entrada e saída padrão; o destino confere o
      comando do servidor antes de executá-lo e só grava num volume vazio ou

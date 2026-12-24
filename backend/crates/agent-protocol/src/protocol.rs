@@ -88,7 +88,8 @@ use crate::{
 ///   `Body::DeliveryAck`; rollups e resultados de monitor e de varredura
 ///   só vão por aí, e o `Response` destes dois vira um aviso de fim. Traz
 ///   também `DockerCall::ProjectActivity`: se o agente ainda executa um
-///   deploy ou uma limpeza de um projeto.
+///   deploy ou uma limpeza de um projeto; e `DockerCall::StackDiscard`,
+///   que apaga a pasta deixada por uma migração desfeita.
 pub const PROTOCOL_VERSION: u16 = 13;
 
 /// Código do quadro `Close` do WebSocket com que a central recusa um agente
@@ -619,6 +620,13 @@ pub enum DockerCall {
     StackDeploy {
         request: StackDeployRequest,
     },
+    /// Apaga de `AGENT_STACKS_DIR` a pasta que a migração `transfer` criou para
+    /// `project` (ADR 026). O agente confere a marca dela no compose e não apaga
+    /// mais nada. Responde `StackDiscardOutcome`.
+    StackDiscard {
+        project: String,
+        transfer: i64,
+    },
     /// O que falta no host para deployar `project` (só leitura).
     StackReadiness {
         project: String,
@@ -743,6 +751,7 @@ impl DockerCall {
             Self::UpdateContainer { .. } => "docker.update_container",
             Self::Compose { .. } => "docker.compose",
             Self::StackDeploy { .. } => "docker.stack_deploy",
+            Self::StackDiscard { .. } => "docker.stack_discard",
             Self::StackReadiness { .. } => "docker.stack_readiness",
             Self::ProjectActivity { .. } => "docker.project_activity",
             Self::ImageBuild { .. } => "docker.image_build",
@@ -788,8 +797,11 @@ impl DockerCall {
             Self::PullImage { .. } | Self::UpdateContainer { .. } => Permission::Update,
             Self::Compose { .. } => Permission::Compose,
             // A prontidão só lê, mas só interessa a quem pode deployar — e diz
-            // o caminho e o espaço do disco do host.
-            Self::StackDeploy { .. } | Self::StackReadiness { .. } => Permission::Deploy,
+            // o caminho e o espaço do disco do host. Apagar a pasta pede o mesmo
+            // que a gravou: quem subiu o destino consegue desfazê-lo.
+            Self::StackDeploy { .. } | Self::StackDiscard { .. } | Self::StackReadiness { .. } => {
+                Permission::Deploy
+            }
             Self::ImageBuild { .. } => Permission::Build,
             // Até a prontidão e a lista: só interessam a quem pode rodar
             // runner, e dizem a memória e o disco do host.
@@ -1228,6 +1240,14 @@ mod tests {
         assert_eq!(
             docker(DockerCall::StackReadiness {
                 project: "sgc".into()
+            })
+            .permission(),
+            Permission::Deploy
+        );
+        assert_eq!(
+            docker(DockerCall::StackDiscard {
+                project: "sgc".into(),
+                transfer: 7,
             })
             .permission(),
             Permission::Deploy

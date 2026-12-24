@@ -311,6 +311,31 @@ pub fn stamp(compose: &str, name: &str, value: &str) -> AppResult<String> {
     render(compose, document)
 }
 
+/// Todo serviço leva o label `name=value` ([`stamp`])? `false` para compose
+/// inválido ou sem serviços.
+#[must_use]
+pub fn is_stamped(compose: &str, name: &str, value: &str) -> bool {
+    let Ok(document) = document(compose) else {
+        return false;
+    };
+    let Some(Yaml::Mapping(services)) = get(&document, "services") else {
+        return false;
+    };
+    let item = format!("{name}={value}");
+    !services.is_empty()
+        && services
+            .values()
+            .all(|service| match service.get("labels") {
+                Some(Yaml::Sequence(labels)) => {
+                    labels.iter().any(|label| label.as_str() == Some(&item))
+                }
+                Some(Yaml::Mapping(labels)) => {
+                    get(labels, name).and_then(Yaml::as_str) == Some(value)
+                }
+                _ => false,
+            })
+}
+
 /// O documento de volta em texto, com o cabeçalho de comentários.
 fn render(original: &str, document: Mapping) -> AppResult<String> {
     let header: String = original

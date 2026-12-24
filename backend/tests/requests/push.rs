@@ -2,6 +2,7 @@
 
 use backend::app::App;
 use loco_rs::testing::prelude::*;
+use netmonitor_core::{models::system_settings, shared::push_key};
 use serial_test::serial;
 
 use super::prepare_data;
@@ -29,6 +30,33 @@ async fn a_chave_publica_vapid_e_gerada_e_devolvida_com_sucesso() {
         let resposta2 = request.get("/api/push/vapid-public-key").await;
         let json2: serde_json::Value = serde_json::from_str(&resposta2.text()).unwrap();
         assert_eq!(json2["publicKey"], public_key);
+
+        // A privada só vai cifrada ao banco.
+        let private = push_key::load(&ctx.db).await.unwrap().expect("gravada");
+        let sealed = system_settings::Model::get(&ctx.db, push_key::SEALED)
+            .await
+            .unwrap()
+            .and_then(|row| row.value)
+            .expect("cifrada");
+        assert_ne!(sealed, private);
+        assert!(system_settings::Model::get(&ctx.db, push_key::PLAIN)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Com outra ENCRYPTION_KEY ela não abre: sai um par novo, que os
+        // aparelhos percebem pela pública, e ele se mantém.
+        system_settings::Model::set(&ctx.db, push_key::SEALED, Some("bm90LW91cnM=".into()))
+            .await
+            .unwrap();
+        let mut renewed = Vec::new();
+        for _ in 0..2 {
+            let text = request.get("/api/push/vapid-public-key").await.text();
+            let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+            renewed.push(body["publicKey"].clone());
+        }
+        assert_ne!(renewed[0], public_key);
+        assert_eq!(renewed[0], renewed[1]);
     })
     .await;
 }

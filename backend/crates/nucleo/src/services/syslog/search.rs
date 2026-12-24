@@ -15,22 +15,16 @@
 //! termo esparso é o inverso: o `LIKE` só prova a ausência varrendo a janela
 //! inteira, enquanto a sondagem do índice responde "vazio" de imediato.
 //!
-//! Daí a estratégia: **sondar o índice com um teto e decidir**. Até
-//! [`DENSITY_LIMIT`] casamentos o filtro é a lista de ids do índice; acima
-//! disso o termo é denso e o `LIKE` volta a ser o caminho rápido.
+//! Daí a sonda ter um teto: até [`DENSITY_LIMIT`] casamentos os ids do índice
+//! entram no filtro; acima disso o termo é denso e fica só o `LIKE`.
 //!
-//! **O índice casa por token, e "vazio" dele não prova ausência**: `sda1` não
-//! acha `/dev/sda1` nem `google` acha `www.google.com`, que o PostgreSQL guarda
-//! como um token só. Por isso a resposta vazia é conferida pelo `LIKE`: custa a
-//! varredura da janela, e é o preço de a tela não dizer "nenhum log" com o log
-//! lá.
-//!
-//! **Limitação conhecida: o resultado pode vir parcial.** Quando o índice acha
-//! alguma linha, o `LIKE` não roda, e as que têm o termo dentro de outro token
-//! ficam de fora: no PostgreSQL, `10.0.0.5` acha "from 10.0.0.5 via ssh" e pode
-//! não trazer "10.0.0.5:53". Rodar o `LIKE` sempre resolveria, mas varreria a
-//! janela em toda busca por IP, que é a mais comum. A saída é um índice de
-//! trigramas (`pg_trgm`), que casa por pedaço.
+//! **O índice casa por token, e a resposta dele sozinha não basta**: `sda1` não
+//! acha `/dev/sda1`, e no PostgreSQL `10.0.0.5` acha "from 10.0.0.5 via ssh" mas
+//! não "10.0.0.5:53". Por isso o `LIKE` confere sempre o texto completo, e os
+//! ids do índice só somam o que ele não vê (os mesmos pedaços em outra ordem).
+//! O preço é varrer a janela quando o termo é raro. O índice de trigramas
+//! (`pg_trgm`) evitaria isso, mas dobra o espaço e o tempo de gravação dos logs:
+//! medido e recusado em 2026-12-24.
 //!
 //! **A escolha é feita em tempo de execução**, não em compilação: o índice pode
 //! não existir (SQLite sem FTS5, banco anterior à migration, Postgres sem
@@ -87,12 +81,20 @@ pub trait LogSearch: Send + Sync {
 pub struct LikeSearch;
 
 impl LikeSearch {
-    /// A mensagem contém o termo, sem distinguir caixa e com `%` e `_` do
+    /// A mensagem contém o termo — ou, sendo só palavras, todas elas em qualquer
+    /// ordem, como no índice —, sem distinguir caixa e com `%` e `_` do
     /// usuário escapados. O índice também ignora a caixa: se o `LIKE` puro do
     /// PostgreSQL entrasse no termo denso, procurar `Link` esconderia todos os
     /// `link` — e só quando houvesse muitos.
     #[must_use]
     pub fn expr(termo: &str) -> SimpleExpr {
+        if let Some(palavras) = plain_words(termo) {
+            return palavras
+                .into_iter()
+                .map(Self::contains_ignore_case)
+                .reduce(ExprTrait::and)
+                .unwrap_or_else(|| Expr::val(1).eq(1));
+        }
         let sem_caixa = Self::contains_ignore_case(termo);
         if termo.is_ascii() {
             return sem_caixa;
@@ -203,13 +205,13 @@ fn tsquery_prefix(termo: &str) -> Option<String> {
     Some(parts.join(" & "))
 }
 
-/// O filtro conforme o que o índice respondeu: os ids quando são poucos; o
-/// `LIKE` quando o termo é denso, o índice recusou a consulta ou não achou nada
-/// (ver a nota do módulo).
+/// O texto completo e, quando são poucos, os ids que o índice achou (ver a nota
+/// do módulo).
 fn pela_sonda(ids: Option<Vec<i64>>, termo: &str) -> SimpleExpr {
+    let texto = LikeSearch::expr(termo);
     match ids {
-        Some(ids) if !ids.is_empty() && ids.len() <= DENSITY_LIMIT => id_in(ids),
-        _ => LikeSearch::expr(termo),
+        Some(ids) if !ids.is_empty() && ids.len() <= DENSITY_LIMIT => texto.or(id_in(ids)),
+        _ => texto,
     }
 }
 
@@ -470,6 +472,20 @@ mod tests {
         assert_eq!(quantas(&db, "oogle").await, 1, "e sem distinguir caixa");
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn achar_no_indice_nao_esconde_o_que_so_o_texto_tem() {
+        let db = banco_com(&[
+            "sda1 montado",
+            "erro em /dev/xsda1",
+            "link de ether1 caiu: down",
+            "down: uplink",
+        ])
+        .await;
+        assert_eq!(quantas(&db, "sda1").await, 2);
+        assert_eq!(quantas(&db, "link down").await, 2, "em qualquer ordem");
+    }
+
     #[test]
     fn no_postgres_o_ip_tambem_passa_pelo_indice() {
         // A busca mais comum: direto no `LIKE` ela varreria a janela inteira.
@@ -479,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn o_like_entra_quando_o_indice_nao_acha_nada_ou_acha_demais() {
+    fn o_texto_completo_e_sempre_conferido() {
         use sea_orm::QueryTrait;
         let sql = |ids: Option<Vec<i64>>| {
             device_logs::Entity::find()
@@ -487,11 +503,16 @@ mod tests {
                 .build(DatabaseBackend::Postgres)
                 .to_string()
         };
-        assert!(!sql(Some(vec![7])).contains("LIKE"));
+        let poucos = sql(Some(vec![7]));
+        assert!(
+            poucos.contains("%10.0.0%") && poucos.contains("IN (7)"),
+            "{poucos}"
+        );
         assert!(sql(Some(Vec::new())).contains("%10.0.0%"));
         assert!(sql(None).contains("%10.0.0%"));
         let denso = i64::try_from(DENSITY_LIMIT).unwrap() + 1;
-        assert!(sql(Some((0..denso).collect())).contains("%10.0.0%"));
+        let denso = sql(Some((0..denso).collect()));
+        assert!(denso.contains("%10.0.0%") && !denso.contains(" IN "));
     }
 
     #[test]

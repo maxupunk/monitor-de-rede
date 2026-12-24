@@ -870,6 +870,9 @@ Cada item carrega severidade, esforço, responsável sugerido e critério de ace
     - Agente: protocolo 13, com entrega confirmada pela central (atualização da v1.0.24 testada).
     - VPN e rede: peer desativado ou com validade, porta desligada de propósito separada de porta sem link.
     - Entrega: trocar o identificador no registry, release só com CI verde, aviso de versão nova na web, push de tarefa que falhou.
+    - Logs: a busca confere sempre o texto completo da mensagem.
+    - Push: chave privada do Web Push cifrada no banco, sem perder as inscrições.
+    - Migração: a pasta do projeto no destino (com o `.env`) é apagada ao cancelar ou desfazer.
   - **Medido e não criado:** índice `pg_trgm` nos logs. Dobra o espaço e o tempo de gravação, e no volume atual a busca sem ele já é rápida.
 
 ---

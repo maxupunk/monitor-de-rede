@@ -300,6 +300,15 @@ pub struct StackDeployOutcome {
     pub removed_images: u32,
 }
 
+/// O que sobrou de um `DockerCall::StackDiscard`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StackDiscardOutcome {
+    /// O que havia na pasta e a migração não gravou. Vazio: a pasta não existe
+    /// mais.
+    pub remaining: Vec<String>,
+}
+
 /// O que o agente sabe dizer antes do primeiro deploy (a checagem de
 /// prontidão da tela). Nada aqui muda o host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

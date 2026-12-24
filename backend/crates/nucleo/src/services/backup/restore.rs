@@ -764,8 +764,9 @@ impl Loader {
         }
 
         let compact_logs = matches!(self.logs, LogsTarget::Separate(_));
-        // Backup antigo traz as chaves da IA em texto puro.
+        // Backup antigo traz as chaves da IA e a do Web Push em texto puro.
         netmonitor_core::ai::sealed_keys::seal_stored(&self.main).await?;
+        netmonitor_core::shared::push_key::seal_stored(&self.main).await?;
         warnings.extend(self.retention.settle(&self.main, Utc::now()).await?);
         self.main.commit().await?;
         if let LogsTarget::Separate(logs_txn) = self.logs {

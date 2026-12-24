@@ -255,6 +255,9 @@ impl DockerCommands {
             DockerCall::StackReadiness { project } => {
                 docker(engine.stack_readiness(&project).await)
             }
+            DockerCall::StackDiscard { project, transfer } => {
+                docker(engine.discard_stack(&project, transfer).await)
+            }
             DockerCall::ProjectActivity { project } => {
                 docker(engine.project_activity(&project).await)
             }

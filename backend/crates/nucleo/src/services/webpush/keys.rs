@@ -6,12 +6,11 @@ use tracing::info;
 use super::crypto::{generate_vapid_key_pair, VapidKeyPair};
 use crate::{
     models::system_settings,
-    services::shared::{errors::AppResult, transaction::begin_write},
+    services::shared::{errors::AppResult, push_key, transaction::begin_write},
 };
 
 const DEFAULT_SUBJECT: &str = "mailto:admin@netmonitor.local";
 const SETTING_PUBLIC_KEY: &str = "vapid_public_key";
-const SETTING_PRIVATE_KEY: &str = "vapid_private_key";
 const SETTING_SUBJECT: &str = "vapid_subject";
 
 /// Obtém ou inicializa o par de chaves VAPID do sistema.
@@ -83,12 +82,7 @@ pub async fn get_or_create_vapid_keys<C: ConnectionTrait + TransactionTrait>(
         Some(new_keys.public_key_base64.clone()),
     )
     .await?;
-    system_settings::Model::set(
-        &txn,
-        SETTING_PRIVATE_KEY,
-        Some(new_keys.private_key_base64.clone()),
-    )
-    .await?;
+    push_key::store(&txn, &new_keys.private_key_base64).await?;
     system_settings::Model::set(&txn, SETTING_SUBJECT, Some(new_keys.subject.clone())).await?;
     txn.commit().await?;
 
@@ -106,13 +100,14 @@ pub async fn get_public_key<C: ConnectionTrait + TransactionTrait>(db: &C) -> Ap
     Ok(keys.public_key_base64)
 }
 
+/// O par gravado. `None` também quando a `ENCRYPTION_KEY` não abre a chave
+/// privada: sem ela nada é entregue, e com um par novo cada aparelho refaz a
+/// inscrição sozinho na próxima vez que abrir o NetMonitor.
 async fn load_from_db<C: ConnectionTrait>(db: &C) -> AppResult<Option<VapidKeyPair>> {
     let db_public = system_settings::Model::get(db, SETTING_PUBLIC_KEY)
         .await?
         .and_then(|row| row.value);
-    let db_private = system_settings::Model::get(db, SETTING_PRIVATE_KEY)
-        .await?
-        .and_then(|row| row.value);
+    let db_private = push_key::load(db).await?;
     let Some((pub_key, priv_key)) = db_public.zip(db_private) else {
         return Ok(None);
     };

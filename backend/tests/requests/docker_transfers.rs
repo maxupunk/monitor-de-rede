@@ -82,6 +82,8 @@ struct Seen {
     lost_volume: Option<&'static str>,
     /// O volume não sai (em uso por outro).
     keeps_volumes: bool,
+    /// O agente recusa apagar a pasta do projeto.
+    keeps_dir: bool,
     /// A Engine deste host não responde.
     engine_down: bool,
 }
@@ -286,6 +288,16 @@ impl CommandExecutor for FakeEngine {
                 "servicesWithoutHealthcheck": [],
                 "protected": false
             })),
+            DockerCall::StackDiscard { project, transfer } => {
+                self.record(format!("discard-stack:{project}:{transfer}"));
+                if self.seen.lock().unwrap().keeps_dir {
+                    return Err(RemoteError::new(
+                        ErrorCode::Validation,
+                        "não há prova de que ela seja desta migração",
+                    ));
+                }
+                Ok(json!({ "remaining": [] }))
+            }
             DockerCall::ProjectActivity { project } => {
                 let seen = self.seen.lock().unwrap();
                 let dirs = if seen.unknown_root {
@@ -1015,12 +1027,9 @@ async fn desfazer_tira_o_destino_e_religa_a_origem() {
             FakeEngine::with_project(source_seen.clone()),
         )
         .await;
-        let target = host(
-            &ctx,
-            "vps-nova",
-            FakeEngine::empty(Arc::new(Mutex::new(Seen::default()))),
-        )
-        .await;
+        let target_seen = seen();
+        target_seen.lock().unwrap().keeps_dir = true;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
         session_with_role(&mut request, &ctx, Role::Admin).await;
         let started = request
             .post("/api/docker/transfers")
@@ -1042,9 +1051,16 @@ async fn desfazer_tira_o_destino_e_religa_a_origem() {
             .post(&format!("/api/docker/transfers/{id}/undo"))
             .await;
         assert_eq!(undo.status_code(), 202, "{}", undo.text());
-        wait_status(&ctx, id, "undone").await;
-        let actions = source_seen.lock().unwrap().actions.join(" | ");
-        assert!(actions.ends_with("db0001:Start"), "{actions}");
+        // A pasta que o agente não apagou é dita, e não segura o desfecho.
+        let done = wait_status(&ctx, id, "undone").await;
+        assert!(
+            done.error
+                .unwrap_or_default()
+                .contains(".env, com as senhas): não há prova"),
+            "o aviso diz o que ficou e por quê"
+        );
+        assert!(actions(&target_seen).contains(&format!("discard-stack:sgc:{id}")));
+        assert!(actions(&source_seen).ends_with("db0001:Start"));
     })
     .await;
 }
@@ -2191,6 +2207,11 @@ async fn cancelar_com_o_destino_subindo_so_tira_o_que_e_da_migracao() {
             "{target_actions}"
         );
         assert!(!target_actions.contains("alheio"), "{target_actions}");
+        assert!(
+            target_actions.ends_with(&format!("discard-stack:sgc:{id}")),
+            "a pasta sai por último: {target_actions}"
+        );
+        assert!(!error.contains(".env"), "{error}");
         assert!(actions(&source_seen).ends_with("db0001:Start"));
     })
     .await;
@@ -2447,7 +2468,9 @@ async fn central_que_volta_com_o_up_no_ar_espera_o_agente_acabar() {
         wait_status(&ctx, id, "failed").await;
         assert_eq!(
             actions(&target_seen),
-            "novo01:Remove { force: true } | remove-volume:sgc_pgdata"
+            format!(
+                "novo01:Remove {{ force: true }} | remove-volume:sgc_pgdata | discard-stack:sgc:{id}"
+            )
         );
         assert!(actions(&source_seen).ends_with("db0001:Start"));
     })
@@ -2735,7 +2758,10 @@ async fn rede_criada_pela_migracao_sai_na_devolucao() {
         wait_status(&ctx, id, "failed").await;
         assert_eq!(
             actions(&target_seen),
-            "create-network:proxy | remove-volume:sgc_pgdata | remove-network:proxy"
+            format!(
+                "create-network:proxy | remove-volume:sgc_pgdata | remove-network:proxy | \
+                 discard-stack:sgc:{id}"
+            )
         );
     })
     .await;

@@ -430,6 +430,18 @@ impl StackHost for AgentEngine {
         })
         .await
     }
+
+    async fn discard_stack(
+        &self,
+        project: &str,
+        transfer: i64,
+    ) -> Result<agent_protocol::docker::stacks::StackDiscardOutcome, DockerError> {
+        self.query(DockerCall::StackDiscard {
+            project: project.into(),
+            transfer,
+        })
+        .await
+    }
 }
 
 /// A compilação e o trânsito de imagens pelo canal (ADR 022/023). O pedido é

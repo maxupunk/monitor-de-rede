@@ -14,6 +14,7 @@
 //! | [`registry`] | o login de uso único no registry (`DOCKER_CONFIG` temporário) |
 //! | [`images`] | quais tags antigas apagar, mantendo as últimas N |
 //! | [`deploy`] | a sequência: sincronizar, gravar, baixar, subir, limpar |
+//! | [`discard`] | apagar a pasta que uma migração desfeita deixou |
 //! | [`readiness`] | o que falta no host, sem mudar nada |
 //!
 //! A central fala com isto pelo trait [`StackHost`]: no agente, o
@@ -21,6 +22,7 @@
 //! [`AgentEngine`](super::remote_engine::AgentEngine) leva o pedido pelo canal.
 
 pub mod deploy;
+pub mod discard;
 pub mod env_file;
 pub mod git;
 pub mod host_path;
@@ -34,8 +36,8 @@ use async_trait::async_trait;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use agent_protocol::docker::stacks::{
-    StackChunk, StackDeployOutcome, StackDeployRequest, StackReadiness, StackServiceState,
-    StackStage,
+    StackChunk, StackDeployOutcome, StackDeployRequest, StackDiscardOutcome, StackReadiness,
+    StackServiceState, StackStage,
 };
 
 use agent_protocol::docker::{projects::ProjectActivity, stacks::validate_project};
@@ -72,6 +74,13 @@ pub trait StackHost: Send + Sync {
     /// O que este host está fazendo com o projeto agora, e onde fica a stack
     /// dele.
     async fn project_activity(&self, project: &str) -> Result<ProjectActivity, DockerError>;
+
+    /// Apaga a pasta que a migração `transfer` criou para `project`.
+    async fn discard_stack(
+        &self,
+        project: &str,
+        transfer: i64,
+    ) -> Result<StackDiscardOutcome, DockerError>;
 }
 
 /// A raiz das stacks deste host.
@@ -233,6 +242,17 @@ impl StackHost for LocalEngine {
                 .map(|dir| dir.to_string_lossy().into_owned())
                 .collect(),
         })
+    }
+
+    async fn discard_stack(
+        &self,
+        project: &str,
+        transfer: i64,
+    ) -> Result<StackDiscardOutcome, DockerError> {
+        let root = StacksRoot::resolve(self)
+            .await
+            .map_err(DockerError::Validation)?;
+        discard::run(self, &root, project, transfer).await
     }
 }
 

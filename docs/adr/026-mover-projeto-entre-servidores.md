@@ -499,6 +499,16 @@ cadeia A → B → C.
 **Registro mudado por fora** (um backup restaurado): a execução para, desfaz e
 avisa como crítico, em vez de deixar um destino sem dono.
 
+**A pasta no destino** (2026-12-24). Cancelar, falhar ou desfazer também apaga a
+pasta que a migração gravou no destino, com o `.env` e as senhas. É a operação
+fechada `DockerCall::StackDiscard { project, transfer }`, sob a mesma permissão
+que a gravou (`deploy`): o agente não recebe caminho, recusa projeto ocupado ou
+com containers, e confere a marca da migração em todos os serviços do compose.
+Sai só o que ela gravou (compose, `.env` e temporários); a pasta, só vazia. Roda
+por último, com os containers fora e a origem de volta; com os volumes guardados
+(a origem não provou que está inteira), ela fica também. Uma recusa não muda o
+desfecho: vai ao aviso, com o motivo.
+
 ## Ficou para depois
 
 Nada do combinado. Só a `x86_64` rodou na Engine de verdade; as outras
