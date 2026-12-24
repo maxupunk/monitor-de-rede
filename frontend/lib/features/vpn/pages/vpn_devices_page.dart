@@ -7,6 +7,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/vpn/models/vpn_models.dart';
 import 'package:netmonitor_app/features/vpn/pages/vpn_layout.dart';
 import 'package:netmonitor_app/features/vpn/providers/vpn_provider.dart';
+import 'package:netmonitor_app/features/vpn/widgets/vpn_peer_access.dart';
 import 'package:netmonitor_app/features/vpn/widgets/vpn_peer_actions.dart';
 import 'package:netmonitor_app/features/vpn/widgets/vpn_peer_wizard.dart';
 import 'package:netmonitor_app/features/vpn/widgets/vpn_script_viewer.dart';
@@ -26,6 +27,9 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage>
   final _searchCtrl = TextEditingController();
   String _query = '';
   VpnConnectionStatus? _statusFilter;
+
+  /// Só os desativados e vencidos.
+  bool _suspendedOnly = false;
 
   @override
   void initState() {
@@ -95,7 +99,9 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage>
 
     final filtered = vpn.peers
         .where((peer) {
-          if (_statusFilter != null && peer.connectionStatus != _statusFilter) {
+          if (_suspendedOnly && peer.isActive) return false;
+          if (_statusFilter != null &&
+              (!peer.isActive || peer.connectionStatus != _statusFilter)) {
             return false;
           }
           if (_query.isNotEmpty) {
@@ -162,18 +168,31 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage>
                   FilterChip(
                     label: const Text('Todos'),
                     visualDensity: VisualDensity.compact,
-                    selected: _statusFilter == null,
-                    onSelected: (_) => setState(() => _statusFilter = null),
+                    selected: _statusFilter == null && !_suspendedOnly,
+                    onSelected: (_) => setState(() {
+                      _statusFilter = null;
+                      _suspendedOnly = false;
+                    }),
                   ),
                   for (final status in VpnConnectionStatus.values)
                     FilterChip(
                       label: Text(status.label),
                       visualDensity: VisualDensity.compact,
                       selected: _statusFilter == status,
-                      onSelected: (selected) => setState(
-                        () => _statusFilter = selected ? status : null,
-                      ),
+                      onSelected: (selected) => setState(() {
+                        _statusFilter = selected ? status : null;
+                        _suspendedOnly = false;
+                      }),
                     ),
+                  FilterChip(
+                    label: const Text('Desativados e vencidos'),
+                    visualDensity: VisualDensity.compact,
+                    selected: _suspendedOnly,
+                    onSelected: (selected) => setState(() {
+                      _statusFilter = null;
+                      _suspendedOnly = selected;
+                    }),
+                  ),
                 ],
               ),
               const SizedBox(height: 12),
@@ -268,12 +287,7 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage>
                                           ),
                                     ),
                                   ),
-                                  SemanticChip(
-                                    label: peer.connectionStatus.label,
-                                    tone: peer.connectionStatus.tone,
-                                    icon: peer.connectionStatus.icon,
-                                    compact: true,
-                                  ),
+                                  VpnPeerStatusChips(peer: peer),
                                 ],
                               ),
                               const SizedBox(height: 4),
@@ -322,6 +336,7 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage>
                         ),
                       ],
                     ),
+                    VpnPeerAccessNotice(peer: peer),
                     VpnPeerAddressNotice(peer: peer),
                     if (peer.needsFirewallHint) ...<Widget>[
                       const SizedBox(height: 10),
@@ -443,6 +458,46 @@ class _VpnDevicesPageState extends ConsumerState<VpnDevicesPage>
                               overflow: TextOverflow.ellipsis,
                             ),
                           ),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 10,
+                              ),
+                            ),
+                            onPressed: busy
+                                ? null
+                                : () => togglePeerAccess(peer),
+                            icon: Icon(
+                              peer.isActive
+                                  ? Icons.pause_circle_outline
+                                  : Icons.play_circle_outline,
+                              size: 17,
+                            ),
+                            label: Text(
+                              peer.isActive ? 'Desativar' : 'Reativar',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (peer.access != VpnPeerAccess.expired)
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 10,
+                                ),
+                              ),
+                              onPressed: busy
+                                  ? null
+                                  : () => editPeerExpiry(peer),
+                              icon: const Icon(Icons.event_outlined, size: 17),
+                              label: const Text(
+                                'Validade',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
                           OutlinedButton.icon(
                             style: OutlinedButton.styleFrom(
                               padding: const EdgeInsets.symmetric(

@@ -9,6 +9,9 @@ EnvironmentFile=/etc/netmonitor-agent/agent.env
 ExecStart=/usr/local/bin/netmonitor-agent
 Restart=always
 RestartSec=5
+# Parar o agente encerra junto o `docker compose` que ele abriu: vivo, ele
+# seguiria criando containers sem ninguém para responder por ele.
+KillMode=control-group
 # Usuário efêmero, sem login, só com o grupo docker (o socket da Engine) e
 # o ICMP DGRAM liberado pelo sysctl. O resto do sistema fica somente leitura;
 # o token e o buffer offline vivem no StateDirectory.

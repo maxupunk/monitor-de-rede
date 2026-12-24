@@ -154,3 +154,12 @@ próximo ciclo a agrega pelo recálculo das últimas horas.
   barramentos, o aviso grande pela linha e a troca de líder rodam contra um
   PostgreSQL de verdade em `tests/requests/cluster_postgres.rs`
   (`NM_TEST_POSTGRES_URL`, `--ignored`).
+
+## Adendo (2026-12-23): o bilhete dos streams
+
+O SSE do navegador abre com um bilhete na URL em vez do token de login. Ele é
+cifrado e autenticado com a `ENCRYPTION_KEY`, comum a todos os processos, e por
+isso vale em qualquer um sem consulta. A lista dos já usados é de cada processo:
+entre processos, o que limita a repetição são os 30 s de validade. Levar o uso
+único ao banco custaria uma escrita por conexão, para proteger segundos de um
+bilhete que só abre leitura.

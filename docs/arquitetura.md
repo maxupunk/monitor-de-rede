@@ -115,10 +115,9 @@ Docker — o desta central inclusive — é um agente, com a chave `agent-<id>`
 
 O `dist` da SPA é copiado para `/app/web` e servido pelo `ServeDir`:
 
-- `/assets/*` — nomes com hash, `Cache-Control: public, max-age=31536000, immutable`;
-- o resto (`index.html`, `sw.js`, ícones) — `no-cache`, isto é, guarde mas
-  revalide. Um service worker servido de cache trava a versão do app no
-  navegador;
+- tudo com `no-cache`, isto é, guarde mas revalide: o build do Flutter usa nomes
+  fixos (`main.dart.js`), sem hash. O service worker (`netmonitor_push_sw.js`)
+  só recebe push, não guarda arquivo;
 - o `.gz` de cada arquivo é gerado **no build da imagem** e entregue pelo
   `precompressed_gzip` a quem aceita gzip. Comprimir por request gastaria CPU
   para produzir sempre o mesmo byte.
@@ -265,6 +264,36 @@ run_cycle (a cada 5 s, no mesmo processo)
    └─ data_pruner (a cada 1h): aplica as janelas de retenção
 ```
 
+**Prazos de guarda.** Quase todos vêm do ambiente (`RETENTION_*`, em
+`maintenance/data_pruner.rs`). Dois são do administrador, em Configurações ›
+Sistema (`GET`/`PUT /api/settings/history-retention`, em
+`system_settings.history_retention`, 120 dias por padrão), cada um com o seu
+`RetentionJob`:
+
+- **histórico por hora dos monitores** (`monitor_results_hourly`): mínimo de 31
+  dias, porque o mapa de calor e a disponibilidade leem até 30; uma
+  `BASELINE_WINDOW_DAYS` maior sobe esse mínimo junto;
+- **padrões de log que pararam de aparecer** (`log_templates`): a tabela só
+  guarda a primeira aparição, então cada purga anota em
+  `system_settings.syslog.template_sightings` o último dia em que cada padrão
+  apareceu, antes de as linhas de log vencerem
+  (`syslog/template_retention.rs`). Padrão sem anotação começa a contar no dia
+  da primeira passada. Nunca saem o que uma pessoa classificou nem o que casa com uma
+  regra de alerta de log, ligada ou não (nem o que **pode** casar: linha cortada
+  ou número diferente do exemplo guardado); o palpite do Decisor não segura.
+
+Nada sai nos primeiros 7 dias desta versão, nem nos 7 seguintes a uma
+restauração (`history_retention.grace`): a tela diz quando a limpeza começa e
+quanto vai apagar, e mudar o prazo não encurta essa carência. A restauração fica
+com o maior entre o prazo de antes e o do arquivo. Prazo ilegível para a
+limpeza até alguém salvar de novo. Cada lote relê o prazo na própria transação,
+para uma restauração no meio da purga não perder o que trouxe.
+
+**Falha de tarefa agendada.** A primeira falha de uma sequência vai por Web
+Push a quem assina a tarefa e aos administradores que podem vê-la
+(`scheduled_tasks/failure_notice.rs`); enquanto ela continuar falhando, o aviso
+não se repete. "Rodar agora" não avisa.
+
 O ciclo **não** lê o `event_outbox`: os eventos que ele publica chegam aos
 outros processos pelo `NOTIFY` do próprio commit. Com várias instâncias, só o
 processo líder da função `Scheduler` roda o ciclo ([ADR
@@ -346,6 +375,22 @@ resposta TCP nunca é apresentada como certeza de bloqueio. As sondagens usam
 TCP `connect`, em paralelo, com teto de 1,5 s e uma repetição apenas para
 silêncio. Como `_diagnostics` acompanha a tarefa do probe, ICMP e TCP são
 observados do mesmo ponto da rede.
+
+### Porta desligada de propósito
+
+`device_interfaces` tem dois campos parecidos: `admin_status` é a **escolha do
+operador** de acompanhar a porta nesta central, que a coleta respeita;
+`device_admin_status` é o `ifAdminStatus` que o **equipamento** informou na
+última leitura (`NULL` = desconhecido: porta criada à mão ou agente que não
+informa, que se comporta como antes). Com ele em `down` a tela mostra
+"Desligada", e não "Sem link", a porta não é avaliada pelas regras e o alerta
+aberto fecha. Religada sem link também não alerta: ela ainda não subiu
+(`interface_monitoring::baseline`); a queda volta a valer depois do primeiro
+link. Religada já com link, a velocidade lida enquanto estava desligada não
+serve de comparação. Porta `up` no equipamento com `admin_status` `down` (uma
+escolha, ou o valor que versões antigas copiavam do equipamento) aparece como
+"Ligada no equipamento, sem acompanhamento aqui", com a ação Acompanhar, também
+em lote (`PATCH /api/devices/{id}/interfaces/monitoring`); nada muda sozinho.
 
 ## 6. Fila de tarefas dos probes
 
@@ -467,18 +512,19 @@ Tudo abaixo de `/api` passa pelo guarda JWT (`controllers/auth_guard.rs`), com
 duas exceções: `/api/auth/*` e as rotas de agente do probe, que se autenticam
 por `X-Probe-Token` dentro do handler.
 
-`POST /api/auth/register` é a exceção da exceção: fica sob `/api/auth/*`, mas
-exige sessão no próprio handler (`auth::JWT`). Cadastro aberto num sistema que
-enxerga a rede inteira transformaria o token de instalação em teatro — bastaria
-pular a tela de `/setup` e chamar `register`.
+Não há cadastro aberto nem recuperação de senha por e-mail: quem cria usuário e
+redefine a senha dos outros é o administrador (`/api/users`); cada um troca a
+própria em `PUT /api/auth/password`. Quem perdeu o único administrador cria
+outro com `backend-cli task user:create`.
 
 ```text
 GET  /                              identificação do serviço (health check)
 
 GET  /api/auth/setup                a instalação ainda espera o 1º usuário?
 POST /api/auth/setup                cria o 1º usuário (token de instalação)
-POST /api/auth/login | /forgot | /reset | /logout
-POST /api/auth/register             ← exige JWT
+POST /api/auth/login | /logout
+PUT  /api/auth/password             troca a própria senha (a atual e a nova)
+POST /api/auth/stream-ticket        bilhete de uso único do SSE no navegador
 GET  /api/auth/me | /current | /verify/{token} | /magic-link/{token}
 
 GET|POST         /api/users                 GET|PUT|DELETE /api/users/{id}
@@ -524,6 +570,11 @@ GET      /api/alerts                       POST /api/alerts/{id}/acknowledge | /
 GET  /api/events                           GET /api/events/stream   (SSE)
 GET  /api/dashboard/layout                 POST /api/dashboard/layout
 GET  /api/backup/export                    POST /api/backup/preview | /restore
+POST /api/backup/system/run                POST /api/backup/system/run/{id}/cancel
+     (SSE: backup_plan:run — a cópia em andamento e "cancelando")
+POST /api/databases/{id}/backups           POST /api/databases/backups/{id}/restore
+POST /api/databases/jobs/{id}/cancel       (window: o efeito confirmado na tela)
+     (SSE: database_jobs:updated; o que cancelar faz em cada etapa: ADR 013)
 
 POST /api/snmp/test                        POST /api/devices/{id}/snmp/scan | /poll | /apply-monitors
 POST /api/port-scan
@@ -548,6 +599,7 @@ GET|PUT  /api/vpn/server                   POST /api/vpn/server/preflight | /det
 GET|POST /api/vpn/peers                    PATCH|DELETE /api/vpn/peers/{id}
 GET      /api/vpn/peers/next-ip            GET /api/vpn/peers/{id}/config | /qrcode
 POST     /api/vpn/peers/{id}/rotate | /firewall-hints
+PATCH    /api/vpn/peers/{id}/access        (enabled, expiresAt: desativar e validade)
 ```
 
 ### Backup de configuração
@@ -566,9 +618,11 @@ dentro de JSON. Tudo roda em uma transação; no PostgreSQL as sequências são
 realinhadas no fim, senão o próximo cadastro feito pela tela colidiria com um id
 restaurado.
 
-O arquivo carrega `probes.token_hash`, as credenciais SNMP (`snmp_profiles`) e
-as chaves da VPN cifradas com a `ENCRYPTION_KEY` da instalação — restaurar em
-outra instalação só devolve VPN e SNMP funcionais com a mesma chave.
+O arquivo carrega `probes.token_hash`, as credenciais SNMP (`snmp_profiles`), as
+chaves da VPN e as chaves de API da IA cifradas com a `ENCRYPTION_KEY` da
+instalação — restaurar em outra instalação só devolve VPN, SNMP e provedores de
+IA funcionais com a mesma chave. Um backup antigo, com as chaves de IA em claro,
+continua valendo: a rotina do assistente as cifra em até 5 minutos.
 
 
 ### Convenções de contrato
@@ -594,6 +648,15 @@ O frontend consome `GET /api/events/stream` (SSE). Eventos publicados incluem
 mudança de estado de dispositivo, resultado de monitor, abertura e resolução de
 alerta, conexão e desconexão de probe, dispositivo descoberto, progresso de scan
 e atualização de topologia.
+
+**Versão nova com o painel aberto.** Logo depois de `stream:connected`, a central
+manda o snapshot `system:version`. A PWA o compara com a versão com que foi
+compilada (`APP_BUILD_VERSION`, do `Dockerfile`; num build local, com a primeira
+que recebeu). Atualizar a central derruba o stream, então a aba descobre a
+diferença ao reconectar e oferece **Recarregar**, que pede confirmação e pode ser
+adiado por 4 h. Antes de recarregar, ela rebaixa os arquivos do app ignorando o
+cache HTTP e apaga caches de service worker antigo. O app Android ignora o evento:
+ele se atualiza pelo APK.
 
 O módulo Docker não usa polling no navegador. Um único produtor no processo
 `server` coleta estado e métricas em ciclo curto e inventário em ciclo mais
@@ -659,6 +722,21 @@ um `broadcast` em memória; o que atravessa para os outros processos da central
   binário `wg` e sem `NET_ADMIN`.
 - A **chave privada de um peer nunca vai ao banco**: vive num cofre em memória
   até a primeira leitura. Depois disso, só rotacionando.
+- **Desativar e validade de um peer** (`peer_access`): o acesso é deduzido da
+  linha (`Model::access(now)`: ativo, desativado ou vencido) e só o ativo entra
+  no `<iface>.conf`. IP, chaves e histórico ficam, e ele volta com a mesma
+  configuração. A conferência periódica do arquivo (10 s, com o `now` do ciclo)
+  é quem faz o prazo vencer. No corte, os monitores que medem o **endereço da
+  VPN** do dispositivo são pausados (guardados em `paused_monitor_ids`) e os
+  alertas deles e do túnel fecham; os que não dependem do túnel seguem. Na
+  volta, religam só esses, depois do primeiro sinal de vida do túnel ou de
+  180 s (`resumed_at`; atividade anterior a ele não conta). Monitor do túnel
+  ligado ou criado durante o corte é pausado antes das medições do ciclo
+  (`hold_monitors`) e espera junto. Desligar um monitor à mão grava
+  `next_run_at` nulo, e a volta respeita: esse não religa. As coletas SNMP e
+  FDB sem monitor pulam o dispositivo cortado. `suspended_at`
+  marca que os efeitos foram aplicados; divergiu do acesso, o ciclo seguinte
+  termina o serviço. O vencimento entra na auditoria como ação do sistema.
 - Os segredos do servidor ficam cifrados em repouso com XChaCha20-Poly1305,
   chave derivada de `ENCRYPTION_KEY` (`services/shared/crypto.rs`).
 - A telemetria do túnel é lida do arquivo `<iface>.status` escrito pelo watcher
@@ -675,13 +753,57 @@ um `broadcast` em memória; o que atravessa para os outros processos da central
 ## 11. Segurança
 
 - O JWT leva uma marca da senha: trocar a senha, desativar ou excluir o usuário
-  encerra as sessões dele, com o SSE aberto incluído. O `?token=` dos streams
-  passa para o cabeçalho antes do log de requisições (`shared::stream_token`).
+  encerra as sessões dele, com o SSE aberto incluído. Leva também a identidade
+  da sessão (`sid`): quem troca a **própria** senha continua, com o token novo,
+  e só as outras sessões caem (`session::announce_end_except`). Os streams da
+  sessão que trocou também fecham, sem o aviso que desloga a tela: ela reconecta
+  com o token novo, e quem tinha uma cópia do antigo é recusado.
+- **Renovação da sessão** (`services/auth/session.rs`, `renewed_token`): passado
+  um sétimo da validade (um dia, dos sete de `auth.jwt.expiration`), a resposta
+  de qualquer requisição autenticada traz o token novo em `x-session-token`, com
+  `Cache-Control: no-store`. Não há rota nem temporizador de renovação. O painel
+  que só escuta o SSE é reconectado pela central uma vez por dia
+  (`session::STREAM_LIFETIME`, o teto dos dois streams), e pedir o bilhete já o
+  renova. **Sessão ociosa:** sem
+  requisição nenhuma, vence sete dias depois da última renovação — entre seis e
+  sete dias sem uso. **Limite total:** noventa dias depois do login (campo
+  `auth_time`; token antigo conta da emissão) a sessão para de se renovar e
+  termina quando o último token vence, no máximo sete dias depois. É o que
+  impede um token copiado de valer para sempre. Trocar a própria senha recomeça
+  o prazo. Conta desativada, senha trocada e papel inválido não renovam, nem o
+  bilhete.
+- **Token de antes do `sid`**: a identidade da sessão é derivada da conta e da
+  validade dele (`session::session_id`), então a conexão aberta com ele e os
+  tokens que o renovaram são a mesma sessão.
+- **Ao atualizar de uma versão com `?token=`**: o token de login ia na URL do
+  SSE, e um proxy na frente da central (Nginx, Traefik, túnel) pode tê-lo gravado
+  no log. Quem tem um que grava a URL deve trocar o `JWT_SECRET` na atualização
+  (`openssl rand -base64 64 | tr -d '\n'` no `.env` e recriar os containers):
+  todos entram de novo uma vez, e nenhum token gravado vale mais. A
+  `ENCRYPTION_KEY` **não** se troca. Abas abertas durante a atualização precisam
+  ser recarregadas.
+- **Streams no navegador**: o `EventSource` não manda cabeçalho, então a URL leva
+  `?ticket=`, um bilhete de 30 s, cifrado com a `ENCRYPTION_KEY`, que só abre
+  `GET …/stream` (`services/auth/stream_ticket.rs`). A tela pede um novo a cada
+  conexão, inclusive nas reconexões com backoff. Qualquer processo da central o
+  aceita; o **uso único é por processo**: com mais de um processo de API, ou
+  após um reinício, ele pode ser repetido noutro até vencer. O app Android manda
+  a sessão no cabeçalho e não usa bilhete. O `?token=` antigo não abre mais
+  nada; `shared::stream_token` o tira da URL, com o bilhete, antes do log.
+- **"Sair"** cancela o Web Push daquele navegador, nele e na central, cada um por
+  si: sem rede, basta o navegador, e a central descarta a inscrição no próximo
+  envio recusado. A saída local espera no máximo 3 s.
 - Autenticação JWT; `JWT_SECRET` **precisa ser base64 válido** (HS512). Com um
   valor fora do base64 o servidor não sobe e diz como gerar outro.
 - Tokens de probe guardados como `sha256`, revogáveis.
 - Credenciais e chaves privadas cifradas em repouso com `ENCRYPTION_KEY`. Sem
   ela em produção o serviço **não sobe** — é intencional.
+- As chaves de API da IA (OpenCode, OpenRouter e Decisor) moram no JSON
+  `ai.settings` de `system_settings`, cifradas em `<campo>Encrypted`
+  (`netmonitor_core::ai::sealed_keys`). Só `settings::load` e `persist` as leem
+  e gravam; à tela vai a máscara. Se a `ENCRYPTION_KEY` não abre uma delas, a
+  configuração segue valendo, a tela pede para digitá-la de novo e o
+  criptograma é mantido até lá. A conferência do boot (`secret_audit`) as inclui.
 - No compose, a senha do banco, o `JWT_SECRET` e a `ENCRYPTION_KEY` são
   sorteados no primeiro boot pelo `netmonitor-init` (`docker/init-secrets.sh`)
   no volume `netmonitor-secrets`, ou gravados do `.env` quando definidos lá. A
@@ -802,7 +924,8 @@ descoberta, o equipamento e a vazão (`network`).
 **Canal.** O agente abre `GET /api/agents/connect` (WebSocket, `X-Probe-Token`)
 e nunca escuta porta. Tudo que atravessa é um `Envelope` JSON
 (crate `agent-protocol`): `Request` → `Chunk`* → `Response`, `Cancel`,
-e `Event` espontâneo. Os comandos Docker formam um enum fechado, cada um com a
+`Event` espontâneo e efêmero (snapshots ao vivo) e `Delivery` → `DeliveryAck`
+para o que não pode se perder (ver "Entrega confirmada"). Os comandos Docker formam um enum fechado, cada um com a
 sua permissão. `services/agents/connection.rs` e
 `services/agent_runtime/session.rs` falam texto por canais — o controller só
 faz a ponte com o socket, e os testes ligam as duas pontas em memória.
@@ -838,8 +961,10 @@ imagem, variáveis num `.env` editável) e confere os dois lados
 perna pela ponte do seu agente (`VolumeExport` → `VolumeImport`, `ImageSave`
 → `ImageImport`), com SHA-256 conferido. O destino sobe pelo `StackDeploy`
 com `StackSource::Inline`. No modo Mover, a origem para (política de
-reinício `no` antes do `stop`). Qualquer falha a devolve. Depois do destino
-no ar, o operador decide:
+reinício `no` antes do `stop`). Qualquer falha a devolve, e **cancelar**
+(`cancel.rs`, `POST /{id}/abort`) é o operador pedindo a mesma devolução: o
+pedido fica gravado na etapa (`cancelling`) e sobrevive a um reinício. Depois do
+destino no ar, o operador decide:
 - derrubar a origem, que fica guardada (7 dias ou até limpar);
 - manter as duas;
 - desfazer;
@@ -883,7 +1008,9 @@ auxiliar sem rede (`helper`, imagem `netmonitor-rsync`, só a pasta montada,
 scripts fixos) sob a permissão `cleanup` (`DockerCall::ProjectPrunePlan`/
 `ProjectPrune`, protocolo 12) e só executa a prévia aprovada (token); a
 central (`service`) entrega a imagem, soma o que só o banco sabe (deploy
-contínuo, imagem `local_only`) e confere o nome digitado.
+contínuo, imagem `local_only`, migração em curso) e confere o nome digitado. A
+limpeza roda em segundo plano (`jobs`): o pedido volta com `202` e o andamento e
+o resultado vão pelo snapshot `docker:project-prune`, um por projeto.
 
 **Atualização de imagens** ([ADR 030](adr/030-atualizacao-de-imagens.md),
 `crates/servers/src/image_updates/`). A central detecta imagens pendentes num
@@ -900,7 +1027,8 @@ reversão (`revertTo`) quando a imagem anterior ainda está no host. Políticas
 e `image_update_runs`) respeitam a label soberana `com.netmonitor.update=disabled`
 e excluem containers protegidos e projetos de deploy; atualizações automáticas
 disparam via hook OIDC (`POST /api/deploy-hooks/github/images`) ou push no
-registry próprio, com estado publicado no SSE `docker:updates` e linhas ao vivo
+registry próprio (inclusive para containers que citam a imagem por um nome antigo
+dele, [ADR 022](adr/022-registry-proprio.md)), com estado publicado no SSE `docker:updates` e linhas ao vivo
 em `docker:operation`.
 
 **Tempo real e histórico.** Com assinante SSE, a central pede snapshots ao
@@ -912,11 +1040,23 @@ núcleo (`netmonitor_core::telemetry::store`).
 As tabelas `host_metrics_1m` e `container_metrics_1m` seguem
 `RETENTION_METRICS_DAYS`.
 
+**Entrega confirmada** (protocolo 13, adendo do
+[ADR 011](adr/011-agente-remoto.md)). Rollups e resultados de monitor e de
+varredura ficam no buffer do agente (`agent_runtime/outbox.rs`, em disco, até
+`AGENT_OUTBOX_MAX` eventos e 64 MiB; acima disso saem os mais antigos, com aviso
+no log do agente) até a central confirmar. Ela grava em ordem, fora do laço do
+WebSocket (`services/agents/delivery.rs`), e só então manda `DeliveryAck { seq }`,
+que vale por tudo até `seq`. Na reconexão o agente reenvia o que não foi
+confirmado, com a mesma identidade (`id` do envelope); a central reconhece a
+repetição pela memória das últimas entregas (`DeliveryLedger`) e, se reiniciou no
+meio, pela chave natural de cada tipo no banco. No máximo 32 eventos (ou 512 KiB)
+ficam em voo, para o reenvio não atrasar respostas nem pontes.
+
 **Tarefas do probe.** O pump (`services/agents/background.rs`) entrega pelo
 canal o que o agendador enfileirou em `probe_tasks`/`discovery_runs`. A fila
 continua no banco; o polling HTTP, o registrador do `vpn-probe` e o fallback
-local do agendador permanecem (AGENTS §6). Resultado pronto com o canal caído
-vai para o buffer do agente e volta como evento na reconexão.
+local do agendador permanecem (AGENTS §6). O resultado volta pela
+entrega confirmada, com o canal de pé ou na reconexão.
 
 ## 11-C. Decisor — escolhas rápidas sem LLM
 

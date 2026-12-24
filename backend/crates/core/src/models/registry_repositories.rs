@@ -1,4 +1,4 @@
-use sea_orm::entity::prelude::*;
+use sea_orm::{entity::prelude::*, QueryOrder};
 
 pub use super::_entities::registry_repositories::{ActiveModel, Column, Entity, Model};
 
@@ -18,4 +18,34 @@ impl ActiveModelBehavior for ActiveModel {
             Ok(self)
         }
     }
+}
+
+/// O repositório com exatamente este nome.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn by_name<C: ConnectionTrait>(db: &C, name: &str) -> Result<Option<Model>, DbErr> {
+    Entity::find().filter(Column::Name.eq(name)).one(db).await
+}
+
+/// Os repositórios de um namespace (`loja` → `loja/api`, `loja/web`), por id.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn in_namespace<C: ConnectionTrait>(
+    db: &C,
+    namespace: &str,
+) -> Result<Vec<Model>, DbErr> {
+    let prefix = format!("{namespace}/");
+    Ok(Entity::find()
+        .filter(Column::Name.starts_with(&prefix))
+        .order_by_asc(Column::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        // O `LIKE` do SQLite não diferencia caixa e trata `_` como curinga.
+        .filter(|repository| repository.name.starts_with(&prefix))
+        .collect())
 }

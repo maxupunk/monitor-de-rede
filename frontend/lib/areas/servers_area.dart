@@ -30,6 +30,7 @@ import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart'
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_transfers_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/project_prune_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/registry_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_info_card.dart';
@@ -475,6 +476,9 @@ final AreaContribution serversArea = AreaContribution(
           // Atualização de imagens Docker (ADR 030): snapshot por host.
           case 'docker:updates':
             ref.read(imageUpdatesProvider.notifier).applyHostPayload(data);
+          // Limpeza de resíduo em segundo plano (ADR 032).
+          case 'docker:project-prune':
+            ref.read(projectPrunesProvider.notifier).applyPayload(data);
         }
       },
     ),
@@ -556,6 +560,9 @@ final AreaContribution serversArea = AreaContribution(
         handle: (data, _, _) =>
             ref.read(databasesProvider.notifier).applyJob(data),
       ),
+      // Recado entre os processos da central, não é notícia: o que a tela
+      // mostra vem no `database_jobs:updated`.
+      'database_jobs:cancel': SseRoute(ephemeral: true, handle: (_, _, _) {}),
       'backup:failed': SseRoute(
         ephemeral: false,
         handle: (_, _, bus) => bus.scheduleRefresh(

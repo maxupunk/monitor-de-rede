@@ -5,45 +5,46 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/core/models/agent_permission_models.dart';
 import 'package:netmonitor_app/features/servers/models/project_prune_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/project_prune_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/project_prune_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/agent_allow_line.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// "Limpar resíduo do projeto" (ADR 032): prévia do que fica e do que sai,
-/// nome digitado e a limpeza da prévia aprovada.
+/// nome digitado e a limpeza da prévia aprovada, que segue em segundo plano —
+/// reaberto no meio, o diálogo mostra o andamento.
 Future<void> showProjectPruneDialog(
   BuildContext context,
   WidgetRef ref, {
   required String project,
   required List<String> hostPolicy,
 }) async {
-  final notifier = ref.read(dockerProvider.notifier);
-  final outcome = await showAdaptiveFormSheet<ProjectPruneOutcome>(
+  final docker = ref.read(dockerProvider.notifier);
+  final prunes = ref.read(projectPrunesProvider.notifier);
+  final runKey = ProjectPrunesNotifier.keyOf(
+    ref.read(dockerProvider).selectedHostKey,
+    project,
+  );
+  await showAdaptiveFormSheet<void>(
     context: context,
     title: 'Limpar resíduo de $project',
     subtitle:
         'Fica só o que o projeto usa para subir; código-fonte e o resto saem, sem cópia',
     maxWidth: 680,
-    builder: (sheetCtx) => ProjectPruneDialogBody(
-      project: project,
-      hostPolicy: hostPolicy,
-      loadPlan: () => notifier.fetchProjectPrunePlan(project),
-      prune: (token, confirm) =>
-          notifier.pruneProject(project, token: token, confirm: confirm),
-      onClose: (result) => Navigator.of(sheetCtx).pop(result),
+    builder: (sheetCtx) => Consumer(
+      builder: (context, ref, _) => ProjectPruneDialogBody(
+        project: project,
+        hostPolicy: hostPolicy,
+        run: ref.watch(projectPrunesProvider.select((runs) => runs[runKey])),
+        loadPlan: () => docker.fetchProjectPrunePlan(project),
+        prune: (token, confirm) async => prunes.accept(
+          await docker.pruneProject(project, token: token, confirm: confirm),
+        ),
+        onClose: () => Navigator.of(sheetCtx).pop(),
+      ),
     ),
   );
-  if (outcome != null && context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Resíduo de $project removido: ${outcome.removed} item(ns), '
-          '${formatBinaryBytes(outcome.freedBytes)} liberados.',
-        ),
-      ),
-    );
-  }
 }
 
 /// Corpo do diálogo (exposto para testes de widget): recebe as chamadas
@@ -56,14 +57,19 @@ class ProjectPruneDialogBody extends StatefulWidget {
     required this.loadPlan,
     required this.prune,
     required this.onClose,
+    this.run,
   });
 
   final String project;
   final List<String> hostPolicy;
   final Future<ProjectPrunePlan> Function() loadPlan;
-  final Future<ProjectPruneOutcome> Function(String token, String confirm)
-  prune;
-  final void Function(ProjectPruneOutcome? outcome) onClose;
+
+  /// Pede a limpeza; volta quando a central a aceita.
+  final Future<void> Function(String token, String confirm) prune;
+  final VoidCallback onClose;
+
+  /// A última limpeza deste projeto, em andamento ou terminada.
+  final ProjectPruneRun? run;
 
   @override
   State<ProjectPruneDialogBody> createState() => _ProjectPruneDialogBodyState();
@@ -77,13 +83,28 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
   bool _loading = false;
   bool _pruning = false;
 
+  /// A limpeza que esta tela viu em andamento: o fim dela aparece aqui.
+  String? _watched;
+
   bool get _allowed => widget.hostPolicy.contains(projectPrunePermission);
 
   @override
   void initState() {
     super.initState();
     _confirm.addListener(() => setState(() {}));
-    if (_allowed) _load();
+    _watch();
+    if (_allowed && _watched == null) _load();
+  }
+
+  @override
+  void didUpdateWidget(ProjectPruneDialogBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _watch();
+  }
+
+  void _watch() {
+    final run = widget.run;
+    if (run != null && run.isRunning) _watched = run.runId;
   }
 
   @override
@@ -94,6 +115,9 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
 
   Future<void> _load() async {
     setState(() {
+      _watched = null;
+      _plan = null;
+      _confirm.clear();
       _loading = true;
       _loadError = null;
       _pruneError = null;
@@ -123,16 +147,16 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
       _pruneError = null;
     });
     try {
-      final outcome = await widget.prune(plan.token, _confirm.text.trim());
+      await widget.prune(plan.token, _confirm.text.trim());
       if (!mounted) return;
-      widget.onClose(outcome);
+      setState(() => _pruning = false);
     } catch (err) {
       if (!mounted) return;
       setState(() {
         _pruning = false;
         _pruneError = describeActionError(
           err,
-          fallback: 'A limpeza não foi concluída.',
+          fallback: 'A limpeza não começou.',
         );
       });
     }
@@ -143,8 +167,15 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
     if (!_allowed) {
       return _MissingPermission(
         policy: widget.hostPolicy,
-        onClose: () => widget.onClose(null),
+        onClose: widget.onClose,
       );
+    }
+    final run = widget.run;
+    if (run != null && run.isRunning) {
+      return _Running(run: run, onClose: widget.onClose);
+    }
+    if (run != null && run.runId == _watched) {
+      return _Result(run: run, onClose: widget.onClose, onReload: _load);
     }
     if (_loading) {
       return const LoadingStateView(
@@ -168,6 +199,10 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        if (run != null) ...<Widget>[
+          _LastRun(run: run),
+          const SizedBox(height: 10),
+        ],
         KeyValueRow(
           label: 'Pasta no servidor',
           value: plan.workingDir,
@@ -261,7 +296,7 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
           runSpacing: 8,
           children: <Widget>[
             OutlinedButton(
-              onPressed: _pruning ? null : () => widget.onClose(null),
+              onPressed: widget.onClose,
               child: const Text('Fechar'),
             ),
             if (plan.canPrune)
@@ -277,13 +312,104 @@ class _ProjectPruneDialogBodyState extends State<ProjectPruneDialogBody> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.cleaning_services_outlined, size: 18),
-                label: Text(_pruning ? 'Limpando...' : 'Limpar resíduo'),
+                label: Text(_pruning ? 'Pedindo…' : 'Limpar resíduo'),
               ),
           ],
         ),
       ],
     );
   }
+}
+
+class _Running extends StatelessWidget {
+  const _Running({required this.run, required this.onClose});
+
+  final ProjectPruneRun run;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        LoadingStateView(message: pruneStageLabel(run)),
+        const SizedBox(height: 10),
+        _Notice(
+          tone: SemanticTone.info,
+          icon: Icons.info_outline,
+          text:
+              'Pode fechar esta tela: a limpeza continua no servidor, e o '
+              'resultado aparece aqui quando você voltar.'
+              '${run.startedBy == null ? '' : ' Pedida por ${run.startedBy}.'}',
+        ),
+        const SizedBox(height: 16),
+        Align(
+          alignment: Alignment.centerRight,
+          child: OutlinedButton(
+            onPressed: onClose,
+            child: const Text('Fechar'),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _Result extends StatelessWidget {
+  const _Result({
+    required this.run,
+    required this.onClose,
+    required this.onReload,
+  });
+
+  final ProjectPruneRun run;
+  final VoidCallback onClose;
+  final VoidCallback onReload;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _Notice(
+          tone: pruneRunTone(run),
+          icon: run.succeeded ? Icons.task_alt : Icons.error_outline,
+          text: pruneResultText(run),
+        ),
+        const SizedBox(height: 16),
+        SymmetricalActionBar(
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[
+            OutlinedButton(onPressed: onClose, child: const Text('Fechar')),
+            if (!run.succeeded)
+              FilledButton.icon(
+                onPressed: onReload,
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('Refazer a prévia'),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// A limpeza anterior, acima da prévia nova.
+class _LastRun extends StatelessWidget {
+  const _LastRun({required this.run});
+
+  final ProjectPruneRun run;
+
+  @override
+  Widget build(BuildContext context) => _Notice(
+    tone: pruneRunTone(run),
+    icon: run.succeeded ? Icons.history : Icons.error_outline,
+    text:
+        'Última limpeza'
+        '${run.finishedAt == null ? '' : ' (${formatRelativeTime(run.finishedAt)})'}'
+        ': ${pruneResultText(run)}',
+  );
 }
 
 class _MissingPermission extends StatelessWidget {

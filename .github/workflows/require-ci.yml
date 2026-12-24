@@ -1,0 +1,102 @@
+name: Require CI
+
+# Só deixa seguir quem publica (`android-apk.yml`, `docker-images.yml`) quando o
+# CI (`ci.yaml`) passou exatamente naquele commit.
+#
+# - Espera o CI que ainda está rodando, até `timeout_minutes`.
+# - CI com falha, cancelado, inexistente ou fora do prazo: falha com o motivo, e
+#   nada é publicado. Na `main` um push novo não cancela o CI do anterior.
+#
+# Conta o CI de `push` e o disparado à mão (Actions → CI → Run workflow). O de
+# `pull_request` não: ele testa o merge com a branch de destino, não o commit.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit ou tag a publicar"
+        required: true
+        type: string
+      timeout_minutes:
+        description: "Prazo da espera"
+        required: false
+        default: 180
+        type: number
+    outputs:
+      sha:
+        description: "O commit conferido, já resolvido a partir de `ref`"
+        value: ${{ jobs.wait.outputs.sha }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  wait:
+    name: Wait for CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    outputs:
+      sha: ${{ steps.wait.outputs.sha }}
+    steps:
+      - name: Wait for the CI of this commit
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        run: |
+          set -euo pipefail
+
+          sha=$(gh api "repos/${GH_REPO}/commits/${REF}" --jq .sha)
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+          runs_url="${GITHUB_SERVER_URL}/${GH_REPO}/actions/workflows/ci.yaml"
+          retry="Com o CI verde, use Re-run failed jobs neste run; se a main já recebeu outro código, a release sai do commit mais novo."
+          deadline=$(( SECONDS + TIMEOUT_MINUTES * 60 ))
+          # O run do CI nasce no mesmo push; sem ele depois disto, não vem mais.
+          appears_by=$(( SECONDS + 10 * 60 ))
+          echo "Commit ${sha}: esperando o CI por até ${TIMEOUT_MINUTES} min."
+
+          while true; do
+            # Falha momentânea da API: tenta de novo até o prazo.
+            if runs=$(gh api "repos/${GH_REPO}/actions/workflows/ci.yaml/runs?head_sha=${sha}&per_page=50"); then
+              state=$(jq -r '
+                [.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")]
+                | if length == 0 then "missing"
+                  elif any(.[]; .conclusion == "success") then "success"
+                  elif any(.[]; .status != "completed") then "running"
+                  else max_by(.created_at) | .conclusion
+                  end' <<< "${runs}")
+            else
+              state="unavailable"
+            fi
+
+            case "${state}" in
+              success)
+                echo "CI passou em ${sha}."
+                exit 0
+                ;;
+              running | unavailable) ;;
+              missing)
+                if (( SECONDS >= appears_by )); then
+                  echo "::error::O CI não rodou para o commit ${sha}, e sem ele nada é publicado. Rode-o em ${runs_url} (Run workflow, escolhendo a tag). ${retry}"
+                  exit 1
+                fi
+                ;;
+              cancelled)
+                echo "::error::O CI do commit ${sha} foi cancelado, e sem ele nada é publicado. Repita o run dele em ${runs_url}. ${retry}"
+                exit 1
+                ;;
+              *)
+                echo "::error::O CI falhou no commit ${sha} (${state}): nada foi publicado. Veja ${runs_url}, corrija e faça um novo push. Se foi uma falha passageira, repita o run do CI. ${retry}"
+                exit 1
+                ;;
+            esac
+
+            if (( SECONDS >= deadline )); then
+              echo "::error::O CI do commit ${sha} não terminou em ${TIMEOUT_MINUTES} min (estado: ${state}): nada foi publicado. Espere ele passar. ${retry}"
+              exit 1
+            fi
+            sleep 30
+          done

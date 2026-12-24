@@ -1,7 +1,9 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/features/core/models/agent_permission_models.dart';
 import 'package:netmonitor_app/features/servers/models/project_prune_models.dart';
+import 'package:netmonitor_app/features/servers/providers/project_prune_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/project_prune_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/project_prune_dialog.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -43,8 +45,9 @@ Future<void> _pump(
   WidgetTester tester, {
   required List<String> policy,
   required Future<ProjectPrunePlan> Function() loadPlan,
-  Future<ProjectPruneOutcome> Function(String, String)? prune,
-  void Function(ProjectPruneOutcome?)? onClose,
+  Future<void> Function(String, String)? prune,
+  ProjectPruneRun? run,
+  bool settle = true,
 }) async {
   tester.view.physicalSize = const Size(1000, 1600);
   tester.view.devicePixelRatio = 1;
@@ -58,18 +61,38 @@ Future<void> _pump(
             project: 'sgcv4',
             hostPolicy: policy,
             loadPlan: loadPlan,
-            prune:
-                prune ??
-                (_, _) async =>
-                    const ProjectPruneOutcome(removed: 0, freedBytes: 0),
-            onClose: onClose ?? (_) {},
+            prune: prune ?? (_, _) async {},
+            run: run,
+            onClose: () {},
           ),
         ),
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  // Com a limpeza em andamento o indicador gira para sempre.
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+  }
 }
+
+Map<String, dynamic> _runJson({
+  String state = 'running',
+  String stage = 'removing',
+  String? error,
+}) => <String, dynamic>{
+  'runId': 'r1',
+  'hostKey': 'agent-1',
+  'project': 'sgcv4',
+  'state': state,
+  'stage': stage,
+  'removed': state == 'succeeded' ? 2 : null,
+  'freedBytes': state == 'succeeded' ? 53477376 : null,
+  'error': error,
+  'startedBy': 'Ana',
+  'startedAt': '2026-12-23T10:00:00Z',
+};
 
 void main() {
   test(
@@ -131,7 +154,6 @@ void main() {
   ) async {
     String? sentToken;
     String? sentConfirm;
-    ProjectPruneOutcome? closed;
     await _pump(
       tester,
       policy: const <String>['read', 'cleanup'],
@@ -139,9 +161,7 @@ void main() {
       prune: (token, confirm) async {
         sentToken = token;
         sentConfirm = confirm;
-        return const ProjectPruneOutcome(removed: 2, freedBytes: 53477376);
       },
-      onClose: (outcome) => closed = outcome,
     );
 
     expect(find.text('O que sai (2)'), findsOne);
@@ -158,12 +178,99 @@ void main() {
     expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
 
     await tester.tap(button);
-    // O diálogo de verdade fecha em `onClose`; aqui o indicador seguiria girando.
-    await tester.pump();
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(sentToken, 'a' * 64);
     expect(sentConfirm, 'sgcv4');
-    expect(closed?.removed, 2);
+  });
+
+  testWidgets('reaberta no meio mostra o andamento e depois o resultado', (
+    tester,
+  ) async {
+    var loads = 0;
+    Future<ProjectPrunePlan> plan() async {
+      loads++;
+      return ProjectPrunePlan.fromJson(_planJson());
+    }
+
+    const policy = <String>['cleanup'];
+    await _pump(
+      tester,
+      policy: policy,
+      loadPlan: plan,
+      run: ProjectPruneRun.fromJson(_runJson()),
+      settle: false,
+    );
+    expect(find.textContaining('removendo o resíduo'), findsOne);
+    expect(find.textContaining('Pode fechar esta tela'), findsOne);
+    expect(loads, 0, reason: 'não mede a pasta que está sendo limpa');
+
+    await _pump(
+      tester,
+      policy: policy,
+      loadPlan: plan,
+      run: ProjectPruneRun.fromJson(_runJson(state: 'succeeded')),
+    );
+    expect(find.textContaining('2 itens removidos'), findsOne);
+    expect(find.text('Refazer a prévia'), findsNothing);
+    expect(loads, 0);
+  });
+
+  testWidgets('a falha explica e oferece uma prévia nova', (tester) async {
+    Future<void> show(ProjectPruneRun run, {bool settle = true}) => _pump(
+      tester,
+      policy: const <String>['cleanup'],
+      loadPlan: () async => ProjectPrunePlan.fromJson(_planJson()),
+      run: run,
+      settle: settle,
+    );
+    await show(ProjectPruneRun.fromJson(_runJson()), settle: false);
+    await show(
+      ProjectPruneRun.fromJson(
+        _runJson(state: 'failed', error: 'O agente caiu'),
+      ),
+    );
+    expect(find.text('O agente caiu'), findsOne);
+    await tester.tap(find.text('Refazer a prévia'));
+    await tester.pumpAndSettle();
+    expect(find.text('O que sai (2)'), findsOne);
+    expect(find.textContaining('Última limpeza'), findsOne);
+  });
+
+  test('o snapshot do SSE guarda o andamento por projeto, sem HTTP', () {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final notifier = container.read(projectPrunesProvider.notifier);
+    ProjectPruneRun? run() =>
+        container.read(projectPrunesProvider)['agent-1/sgcv4'];
+
+    notifier.applyPayload(<String, dynamic>{'state': 'running'});
+    expect(container.read(projectPrunesProvider), isEmpty);
+    notifier.applyPayload(_runJson(state: 'succeeded'));
+    // A resposta do pedido, atrasada, não volta o que já terminou.
+    notifier.accept(ProjectPruneRun.fromJson(_runJson()));
+    expect(run()?.succeeded, isTrue);
+    expect(
+      pruneResultText(ProjectPruneRun.fromJson(_runJson()).asLost()),
+      contains('prévia de novo'),
+    );
+  });
+
+  testWidgets('sem sinal da central, a limpeza deixa de contar', (
+    tester,
+  ) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final notifier = container.read(projectPrunesProvider.notifier);
+    ProjectPruneRun run() =>
+        container.read(projectPrunesProvider)['agent-1/sgcv4']!;
+
+    notifier.applyPayload(_runJson());
+    await tester.pump(const Duration(seconds: 100));
+    notifier.applyPayload(_runJson());
+    await tester.pump(const Duration(seconds: 100));
+    expect(run().isRunning, isTrue, reason: 'cada sinal renova o prazo');
+    await tester.pump(projectPruneSilence);
+    expect(run().isLost, isTrue);
   });
 
   testWidgets('impedimento aparece e não há botão de limpar', (tester) async {

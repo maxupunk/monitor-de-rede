@@ -37,7 +37,10 @@
 mod access;
 mod objects;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -51,9 +54,10 @@ use super::{
     dump::{DumpStats, DumpWriter},
     restore::{apply_script, LineReader, RestoreSession, RestoreStats},
     sql::{order::dependency_order, quote_ident, quote_literal, validate_existing_name},
-    DatabaseEngine, DatabaseError, DatabaseTarget, Driver, EngineFamily, Probe, Progress,
-    RestoreMode, SslMode,
+    unless_cancelled, within, DatabaseEngine, DatabaseError, DatabaseTarget, Driver, EngineFamily,
+    Probe, Progress, RestoreMode, SslMode, CLEANUP_STEP, LONG_STEP,
 };
+use netmonitor_core::shared::cancellation::CancelWindow;
 
 const FAMILY: EngineFamily = EngineFamily::Postgres;
 
@@ -224,8 +228,13 @@ impl Driver for PostgresDriver {
         let name = validate_existing_name(FAMILY, database)?;
         let quoted = quote_ident(FAMILY, name);
 
-        let mut admin = connect(target, maintenance(target)).await?;
-        let exists = database_exists(&mut admin, name).await?;
+        let (mut admin, exists) = unless_cancelled(progress, async {
+            let mut admin = connect(target, maintenance(target)).await?;
+            let exists = database_exists(&mut admin, name).await?;
+            Ok((admin, exists))
+        })
+        .await
+        .map_err(DatabaseError::untouched)?;
         match (mode, exists) {
             (RestoreMode::NewDatabase, true) => {
                 return Err(DatabaseError::Conflict(format!(
@@ -238,19 +247,63 @@ impl Driver for PostgresDriver {
                 )))
             }
             (RestoreMode::NewDatabase, false) => {
-                exec(&mut admin, &format!("CREATE DATABASE {quoted}")).await?;
+                let create = format!("CREATE DATABASE {quoted}");
+                within(LONG_STEP, exec(&mut admin, &create)).await?;
             }
             (RestoreMode::Replace, true) => {}
         }
+        // Parada pelas horas da restauração, ela cairia; a faxina abre outra.
+        let _ = tokio::time::timeout(CLEANUP_STEP, admin.close()).await;
 
-        let result = restore_into(target, name, mode, input, progress).await;
-        if result.is_err() && mode == RestoreMode::NewDatabase {
-            // Banco criado só para esta restauração: não fica lixo para trás.
-            let _ = exec(&mut admin, &format!("DROP DATABASE IF EXISTS {quoted}")).await;
+        // Cancelar descarta a conexão, e a transação dela se desfaz.
+        let mut backend = None;
+        let result = unless_cancelled(
+            progress,
+            restore_into(target, name, mode, input, progress, &mut backend),
+        )
+        .await;
+        let Err(cause) = result else {
+            return result;
+        };
+        // Banco criado só para esta restauração: não fica lixo para trás.
+        let discard = (mode == RestoreMode::NewDatabase).then_some(quoted.as_str());
+        let cleanup = clean_up(target, backend, discard).await;
+        if discard.is_some() {
+            return Err(cause.after_cleanup(name, cleanup));
         }
-        let _ = admin.close().await;
-        result
+        if let Err(error) = cleanup {
+            tracing::warn!(%error, "sessão da restauração interrompida não foi encerrada no servidor");
+        }
+        Err(cause)
     }
+}
+
+/// Desfaz no servidor o que uma restauração interrompida deixou: a sessão e,
+/// quando era um banco novo, ele.
+async fn clean_up(
+    target: &DatabaseTarget,
+    backend: Option<i32>,
+    discard: Option<&str>,
+) -> Result<(), DatabaseError> {
+    let mut admin = connect(target, maintenance(target)).await?;
+    if let Some(pid) = backend {
+        let ended = within(CLEANUP_STEP, end_session(&mut admin, pid)).await;
+        if discard.is_none() {
+            ended?;
+        } else if let Err(error) = ended {
+            // O `DROP` a seguir diz melhor o que ficou.
+            tracing::warn!(%error, "sessão da restauração interrompida não foi encerrada");
+        }
+    }
+    if let Some(quoted) = discard {
+        let drop = format!("DROP DATABASE IF EXISTS {quoted}");
+        // Congelado, o servidor é descoberto aqui; vivo, apagar um banco grande
+        // demora, e desistir mandaria apagar à mão o que ele já está apagando.
+        within(CLEANUP_STEP, exec(&mut admin, "SELECT 1")).await?;
+        within(LONG_STEP, exec(&mut admin, &drop)).await?;
+    }
+    let _ = tokio::time::timeout(CLEANUP_STEP, admin.close()).await;
+    Ok(())
 }
 
 /// Quanto esperar por uma tabela que outra sessão segura com exclusividade.
@@ -328,6 +381,27 @@ fn explain_lock(action: &str, error: DatabaseError) -> DatabaseError {
     }
 }
 
+/// Encerra no servidor a sessão de uma restauração interrompida e espera ela
+/// sair. Quem chama põe o teto.
+///
+/// O PostgreSQL só nota que o cliente foi embora ao falar com ele de novo: no
+/// meio de um `CREATE INDEX` grande, a sessão seguraria por muito tempo as
+/// travas do banco substituído — e impediria apagar o banco novo.
+async fn end_session(admin: &mut PgConnection, pid: i32) -> Result<(), DatabaseError> {
+    exec(admin, &format!("SELECT pg_terminate_backend({pid})")).await?;
+    loop {
+        let alive = sqlx::query("SELECT 1 FROM pg_stat_activity WHERE pid = $1")
+            .bind(pid)
+            .fetch_optional(&mut *admin)
+            .await
+            .map_err(|error| DatabaseError::query(&error))?;
+        if alive.is_none() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// Restaura numa transação só: ou o banco fica inteiro com o backup, ou fica
 /// como estava — inclusive no modo substituir, porque apagar os esquemas
 /// antigos faz parte da mesma transação.
@@ -337,8 +411,13 @@ async fn restore_into(
     mode: RestoreMode,
     input: &mut LineReader,
     progress: &dyn Progress,
+    backend: &mut Option<i32>,
 ) -> Result<RestoreStats, DatabaseError> {
     let mut conn = connect(target, database).await?;
+    *backend = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_optional(&mut conn)
+        .await
+        .map_err(|error| DatabaseError::query(&error))?;
     // Os prazos do banco ou do papel valem para a aplicação, não para carregar
     // uma tabela de milhões de linhas; já a espera por trava tem teto — uma
     // sessão esquecida aberta seguraria a restauração para sempre.
@@ -373,8 +452,10 @@ async fn restore_into(
     let mut session = PgSession { conn };
     let mut stats = apply_script(&mut session, FAMILY, input, progress).await?;
     stats.warnings = access::reapply(&mut session.conn, &access).await?;
-    exec(&mut session.conn, "COMMIT").await?;
-    let _ = session.conn.close().await;
+    // Interromper o `COMMIT` deixaria sem saber se ele valeu.
+    progress.enter(CancelWindow::Closed)?;
+    within(LONG_STEP, exec(&mut session.conn, "COMMIT")).await?;
+    let _ = tokio::time::timeout(CLEANUP_STEP, session.conn.close()).await;
     Ok(stats)
 }
 

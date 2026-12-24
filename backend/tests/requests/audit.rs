@@ -250,19 +250,17 @@ async fn instalacao_e_troca_de_senha_ficam_na_trilha_sem_a_senha() {
         assert_eq!(setup.status_code(), 200, "{}", setup.text());
         let setup: serde_json::Value = serde_json::from_str(&setup.text()).unwrap();
 
-        let user = users::Model::find_by_email(&ctx.db, "admin@netmonitor.local")
-            .await
-            .unwrap()
-            .into_active_model()
-            .set_forgot_password_sent(&ctx.db)
-            .await
-            .unwrap();
-        let reset_token = user.reset_token.clone().unwrap();
-        let reset = request
-            .post("/api/auth/reset")
-            .json(&serde_json::json!({ "token": reset_token, "password": "Segunda-senha-2" }))
-            .await;
-        assert_eq!(reset.status_code(), 200, "{}", reset.text());
+        let (header, value) = prepare_data::auth_header(setup["token"].as_str().unwrap());
+        for (current, status) in [("Senha-errada-9", 422), ("Primeira-senha-1", 200)] {
+            let change = request
+                .put("/api/auth/password")
+                .add_header(header.clone(), value.clone())
+                .json(&serde_json::json!({
+                    "currentPassword": current, "newPassword": "Segunda-senha-2"
+                }))
+                .await;
+            assert_eq!(change.status_code(), status, "{}", change.text());
+        }
 
         // O administrador troca a senha de outro usuário pela tela.
         let other = prepare_data::create_user(&ctx, "Ana", "ana@loco.com", "Ana-senha-1").await;
@@ -285,7 +283,8 @@ async fn instalacao_e_troca_de_senha_ficam_na_trilha_sem_a_senha() {
         let entries = trail(&ctx).await;
         for expected in [
             "Instalação concluída",
-            "redefinida pelo link de recuperação",
+            "Troca da própria senha recusada",
+            "trocou a própria senha",
             "(senha alterada)",
         ] {
             assert!(
@@ -299,7 +298,7 @@ async fn instalacao_e_troca_de_senha_ficam_na_trilha_sem_a_senha() {
             "Segunda-senha-2",
             "Terceira-senha-3",
             token.as_str(),
-            reset_token.as_str(),
+            "Senha-errada-9",
             setup["token"].as_str().unwrap(),
         ] {
             assert!(!dump.contains(secret), "segredo na trilha: {dump}");

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:js_interop';
 
 import 'package:web/web.dart' as web;
@@ -22,10 +23,21 @@ void platformSessionWrite(String key, String value) {
 }
 
 /// O evento `storage` só chega às **outras** abas da mesma origem.
-void Function() platformOnPersistentSessionCleared(void Function() listener) {
+void Function() platformOnPersistentSessionChanged(
+  void Function(String? token) listener,
+) {
   final handler = ((web.StorageEvent event) {
-    if (event.key != _tokenEntry || event.newValue != null) return;
-    listener();
+    if (event.key != _tokenEntry) return;
+    final raw = event.newValue;
+    if (raw == null) {
+      listener(null);
+      return;
+    }
+    try {
+      // O `shared_preferences` grava em JSON.
+      final token = jsonDecode(raw);
+      if (token is String && token.isNotEmpty) listener(token);
+    } catch (_) {}
   }).toJS;
   web.window.addEventListener('storage', handler);
   return () => web.window.removeEventListener('storage', handler);

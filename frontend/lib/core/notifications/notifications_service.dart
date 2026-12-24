@@ -14,6 +14,9 @@ const String pwaNotificationsEnabledPrefKey = 'pwa_notifications_enabled';
 /// foi registrada pela última vez.
 const String pushRegisteredForPrefKey = 'pwa_push_registered_for';
 
+/// De quem era o push que o "Sair" desligou neste navegador.
+const String pushRestoreOfferPrefKey = 'pwa_push_restore_offer_for';
+
 /// Resultado do endpoint `POST /api/push/test`.
 @immutable
 class TestPushResult {
@@ -59,6 +62,7 @@ class NotificationsState {
     this.subscriptionCount = 0,
     this.vapidPublicKey,
     this.statusLoaded = false,
+    this.restoreOffered = false,
     this.error,
   });
 
@@ -72,7 +76,19 @@ class NotificationsState {
   final int subscriptionCount;
   final String? vapidPublicKey;
   final bool statusLoaded;
+
+  /// Este aparelho recebia os alertas da conta até ela sair.
+  final bool restoreOffered;
   final String? error;
+
+  /// Oferecer religar o push. Com a permissão negada no navegador, um toque
+  /// aqui não a traz de volta.
+  bool get canRestorePush =>
+      restoreOffered &&
+      statusLoaded &&
+      isWebPushSupported &&
+      !isSubscribed &&
+      permissionState != NotificationPermissionState.denied;
 
   NotificationsState copyWith({
     bool? isSupported,
@@ -86,6 +102,7 @@ class NotificationsState {
     String? vapidPublicKey,
     bool clearVapidPublicKey = false,
     bool? statusLoaded,
+    bool? restoreOffered,
     String? error,
     bool clearError = false,
   }) {
@@ -103,6 +120,7 @@ class NotificationsState {
           ? null
           : (vapidPublicKey ?? this.vapidPublicKey),
       statusLoaded: statusLoaded ?? this.statusLoaded,
+      restoreOffered: restoreOffered ?? this.restoreOffered,
       error: clearError ? null : (error ?? this.error),
     );
   }
@@ -144,11 +162,15 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
           subscriptionCount: 0,
           clearVapidPublicKey: true,
           statusLoaded: false,
+          restoreOffered: false,
           clearError: true,
         );
       }
     });
 
+    ref.onDispose(
+      ref.read(authProvider.notifier).onSigningOut(_releaseThisDevice),
+    );
     ref.onDispose(() {
       _disposed = true;
       _detachSseListeners();
@@ -363,6 +385,34 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
 
     await _syncBrowserSubscription();
     if (statusFetched) await _ensureRegisteredOnServer();
+    await _loadRestoreOffer();
+  }
+
+  Future<void> _loadRestoreOffer() async {
+    if (_disposed) return;
+    final userId = ref.read(authProvider).user?.id;
+    if (userId == null || !state.isWebPushSupported) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final offered = prefs.getInt(pushRestoreOfferPrefKey) == userId;
+      // Saiu, ou trocou de conta, enquanto lia.
+      if (_disposed || ref.read(authProvider).user?.id != userId) return;
+      if (offered && state.isSubscribed) {
+        await dismissRestoreOffer();
+      } else if (offered != state.restoreOffered) {
+        state = state.copyWith(restoreOffered: offered);
+      }
+    } catch (_) {}
+  }
+
+  /// Não oferece mais: a pessoa religou, ou preferiu deixar para depois (em
+  /// Configurações).
+  Future<void> dismissRestoreOffer() async {
+    if (state.restoreOffered) state = state.copyWith(restoreOffered: false);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(pushRestoreOfferPrefKey);
+    } catch (_) {}
   }
 
   /// Solicita permissão de notificação ao navegador e inscreve Web Push se suportado.
@@ -483,12 +533,7 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
     try {
       final endpoint = await _bridge.unsubscribe();
       if (endpoint != null && endpoint.trim().isNotEmpty) {
-        await ref
-            .read(apiClientProvider)
-            .delete<dynamic>(
-              '/push/subscriptions',
-              data: <String, String>{'endpoint': endpoint.trim()},
-            );
+        await _unregisterOnServer(endpoint.trim());
       }
 
       if (_disposed) return false;
@@ -506,6 +551,43 @@ class NotificationsNotifier extends Notifier<NotificationsState> {
       return false;
     }
   }
+
+  /// "Sair": este aparelho deixa de receber os alertas da conta.
+  ///
+  /// O navegador e a central são desfeitos em separado, porque um só já basta:
+  /// sem rede, a inscrição cancelada aqui faz o serviço de push recusar o
+  /// próximo envio, e a central a descarta.
+  Future<void> _releaseThisDevice() async {
+    final userId = ref.read(authProvider).user?.id;
+    if (!_bridge.isWebPushSupported()) return;
+    final subscription = await _bridge.getSubscription();
+    if (subscription == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    // Outra conta, noutra aba deste navegador, é a dona da inscrição.
+    final owner = prefs.getString(pushRegisteredForPrefKey);
+    if (owner != null && !owner.startsWith('$userId|')) return;
+
+    // Antes de desligar: a saída não espera o fim disto.
+    if (userId != null) await prefs.setInt(pushRestoreOfferPrefKey, userId);
+
+    Future<bool> done(Future<Object?> step) =>
+        step.then((_) => true, onError: (Object _) => false);
+    final results = await Future.wait<bool>(<Future<bool>>[
+      done(_bridge.unsubscribe()),
+      done(_unregisterOnServer(subscription.endpoint)),
+    ]);
+    await prefs.remove(pushRegisteredForPrefKey);
+    if (!_disposed && results.first) {
+      state = state.copyWith(isSubscribed: false);
+    }
+  }
+
+  Future<void> _unregisterOnServer(String endpoint) => ref
+      .read(apiClientProvider)
+      .delete<dynamic>(
+        '/push/subscriptions',
+        data: <String, String>{'endpoint': endpoint},
+      );
 
   Future<bool> toggleWebPush(bool enable) {
     return enable ? subscribeToWebPush() : unsubscribeFromWebPush();

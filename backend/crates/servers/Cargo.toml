@@ -60,6 +60,11 @@ sqlx = { version = "0.9", default-features = false, features = [
   "mysql-rsa",
 ] }
 
+# O sinal ao grupo de processos do `docker compose` que passou do prazo
+# (`docker/cli.rs`). Só em Unix: o agente em container é Linux.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2" }
+
 [dev-dependencies]
 loco-rs = { workspace = true, features = ["testing"] }
 serial_test = { version = "4.0" }

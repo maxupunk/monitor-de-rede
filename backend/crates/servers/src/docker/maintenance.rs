@@ -13,7 +13,12 @@ use tokio::{io::AsyncRead, sync::mpsc::UnboundedSender};
 
 use crate::views::docker::DockerActionResponse;
 
-use super::{compose, log_clear, source::LocalEngine, update, volume_export, DockerError};
+use agent_protocol::docker::projects::ProjectOperation;
+
+use super::{
+    compose, log_clear, project_turn::ProjectTurn, source::LocalEngine, to_completion, update,
+    volume_export, DockerError,
+};
 
 /// Linhas de progresso de uma operação longa. Envio que falha (ninguém
 /// ouvindo) não interrompe a operação.
@@ -88,7 +93,18 @@ impl DockerMaintenance for LocalEngine {
         request: &ComposeRequest,
         progress: Progress,
     ) -> Result<DockerActionResponse, DockerError> {
-        compose::execute(self, request, &progress).await
+        // Baixar imagens não cria nem liga container.
+        let turn = if request.action == ComposeAction::Pull {
+            None
+        } else {
+            Some(ProjectTurn::acquire(&request.project, ProjectOperation::Compose).await)
+        };
+        let request = request.clone();
+        to_completion(async move {
+            let _turn = turn;
+            compose::execute(&LocalEngine, &request, &progress).await
+        })
+        .await
     }
 
     async fn export_volume(&self, name: &str) -> Result<VolumeArchive, DockerError> {

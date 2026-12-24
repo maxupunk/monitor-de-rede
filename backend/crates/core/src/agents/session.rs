@@ -494,7 +494,13 @@ impl AgentSession {
             }
             Body::Event { event } => Some(event),
             // `Hello` só vale como primeiro quadro; o resto não é do agente.
-            Body::Hello(_) | Body::Welcome(_) | Body::Request { .. } | Body::Cancel => None,
+            // `Delivery` é confirmada por quem a grava (a conexão), não aqui.
+            Body::Hello(_)
+            | Body::Welcome(_)
+            | Body::Request { .. }
+            | Body::Cancel
+            | Body::Delivery { .. }
+            | Body::DeliveryAck { .. } => None,
         }
     }
 

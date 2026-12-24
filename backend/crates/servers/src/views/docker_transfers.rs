@@ -65,7 +65,7 @@ impl DockerTransferView {
             target_host_key: transfer.target_host_key.clone(),
             target_host_name: transfer.target_host_name.clone(),
             target_project: transfer.target_project.clone(),
-            spec: repository::spec_of(transfer).unwrap_or_default(),
+            spec: repository::spec_of(transfer).unwrap_or_default().public(),
             error: transfer.error.clone(),
             retain_days: transfer
                 .retain_days

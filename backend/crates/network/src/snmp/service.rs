@@ -669,12 +669,6 @@ pub async fn apply_reading(
     }
     sync_txn.commit().await?;
 
-    let disabled_on_device: std::collections::HashSet<i32> = scan
-        .interfaces
-        .iter()
-        .filter(|source| source.if_admin_status.map(status_label) == Some("down"))
-        .map(|source| source.if_index)
-        .collect();
     let mut interfaces = std::collections::BTreeMap::new();
     let mut previous_octets = HashMap::new();
     for (if_index, saved) in synced_list {
@@ -685,27 +679,21 @@ pub async fn apply_reading(
         // que o operador desligou, aqui ou no próprio equipamento, não pode
         // gerar alerta de queda de link.
         if saved.interface.admin_status.as_deref() == Some("up")
-            && !disabled_on_device.contains(&if_index)
+            && !saved.interface.is_disabled_on_device()
         {
+            let (previous_oper_status, previous_speed) = interface_monitoring::baseline(&saved);
             interface_monitoring::evaluate_interface_state(
                 ctx,
                 device,
                 &saved.interface,
-                saved.previous_oper_status.as_deref(),
-                saved.previous_speed,
+                previous_oper_status,
+                previous_speed,
             )
             .await?;
         }
         interfaces.insert(if_index, saved.interface);
     }
-    interface_monitoring::close_unobserved(
-        ctx,
-        device.id,
-        &interfaces,
-        &disabled_on_device,
-        Utc::now(),
-    )
-    .await?;
+    interface_monitoring::close_unobserved(ctx, device.id, &interfaces, Utc::now()).await?;
     if let Some(ref link_name) = device.link_interface_name {
         if let Some(matching) = interfaces
             .values()
@@ -761,6 +749,7 @@ pub async fn apply_reading(
             "outBps": rates.1,
             "operStatus": interface.oper_status,
             "adminStatus": interface.admin_status,
+            "deviceAdminStatus": interface.device_admin_status,
             "speed": interface.speed,
         }));
     }
@@ -776,6 +765,7 @@ pub async fn apply_reading(
             "outBps": null,
             "operStatus": "down",
             "adminStatus": interface.admin_status,
+            "deviceAdminStatus": interface.device_admin_status,
             "speed": interface.speed,
         })
     }));
@@ -1638,39 +1628,50 @@ async fn set_monitoring(
     Ok(())
 }
 
-/// Inclui ou remove uma interface do monitoramento sem refazer a descoberta.
+/// Inclui ou remove interfaces do monitoramento sem refazer a descoberta.
 ///
 /// A tela de descoberta continua existindo para achar portas novas; este
-/// caminho é para quem já as tem listadas e só quer ligar mais uma — refazer a
-/// varredura inteira (e reenviar a seleção completa) só para isso é o que
-/// tornava a operação penosa.
-pub async fn set_interface_monitoring(
+/// caminho é para quem já as tem listadas e só quer ligar mais algumas —
+/// refazer a varredura inteira (e reenviar a seleção completa) só para isso é o
+/// que tornava a operação penosa. Várias de uma vez custam uma coleta só, e
+/// nenhuma muda se alguma delas não puder ser monitorada.
+pub async fn set_interfaces_monitoring(
     ctx: &loco_rs::app::AppContext,
     device: &devices::Model,
     config: SnmpConfig,
-    interface_id: i64,
+    interface_ids: &[i64],
     enabled: bool,
 ) -> AppResult<()> {
-    let interface = device_interfaces::Entity::find_by_id(interface_id)
-        .one(&ctx.db)
+    let ids: std::collections::BTreeSet<i64> = interface_ids.iter().copied().collect();
+    let interfaces: Vec<_> = device_interfaces::Entity::find()
+        .filter(device_interfaces_entity::Column::DeviceId.eq(device.id))
+        .all(&ctx.db)
         .await?
-        .filter(|row| row.device_id == device.id)
-        .ok_or_else(|| AppError::not_found("Interface não encontrada neste dispositivo"))?;
-    if interface.snmp_index.is_none() {
+        .into_iter()
+        .filter(|row| ids.contains(&row.id))
+        .collect();
+    if interfaces.is_empty() || interfaces.len() != ids.len() {
+        return Err(AppError::not_found(
+            "Interface não encontrada neste dispositivo",
+        ));
+    }
+    if interfaces.iter().any(|row| row.snmp_index.is_none()) {
         return Err(AppError::validation(
             "Interface sem índice SNMP: execute uma coleta antes de monitorá-la",
         ));
     }
-    set_monitoring(
-        &ctx.db,
-        device.id,
-        &config,
-        &interface,
-        enabled,
-        device.snmp_poll_interval_seconds,
-        true,
-    )
-    .await?;
+    for interface in &interfaces {
+        set_monitoring(
+            &ctx.db,
+            device.id,
+            &config,
+            interface,
+            enabled,
+            device.snmp_poll_interval_seconds,
+            true,
+        )
+        .await?;
+    }
     // Sem uma coleta agora o gráfico abriria vazio até o próximo ciclo do
     // agendador, e o operador leria isso como falha. Desligar não tem o que
     // coletar. Falha de coleta não invalida a escolha já gravada.
@@ -1693,7 +1694,11 @@ pub struct DeviceInterfaceView {
     pub alias: Option<String>,
     pub mac_address: Option<String>,
     pub speed: Option<i64>,
+    /// A escolha de acompanhar a porta aqui, não o estado dela.
     pub admin_status: Option<String>,
+    /// O `ifAdminStatus` do equipamento: `down` é porta desligada de
+    /// propósito; `null`, desconhecido.
+    pub device_admin_status: Option<String>,
     pub oper_status: Option<String>,
     pub is_monitored: bool,
     /// Octetos acumulados na última coleta (o contador do equipamento).
@@ -1740,6 +1745,7 @@ pub async fn list_interfaces(
             mac_address: row.mac_address,
             speed: row.speed,
             admin_status: row.admin_status,
+            device_admin_status: row.device_admin_status,
             oper_status: row.oper_status,
             in_octets: row.in_octets.map(counter_from_column),
             out_octets: row.out_octets.map(counter_from_column),
@@ -1819,6 +1825,12 @@ async fn sync_monitor(db: &sea_orm::DatabaseConnection, spec: MonitorSpec<'_>) -
                 .min((interval_seconds - 1).max(1))
                 .max(1)),
             enabled: Set(enabled),
+            // Desligado por escolha: ver o `next_run_at` nulo no `PATCH` do monitor.
+            next_run_at: if enabled {
+                sea_orm::ActiveValue::NotSet
+            } else {
+                Set(None)
+            },
             status: Set(if up { "up" } else { "down" }.into()),
             ..Default::default()
         }
@@ -1856,6 +1868,8 @@ pub struct SyncedInterface {
     pub interface: device_interfaces::Model,
     pub previous_oper_status: Option<String>,
     pub previous_speed: Option<i64>,
+    /// A porta estava desligada no equipamento na leitura anterior.
+    pub was_disabled: bool,
     /// Leitura de octetos da coleta anterior — a base da taxa desta.
     pub previous_octets: Option<OctetReading>,
 }
@@ -1909,6 +1923,7 @@ pub async fn sync_interface<C: ConnectionTrait>(
     let admin_status = existing.and_then(|row| row.admin_status.clone());
     let previous_oper_status = existing.and_then(|row| row.oper_status.clone());
     let previous_speed = existing.and_then(|row| row.speed);
+    let was_disabled = existing.is_some_and(device_interfaces::Model::is_disabled_on_device);
     let previous_octets = existing.and_then(OctetReading::from_row);
     // A leitura vai na mesma escrita que já atualiza a linha: guardar a base
     // da próxima taxa não custa um `INSERT` por série, como custava em `metrics`.
@@ -1929,12 +1944,14 @@ pub async fn sync_interface<C: ConnectionTrait>(
         mac_address: Set(source.mac_address.clone()),
         r#type: Set(source.if_type.map(|kind| kind.to_string())),
         speed: Set(source.if_speed.and_then(|speed| i64::try_from(speed).ok())),
-        // Uma escolha manual do usuário prevalece sobre o valor observado no poll.
-        admin_status: Set(admin_status.or_else(|| {
-            source
-                .if_admin_status
-                .map(|value| status_label(value).into())
-        })),
+        // A escolha de acompanhar a porta é do operador e o poll a respeita.
+        // Porta nova nasce acompanhada mesmo se estiver desligada no
+        // equipamento: quem a cala enquanto isso é o `device_admin_status`, e
+        // copiar o estado dela para cá a deixaria muda depois de religada.
+        admin_status: Set(admin_status.or_else(|| Some("up".into()))),
+        device_admin_status: Set(source
+            .if_admin_status
+            .map(|value| status_label(value).into())),
         oper_status: Set(source
             .if_oper_status
             .map(|value| status_label(value).into())),
@@ -1957,6 +1974,7 @@ pub async fn sync_interface<C: ConnectionTrait>(
         interface,
         previous_oper_status,
         previous_speed,
+        was_disabled,
         previous_octets,
     })
 }
@@ -2278,6 +2296,7 @@ mod tests {
             in_errors: None,
             out_errors: None,
             counters_at: None,
+            device_admin_status: None,
         }
     }
 

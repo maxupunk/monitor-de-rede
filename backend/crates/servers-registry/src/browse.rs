@@ -20,7 +20,7 @@ use netmonitor_core::{
     },
 };
 
-use netmonitor_servers::deploys::usage::images_in_use;
+use netmonitor_servers::deploys::{identifier::list_aliases, usage::images_in_use};
 
 use crate::scan::advisory::Severity;
 use crate::{
@@ -208,6 +208,7 @@ pub async fn overview(db: &DatabaseConnection) -> AppResult<RegistryOverview> {
         settings,
         repositories,
         feeds,
+        aliases: list_aliases(db).await?,
     })
 }
 
@@ -368,7 +369,11 @@ pub async fn remove_reference(
     repo: &registry_repositories::Model,
     reference: &str,
 ) -> AppResult<bool> {
-    let usage = images_in_use(db).await?;
+    // As proteções são por nome, e o nome muda com o identificador da
+    // aplicação: o repositório travado é a versão que vale.
+    let txn = begin_write(db).await?;
+    let repo = catalog::lock_repository(&txn, repo.id).await?;
+    let usage = images_in_use(&txn).await?;
     if reference.parse::<crate::digest::Digest>().is_err() {
         if names::is_commit_tag(reference) {
             return Err(AppError::conflict(
@@ -378,9 +383,11 @@ pub async fn remove_reference(
         if usage.is_protected(&repo.name, reference) {
             return Err(AppError::conflict(IN_USE));
         }
-        return catalog::delete_tag(db, repo.id, reference).await;
+        let removed = catalog::delete_tag(&txn, repo.id, reference).await?;
+        txn.commit().await?;
+        return Ok(removed);
     }
-    let Some(row) = catalog::manifest_by_digest(db, repo.id, reference).await? else {
+    let Some(row) = catalog::manifest_by_digest(&txn, repo.id, reference).await? else {
         return Ok(false);
     };
     if row.pinned {
@@ -388,13 +395,11 @@ pub async fn remove_reference(
             "Esta versão está fixada: solte-a antes de apagar",
         ));
     }
-    let tags = catalog::tags_of(db, repo.id, &row.digest).await?;
+    let tags = catalog::tags_of(&txn, repo.id, &row.digest).await?;
     if tags.iter().any(|tag| usage.is_protected(&repo.name, tag)) {
         return Err(AppError::conflict(IN_USE));
     }
     // As tags e o manifest saem juntos.
-    let txn = begin_write(db).await?;
-    catalog::lock_repository(&txn, repo.id).await?;
     let removed = catalog::delete_manifest(&txn, repo.id, &row.digest).await?;
     txn.commit().await?;
     Ok(removed)

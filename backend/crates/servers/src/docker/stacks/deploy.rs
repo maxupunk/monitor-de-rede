@@ -11,14 +11,14 @@
 //! uma revisão.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     future::Future,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
 use agent_protocol::docker::{
+    projects::ProjectOperation,
     stacks::{validate_project, StackSource},
     views::DockerContainerSummary,
 };
@@ -29,6 +29,7 @@ use super::{
         compose::{PROJECT_LABEL, SERVICE_LABEL},
         engine,
         maintenance::Progress,
+        project_turn::ProjectTurn,
         protection::is_current_container,
         source::DockerEngine,
         DockerError,
@@ -38,55 +39,6 @@ use super::{
     StackChunk, StackDeployOutcome, StackDeployRequest, StackEvents, StackServiceState, StackStage,
     StacksRoot,
 };
-
-static PROJECT_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn project_lock(project: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut locks = PROJECT_LOCKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    locks
-        .entry(project.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
-}
-
-/// A vez de um projeto: um deploy por projeto de cada vez. Ao sair, quem foi
-/// o último a usar a trava a tira do mapa — senão cada projeto já deployado
-/// ficaria nele para sempre.
-struct ProjectTurn {
-    project: String,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl ProjectTurn {
-    async fn acquire(project: &str) -> Self {
-        let guard = project_lock(project).lock_owned().await;
-        Self {
-            project: project.to_string(),
-            guard: Some(guard),
-        }
-    }
-}
-
-impl Drop for ProjectTurn {
-    fn drop(&mut self) {
-        // Solta a vez (e a cópia do `Arc` que o guarda segura) antes de contar.
-        drop(self.guard.take());
-        let mut locks = PROJECT_LOCKS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Clonar do mapa só acontece sob este mesmo mutex: contagem 1 é só o
-        // mapa, ninguém esperando nem prestes a esperar.
-        if locks
-            .get(&self.project)
-            .is_some_and(|lock| Arc::strong_count(lock) == 1)
-        {
-            locks.remove(&self.project);
-        }
-    }
-}
 
 /// O que uma stack `Inline` devolve no lugar do commit.
 pub const INLINE_REVISION: &str = "inline";
@@ -309,7 +261,7 @@ pub async fn run(
 ) -> Result<StackDeployOutcome, DockerError> {
     request.validate()?;
     validate_project(&request.project)?;
-    let _turn = ProjectTurn::acquire(&request.project).await;
+    let _turn = ProjectTurn::acquire(&request.project, ProjectOperation::Deploy).await;
     root.check().await.map_err(DockerError::Validation)?;
     refuse_protected(engine, &request.project).await?;
     let dir: PathBuf = root.project_dir(&request.project);
@@ -470,27 +422,6 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-
-    fn has_lock(project: &str) -> bool {
-        PROJECT_LOCKS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(project)
-    }
-
-    #[tokio::test]
-    async fn a_trava_do_projeto_sai_do_mapa_quando_ninguem_mais_a_usa() {
-        let project = "teste-trava-poda";
-        let first = ProjectTurn::acquire(project).await;
-        assert!(has_lock(project));
-        let waiting = tokio::spawn(async move { ProjectTurn::acquire(project).await });
-        tokio::task::yield_now().await;
-        drop(first);
-        let second = waiting.await.expect("a segunda vez chega");
-        assert!(has_lock(project), "quem ainda segura a vez mantém a trava");
-        drop(second);
-        assert!(!has_lock(project), "a trava ficou no mapa");
-    }
 
     fn container(
         project: &str,

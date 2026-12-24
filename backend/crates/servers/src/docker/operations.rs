@@ -49,6 +49,20 @@ impl OpGuard {
     }
 }
 
+/// Os alvos das operações `kind` que este processo já aceitou neste host —
+/// inclusive as que ainda não chegaram ao agente.
+#[must_use]
+pub fn in_flight(host: HostKey, kind: &str) -> Vec<String> {
+    let host = host.to_string();
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(key, of, _)| *key == host && *of == kind)
+        .map(|(_, _, target)| target.clone())
+        .collect()
+}
+
 impl Drop for OpGuard {
     fn drop(&mut self) {
         let mut active = IN_FLIGHT

@@ -165,7 +165,7 @@ No modo Clonar, a conferência avisa em destaque quando há imagem de banco
 | Estado | Ações |
 |---|---|
 | **Destino no ar** (`awaiting_decision`) | **Derrubar a origem** (para e não religa; vira *guardada*) · **Manter as duas** (no modo Mover, religa a origem) · **Desfazer** |
-| **Origem guardada** (`source_retired`) | **Remover a origem de vez** (digitando o nome; volumes só se marcados) · **Desfazer (religar a origem)** |
+| **Origem guardada** (`source_retired`) | **Remover a origem de vez** (digitando o nome; volumes só se marcados, e só os que o destino prova que ainda tem: sem essa prova o da origem fica) · **Desfazer (religar a origem)** |
 | **Agendada** (`scheduled`) | **Cancelar o agendamento** |
 | `completed`, `undone`, `failed`, `cancelled` | — (histórico) |
 
@@ -385,6 +385,119 @@ para 3.045 tokens, com a justificativa no teste do orçamento):
   copiados, e a confirmação diz quais ficam.
 - Container com `--rm` é recusado: parado, a Engine o apaga e não sobraria
   origem para devolver.
+
+## Adendo (2026-12-23) — Cancelar uma migração em andamento
+
+O administrador pode cancelar enquanto a migração está `running`
+(`POST /api/docker/transfers/{id}/abort`). O pedido é gravado primeiro — a
+`stage` vira `cancelling`, e nenhuma etapa posterior nem o "destino no ar" a
+substitui — e só então interrompe quem executa. É o caminho de desfazer de uma
+falha, com o estado final `cancelled`.
+
+| Etapa | O que cancelar faz | Origem |
+|---|---|---|
+| `prepare` | larga a imagem a caminho; remove as redes externas que criou | nem parou |
+| `stop_source` | espera o `stop` do container da vez e não para os outros | religada |
+| `copy_volumes`, `final_sync` | para a cópia, espera o auxiliar largar o volume e remove o parcial | religada (na cópia quente e no Clonar, nem parou) |
+| `start_target`, `verify` | espera o `up` do agente responder e remove os containers | religada |
+| destino no ar em diante | recusado (`409`): é "Desfazer" | — |
+| agendada, terminada, já falhando | recusado (`409`), com o motivo | — |
+
+- **O `up` não é cortado.** O agente não confirma quando parou de criar
+  containers; religar a origem nesse meio deixaria as duas cópias gravando.
+- **No destino sai só o que tem prova:** o volume com a marca
+  `com.netmonitor.transfer` desta migração; a rede externa anotada em
+  `TransferSpec.created_networks`; o container cujo `working_dir` é a pasta da
+  stack que ela gravou, sem um repositório dentro. O resto fica e é dito no
+  cartão. Vale também para a devolução depois de uma falha. Os caminhos da pasta
+  são lidos e gravados antes do `up` (`TransferSpec.target_dirs`): disco cheio ou
+  só leitura não muda a resposta, e não saber a raiz não é "não é nosso".
+- **Fica, sem rodar:** a pasta do projeto em `AGENT_STACKS_DIR` (compose e
+  `.env`), as redes do compose e as imagens levadas. Nenhuma operação do agente
+  apaga a pasta.
+- **Dois cliques:** o segundo devolve o mesmo estado, sem pedir de novo.
+- **Agente da origem fora do ar:** segue `running`, com o motivo, e a rotina do
+  líder insiste até ela voltar. O destino é parado enquanto isso, mas os volumes
+  dele ficam.
+- **Agente do destino fora do ar:** ver "Nunca as duas cópias", abaixo.
+- **Central reiniciada no meio:** o pedido está no banco; sem sinal de vida por
+  3 min, a rotina devolve a origem e termina em `cancelled`. Executada em outro
+  processo da central, a migração vê o pedido no sinal de vida (até 30 s) ou
+  antes de parar a origem e de subir o destino.
+- Monitores e alvos de deploy não entram: eles só vão para o destino
+  (`TransferSpec.moved`) depois de ele estar no ar, quando já não se cancela.
+
+### Nunca as duas cópias sem aviso
+
+Uma migração só termina com a origem religada quando a central **sabe** que
+nenhum container do projeto roda nem vai subir no destino. Com qualquer dúvida ela
+segue `running`, com o que falta em `TransferSpec.pending`: **nada encerra por
+tempo**, o aviso crítico se repete uma vez por dia e toda pendência tem botão.
+
+| Pendência | O que a central sabe | Origem | O administrador pode |
+|---|---|---|---|
+| `source_return` | a origem está fora do ar, ou o destino responde mas não está comprovadamente parado | espera parada | tentar agora · religar assim mesmo (termo) · encerrar |
+| `target_cleanup` | o agente do destino está fora do ar | no ar | tentar agora · encerrar sem limpar |
+| `source_lost` | parte da origem sumiu, e o destino chegou a subir | parada | ficar com o destino · religar o que resta (termo) · encerrar |
+
+**Quando o destino conta como parado.** Duas leituras espaçadas, cada uma com:
+nenhum deploy contínuo dele em curso, o agente livre (`ProjectActivity`) e nenhum
+container do projeto rodando. Um container rodando sem prova de ser desta migração
+não é removido, mas também não deixa a origem voltar. Um agente que reconectou
+depois do `up` fica 2 min sob suspeita.
+
+**A prova por container** é o label `com.netmonitor.transfer` com o id da
+migração, posto em cada serviço do compose antes do `up`
+(`TransferSpec.labelled`). As migrações de antes dele se provam pela pasta da
+stack; e sem o registro do `up`, a etapa gravada serve de evidência.
+
+**A trava cobre tudo que cria container do projeto:**
+
+- no agente, `docker/project_turn.rs` dá uma vez por projeto a deploy, compose,
+  atualização de imagem e limpeza, todos até o fim mesmo que a central desista.
+  `DockerCall::ProjectActivity` (protocolo 13, permissão `read`) diz qual está em
+  curso;
+- o comando que passa do prazo tem o **grupo de processos** encerrado, e a vez só
+  é solta quando a saída dele fecha (o plugin `docker compose` é outro processo);
+- a autoatualização espera as vezes acabarem antes de trocar de binário, e o
+  binário novo reconhece na partida um comando que o antigo deixou rodando;
+- na central, o deploy de um alvo cuja origem ou destino está preso espera na
+  fila, com o motivo na tela de Deploys; o da origem guardada falha pedindo para apontar o alvo ao destino.
+  Compose e iniciar container são recusados. Durante o "Desfazer" o destino volta
+  a ficar preso (`TransferSpec.undoing`).
+
+**Ordem.** Primeiro os containers do destino param, depois a origem volta, e só
+então saem os volumes copiados. No "Desfazer", com a origem conferida no ar. Um
+`stop` da origem sem resposta não conta como origem de volta até passar o prazo de
+parada do container.
+
+**Volume do destino só sai com a origem provada.** Todo `remove-volume` do destino
+passa por um ponto só (`runner::remove_target_volumes`), que confere na mesma
+tentativa a origem alcançável, com todos os containers e volumes, e rodando. Sem
+isso, só os containers saem: os volumes ficam, e o cartão diz o que falta na
+origem e que eles podem ser a única cópia.
+
+**"Desfazer" pela metade.** Com o destino já fora do ar (`target_gone`) ou a
+central caída no meio (`undoing`), a origem pode ser a única cópia: derrubá-la,
+removê-la e "manter as duas" são recusados. A rotina retoma o interrompido quando
+os dois servidores respondem, e avisa como crítico enquanto isso.
+
+**Uma ação por migração** também entre os processos da central: uma trava
+consultiva por migração (`Coordination::exclusive`).
+
+**Destino morto com a origem guardada.** "Desfazer" precisa dos dois lados;
+"Religar a origem" (termo) só da origem, e só com o destino fora do alcance
+(agente desconectado ou removido, ou a Engine sem responder). Fica
+`target_cleanup`, e quando o servidor volta os containers saem e os **volumes
+ficam**: podem ter dados mais novos. Termina `undone`.
+
+**Antes de começar.** Projeto ocupado bloqueia a conferência. Ocupado entre ela e o
+começo, a migração espera até 30 min e **confere de novo**. O conflito entre
+migrações compara as duas pontas (servidor, projeto e containers), inclusive a
+cadeia A → B → C.
+
+**Registro mudado por fora** (um backup restaurado): a execução para, desfaz e
+avisa como crítico, em vez de deixar um destino sem dono.
 
 ## Ficou para depois
 

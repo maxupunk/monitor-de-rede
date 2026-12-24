@@ -23,6 +23,8 @@ use serde_yaml_ng::{Mapping, Value as Yaml};
 use netmonitor_core::shared::errors::{AppError, AppResult};
 
 use super::{ImageCopy, NetworkNeed, SourceContainer, TransferSpec, VolumeCopy};
+use agent_protocol::docker::transfers::TRANSFER_LABEL;
+
 use crate::docker::compose::{PROJECT_LABEL, SERVICE_LABEL};
 
 pub(super) const VOLUME_LABEL: &str = "com.docker.compose.volume";
@@ -830,7 +832,11 @@ fn service_entry(
         .unwrap_or_default();
     let mut labels = Mapping::new();
     for (name, value) in labels_at(container, "/Config/Labels") {
-        if name.starts_with(COMPOSE_LABEL_PREFIX) || inherited.get(&name) == Some(&value) {
+        // A marca de uma migração anterior não vale para esta.
+        if name.starts_with(COMPOSE_LABEL_PREFIX)
+            || name == TRANSFER_LABEL
+            || inherited.get(&name) == Some(&value)
+        {
             continue;
         }
         labels.insert(key(&name), lit(&value));

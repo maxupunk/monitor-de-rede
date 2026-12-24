@@ -18,7 +18,7 @@ use netmonitor_core::{
 };
 
 use crate::{
-    auth, browse, catalog, events, scan, settings,
+    auth, browse, catalog, events, namespace, scan, settings,
     settings::Settings,
     tokens::{self, Scope},
     views::{RegistryTokenCreated, RegistryTokenView},
@@ -331,6 +331,38 @@ async fn collect(State(ctx): State<AppContext>, headers: HeaderMap) -> AppResult
     )?)
 }
 
+/// Nomes de tokens de todos os usuários: só para quem pode liberar.
+async fn alias_tokens(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    require_admin(&ctx, &headers).await?;
+    Ok(format::json(namespace::tokens_to_move(&ctx.db, id).await?)?)
+}
+
+async fn release_alias(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    require_admin(&ctx, &headers).await?;
+    let (row, moved) = namespace::release(&ctx.db, id).await?;
+    audit(
+        &ctx,
+        &headers,
+        AuditAction::Delete,
+        (row.id, &row.namespace),
+        format!(
+            "Nome antigo '{}' liberado no registry (era de '{}'); {moved} token(s) passaram a citar o nome atual",
+            row.namespace, row.target
+        ),
+    )
+    .await;
+    events::publish_changed(&ctx);
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 pub fn routes() -> Routes {
     Routes::new()
         .prefix("/registry")
@@ -339,6 +371,8 @@ pub fn routes() -> Routes {
         .add("/collect", post(collect))
         .add("/advisories/sync", post(sync_advisories))
         .add("/repositories/{id}", get(repository))
+        .add("/aliases/{id}", delete(release_alias))
+        .add("/aliases/{id}/tokens", get(alias_tokens))
         .add("/versions/{id}", delete(remove))
         .add("/versions/{id}/findings", get(findings))
         .add("/versions/{id}/pin", post(pin))

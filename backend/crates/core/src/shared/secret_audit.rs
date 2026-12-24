@@ -9,6 +9,7 @@
 use sea_orm::{ConnectionTrait, Statement};
 
 use super::{crypto, errors::AppResult};
+use crate::ai::sealed_keys;
 
 /// `(tabela, coluna, como o operador chama)` dos segredos em uso.
 pub const LIVE_SECRETS: [(&str, &str, &str); 12] = [
@@ -70,6 +71,10 @@ pub const LIVE_SECRETS: [(&str, &str, &str); 12] = [
     ),
 ];
 
+/// As chaves de API da IA, que moram dentro de um JSON de `system_settings`
+/// ([`sealed_keys`]) e não numa coluna `*_encrypted`.
+pub const AI_KEYS_LABEL: &str = "chaves de API da IA";
+
 /// Tabelas de histórico: ninguém cadastra de novo uma linha delas, e o aviso
 /// ficaria aceso para sempre depois de o operador refazer as credenciais.
 pub const HISTORY_TABLES: [&str; 2] = ["deploy_env_versions", "docker_transfers"];
@@ -102,6 +107,10 @@ pub async fn unreadable<C: ConnectionTrait>(db: &C) -> AppResult<Vec<(&'static s
         if count > 0 {
             found.push((label, count));
         }
+    }
+    let ai_keys = sealed_keys::count_unreadable(db).await?;
+    if ai_keys > 0 {
+        found.push((AI_KEYS_LABEL, ai_keys));
     }
     Ok(found)
 }

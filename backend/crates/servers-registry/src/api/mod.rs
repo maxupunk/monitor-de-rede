@@ -266,11 +266,8 @@ async fn token(
                 .collect::<Vec<_>>()
         })
         .collect();
-    let granted = auth::grant(
-        &requested,
-        &principal.token_scope,
-        auth::servers_role(&principal.user),
-    );
+    let scope = auth::with_former_names(&ctx.db, principal.token_scope, &requested).await;
+    let granted = auth::grant(&requested, &scope, auth::servers_role(&principal.user));
     match auth::issue(&principal.user.name, granted) {
         Ok(token) => Json(json!({
             "token": token,
@@ -378,6 +375,19 @@ pub(crate) async fn existing(
                 "repositório desconhecido",
             )
         })
+}
+
+/// Como [`existing`], para apagar: pelo nome antigo é recusado.
+pub(crate) async fn existing_for_removal(
+    ctx: &AppContext,
+    name: &str,
+) -> OciResult<netmonitor_core::models::registry_repositories::Model> {
+    let repo = existing(ctx, name).await?;
+    if repo.name == name {
+        Ok(repo)
+    } else {
+        Err(OciError::from_app(catalog::renamed(name, &repo.name)))
+    }
 }
 
 /// As rotas da raiz (`/v2`), montadas antes do prefixo `/api`.

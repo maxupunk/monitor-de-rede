@@ -56,6 +56,7 @@ pub use super::registry_exceptions::Entity as RegistryExceptions;
 pub use super::registry_feeds::Entity as RegistryFeeds;
 pub use super::registry_findings::Entity as RegistryFindings;
 pub use super::registry_manifests::Entity as RegistryManifests;
+pub use super::registry_namespace_aliases::Entity as RegistryNamespaceAliases;
 pub use super::registry_repositories::Entity as RegistryRepositories;
 pub use super::registry_repository_blobs::Entity as RegistryRepositoryBlobs;
 pub use super::registry_tags::Entity as RegistryTags;

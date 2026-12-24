@@ -25,6 +25,13 @@ pub trait HostDocker: Send + Sync {
     /// O compose, como o `Hello` o anuncia.
     async fn compose_capability(&self) -> Capability;
 
+    /// Na partida do agente, antes de conectar: o que sobrou do processo anterior.
+    async fn starting(&self) {}
+
+    /// Espera acabar o que não pode ser largado no meio, antes de o agente
+    /// trocar de binário.
+    async fn settle(&self) {}
+
     /// As métricas dos containers, para o histórico de telemetria.
     async fn metrics(&self) -> DockerMetricsResponse;
 

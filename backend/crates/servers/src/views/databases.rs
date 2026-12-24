@@ -42,7 +42,7 @@ pub struct DatabaseConnectionResponse {
     pub backup_interval_hours: i32,
     pub backup_retention: i32,
     pub last_backup_at: Option<String>,
-    /// `success` | `failed`.
+    /// `success` | `failed` | `cancelled` (só o automático).
     pub last_backup_status: Option<String>,
     pub last_backup_error: Option<String>,
     /// Último instante em que a conectividade do endereço foi verificada.
@@ -143,7 +143,7 @@ pub struct DatabaseBackupResponse {
     pub rows: i64,
     #[ts(type = "number")]
     pub duration_ms: i64,
-    /// `running` | `success` | `failed`.
+    /// `running` | `success` | `failed` | `cancelled`.
     pub status: String,
     pub error: Option<String>,
     pub warnings: Vec<String>,

@@ -762,6 +762,7 @@ DE:AD:BE:EF:00:11  -64 dBm / -95 dBm (SNR 31)  240 ms ago
             in_errors: None,
             out_errors: None,
             counters_at: None,
+            device_admin_status: None,
         }
     }
 

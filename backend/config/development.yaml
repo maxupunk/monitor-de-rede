@@ -35,7 +35,7 @@ server:
       allow_headers: [content-type, authorization, accept, x-probe-token]
       allow_methods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
       # `retry-after` é lido pelo frontend nos 429 dos endpoints de VPN (§7.13).
-      expose_headers: [retry-after]
+      expose_headers: [retry-after, x-session-token]
       max_age: 86400
 
 # Worker Configuration
@@ -109,16 +109,16 @@ database:
 auth:
   # JWT authentication
   jwt:
-    # EventSource não permite Authorization; o Loco tenta Bearer primeiro e
-    # depois `?token=` apenas para os streams autenticados.
+    # Só o cabeçalho: o token de login nunca vai na URL. O `EventSource`, que
+    # não manda cabeçalho, abre o stream com um bilhete de uso único
+    # (`POST /api/auth/stream-ticket`).
     location:
       - from: Bearer
-      - from: Query
-        name: token
     # Segredo de assinatura. Este default só existe para `cargo loco start` em
     # dev funcionar numa cópia recém-clonada. Em produção a variável é
     # obrigatória e o boot falha se não estiver definida.
     # ⚠️ Precisa ser base64 válido (`EncodingKey::from_base64_secret`, HS512).
     secret: <%= get_env(name="JWT_SECRET", default="v06Wz0VIum5J6JzeKtFl") %>
-    # Token expiration time in seconds
+    # Quanto dura uma sessão parada, em segundos: a que está em uso é renovada
+    # (`services::auth::session::renewed_token`).
     expiration: 604800 # 7 days

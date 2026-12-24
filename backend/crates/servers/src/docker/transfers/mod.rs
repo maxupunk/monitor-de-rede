@@ -10,6 +10,7 @@
 //! | [`facts`] | o que a conferência precisa saber dos dois hosts |
 //! | [`followers`] | monitores e alvo do deploy que acompanham a origem |
 //! | [`relay`] | volume e imagem da origem ao destino, pela central, com SHA-256 |
+//! | [`cancel`] | o pedido de cancelar uma em andamento, e o que as etapas consultam |
 //! | [`runner`] | as etapas, a decisão do operador e o desfazer |
 //! | [`repository`] | o registro de cada migração, com compose e `.env` cifrados |
 //! | [`events`] | o andamento pelo SSE e os avisos |
@@ -25,6 +26,7 @@
 //! pelos comandos fechados do protocolo 8.
 
 pub mod ai_tools;
+pub mod cancel;
 pub mod compose_file;
 pub mod events;
 pub mod facts;
@@ -135,7 +137,8 @@ pub enum TransferStatus {
     Undone,
     /// Falhou; a origem ficou como estava (ou voltou).
     Failed,
-    /// O agendamento foi cancelado antes de começar.
+    /// Cancelada: o agendamento antes de começar, ou a migração no meio, com a
+    /// origem de volta.
     Cancelled,
 }
 
@@ -228,6 +231,9 @@ pub enum TransferStage {
     StartTarget,
     /// O destino no ar.
     Verify,
+    /// Cancelamento pedido: parando e devolvendo a origem. Gravada, nenhuma
+    /// outra etapa a substitui.
+    Cancelling,
 }
 
 impl TransferStage {
@@ -240,6 +246,7 @@ impl TransferStage {
             Self::FinalSync => "final_sync",
             Self::StartTarget => "start_target",
             Self::Verify => "verify",
+            Self::Cancelling => "cancelling",
         }
     }
 }
@@ -426,6 +433,76 @@ pub struct TransferSpec {
     /// eram na origem: só eles voltam ao desfazer.
     #[serde(default)]
     pub moved: followers::Followers,
+    /// As redes externas que esta migração criou no destino: só elas saem se
+    /// ela for desfeita no meio.
+    #[serde(default)]
+    pub created_networks: Vec<String>,
+    /// O projeto compose do container avulso que se move: a pasta dele também
+    /// não pode ser limpa no meio.
+    #[serde(default)]
+    pub source_project: Option<String>,
+    /// A subida no destino foi pedida? Gravado antes do `up`, porque a etapa
+    /// some com o cancelamento. `None`: migração anterior a este registro.
+    #[serde(default)]
+    pub target_started: Option<bool>,
+    /// Os caminhos da stack no destino, lidos antes do `up`: a prova de que um
+    /// container é desta migração.
+    #[serde(default)]
+    pub target_dirs: Vec<String>,
+    /// Quando o `stop` de cada container da origem foi pedido, até ele
+    /// responder.
+    #[serde(default)]
+    pub stops: BTreeMap<String, String>,
+    /// Cada container do destino leva um label com o id desta migração. `false`: migração anterior a ele, que se prova pela pasta.
+    #[serde(default)]
+    pub labelled: bool,
+    /// Quando o `up` do destino foi pedido.
+    #[serde(default)]
+    pub up_at: Option<String>,
+    /// Um "Desfazer" está em curso.
+    #[serde(default)]
+    pub undoing: bool,
+    /// Um "Desfazer" já tirou os containers do destino: a origem é a única cópia
+    /// que pode atender.
+    #[serde(default)]
+    pub target_gone: bool,
+    /// A origem foi religada com o destino fora do ar: os volumes dele podem ter
+    /// dados mais novos e não são removidos.
+    #[serde(default)]
+    pub keep_volumes: bool,
+    /// O que falta para encerrar uma migração que falhou ou foi cancelada.
+    #[serde(default)]
+    pub pending: Option<PendingReturn>,
+}
+
+/// O que a rotina ainda tenta numa migração que já parou.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(
+    export,
+    export_to = "../../frontend/src/bindings/",
+    rename = "DockerTransferPending"
+)]
+pub enum PendingReturn {
+    /// A origem ainda não voltou.
+    SourceReturn,
+    /// A origem está no ar, e os containers do destino podem estar também.
+    TargetCleanup,
+    /// Parte da origem sumiu e o destino chegou a subir: ele pode ser a única
+    /// cópia, e só o operador sabe com qual ficar.
+    SourceLost,
+}
+
+impl TransferSpec {
+    /// Sem os caminhos do servidor e o registro interno: o que a tela e o SSE
+    /// podem ver.
+    #[must_use]
+    pub fn public(mut self) -> Self {
+        self.target_dirs.clear();
+        self.stops.clear();
+        self.up_at = None;
+        self
+    }
 }
 
 /// O nome do arquivo compose gravado na stack do destino.

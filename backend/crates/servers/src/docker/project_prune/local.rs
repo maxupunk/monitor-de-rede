@@ -5,7 +5,8 @@
 use std::collections::BTreeSet;
 
 use agent_protocol::docker::projects::{
-    ProjectPruneOutcome, ProjectPrunePlan, ProjectPrunePlanRequest, ProjectPruneRequest,
+    ProjectOperation, ProjectPruneOutcome, ProjectPrunePlan, ProjectPrunePlanRequest,
+    ProjectPruneRequest,
 };
 
 use super::{
@@ -13,9 +14,11 @@ use super::{
     plan::{self, ComposeFacts, ContainerFacts},
 };
 use crate::docker::{
+    project_turn::{busy_text, ProjectTurn},
     protection::is_current_container,
     source::{DockerEngine, LocalEngine},
     stacks::StacksRoot,
+    to_completion,
     transfers::facts::volume_list,
     DockerError,
 };
@@ -146,17 +149,35 @@ async fn read_compose(
     Ok(compose)
 }
 
-/// Remove o resíduo — só se a prévia refeita agora for a aprovada.
+/// Remove o resíduo — só se a prévia refeita agora for a aprovada, e com a vez
+/// do projeto. Vai até o fim mesmo que a central desista: soltar a vez com o
+/// auxiliar ainda apagando deixaria um deploy entrar na mesma pasta.
 ///
 /// # Errors
 ///
 /// `Validation` com o impedimento, a prévia que mudou ou o auxiliar que
 /// falhou.
-pub async fn prune(
+pub async fn prune(request: &ProjectPruneRequest) -> Result<ProjectPruneOutcome, DockerError> {
+    request.validate()?;
+    let turn =
+        ProjectTurn::try_acquire(&request.project, ProjectOperation::Prune).map_err(|busy| {
+            DockerError::Validation(format!(
+                "{}: espere terminar",
+                busy_text(&request.project, busy)
+            ))
+        })?;
+    let request = request.clone();
+    to_completion(async move {
+        let _turn = turn;
+        remove(&LocalEngine, &request).await
+    })
+    .await
+}
+
+async fn remove(
     engine: &LocalEngine,
     request: &ProjectPruneRequest,
 ) -> Result<ProjectPruneOutcome, DockerError> {
-    request.validate()?;
     let current = plan(
         engine,
         &ProjectPrunePlanRequest {

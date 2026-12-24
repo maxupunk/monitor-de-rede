@@ -196,7 +196,8 @@ pub fn parse_interfaces(
                 if_alias: non_empty_text(column(extra, 18)),
                 if_type: column(row, 3).and_then(|value| value.number()),
                 if_speed: high_speed.or_else(|| column(row, 5).and_then(|value| value.number())),
-                if_admin_status: column(row, 7).and_then(|value| value.number()).or(Some(1)),
+                // Idem: quem não informa fica desconhecido, e não "ligada".
+                if_admin_status: column(row, 7).and_then(|value| value.number()),
                 // Sem a coluna, o estado é desconhecido — nunca "no ar".
                 if_oper_status: column(row, 8).and_then(|value| value.number()),
                 mac_address: column(row, 6).and_then(|value| value.mac()),
@@ -1339,9 +1340,9 @@ mod tests {
     fn interface_sem_nome_recebe_rotulo_derivado_do_indice() {
         let interfaces = parse_interfaces([linha(5, 7, SnmpValue::Number(1_000))], []);
         assert_eq!(interfaces[0].if_name, "eth7");
-        // Sem a coluna, o estado operacional é desconhecido: supor "up"
-        // esconderia a queda, supor "down" inventaria uma.
-        assert_eq!(interfaces[0].if_admin_status, Some(1));
+        // Sem a coluna, o estado é desconhecido: supor "up" esconderia a
+        // queda, supor "down" inventaria uma.
+        assert_eq!(interfaces[0].if_admin_status, None);
         assert_eq!(interfaces[0].if_oper_status, None);
     }
 
@@ -1382,7 +1383,13 @@ mod tests {
 
     #[test]
     fn status_da_interface_sai_serializado_como_rotulo() {
-        let interfaces = parse_interfaces([linha(8, 1, SnmpValue::Number(2))], []);
+        let interfaces = parse_interfaces(
+            [
+                linha(7, 1, SnmpValue::Number(1)),
+                linha(8, 1, SnmpValue::Number(2)),
+            ],
+            [],
+        );
         let json = serde_json::to_value(&interfaces[0]).unwrap();
 
         assert_eq!(json["ifOperStatus"], "down");

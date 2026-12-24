@@ -25,8 +25,10 @@ use crate::docker::{
     ci_runners::{RunnerChunk, RunnerHost},
     compose,
     engine::ContainerAction,
+    lifecycle_guard,
     maintenance::{DockerMaintenance, Progress},
     project_prune::ProjectPruneHost,
+    project_turn,
     protection::{is_current_container, is_protected_inspect},
     realtime::{inventory_snapshot, live_snapshot},
     source::{DockerEngine, LocalEngine, LogChunk},
@@ -253,6 +255,9 @@ impl DockerCommands {
             DockerCall::StackReadiness { project } => {
                 docker(engine.stack_readiness(&project).await)
             }
+            DockerCall::ProjectActivity { project } => {
+                docker(engine.project_activity(&project).await)
+            }
             DockerCall::RunnerReadiness { image } => docker(engine.runner_readiness(&image).await),
             DockerCall::RunnerList => docker(engine.list_runners().await),
             DockerCall::RunnerStart { request } => {
@@ -304,6 +309,9 @@ impl AgentCommandHandler for DockerCommands {
     }
 }
 
+/// De quanto em quanto tempo olhar se o agente ficou livre.
+const SETTLE_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// O Docker deste host para o runtime do agente.
 pub struct LocalHostDocker;
 
@@ -354,6 +362,16 @@ impl HostDocker for LocalHostDocker {
 
     async fn compose_capability(&self) -> Capability {
         compose_capability().await
+    }
+
+    async fn starting(&self) {
+        project_turn::watch_inherited();
+    }
+
+    async fn settle(&self) {
+        while !(project_turn::idle() && lifecycle_guard::idle()) {
+            tokio::time::sleep(SETTLE_LOOK).await;
+        }
     }
 
     async fn metrics(&self) -> DockerMetricsResponse {

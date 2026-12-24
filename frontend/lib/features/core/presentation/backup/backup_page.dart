@@ -191,11 +191,34 @@ class _SystemBackupTabState extends ConsumerState<_SystemBackupTab> {
     messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Future<void> _cancelRun(SystemBackupRun run) async {
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Cancelar o backup do NetMonitor?',
+      message:
+          'A cópia em andamento é interrompida e o arquivo incompleto é '
+          'apagado. As cópias que já existem continuam guardadas.',
+      confirmLabel: 'Cancelar backup',
+      cancelLabel: 'Continuar o backup',
+      tone: SemanticTone.warning,
+    );
+    if (!confirmed || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref.read(backupProvider.notifier).cancelRun(run.id);
+    } catch (err) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('Não cancelado: ${describeActionError(err)}')),
+      );
+    }
+  }
+
   static String _lastRunText(SystemBackupPlan plan) {
     if (plan.lastBackupAt == null) return 'Nunca executado';
     final result = switch (plan.lastBackupStatus) {
       'success' => ' (concluído)',
       'failed' => ' (falhou)',
+      'cancelled' => ' (cancelado)',
       _ => '',
     };
     return '${formatDateTime(plan.lastBackupAt)}$result';
@@ -217,6 +240,8 @@ class _SystemBackupTabState extends ConsumerState<_SystemBackupTab> {
     final state = ref.watch(backupProvider);
     final plan = state.plan;
     final running = state.backupRunning;
+    final run = state.run;
+    final cancelling = running && (run?.cancelling ?? false);
     final storageId = plan?.storageDestinationId;
     final active = plan?.backupEnabled == true && storageId != null;
 
@@ -349,11 +374,31 @@ class _SystemBackupTabState extends ConsumerState<_SystemBackupTab> {
                                   )
                                 : const Icon(Icons.play_arrow, size: 18),
                             label: Text(
-                              running
+                              cancelling
+                                  ? 'Cancelando...'
+                                  : running
                                   ? 'Fazendo backup...'
                                   : 'Fazer backup agora',
                             ),
                           ),
+                          if (run != null &&
+                              run.running &&
+                              run.cancellable &&
+                              !run.cancelling)
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: context.semanticColors.error,
+                                side: BorderSide(
+                                  color: context.semanticColors.error,
+                                ),
+                              ),
+                              onPressed: () => _cancelRun(run),
+                              icon: const Icon(
+                                Icons.stop_circle_outlined,
+                                size: 18,
+                              ),
+                              label: const Text('Cancelar backup'),
+                            ),
                           OutlinedButton.icon(
                             style: OutlinedButton.styleFrom(
                               padding: const EdgeInsets.symmetric(

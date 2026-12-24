@@ -563,6 +563,13 @@ final AreaContribution coreArea = AreaContribution(
         bus.scheduleRefresh('backup_plan', notifier.refreshPlanIfLoaded);
       },
     ),
+    'backup_plan:run': SseRoute(
+      ephemeral: true,
+      handle: (data, _, _) => ref.read(backupProvider.notifier).applyRun(data),
+    ),
+    // Recado entre os processos da central, não é notícia: o que a tela mostra
+    // vem no `backup_plan:run`.
+    'backup_plan:cancel': SseRoute(ephemeral: true, handle: (_, _, _) {}),
     'backup:failed': SseRoute(
       handle: (_, _, bus) {
         final notifier = ref.read(backupProvider.notifier);

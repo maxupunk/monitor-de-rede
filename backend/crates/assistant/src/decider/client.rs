@@ -27,6 +27,7 @@ use super::{
 use crate::{
     dtos::ModelPullProgress,
     local_models::{self, PullTarget},
+    settings::KEY_UNREADABLE,
 };
 use netmonitor_core::shared::{
     errors::{AppError, AppResult},
@@ -97,11 +98,20 @@ impl<'a> DeciderClient<'a> {
         self.settings.preset().label
     }
 
-    fn authorized(&self, request: RequestBuilder) -> RequestBuilder {
-        match self.settings.effective_api_key() {
+    /// A chave a mandar. Ilegível é erro, e não "sem chave": seguir assim
+    /// mandaria a do compose a um servidor que tem a própria.
+    fn api_key(&self) -> AppResult<Option<String>> {
+        if self.settings.api_key_unreadable {
+            return Err(AppError::validation(KEY_UNREADABLE));
+        }
+        Ok(self.settings.effective_api_key())
+    }
+
+    fn authorized(&self, request: RequestBuilder) -> AppResult<RequestBuilder> {
+        Ok(match self.api_key()? {
             Some(key) => request.bearer_auth(key),
             None => request,
-        }
+        })
     }
 
     /// Listar, baixar e carregar modelos só existe no Ollaya.
@@ -162,7 +172,7 @@ impl<'a> DeciderClient<'a> {
             .timeout(self.timeout())
             .json(&call.body);
         let res = self
-            .authorized(request)
+            .authorized(request)?
             .send()
             .await
             .map_err(|e| self.unreachable(&e))?;
@@ -184,7 +194,7 @@ impl<'a> DeciderClient<'a> {
         self.ensure_manages_models()?;
         let request = http().get(self.url("/api/ps")).timeout(self.timeout());
         let res = self
-            .authorized(request)
+            .authorized(request)?
             .send()
             .await
             .map_err(|e| self.unreachable(&e))?;
@@ -212,7 +222,7 @@ impl<'a> DeciderClient<'a> {
             .timeout(load_timeout)
             .json(&serde_json::json!({ "model": self.settings.model }));
         let res = self
-            .authorized(request)
+            .authorized(request)?
             .send()
             .await
             .map_err(|e| self.unreachable_after(&e, load_timeout))?;
@@ -227,7 +237,7 @@ impl<'a> DeciderClient<'a> {
         self.ensure_manages_models()?;
         let request = http().get(self.url("/api/tags")).timeout(self.timeout());
         let res = self
-            .authorized(request)
+            .authorized(request)?
             .send()
             .await
             .map_err(|e| self.unreachable(&e))?;
@@ -246,7 +256,7 @@ impl<'a> DeciderClient<'a> {
         if let Some(bundled) = catalog::bundled_store_model(&self.settings.model) {
             return local_models::stream_bundled_store_install(bundled).await;
         }
-        let key = self.settings.effective_api_key();
+        let key = self.api_key()?;
         local_models::stream_pull(PullTarget {
             url: self.url("/api/pull"),
             body: serde_json::json!({ "model": self.settings.model, "stream": true }),

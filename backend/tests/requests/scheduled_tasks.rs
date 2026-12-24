@@ -733,3 +733,60 @@ fn ferramenta_de_area_desligada_e_pulada() {
         .is_some_and(|reason| reason.contains("Servidores")));
     assert_eq!(blocked_reason(&enabled, "list_devices"), None);
 }
+
+/// A falha avisa quem assina a tarefa e o administrador, uma vez por
+/// sequência; o operador que só a vê na lista não recebe nada.
+#[tokio::test]
+#[serial]
+async fn falha_avisa_o_dono_e_o_administrador_uma_vez_por_sequencia() {
+    use std::sync::atomic::Ordering;
+
+    use super::push::navegador_inscrito;
+
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let admin = prepare_data::init_operator(&ctx).await.user;
+        let dono = prepare_data::create_user(&ctx, "dono", "dono@loco.com", "Dono-1234").await;
+        let outro = prepare_data::create_user(&ctx, "outro", "outro@loco.com", "Outro-1234").await;
+        let outro = with_role(&ctx, outro, Role::Operator).await;
+        let dono = with_role(&ctx, dono, Role::Operator).await;
+        let do_admin = navegador_inscrito(&ctx, admin.id).await;
+        let do_dono = navegador_inscrito(&ctx, dono.id).await;
+        let do_outro = navegador_inscrito(&ctx, outro.id).await;
+        let contagem = || {
+            (
+                do_admin.load(Ordering::SeqCst),
+                do_dono.load(Ordering::SeqCst),
+                do_outro.load(Ordering::SeqCst),
+            )
+        };
+
+        let autor = author(&ctx, &dono).await;
+        let tarefa = service::create(&ctx, &resumo("*/5 * * * *"), &autor)
+            .await
+            .unwrap();
+        let rodar = || async {
+            set_next_run(&ctx, tarefa.id, 1).await;
+            for execucao in runner::run_due(&ctx, Utc::now()).await.unwrap() {
+                execucao.await.unwrap().unwrap();
+            }
+        };
+
+        rodar().await;
+        assert_eq!(contagem(), (0, 0, 0), "deu certo: ninguém é avisado");
+
+        // Só leitura: a tarefa falha a cada horário.
+        let dono = with_role(&ctx, dono, Role::Viewer).await;
+        rodar().await;
+        assert_eq!(contagem(), (1, 1, 0));
+        rodar().await;
+        rodar().await;
+        assert_eq!(contagem(), (1, 1, 0), "continua falhando: sem repetir");
+
+        let dono = with_role(&ctx, dono, Role::Operator).await;
+        rodar().await;
+        with_role(&ctx, dono, Role::Viewer).await;
+        rodar().await;
+        assert_eq!(contagem(), (2, 2, 0), "voltou e falhou de novo");
+    })
+    .await;
+}

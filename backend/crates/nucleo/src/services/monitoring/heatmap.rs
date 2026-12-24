@@ -22,6 +22,10 @@ use crate::{
     },
 };
 
+/// Até quantos dias a matriz volta: a retenção do histórico por hora não fica
+/// abaixo disso.
+pub const MAX_DAYS: i64 = 30;
+
 #[derive(Debug, Default)]
 struct HourlyAccumulator {
     total_checks: i64,
@@ -139,7 +143,7 @@ where
     Z: TimeZone + Sync,
     Z::Offset: Send,
 {
-    let days_count = query.days.unwrap_or(7).clamp(1, 30);
+    let days_count = query.days.unwrap_or(7).clamp(1, MAX_DAYS);
     let end_day = now.with_timezone(zone).date_naive();
     let start_day = end_day - Duration::days(days_count - 1);
     let window_start = day_start(zone, start_day);

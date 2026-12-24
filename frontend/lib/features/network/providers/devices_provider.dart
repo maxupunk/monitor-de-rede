@@ -539,6 +539,24 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
     }
   }
 
+  /// Passa a acompanhar várias portas do mesmo equipamento de uma vez. Devolve
+  /// a falha para a tela, ou `null` quando deu certo.
+  Future<String?> monitorInterfaces(int deviceId, List<int> ids) async {
+    try {
+      await ref
+          .read(apiClientProvider)
+          .patch<dynamic>(
+            '/devices/$deviceId/interfaces/monitoring',
+            timeout: _snmpTimeout,
+            data: <String, dynamic>{'interfaceIds': ids, 'enabled': true},
+          );
+      if (_isOpen(deviceId)) await loadDeviceDetails(deviceId);
+      return null;
+    } catch (err) {
+      return describeActionError(err);
+    }
+  }
+
   Future<bool> setInterfaceMonitoring(
     int deviceId,
     int interfaceId,
@@ -653,6 +671,11 @@ class DeviceDetailNotifier extends Notifier<DeviceDetailState> {
           if (patch == null) return iface;
           return iface.copyWith(
             operStatus: patch['operStatus']?.toString(),
+            // `null` no quadro é "o equipamento não informou desta vez": o
+            // "desligada" de antes não pode ficar na tela.
+            deviceAdminStatus: patch.containsKey('deviceAdminStatus')
+                ? patch['deviceAdminStatus']?.toString() ?? 'unknown'
+                : null,
             speed: parseDoubleOrNull(patch['speed']),
             inBps: parseDoubleOrNull(patch['inBps']),
             outBps: parseDoubleOrNull(patch['outBps']),

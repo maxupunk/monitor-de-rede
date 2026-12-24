@@ -820,6 +820,8 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
               switch (action) {
                 case 'edit':
                   showDeployApplicationEditDialog(context, application: app);
+                case 'identifier':
+                  showDeployIdentifierDialog(context, application: app);
                 case 'target':
                   _addTarget(app);
                 case 'build':
@@ -839,6 +841,14 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                   dense: true,
                   leading: Icon(Icons.edit_outlined),
                   title: Text('Editar aplicação'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'identifier',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.drive_file_rename_outline),
+                  title: Text('Trocar identificador'),
                 ),
               ),
               const PopupMenuItem(
@@ -1105,6 +1115,14 @@ class _DeploysPageState extends ConsumerState<DeploysPage> {
                 ),
               ),
               const SizedBox(height: 8),
+              if (pending.status == 'queued' &&
+                  (pending.error?.isNotEmpty ?? false)) ...<Widget>[
+                NestedPanel(
+                  tone: SemanticTone.warning,
+                  child: Text(pending.error!),
+                ),
+                const SizedBox(height: 8),
+              ],
             ],
             SymmetricalActionBar(
               spacing: 8,

@@ -32,6 +32,7 @@ use async_trait::async_trait;
 use russh::client;
 use russh_sftp::client::{error::Error as SftpError, SftpSession};
 use russh_sftp::protocol::FileType;
+use tokio_util::sync::CancellationToken;
 
 use super::config::{join_key, SftpConfig, DEFAULT_SFTP_PORT};
 use super::partial::{ensure_complete, is_abandoned, partial_name};
@@ -431,12 +432,21 @@ impl StorageExplorer for SftpExplorer {
         Ok(())
     }
 
-    async fn put_file(&self, key: &str, source: &Path) -> Result<(), StorageError> {
+    async fn put_file_until(
+        &self,
+        key: &str,
+        source: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(), StorageError> {
         let target = self.absolute(key)?;
         let mut file = tokio::fs::File::open(source)
             .await
             .map_err(StorageError::backend)?;
-        let session = self.connect().await?;
+        // Ainda não há nada no destino: desistir aqui é só soltar a conexão.
+        let session = tokio::select! {
+            session = self.connect() => session?,
+            () = cancel.cancelled() => return Err(StorageError::Cancelled),
+        };
 
         // O SFTP não cria diretório intermediário sozinho, e o destino de um
         // backup é sempre `<id da conexão>/arquivo`.
@@ -445,12 +455,12 @@ impl StorageExplorer for SftpExplorer {
         remove_abandoned(&session, folder).await;
 
         let partial = format!("{folder}/{}", partial_name());
-        let outcome = match upload(&session, &mut file, &partial).await {
+        let outcome = match upload(&session, &mut file, &partial, cancel).await {
             Ok(()) => promote(&session, &partial, &target).await,
             Err(error) => Err(error),
         };
         if outcome.is_err() {
-            let _ = session.remove_file(&partial).await;
+            discard(&session, &partial).await;
         }
         outcome
     }
@@ -475,11 +485,40 @@ impl StorageExplorer for SftpExplorer {
     }
 }
 
-/// Envia o conteúdo de `file` para `partial` e confere o que chegou.
+/// Tentativas de apagar o provisório, e a espera entre elas: há servidor que o
+/// recusa enquanto não termina de fechá-lo.
+const DISCARD_ATTEMPTS: u32 = 3;
+const DISCARD_PAUSE: Duration = Duration::from_secs(1);
+
+/// Quanto esperar o servidor fechar o arquivo de um envio que não terminou.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Apaga o provisório de um envio que não terminou. O que ficar sai no próximo
+/// envio à mesma pasta ([`remove_abandoned`]).
+async fn discard(session: &SftpSession, partial: &str) {
+    for attempt in 1..=DISCARD_ATTEMPTS {
+        match session.remove_file(partial).await {
+            Ok(()) => return,
+            Err(err) if is_sftp_not_found(&err) => return,
+            Err(err) if attempt == DISCARD_ATTEMPTS => {
+                tracing::warn!(
+                    arquivo = partial,
+                    error = %describe(&err),
+                    "pedaço de um envio interrompido ficou no destino"
+                );
+            }
+            Err(_) => tokio::time::sleep(DISCARD_PAUSE).await,
+        }
+    }
+}
+
+/// Envia o conteúdo de `file` para `partial` e confere o que chegou. Falhando
+/// ou cancelado, volta com o arquivo remoto já fechado.
 async fn upload(
     session: &SftpSession,
     file: &mut tokio::fs::File,
     partial: &str,
+    cancel: &CancellationToken,
 ) -> Result<(), StorageError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -498,21 +537,31 @@ async fn upload(
         ))
     })?;
 
-    let mut chunk = vec![0_u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut chunk).await.map_err(StorageError::backend)?;
-        if read == 0 {
-            break;
+    let sending = async {
+        let mut chunk = vec![0_u8; 1024 * 1024];
+        loop {
+            let read = file.read(&mut chunk).await.map_err(StorageError::backend)?;
+            if read == 0 {
+                break;
+            }
+            remote.write_all(&chunk[..read]).await.map_err(refused)?;
         }
-        remote.write_all(&chunk[..read]).await.map_err(refused)?;
-    }
-
-    // O `flush` pede ao servidor que leve tudo ao disco, onde ele sabe fazer
-    // isso (`fsync@openssh.com`).
-    session.set_timeout(FLUSH_TIMEOUT_SECS);
-    remote.flush().await.map_err(refused)?;
-    remote.shutdown().await.map_err(refused)?;
+        // O `flush` pede ao servidor que leve tudo ao disco, onde ele sabe
+        // fazer isso (`fsync@openssh.com`).
+        session.set_timeout(FLUSH_TIMEOUT_SECS);
+        remote.flush().await.map_err(refused)?;
+        remote.shutdown().await.map_err(refused)
+    };
+    let sent = tokio::select! {
+        sent = sending => sent,
+        () = cancel.cancelled() => Err(StorageError::Cancelled),
+    };
     session.set_timeout(REQUEST_TIMEOUT_SECS);
+    if let Err(error) = sent {
+        // Aberto, ele não seria apagado em todo servidor.
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, remote.shutdown()).await;
+        return Err(error);
+    }
 
     let stored = session.metadata(partial).await.map_err(|err| {
         StorageError::Backend(format!(

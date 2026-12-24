@@ -491,6 +491,15 @@ fn count(counts: &BTreeMap<i64, i64>, device_id: i64) -> usize {
         .unwrap_or(0)
 }
 
+/// O estado administrativo informado pelo equipamento; sem ele, a escolha de
+/// acompanhar a porta, que é o que valia antes de ele ser guardado.
+fn known_admin_status(iface: &device_interfaces::Model) -> Option<&str> {
+    iface
+        .device_admin_status
+        .as_deref()
+        .or(iface.admin_status.as_deref())
+}
+
 /// Ponta de um enlace real: a interface (se o enlace a conhece) e o dispositivo.
 fn endpoint<'a>(
     iface: Option<&'a device_interfaces::Model>,
@@ -498,7 +507,7 @@ fn endpoint<'a>(
 ) -> EndpointState<'a> {
     EndpointState {
         oper_status: iface.and_then(|i| i.oper_status.as_deref()),
-        admin_status: iface.and_then(|i| i.admin_status.as_deref()),
+        admin_status: iface.and_then(known_admin_status),
         device_status: device.map(|d| d.status.as_str()),
     }
 }
@@ -544,7 +553,11 @@ impl EdgeLookup<'_> {
             endpoint(target_iface, target_device),
         );
         let interface_status = |iface: Option<&device_interfaces::Model>| {
-            iface.and_then(|i| i.oper_status.clone().or_else(|| i.admin_status.clone()))
+            iface.and_then(|i| {
+                i.oper_status
+                    .clone()
+                    .or_else(|| known_admin_status(i).map(ToOwned::to_owned))
+            })
         };
 
         TopologyEdge {

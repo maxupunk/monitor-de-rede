@@ -37,6 +37,13 @@ impl ContainerTurn {
     }
 }
 
+/// Nenhum container no meio de uma troca?
+pub(crate) fn idle() -> bool {
+    BUSY.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_empty()
+}
+
 impl Drop for ContainerTurn {
     fn drop(&mut self) {
         let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);

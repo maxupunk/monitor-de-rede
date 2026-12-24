@@ -17,6 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 use super::config::LocalConfig;
 use super::partial::{ensure_complete, is_abandoned, partial_name};
@@ -171,15 +172,20 @@ fn missing_or(what: String, action: &str, error: &io::Error) -> StorageError {
 /// Copia `source` para `destination` sem que o nome final jamais aponte para
 /// um arquivo incompleto, nem depois de uma queda de energia: os bytes vão ao
 /// disco antes da troca de nome.
-fn store(source: &Path, destination: &Path) -> Result<(), StorageError> {
+fn store(
+    source: &Path,
+    destination: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), StorageError> {
     let failed = |error: io::Error| disk_error("Não foi possível gravar no destino", &error);
     let folder = destination.parent().unwrap_or(destination);
     std::fs::create_dir_all(folder).map_err(failed)?;
     remove_abandoned(folder);
 
     let partial = destination.with_file_name(partial_name());
-    let written = copy_durably(source, &partial)
+    let written = copy_durably(source, &partial, cancel)
         .map_err(failed)
+        .and_then(|copied| copied.ok_or(StorageError::Cancelled))
         .and_then(|(expected, stored)| ensure_complete(expected, stored))
         .and_then(|()| std::fs::rename(&partial, destination).map_err(failed));
     if written.is_err() {
@@ -195,8 +201,16 @@ fn store(source: &Path, destination: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Copia e sincroniza; devolve o tamanho da origem e o que ficou no destino.
-fn copy_durably(source: &Path, partial: &Path) -> io::Result<(u64, u64)> {
+/// Quanto se copia entre uma conferida e outra no pedido de cancelamento.
+const COPY_CHUNK: u64 = 4 * 1024 * 1024;
+
+/// Copia e sincroniza; devolve o tamanho da origem e o que ficou no destino,
+/// ou nada quando `cancel` disparou no meio.
+fn copy_durably(
+    source: &Path,
+    partial: &Path,
+    cancel: &CancellationToken,
+) -> io::Result<Option<(u64, u64)>> {
     let mut from = std::fs::File::open(source)?;
     let origin = from.metadata()?;
     let mut options = std::fs::OpenOptions::new();
@@ -207,12 +221,19 @@ fn copy_durably(source: &Path, partial: &Path) -> io::Result<(u64, u64)> {
         options.mode(0o600);
     }
     let mut to = options.open(partial)?;
-    io::copy(&mut from, &mut to)?;
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        if io::copy(&mut io::Read::take(&mut from, COPY_CHUNK), &mut to)? == 0 {
+            break;
+        }
+    }
     // As permissões da origem, onde o destino as entende (um compartilhamento
     // de rede pode recusar).
     let _ = to.set_permissions(origin.permissions());
     to.sync_all()?;
-    Ok((origin.len(), to.metadata()?.len()))
+    Ok(Some((origin.len(), to.metadata()?.len())))
 }
 
 /// Apaga o que envios interrompidos deixaram na pasta.
@@ -398,13 +419,19 @@ impl StorageExplorer for LocalExplorer {
         Ok(())
     }
 
-    async fn put_file(&self, key: &str, source: &Path) -> Result<(), StorageError> {
+    async fn put_file_until(
+        &self,
+        key: &str,
+        source: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(), StorageError> {
         let destination = self.resolve_async(key).await?;
 
         let source = source.to_path_buf();
+        let cancel = cancel.clone();
         // Uma tarefa bloqueante vai até o fim mesmo que quem pediu desista: o
         // provisório é sempre concluído ou apagado.
-        tokio::task::spawn_blocking(move || store(&source, &destination))
+        tokio::task::spawn_blocking(move || store(&source, &destination, &cancel))
             .await
             .map_err(StorageError::backend)?
     }
@@ -612,6 +639,22 @@ mod tests {
         reader.read_to_end(&mut content).await.expect("le tudo");
 
         assert_eq!(content, b"CREATE TABLE t;");
+    }
+
+    #[tokio::test]
+    async fn envio_cancelado_nao_deixa_nada_no_destino() {
+        let (dir, explorer) = explorer_with_tree().await;
+        let source = dir.path().join("raiz.txt");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = explorer
+            .put_file_until("cancelado/copia.sql.gz", &source, &cancel)
+            .await;
+        assert!(matches!(result, Err(StorageError::Cancelled)), "{result:?}");
+        let left = std::fs::read_dir(dir.path().join("cancelado"))
+            .expect("pasta")
+            .count();
+        assert_eq!(left, 0, "nem o provisório fica");
     }
 
     #[tokio::test]

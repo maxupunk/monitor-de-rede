@@ -278,6 +278,57 @@ void main() {
       expect(chart.series.first.points, hasLength(1));
     });
 
+    testWidgets('portas ignoradas aqui são explicadas e ligadas em lote', (
+      tester,
+    ) async {
+      Map<String, dynamic> porta(int id, String? device) => <String, dynamic>{
+        'id': id,
+        'deviceId': 1,
+        'name': 'porta$id',
+        'operStatus': 'up',
+        'adminStatus': 'down',
+        'deviceAdminStatus': device,
+        'isMonitored': false,
+      };
+      final routes = _routes(1, 'Borda')
+        ..['GET /devices/1/interfaces'] = ((_) => <Object>[
+          porta(1, 'up'),
+          porta(2, 'up'),
+          // Desligada no equipamento, ou sem essa leitura: nada a sugerir.
+          porta(3, 'down'),
+          porta(4, null),
+        ])
+        ..['PATCH /devices/1/interfaces/monitoring'] = (_) =>
+            <String, dynamic>{};
+      final api = FakeApi(routes);
+      await pumpWithApi(
+        tester,
+        api,
+        const DeviceDetailPage(deviceId: 1, initialTab: 'interfaces'),
+      );
+      expect(
+        find.text('Ligada no equipamento, sem acompanhamento aqui'),
+        findsNWidgets(2),
+      );
+      expect(find.text('Acompanhar'), findsNWidgets(2));
+      await tester.ensureVisible(find.text('Acompanhar todas'));
+      await tester.tap(find.text('Acompanhar todas'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('porta1, porta2.'), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('Acompanhar'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final call = api.callsTo('PATCH /devices/1/interfaces/monitoring').single;
+      expect(call.json, <String, dynamic>{
+        'interfaceIds': <int>[1, 2],
+        'enabled': true,
+      });
+    });
+
     testWidgets('falha do poll SNMP e do monitoramento aparece', (
       tester,
     ) async {

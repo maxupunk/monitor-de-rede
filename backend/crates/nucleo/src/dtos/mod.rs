@@ -6,6 +6,7 @@ pub mod client_failures;
 pub mod common;
 pub mod devices;
 pub mod diagnostics;
+pub mod history_retention;
 pub mod logs;
 pub mod monitors;
 pub mod resources;

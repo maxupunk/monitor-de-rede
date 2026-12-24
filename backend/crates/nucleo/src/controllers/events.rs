@@ -1,6 +1,6 @@
 //! Historico de alertas e stream SSE de eventos de dominio.
 
-use axum::extract::Query;
+use axum::extract::{Extension, Query};
 use axum::http::{header, HeaderValue};
 use axum::response::{
     sse::{Event, KeepAlive, Sse},
@@ -29,7 +29,7 @@ use crate::{
     },
     models::alert_events,
     services::{
-        auth::session,
+        auth::session::{self, SessionClaims, STREAM_LIFETIME},
         events::{DomainEvent, EventBus, Interests, Presence},
         shared::{
             errors::AppResult,
@@ -76,7 +76,8 @@ struct StreamQuery {
 type Frame = (Arc<str>, bool);
 
 /// Envia o que esta conexão pode ver; `false` quando ela acabou: o navegador
-/// fechou, ou o evento entregue encerrou a sessão.
+/// fechou, ou o token dela deixou de valer (com o aviso entregue ou, na sessão
+/// que trocou a própria senha, sem ele).
 async fn send_admitted(
     sender: &mpsc::Sender<Frame>,
     audience: &mut EventAudience,
@@ -84,6 +85,9 @@ async fn send_admitted(
 ) -> bool {
     for encoded in events {
         if !audience.admits(&encoded.event) {
+            if audience.is_revoked() {
+                return false;
+            }
             continue;
         }
         if sender
@@ -185,14 +189,13 @@ async fn session_access(
 
 async fn stream(
     State(ctx): State<AppContext>,
-    auth: auth::JWT,
+    Extension(claims): Extension<SessionClaims>,
     Query(query): Query<StreamQuery>,
 ) -> AppResult<Response> {
     let bus = EventBus::from_context(&ctx)?;
     // Assina antes de ler a sessão: o fim dela entre o guarda e a assinatura
     // não passaria por aqui.
     let updates = bus.subscribe_encoded();
-    let claims = auth.claims;
     // Papel por área (ADR 019): esta conexão só recebe o que o usuário pode ver.
     let (user_id, access) = session_access(&ctx.db, &claims).await?;
     let interest =
@@ -200,12 +203,14 @@ async fn stream(
     // Enquanto o stream estiver aberto, o usuário conta como online: um pedido
     // de aprovação da IA chega na tela, não como notificação no celular.
     let presence = Presence::from_context(&ctx).connect(user_id);
-    let audience = EventAudience::new(Some(user_id), access, AreaPolicies::from_context(&ctx));
+    let audience = EventAudience::new(Some(user_id), access, AreaPolicies::from_context(&ctx))
+        .of_session(Some(&session::session_id(&claims)));
     let snapshots = bus.current_encoded_snapshots();
     let (sender, receiver) = mpsc::channel::<Frame>(32);
     let db = ctx.db.clone();
     tokio::spawn(async move {
-        relay(&db, &claims, &bus, audience, updates, snapshots, &sender).await;
+        let connection = relay(&db, &claims, &bus, audience, updates, snapshots, &sender);
+        let _ = tokio::time::timeout(STREAM_LIFETIME, connection).await;
     });
     let stream = ReceiverStream::new(receiver).map(move |(json, first)| {
         // Os guardas vivem com o stream: o navegador fechou, eles caem junto.

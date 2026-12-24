@@ -26,8 +26,6 @@ const PUBLIC: &[&str] = &[
     "POST /api/auth/setup",
     "POST /api/auth/login",
     "GET /api/auth/verify/{token}",
-    "POST /api/auth/forgot",
-    "POST /api/auth/reset",
     "POST /api/auth/magic-link",
     "GET /api/auth/magic-link/{token}",
     "POST /api/auth/resend-verification-mail",
@@ -273,6 +271,61 @@ async fn recurso_novo_declara_a_area() {
             .collect();
         let expected: BTreeSet<String> = CORE_RESOURCES.iter().map(|&name| name.into()).collect();
         assert_eq!(core, expected);
+    })
+    .await;
+}
+
+/// Rotas que o operador usa, menos para isto: quem recusa é o controller, com
+/// o motivo, e não o guarda.
+#[tokio::test]
+#[serial]
+async fn operador_recebe_403_com_o_motivo_no_que_so_o_administrador_faz() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let saved_login = serde_json::json!({ "protocol": "ssh", "savedCredential": "ssh" });
+        let cases = [
+            (
+                Method::PUT,
+                "/api/server-addresses",
+                serde_json::json!({ "overrides": {}, "custom": [] }),
+            ),
+            (
+                Method::PUT,
+                "/api/settings/history-retention",
+                serde_json::json!({ "monitorHourlyDays": 90, "logTemplatesDays": 90 }),
+            ),
+            (Method::POST, "/api/logs/devices/1/provision", saved_login),
+            (
+                Method::POST,
+                "/api/logs/devices/1/provision",
+                serde_json::json!({
+                    "protocol": "ssh", "username": "admin", "password": "x",
+                    "saveCredential": true
+                }),
+            ),
+        ];
+        prepare_data::session_with_role(&mut request, &ctx, Role::Operator).await;
+        for (method, path, body) in cases {
+            let response = request.method(method.clone(), path).json(&body).await;
+            assert_eq!(response.status_code(), 403, "{method} {path}");
+            assert!(
+                response.text().contains("Só o administrador"),
+                "{method} {path}: {}",
+                response.text()
+            );
+        }
+
+        // Ler continua liberado, e a senha digitada na hora também: aqui só
+        // falta o dispositivo existir.
+        for path in ["/api/server-addresses", "/api/settings/history-retention"] {
+            assert_eq!(request.get(path).await.status_code(), 200, "{path}");
+        }
+        let typed = request
+            .post("/api/logs/devices/999999/provision")
+            .json(&serde_json::json!({
+                "protocol": "ssh", "username": "admin", "password": "x"
+            }))
+            .await;
+        assert_eq!(typed.status_code(), 404, "{}", typed.text());
     })
     .await;
 }

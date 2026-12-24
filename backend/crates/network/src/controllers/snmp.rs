@@ -34,6 +34,13 @@ struct InterfaceMonitoringInput {
     enabled: bool,
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InterfacesMonitoringInput {
+    interface_ids: Vec<i64>,
+    enabled: bool,
+}
+
 /// `POST /api/snmp/test` — testa a credencial (perfil, avulsa ou padrão)
 /// contra um alvo; com `autoDetect`, tenta também os perfis cadastrados e diz
 /// qual respondeu (`profileId`).
@@ -137,13 +144,29 @@ async fn set_interface_monitoring(
 ) -> AppResult<Response> {
     let _guard = wait_snmp_device(id).await?;
     let (device, config) = device_with_config(&ctx, id).await?;
-    service::set_interface_monitoring(&ctx, &device, config, interface_id, input.enabled).await?;
+    service::set_interfaces_monitoring(&ctx, &device, config, &[interface_id], input.enabled)
+        .await?;
     Ok(format::json(serde_json::json!({
         "message": if input.enabled {
             "Interface adicionada ao monitoramento"
         } else {
             "Interface removida do monitoramento"
         },
+    }))?)
+}
+/// `PATCH /api/devices/{id}/interfaces/monitoring` — várias portas do mesmo
+/// equipamento de uma vez, com uma coleta só.
+async fn set_interfaces_monitoring(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Json(input): Json<InterfacesMonitoringInput>,
+) -> AppResult<Response> {
+    let _guard = wait_snmp_device(id).await?;
+    let (device, config) = device_with_config(&ctx, id).await?;
+    service::set_interfaces_monitoring(&ctx, &device, config, &input.interface_ids, input.enabled)
+        .await?;
+    Ok(format::json(serde_json::json!({
+        "message": "Acompanhamento das interfaces atualizado",
     }))?)
 }
 /// Consulta a lista de interfaces de um alvo SNMP sem precisar que o dispositivo
@@ -327,6 +350,10 @@ pub fn routes() -> Routes {
         .add("/devices/{id}/snmp/poll", post(poll))
         .add("/devices/{id}/snmp/apply-monitors", post(apply_monitors))
         .add("/devices/{id}/interfaces", get(interfaces))
+        .add(
+            "/devices/{id}/interfaces/monitoring",
+            patch(set_interfaces_monitoring),
+        )
         .add(
             "/devices/{id}/interfaces/{interface_id}/monitoring",
             patch(set_interface_monitoring),

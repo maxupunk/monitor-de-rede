@@ -5,7 +5,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:netmonitor_app/core/auth/area_access.dart';
 import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
+import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/models/docker_transfer_models.dart';
+import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_transfers_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_transfer_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_transfer_card.dart';
@@ -47,6 +49,27 @@ class _RecordingApi extends ApiClient {
     throw const NetworkException();
   }
 }
+
+class _Hosts extends DockerNotifier {
+  _Hosts(this.hosts);
+
+  final List<DockerHostView> hosts;
+
+  @override
+  DockerState build() => DockerState(hosts: hosts, hostsLoaded: true);
+}
+
+DockerHostView _targetHost({bool online = true, bool docker = true}) =>
+    DockerHostView(
+      key: 'agent-2',
+      name: 'vps-nova',
+      kind: 'agent',
+      online: online,
+      agentId: 2,
+      dockerAvailable: docker,
+      composeAvailable: true,
+      policy: const <String>[],
+    );
 
 class _AuthAs extends AuthNotifier {
   _AuthAs(this.role);
@@ -109,17 +132,22 @@ Map<String, dynamic> _transferJson({
   'startedAt': '2026-11-30T10:00:00Z',
 };
 
-Widget _host(Widget child, {required UserRole role, _RecordingApi? api}) =>
-    ProviderScope(
-      overrides: <Override>[
-        authProvider.overrideWith(() => _AuthAs(role)),
-        if (api != null) apiClientProvider.overrideWithValue(api),
-      ],
-      child: MaterialApp(
-        theme: AppTheme.light(),
-        home: Scaffold(body: SingleChildScrollView(child: child)),
-      ),
-    );
+Widget _host(
+  Widget child, {
+  required UserRole role,
+  _RecordingApi? api,
+  List<DockerHostView>? hosts,
+}) => ProviderScope(
+  overrides: <Override>[
+    if (hosts != null) dockerProvider.overrideWith(() => _Hosts(hosts)),
+    authProvider.overrideWith(() => _AuthAs(role)),
+    if (api != null) apiClientProvider.overrideWithValue(api),
+  ],
+  child: MaterialApp(
+    theme: AppTheme.light(),
+    home: Scaffold(body: SingleChildScrollView(child: child)),
+  ),
+);
 
 void main() {
   group('Estado das migrações pelo SSE', () {
@@ -217,6 +245,47 @@ void main() {
       final meta = dockerTransferMeta(DockerTransferView.fromJson(json));
       expect(meta.label, contains('religando a origem'));
       expect(meta.active, isTrue);
+    });
+
+    test('o que cancelar faz depende da etapa', () {
+      String effect(String? stage, {String mode = 'move', String? copy}) =>
+          dockerTransferCancelEffect(
+            DockerTransferView.fromJson(
+              _transferJson(stage: stage, mode: mode)
+                ..['copyMethod'] = copy ?? 'direct',
+            ),
+          );
+      expect(effect('prepare'), contains('continua no ar'));
+      expect(effect('copy_volumes'), contains('volta a rodar'));
+      expect(
+        effect('copy_volumes', copy: 'rsync'),
+        contains('continua no ar'),
+        reason: 'na cópia quente a origem não parou',
+      );
+      expect(effect('copy_volumes', mode: 'clone'), contains('continua no ar'));
+      expect(effect('start_target'), contains('espera ele responder'));
+
+      final failing = _transferJson()..['finishedAt'] = '2026-11-30T10:05:00Z';
+      expect(canCancelTransfer(DockerTransferView.fromJson(failing)), isFalse);
+      failing['stage'] = 'cancelling';
+      expect(
+        dockerTransferMeta(DockerTransferView.fromJson(failing)).label,
+        'Cancelada: religando a origem',
+      );
+    });
+
+    test('encerrar sem limpar diz como cada lado fica', () {
+      String effect(String pending) {
+        final json = _transferJson();
+        (json['spec'] as Map<String, dynamic>)['pending'] = pending;
+        return dockerTransferDropEffect(DockerTransferView.fromJson(json));
+      }
+
+      expect(effect('target_cleanup'), contains('A origem está no ar'));
+      expect(effect('target_cleanup'), isNot(contains('PARADO')));
+      expect(effect('source_return'), contains('fica PARADO: religue-o à mão'));
+      expect(effect('source_lost'), contains('resta fica PARADO'));
+      expect(effect('source_lost'), contains('única cópia'));
     });
 
     test('a origem guardada diz até quando', () {
@@ -318,6 +387,221 @@ void main() {
       expect(find.text('Cancelar agendamento'), findsOneWidget);
       expect(find.textContaining('Esperando para começar'), findsOneWidget);
       expect(find.text('Derrubar a origem'), findsNothing);
+    });
+
+    testWidgets('em andamento: cancelar pede confirmação e chama a central', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1100, 1400);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final api = _RecordingApi();
+      await tester.pumpWidget(
+        _host(
+          DockerTransferCard(
+            transfer: DockerTransferView.fromJson(_transferJson()),
+            canDecide: true,
+          ),
+          role: UserRole.admin,
+          api: api,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancelar migração'));
+      await tester.pumpAndSettle();
+      expect(find.text('Cancelar a migração?'), findsOneWidget);
+      expect(
+        find.textContaining('A origem volta a rodar em vps-antiga'),
+        findsOneWidget,
+      );
+      expect(api.calls, isEmpty, reason: 'nada sai antes de confirmar');
+      await tester.tap(find.text('Cancelar migração').last);
+      await tester.pumpAndSettle();
+      expect(api.calls, contains('POST /docker/transfers/7/abort'));
+    });
+
+    testWidgets('cancelando: mostra o andamento e some o botão', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1100, 1400);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _host(
+          DockerTransferCard(
+            transfer: DockerTransferView.fromJson(
+              _transferJson(stage: 'cancelling'),
+            ),
+            canDecide: true,
+          ),
+          role: UserRole.admin,
+          api: _RecordingApi(),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Cancelando'), findsOneWidget);
+      expect(find.textContaining('devolve a origem'), findsOneWidget);
+      expect(find.text('Cancelar migração'), findsNothing);
+    });
+
+    testWidgets('limpeza pendente avisa das duas cópias e deixa encerrar', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1100, 1400);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final json = _transferJson(stage: 'cancelling')
+        ..['finishedAt'] = '2026-11-30T10:05:00Z';
+      (json['spec'] as Map<String, dynamic>)['pending'] = 'target_cleanup';
+      final api = _RecordingApi();
+      await tester.pumpWidget(
+        _host(
+          DockerTransferCard(
+            transfer: DockerTransferView.fromJson(json),
+            canDecide: true,
+          ),
+          role: UserRole.admin,
+          api: api,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Duas cópias podem estar no ar'), findsOneWidget);
+      expect(find.text('Cancelar migração'), findsNothing);
+      await tester.tap(find.text('Encerrar sem limpar o destino'));
+      await tester.pumpAndSettle();
+      expect(api.calls, isEmpty);
+      await tester.tap(find.text('Encerrar sem limpar'));
+      await tester.pumpAndSettle();
+      expect(api.calls, contains('POST /docker/transfers/7/drop-cleanup'));
+    });
+
+    testWidgets('origem por voltar: religar assim mesmo exige o termo', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1100, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final json = _transferJson()..['finishedAt'] = '2026-11-30T10:05:00Z';
+      (json['spec'] as Map<String, dynamic>)['pending'] = 'source_return';
+      final api = _RecordingApi();
+      await tester.pumpWidget(
+        _host(
+          DockerTransferCard(
+            transfer: DockerTransferView.fromJson(json),
+            canDecide: true,
+          ),
+          role: UserRole.admin,
+          api: api,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Tentar agora'), findsOneWidget);
+      expect(find.text('Ficar com o destino'), findsNothing);
+      await tester.tap(find.text('Religar a origem assim mesmo'));
+      await tester.pumpAndSettle();
+      final confirm = find.widgetWithText(FilledButton, 'Religar a origem');
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+      await tester.tap(find.byType(CheckboxListTile));
+      await tester.pumpAndSettle();
+      await tester.tap(confirm);
+      await tester.pumpAndSettle();
+      expect(api.calls, contains('POST /docker/transfers/7/force-source'));
+    });
+
+    testWidgets('parte da origem sumiu: dá para ficar com o destino', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1100, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final json = _transferJson()..['finishedAt'] = '2026-11-30T10:05:00Z';
+      (json['spec'] as Map<String, dynamic>)['pending'] = 'source_lost';
+      await tester.pumpWidget(
+        _host(
+          DockerTransferCard(
+            transfer: DockerTransferView.fromJson(json),
+            canDecide: true,
+          ),
+          role: UserRole.admin,
+          api: _RecordingApi(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Parte da origem sumiu'), findsOneWidget);
+      expect(find.text('Ficar com o destino'), findsOneWidget);
+    });
+
+    for (final (name, hosts, shown) in <(String, List<DockerHostView>, bool)>[
+      ('desconectado', <DockerHostView>[_targetHost(online: false)], true),
+      ('sem Docker', <DockerHostView>[_targetHost(docker: false)], true),
+      ('removido da central', const <DockerHostView>[], true),
+      ('respondendo', <DockerHostView>[_targetHost()], false),
+    ]) {
+      testWidgets('origem guardada, destino $name', (tester) async {
+        tester.view.physicalSize = const Size(1100, 1600);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final api = _RecordingApi();
+        await tester.pumpWidget(
+          _host(
+            DockerTransferCard(
+              transfer: DockerTransferView.fromJson(
+                _transferJson(status: 'source_retired', stage: 'verify'),
+              ),
+              canDecide: true,
+            ),
+            role: UserRole.admin,
+            api: api,
+            hosts: hosts,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final revive = find.text('Religar a origem');
+        expect(revive, shown ? findsOneWidget : findsNothing);
+        if (!shown) return;
+        await tester.tap(revive);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(CheckboxListTile));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('Religar a origem'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(api.calls, contains('POST /docker/transfers/7/revive-source'));
+      });
+    }
+
+    testWidgets('desfazer pela metade não oferece derrubar a origem', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1100, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final json = _transferJson(status: 'awaiting_decision', stage: 'verify');
+      (json['spec'] as Map<String, dynamic>)['targetGone'] = true;
+      final api = _RecordingApi();
+      await tester.pumpWidget(
+        _host(
+          DockerTransferCard(
+            transfer: DockerTransferView.fromJson(json),
+            canDecide: true,
+          ),
+          role: UserRole.admin,
+          api: api,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Desfazer pela metade'), findsOneWidget);
+      expect(find.textContaining('já saiu do ar'), findsOneWidget);
+      expect(find.textContaining('está no ar em'), findsNothing);
+      expect(find.text('Desfazer de novo'), findsOneWidget);
+      expect(find.text('Encerrar sem limpar o destino'), findsOneWidget);
+      expect(find.text('Derrubar a origem'), findsNothing);
+      expect(find.text('Manter as duas'), findsNothing);
+      expect(api.calls, isEmpty);
     });
 
     testWidgets('quem só vê não recebe os botões de decisão', (tester) async {

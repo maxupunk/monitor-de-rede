@@ -11,6 +11,7 @@
 //! | [`in_flight`] | o que o completo trouxe em andamento e precisa ser encerrado |
 //! | [`plan`] | o plano: destino, agenda, retenção e o resultado da última cópia |
 //! | [`copies`] | as cópias num destino: enviar, listar, reter, ler |
+//! | [`running`] | a cópia em andamento: o estado ao vivo e o cancelamento |
 //! | [`schedule`] | o ciclo que faz a cópia automática |
 
 pub mod archive;
@@ -22,5 +23,6 @@ pub mod notify;
 pub mod plan;
 pub mod restore;
 pub mod review;
+pub mod running;
 pub mod schedule;
 pub mod service;

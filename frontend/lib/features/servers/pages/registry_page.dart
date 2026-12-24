@@ -11,6 +11,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/registry_models.dart';
 import 'package:netmonitor_app/features/servers/providers/registry_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/server_utils.dart';
+import 'package:netmonitor_app/features/servers/widgets/registry/registry_aliases_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/registry/registry_modals_and_tabs.dart';
 import 'package:netmonitor_app/features/servers/widgets/registry/registry_repository_sheets.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -387,6 +388,10 @@ class _RegistryPageState extends ConsumerState<RegistryPage> {
                 })
                 .toList(growable: false),
           ),
+        if (overview.aliases.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 14),
+          RegistryAliasesCard(aliases: overview.aliases, canAdmin: canAdmin),
+        ],
       ],
     );
   }

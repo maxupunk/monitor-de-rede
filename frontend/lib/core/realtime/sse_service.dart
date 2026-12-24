@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/auth/session_token.dart';
 import 'package:netmonitor_app/core/config/server_config.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/network/sse_client.dart';
@@ -112,6 +113,12 @@ class RealtimeState {
 /// Cada área registra suas rotas enquanto visível; telas podem assinar pontualmente
 /// com `onEvent` e declarar interesses sob demanda com `acquireInterest`.
 class SseService extends Notifier<RealtimeState> implements SseBus {
+  SseService({this.usesTicket = kIsWeb});
+
+  /// O `EventSource` do navegador não manda cabeçalho: a URL leva um bilhete de
+  /// uso único, pedido a cada conexão. No Android a sessão vai no cabeçalho.
+  final bool usesTicket;
+
   late final SseClient _client;
   StreamSubscription<SseEvent>? _eventSub;
   StreamSubscription<SseConnectionState>? _stateSub;
@@ -131,10 +138,8 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
   @override
   RealtimeState build() {
     _client = SseClient(
-      onUnauthorized: () {
-        ref.read(sessionTokenProvider.notifier).state = null;
-        ref.read(sessionExpiredSignalProvider.notifier).state++;
-      },
+      onUnauthorized: () => expireSession(ref),
+      isCredentialChanging: () => ref.read(passwordChangingProvider),
       onOutageProlonged: _checkSession,
     );
     _stateSub = _client.connectionStates.listen((connectionState) {
@@ -147,6 +152,9 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
         disconnect(clearFeed: true);
       } else if (prev != null &&
           prev != next &&
+          // Token novo da mesma sessão: o stream aberto continua valendo, e o
+          // que caiu (a troca da senha) volta já, sem esperar o backoff.
+          (!isSameAccount(prev, next) || !_client.isConnected) &&
           _client.state != SseConnectionState.disconnected) {
         _client.reconnectNow();
       }
@@ -251,22 +259,31 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
     };
   }
 
-  Uri _buildStreamUri() {
-    final apiBase = ref.read(serverConfigProvider).apiBaseUrl;
-    final token = ref.read(sessionTokenProvider);
-    final queryParams = <String, String>{};
-    if (token != null && token.isNotEmpty) {
-      queryParams['token'] = token;
-    }
-    if (_connectedInterests.isNotEmpty) {
-      queryParams['interest'] = _connectedInterests;
-    }
-    final rawBase = '$apiBase/events/stream';
-    final baseUri = Uri.parse(rawBase);
-    return baseUri.replace(
-      queryParameters: queryParams.isEmpty ? null : queryParams,
+  FutureOr<Uri> _streamUri(String path, Map<String, String> parameters) {
+    final base = Uri.parse('${ref.read(serverConfigProvider).apiBaseUrl}$path');
+    Uri withQuery(Map<String, String> query) =>
+        base.replace(queryParameters: query.isEmpty ? null : query);
+    if (!usesTicket) return withQuery(parameters);
+    return _requestTicket().then(
+      (ticket) => withQuery(<String, String>{...parameters, 'ticket': ticket}),
     );
   }
+
+  Future<String> _requestTicket() async {
+    final response = await ref
+        .read(apiClientProvider)
+        .post<Map<String, dynamic>>(streamTicketPath);
+    final ticket = response['ticket'];
+    if (ticket is! String || ticket.isEmpty) {
+      throw const FormatException('A central não devolveu o bilhete.');
+    }
+    return ticket;
+  }
+
+  FutureOr<Uri> _buildStreamUri() =>
+      _streamUri('/events/stream', <String, String>{
+        if (_connectedInterests.isNotEmpty) 'interest': _connectedInterests,
+      });
 
   Map<String, String> _buildStreamHeaders() {
     final token = ref.read(sessionTokenProvider);
@@ -341,10 +358,8 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
   }) {
     final normalizedPath = path.startsWith('/') ? path : '/$path';
     final customClient = SseClient(
-      onUnauthorized: () {
-        ref.read(sessionTokenProvider.notifier).state = null;
-        ref.read(sessionExpiredSignalProvider.notifier).state++;
-      },
+      onUnauthorized: () => expireSession(ref),
+      isCredentialChanging: () => ref.read(passwordChangingProvider),
     );
     _customClients.add(customClient);
     customClient.connectionStates.listen(
@@ -352,20 +367,17 @@ class SseService extends Notifier<RealtimeState> implements SseBus {
       onDone: () => _customClients.remove(customClient),
     );
     customClient.connect(
-      urlBuilder: () {
-        final apiBase = ref.read(serverConfigProvider).apiBaseUrl;
-        final token = ref.read(sessionTokenProvider);
-        final params = <String, String>{...queryParameters};
-        if (token != null && token.isNotEmpty) {
-          params['token'] = token;
-        }
-        final baseUri = Uri.parse('$apiBase$normalizedPath');
-        return baseUri.replace(queryParameters: params.isEmpty ? null : params);
-      },
+      urlBuilder: () => _streamUri(normalizedPath, queryParameters),
       headersBuilder: _buildStreamHeaders,
     );
     return customClient;
   }
+
+  @visibleForTesting
+  Future<Uri> streamUriForTest(
+    String path,
+    Map<String, String> parameters,
+  ) async => _streamUri(path, parameters);
 
   /// Injeta evento diretamente (útil em testes de contrato SSE).
   @visibleForTesting

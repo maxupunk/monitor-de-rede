@@ -15,7 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::{stream::FuturesUnordered, StreamExt};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
     agents::command::AgentCommandDispatchers,
@@ -28,7 +27,6 @@ use crate::{
     models::_entities::probe_tasks as probe_tasks_entity,
     services::{
         events::{interest, Interests},
-        monitoring::contracts::CheckResult,
         probes::{
             agent::failed_result,
             dispatcher::{self, ProbeTask},
@@ -38,10 +36,7 @@ use crate::{
 };
 
 use super::{
-    hub::AgentHub,
-    policy::Permission,
-    protocol::{Command, RemoteError},
-    service::AgentService,
+    hub::AgentHub, policy::Permission, protocol::Command, service::AgentService,
     session::AgentSession,
 };
 
@@ -57,9 +52,6 @@ const MONITOR_GRACE: Duration = Duration::from_secs(10);
 /// Alinhado com `MAX_CONCURRENT_REQUESTS` do agente: evita enfileirar 100
 /// monitores de uma vez que estourariam timeout esperando vaga no agente.
 const MAX_INFLIGHT_MONITORS: usize = 16;
-/// Quanto um resultado pronto espera companhia antes de ir ao banco: junta
-/// os que terminam juntos sem prender o rápido atrás do mais lento do lote.
-const RESULT_FLUSH_WINDOW: Duration = Duration::from_millis(500);
 
 pub fn spawn(ctx: AppContext) {
     tokio::spawn(live_loop(ctx.clone()));
@@ -258,10 +250,8 @@ async fn pump_monitors(
     if !session.allows(Permission::Monitor) {
         return refuse_monitors(ctx, session, tasks).await;
     }
-    let ctx = ctx.clone();
-    let session = session.clone();
     let limiter = monitor_limiter(session.probe_id);
-    tokio::spawn(run_monitor_batch(ctx, session, limiter, tasks));
+    tokio::spawn(run_monitor_batch(session.clone(), limiter, tasks));
     Ok(())
 }
 
@@ -288,121 +278,31 @@ async fn refuse_monitors(
     Ok(())
 }
 
-async fn run_one_monitor(
-    session: Arc<AgentSession>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-    task: ProbeTask,
-) -> Option<ProbeResultPayload> {
-    execute_monitor(&session, task).await
-}
-
-/// Executa o lote com concorrência limitada a `MAX_INFLIGHT_MONITORS` e envia
-/// os resultados concluídos para `receive_batch_results` em grupos: até
-/// `MAX_INFLIGHT_MONITORS` ou `RESULT_FLUSH_WINDOW` depois do primeiro.
+/// Pede ao agente cada monitor do lote, no máximo `MAX_INFLIGHT_MONITORS` por
+/// vez. O resultado chega pela entrega confirmada
+/// ([`super::delivery`]); a resposta só libera a vaga.
 async fn run_monitor_batch(
-    ctx: AppContext,
     session: Arc<AgentSession>,
     limiter: Arc<Semaphore>,
     tasks: Vec<ProbeTask>,
 ) {
-    let probe_id = session.probe_id;
-    let mut in_flight = FuturesUnordered::new();
-    let mut pending = tasks.into_iter();
-    let mut results = Vec::new();
-    let mut first_ready: Option<tokio::time::Instant> = None;
-
-    loop {
-        while in_flight.len() < MAX_INFLIGHT_MONITORS {
-            let Ok(permit) = limiter.clone().try_acquire_owned() else {
-                break;
-            };
-            let Some(task) = pending.next() else {
-                drop(permit);
-                break;
-            };
-            in_flight.push(run_one_monitor(session.clone(), permit, task));
-        }
-
-        if in_flight.is_empty() {
-            if let Some(task) = pending.next() {
-                // Vai esperar vaga: o que já voltou não espera junto.
-                flush_monitor_results(&ctx, probe_id, &mut results).await;
-                first_ready = None;
-                let Ok(permit) = limiter.clone().acquire_owned().await else {
-                    break;
-                };
-                in_flight.push(run_one_monitor(session.clone(), permit, task));
-                continue;
-            }
-            break;
-        }
-
-        let next = match first_ready {
-            Some(at) => {
-                match tokio::time::timeout_at(at + RESULT_FLUSH_WINDOW, in_flight.next()).await {
-                    Ok(next) => next,
-                    Err(_) => {
-                        flush_monitor_results(&ctx, probe_id, &mut results).await;
-                        first_ready = None;
-                        continue;
-                    }
-                }
-            }
-            None => in_flight.next().await,
+    for task in tasks {
+        let Ok(permit) = limiter.clone().acquire_owned().await else {
+            return;
         };
-        if let Some(Some(payload)) = next {
-            if results.is_empty() {
-                first_ready = Some(tokio::time::Instant::now());
+        let session = session.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let timeout =
+                Duration::from_millis(u64::try_from(task.timeout_ms.max(1_000)).unwrap_or(30_000))
+                    + MONITOR_GRACE;
+            let monitor_id = task.monitor_id;
+            // Sem resposta, o agendador enfileira de novo no próximo ciclo — e
+            // roda local se o agente estiver fora (fallback do AGENTS §6).
+            if let Err(error) = session.request(Command::Monitor { task }, timeout).await {
+                tracing::debug!(%error, monitor_id, "monitor não voltou do agente");
             }
-            results.push(payload);
-            if results.len() >= MAX_INFLIGHT_MONITORS {
-                flush_monitor_results(&ctx, probe_id, &mut results).await;
-                first_ready = None;
-            }
-        }
-    }
-    flush_monitor_results(&ctx, probe_id, &mut results).await;
-}
-
-async fn flush_monitor_results(
-    ctx: &AppContext,
-    probe_id: i64,
-    results: &mut Vec<ProbeResultPayload>,
-) {
-    if results.is_empty() {
-        return;
-    }
-    let batch = std::mem::take(results);
-    if let Err(error) = receiver::receive_batch_results(ctx, probe_id, &batch).await {
-        tracing::warn!(%error, probe_id, count = batch.len(), "falha ao processar lote de resultados do agente");
-    }
-}
-
-async fn execute_monitor(session: &AgentSession, task: ProbeTask) -> Option<ProbeResultPayload> {
-    let timeout =
-        Duration::from_millis(u64::try_from(task.timeout_ms.max(1_000)).unwrap_or(30_000))
-            + MONITOR_GRACE;
-    let monitor_id = task.monitor_id;
-    let task_id = task.id.clone();
-    match session
-        .request(Command::Monitor { task }, timeout)
-        .await
-        .and_then(|value| {
-            serde_json::from_value::<CheckResult>(value).map_err(|error| {
-                RemoteError::new(super::protocol::ErrorCode::Internal, error.to_string())
-            })
-        }) {
-        Ok(result) => Some(ProbeResultPayload {
-            monitor_id,
-            task_id: Some(task_id),
-            result,
-        }),
-        // Sem resposta, o agendador enfileira de novo no próximo ciclo — e
-        // roda local se o agente estiver fora (fallback do AGENTS §6).
-        Err(error) => {
-            tracing::debug!(%error, monitor_id, "monitor não voltou do agente");
-            None
-        }
+        });
     }
 }
 

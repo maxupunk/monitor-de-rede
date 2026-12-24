@@ -81,12 +81,14 @@ pub fn saved_hint(device: &devices::Model, addresses: &[ServerAddress]) -> Optio
 ///
 /// A coluna do dispositivo e o catálogo global são gravados na mesma
 /// transação. Um endereço que já existe, inclusive entre os detectados, não é
-/// copiado para a lista personalizada.
+/// copiado para a lista personalizada. Sem `add_to_catalog` (quem ativou não é
+/// administrador), só o dispositivo o lembra.
 pub async fn remember(
     db: &DatabaseConnection,
     device_id: i64,
     raw_address: &str,
     nat: &NatDetector,
+    add_to_catalog: bool,
 ) -> AppResult<String> {
     let address = normalize(raw_address).ok_or_else(|| {
         AppError::validation("Informe um endereço válido deste servidor para o Syslog.")
@@ -108,7 +110,7 @@ pub async fn remember(
     active.syslog_server_address = Set(Some(address.clone()));
     active.update(&transaction).await?;
 
-    if !already_catalogued {
+    if add_to_catalog && !already_catalogued {
         let mut stored = server_addresses::stored(&transaction).await?;
         let duplicated = stored
             .custom
@@ -186,12 +188,24 @@ mod tests {
         let first = device(&db, "primeiro").await;
         let second = device(&db, "segundo").await;
 
-        remember(&db, first.id, " NETMONITOR.EXEMPLO ", &NatDetector::none())
-            .await
-            .expect("lembrar primeiro");
-        remember(&db, second.id, "netmonitor.exemplo", &NatDetector::none())
-            .await
-            .expect("lembrar segundo");
+        remember(
+            &db,
+            first.id,
+            " NETMONITOR.EXEMPLO ",
+            &NatDetector::none(),
+            true,
+        )
+        .await
+        .expect("lembrar primeiro");
+        remember(
+            &db,
+            second.id,
+            "netmonitor.exemplo",
+            &NatDetector::none(),
+            true,
+        )
+        .await
+        .expect("lembrar segundo");
 
         let first = devices::Entity::find_by_id(first.id)
             .one(&db)
@@ -217,11 +231,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sem_ser_administrador_so_o_dispositivo_lembra_o_endereco() {
+        let db = database().await;
+        let row = device(&db, "roteador").await;
+        remember(&db, row.id, "192.0.2.40", &NatDetector::none(), false)
+            .await
+            .expect("lembrar");
+        let row = devices::Entity::find_by_id(row.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.syslog_server_address.as_deref(), Some("192.0.2.40"));
+        assert!(server_addresses::stored(&db)
+            .await
+            .expect("catálogo")
+            .custom
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn preferencia_de_um_dispositivo_nao_vaza_para_outro() {
         let db = database().await;
         let first = device(&db, "primeiro").await;
         let second = device(&db, "segundo").await;
-        remember(&db, first.id, "192.0.2.20", &NatDetector::none())
+        remember(&db, first.id, "192.0.2.20", &NatDetector::none(), true)
             .await
             .expect("lembrar");
 
@@ -249,7 +283,7 @@ mod tests {
     #[tokio::test]
     async fn falha_antes_de_encontrar_o_dispositivo_nao_altera_o_catalogo() {
         let db = database().await;
-        let result = remember(&db, 999, "192.0.2.30", &NatDetector::none()).await;
+        let result = remember(&db, 999, "192.0.2.30", &NatDetector::none(), true).await;
         assert!(result.is_err());
         assert!(server_addresses::stored(&db)
             .await

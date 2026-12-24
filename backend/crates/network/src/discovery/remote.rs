@@ -6,8 +6,8 @@ use std::{sync::Arc, time::Duration};
 
 use agent_protocol::{
     policy::Permission,
-    probes::{DiscoveredHost, ProbeDiscoveryResultPayload, ProbeDiscoveryTask},
-    AgentEvent, Command, ErrorCode, RemoteError,
+    probes::{ProbeDiscoveryResultPayload, ProbeDiscoveryTask},
+    AgentEvent, Command,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -102,6 +102,27 @@ async fn assert_discovery_run_belongs_to_probe(
     Ok(())
 }
 
+/// Grava o retorno de uma varredura.
+///
+/// # Errors
+///
+/// Run inexistente ou de outro probe, e erro do banco.
+async fn receive_discovery_result(
+    ctx: &AppContext,
+    probe_id: i64,
+    item: &ProbeDiscoveryResultPayload,
+) -> AppResult<()> {
+    assert_discovery_run_belongs_to_probe(ctx, item.run_id, probe_id).await?;
+    service::complete_remote_discovery(
+        ctx,
+        probe_id,
+        item.run_id,
+        &item.hosts,
+        item.error.as_deref(),
+    )
+    .await
+}
+
 pub async fn receive_discovery_results(
     ctx: &AppContext,
     probe_id: i64,
@@ -109,25 +130,7 @@ pub async fn receive_discovery_results(
 ) -> AppResult<usize> {
     let mut processed = 0;
     for item in payloads {
-        if let Err(error) = assert_discovery_run_belongs_to_probe(ctx, item.run_id, probe_id).await
-        {
-            tracing::warn!(
-                %error,
-                run_id = item.run_id,
-                probe_id,
-                "resultado de discovery rejeitado: run não pertence ao probe"
-            );
-            continue;
-        }
-        match service::complete_remote_discovery(
-            ctx,
-            probe_id,
-            item.run_id,
-            &item.hosts,
-            item.error.as_deref(),
-        )
-        .await
-        {
+        match receive_discovery_result(ctx, probe_id, item).await {
             Ok(()) => processed += 1,
             Err(error) => tracing::warn!(
                 %error,
@@ -181,7 +184,8 @@ impl AgentCommandDispatcher for DiscoveryDispatch {
         let AgentEvent::DiscoveryResult { result } = event else {
             return Ok(false);
         };
-        receive_discovery_results(ctx, probe_id, std::slice::from_ref(result.as_ref())).await?;
+        // O erro volta: quem entrega (o canal do agente) só confirma o gravado.
+        receive_discovery_result(ctx, probe_id, result).await?;
         Ok(true)
     }
 }
@@ -190,23 +194,17 @@ async fn run_discovery(ctx: AppContext, session: Arc<AgentSession>, task: ProbeD
     let timeout = Duration::from_millis(task.timeout_ms) + DISCOVERY_GRACE;
     let run_id = task.run_id;
     let task_id = task.id.clone();
-    let result = session.request(Command::Discovery { task }, timeout).await;
-    let payload = match result.and_then(|value| {
-        serde_json::from_value::<Vec<DiscoveredHost>>(value)
-            .map_err(|error| RemoteError::new(ErrorCode::Internal, error.to_string()))
-    }) {
-        Ok(hosts) => ProbeDiscoveryResultPayload {
-            run_id,
-            task_id: Some(task_id),
-            hosts,
-            error: None,
-        },
-        Err(error) => ProbeDiscoveryResultPayload {
-            run_id,
-            task_id: Some(task_id),
-            hosts: Vec::new(),
-            error: Some(error.message),
-        },
+    // Os hosts chegam pela entrega confirmada do agente; a resposta é só o
+    // aviso de fim. Sem ela, a falha fica registrada — e o resultado que ainda
+    // chegar do buffer dele a substitui.
+    let Err(error) = session.request(Command::Discovery { task }, timeout).await else {
+        return;
+    };
+    let payload = ProbeDiscoveryResultPayload {
+        run_id,
+        task_id: Some(task_id),
+        hosts: Vec::new(),
+        error: Some(error.message),
     };
     if let Err(error) = receive_discovery_results(&ctx, session.probe_id, &[payload]).await {
         tracing::warn!(%error, run_id, "falha ao processar discovery do agente");

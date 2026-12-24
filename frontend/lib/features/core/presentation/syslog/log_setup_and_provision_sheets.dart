@@ -249,9 +249,13 @@ class _LogAutoProvisionSheetBodyState
     super.dispose();
   }
 
-  /// O meio cujo login guardado serve ao protocolo escolhido. O MAC-Telnet
-  /// entra com o usuário do Telnet.
-  String? get _savedKind {
+  /// O meio cujo login guardado serve ao protocolo escolhido, para quem pode
+  /// usá-lo: só o administrador.
+  String? get _savedKind =>
+      ref.read(authProvider).canUseSavedDeviceAccess ? _storedKind : null;
+
+  /// O MAC-Telnet entra com o usuário do Telnet.
+  String? get _storedKind {
     final kind = _protocol == 'mactelnet' ? 'telnet' : _protocol;
     return _hints?.savedCredentials.contains(kind) == true ? kind : null;
   }
@@ -488,6 +492,17 @@ class _LogAutoProvisionSheetBodyState
             onChanged: (v) => setState(() => _useSaved = v),
             title: const Text('Usar credencial salva do equipamento'),
           ),
+        if (savedKind == null && _storedKind != null) ...<Widget>[
+          const NestedPanel(
+            tone: SemanticTone.info,
+            child: Text(
+              'Este equipamento tem uma credencial salva, mas só o '
+              'administrador pode usá-la. Informe usuário e senha para '
+              'continuar.',
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         if (!usingSaved) ...<Widget>[
           TextField(
             controller: _userCtrl,
@@ -501,16 +516,18 @@ class _LogAutoProvisionSheetBodyState
             obscureText: true,
             decoration: const InputDecoration(labelText: 'Senha'),
           ),
-          CheckboxListTile(
-            contentPadding: EdgeInsets.zero,
-            controlAffinity: ListTileControlAffinity.leading,
-            value: _saveCred,
-            onChanged: (v) => setState(() => _saveCred = v ?? false),
-            title: const Text('Lembrar este acesso se a ativação funcionar'),
-            subtitle: const Text(
-              'O usuário fica no cadastro; a senha, só 30 minutos em memória.',
+          // Guardar troca a credencial do equipamento, que é do administrador.
+          if (ref.watch(authProvider).canUseSavedDeviceAccess)
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: _saveCred,
+              onChanged: (v) => setState(() => _saveCred = v ?? false),
+              title: const Text('Lembrar este acesso se a ativação funcionar'),
+              subtitle: const Text(
+                'O usuário fica no cadastro; a senha, só 30 minutos em memória.',
+              ),
             ),
-          ),
         ],
         if (_error != null) ...<Widget>[
           const SizedBox(height: 8),

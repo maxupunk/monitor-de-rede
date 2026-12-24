@@ -25,7 +25,7 @@ use netmonitor_core::{
 };
 
 use super::{
-    connections, credentials, env_versions, oidc, refs,
+    connections, credentials, env_versions, identifier, oidc, refs,
     window::Window,
     workflow::{self, WorkflowSpec},
     Rollout,
@@ -251,7 +251,8 @@ pub async fn create<C: ConnectionTrait>(
     input: &ApplicationInput,
 ) -> AppResult<deploy_applications::Model> {
     let input = checked(input)?;
-    ensure_unique_slug(db, &input.slug, None).await?;
+    ensure_unique_slug(db, &input.slug).await?;
+    identifier::ensure_not_reserved(db, &input.slug).await?;
     ensure_sources(db, &input).await?;
     Ok(deploy_applications::ActiveModel {
         name: Set(input.name),
@@ -283,11 +284,16 @@ pub async fn update<C: ConnectionTrait>(
 ) -> AppResult<deploy_applications::Model> {
     let row = find(db, id).await?;
     let input = checked(input)?;
-    ensure_unique_slug(db, &input.slug, Some(id)).await?;
+    if input.slug != row.slug {
+        // Aqui as imagens ficariam para trás, no nome antigo do registry.
+        return Err(AppError::conflict(
+            "O identificador tem uma troca própria (Deploys › Trocar identificador), que leva \
+             junto as imagens do registry",
+        ));
+    }
     ensure_sources(db, &input).await?;
     let mut active: deploy_applications::ActiveModel = row.into();
     active.name = Set(input.name);
-    active.slug = Set(input.slug);
     active.repository = Set(input.repository);
     active.credential_id = Set(input.credential_id);
     active.github_connection_id = Set(input.github_connection_id);
@@ -365,17 +371,12 @@ pub async fn delete<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<deploy_app
     Ok(row)
 }
 
-async fn ensure_unique_slug<C: ConnectionTrait>(
-    db: &C,
-    slug: &str,
-    except: Option<i64>,
-) -> AppResult<()> {
-    let mut query =
-        deploy_applications::Entity::find().filter(deploy_applications::Column::Slug.eq(slug));
-    if let Some(id) = except {
-        query = query.filter(deploy_applications::Column::Id.ne(id));
-    }
-    if query.count(db).await? > 0 {
+async fn ensure_unique_slug<C: ConnectionTrait>(db: &C, slug: &str) -> AppResult<()> {
+    let taken = deploy_applications::Entity::find()
+        .filter(deploy_applications::Column::Slug.eq(slug))
+        .count(db)
+        .await?;
+    if taken > 0 {
         return Err(AppError::conflict(format!(
             "Já existe uma aplicação com o identificador \"{slug}\""
         )));

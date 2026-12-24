@@ -477,3 +477,74 @@ async fn clear_all_items_exige_perfil_administrador() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial]
+async fn o_prazo_do_historico_nasce_em_120_dias_e_recusa_o_que_quebraria_os_graficos() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        autenticado(&mut request, &ctx).await;
+        const ROTA: &str = "/api/settings/history-retention";
+
+        let inicial: serde_json::Value = request.get(ROTA).await.json();
+        assert_eq!(inicial["monitorHourlyDays"], 120);
+        assert_eq!(inicial["logTemplatesDays"], 120);
+        assert_eq!(inicial["defaultDays"], 120);
+        let minimo = inicial["minMonitorHourlyDays"].as_i64().unwrap();
+        assert!(minimo > 30, "o mapa de calor lê 30 dias: {minimo}");
+
+        let curto = request
+            .put(ROTA)
+            .json(&serde_json::json!({
+                "monitorHourlyDays": minimo - 1, "logTemplatesDays": 120
+            }))
+            .await;
+        assert_eq!(curto.status_code(), 422, "{}", curto.text());
+
+        // Mandar um prazo só, ou um nome errado, não pode zerar o outro.
+        for incompleto in [
+            serde_json::json!({ "monitorHourlyDays": 365 }),
+            serde_json::json!({
+                "monitorHourlyDays": 365, "logTemplatesDays": 365, "logTemplateDays": 1
+            }),
+        ] {
+            let recusado = request.put(ROTA).json(&incompleto).await;
+            assert_eq!(recusado.status_code(), 422, "{}", recusado.text());
+        }
+
+        // A primeira leitura desta versão já diz quando a limpeza começa.
+        let comeca = inicial["cleanup"]["startsAt"].as_str().unwrap().to_owned();
+        assert_eq!(inicial["cleanup"]["monitorHourlyRows"], 0);
+
+        let salvo = request
+            .put(ROTA)
+            .json(&serde_json::json!({ "monitorHourlyDays": 365, "logTemplatesDays": 60 }))
+            .await;
+        assert_eq!(salvo.status_code(), 200, "{}", salvo.text());
+        let relido: serde_json::Value = request.get(ROTA).await.json();
+        assert_eq!(relido["monitorHourlyDays"], 365);
+        assert_eq!(relido["logTemplatesDays"], 60);
+        assert_eq!(
+            relido["cleanup"]["startsAt"],
+            comeca.as_str(),
+            "mudar o prazo não mexe na carência"
+        );
+
+        // Gravação ilegível: a tela avisa e aceita salvar de novo.
+        netmonitor_core::models::system_settings::Model::set(
+            &ctx.db,
+            "history_retention",
+            Some("{quebrado".into()),
+        )
+        .await
+        .unwrap();
+        let ilegivel: serde_json::Value = request.get(ROTA).await.json();
+        assert_eq!(ilegivel["unreadable"], true);
+        let conserto = request
+            .put(ROTA)
+            .json(&serde_json::json!({ "monitorHourlyDays": 200, "logTemplatesDays": 60 }))
+            .await;
+        assert_eq!(conserto.status_code(), 200, "{}", conserto.text());
+        assert_eq!(conserto.json::<serde_json::Value>()["unreadable"], false);
+    })
+    .await;
+}

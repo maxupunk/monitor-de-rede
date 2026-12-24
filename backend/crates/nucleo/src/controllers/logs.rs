@@ -4,10 +4,10 @@
 //! `services::syslog::repository` e a hidratação do nome do dispositivo, em
 //! `views::logs`.
 
-use std::convert::Infallible;
+use std::{convert::Infallible, str::FromStr};
 
 use axum::{
-    extract::{Path, Query},
+    extract::{Extension, Path, Query},
     http::{header, uri::Authority, HeaderMap, HeaderValue},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 use crate::{
+    controllers::auth_guard::{authenticated_user, require_admin},
     dtos::logs::{
         BindSourceInput, BindSourceResponse, LogEntry, LogExportQuery, LogStreamQuery,
         LogTemplateUpdate, LogTemplatesQuery, LogsQuery, ProvisionHintsResponse,
@@ -27,7 +28,7 @@ use crate::{
     },
     services::{
         audit::{self, AuditAction, ResourceType},
-        auth::session,
+        auth::session::{self, SessionClaims},
         devices::{access, systems},
         events::EventBus,
         network_tools::mactelnet,
@@ -40,6 +41,7 @@ use crate::{
             tail::TailFilter,
             templates, LogsDb, SyslogConfig, SyslogService,
         },
+        users::Role,
     },
     views::logs::{
         export_filename, format_log_export, sanitize_label, serialize_page, serialize_sources,
@@ -193,7 +195,7 @@ impl TailFrame {
 /// domínio só se escuta o fim da sessão, que fecha este stream também.
 async fn stream(
     State(ctx): State<AppContext>,
-    auth: auth::JWT,
+    Extension(claims): Extension<SessionClaims>,
     Query(query): Query<LogStreamQuery>,
 ) -> AppResult<Response> {
     let servico = service(&ctx)?;
@@ -203,7 +205,6 @@ async fn stream(
     let (sender, receiver) = mpsc::channel::<TailFrame>(64);
     // Assina antes de conferir a sessão: o fim dela entre os dois se perderia.
     let events = EventBus::from_context(&ctx)?.subscribe_encoded();
-    let claims = auth.claims;
     let user_id = session::user_of(&ctx.db, &claims).await?.id;
     let db = ctx.db.clone();
 
@@ -419,12 +420,41 @@ fn do_cadastro(
 ///
 /// O login é a credencial salva do equipamento ou o digitado, que só é gravado
 /// a pedido e depois de funcionar — ver [`crate::services::syslog::login`].
+///
+/// A credencial salva é só do administrador: quem não a cadastrou entraria no
+/// equipamento com uma senha que não conhece. Digitada na hora, segue a regra
+/// geral de escrita.
 async fn provision_device(
     State(ctx): State<AppContext>,
     headers: HeaderMap,
     Path(id): Path<i64>,
     Json(entrada): Json<ProvisionLoggingInput>,
 ) -> AppResult<Response> {
+    let usuario = if entrada.saved_credential.is_some() {
+        require_admin(
+            &ctx,
+            &headers,
+            "Só o administrador ativa o log com a credencial salva do equipamento. Informe \
+             usuário e senha, ou peça a um administrador.",
+        )
+        .await?
+    } else if entrada.save_credential {
+        // Trocaria a credencial do equipamento, que é do administrador.
+        require_admin(
+            &ctx,
+            &headers,
+            "Só o administrador guarda o acesso do equipamento. Desmarque \"Lembrar este acesso\" \
+             para continuar.",
+        )
+        .await?
+    } else {
+        authenticated_user(&ctx, &headers).await?
+    };
+    // Os endereços do servidor são do administrador (`PUT
+    // /api/server-addresses`): de outro papel, o endereço usado fica lembrado
+    // só no dispositivo.
+    let catalogar = Role::from_str(&usuario.role)?.can_manage_users();
+
     let dispositivo = crate::models::devices::Entity::find_by_id(id)
         .one(&ctx.db)
         .await?
@@ -658,7 +688,15 @@ async fn provision_device(
         .map_or_else(crate::services::syslog::NatDetector::detect, |service| {
             service.ingestor.resolver().nat().clone()
         });
-    let address_saved = match destination::remember(&ctx.db, id, &server_address, &detector).await {
+    let address_saved = match destination::remember(
+        &ctx.db,
+        id,
+        &server_address,
+        &detector,
+        catalogar,
+    )
+    .await
+    {
         Ok(_) => true,
         Err(error) => {
             tracing::error!(

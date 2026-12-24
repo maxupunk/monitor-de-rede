@@ -140,6 +140,7 @@ class SseClient {
     SseTransport Function()? transportFactory,
     Duration Function(int attempt)? backoffCalculator,
     this.onUnauthorized,
+    this.isCredentialChanging,
     this.onOutageProlonged,
   }) : _transportFactory = transportFactory ?? createPlatformSseTransport,
        _backoffCalculator = backoffCalculator ?? computeSseBackoffDelay;
@@ -147,6 +148,10 @@ class SseClient {
   final SseTransport Function() _transportFactory;
   final Duration Function(int attempt) _backoffCalculator;
   final VoidCallback? onUnauthorized;
+
+  /// A credencial está sendo trocada agora: a recusa da atual não diz nada
+  /// sobre a que vem.
+  final bool Function()? isCredentialChanging;
 
   /// Chamado a cada [sessionCheckAttempt] falhas seguidas (uns 3 min, depois da
   /// primeira): numa queda longa, a central pode só voltar depois da primeira
@@ -164,7 +169,12 @@ class SseClient {
 
   SseTransport? _transport;
   Timer? _reconnectTimer;
-  Uri Function()? _urlBuilder;
+  FutureOr<Uri> Function()? _urlBuilder;
+
+  /// Muda a cada abertura e a cada fechamento: o endereço que ficou pronto
+  /// depois disso (o bilhete demorou) é de uma tentativa que já não vale.
+  int _attempt = 0;
+  bool _preparing = false;
   Map<String, String> Function()? _headersBuilder;
 
   int _reconnectAttempts = 0;
@@ -186,8 +196,11 @@ class SseClient {
   }
 
   /// Abre (ou mantém aberta) a conexão SSE para a URL informada.
+  ///
+  /// [urlBuilder] é chamado a **cada** tentativa: no navegador a URL leva um
+  /// bilhete de uso único, e repetir a anterior seria recusado.
   void connect({
-    required Uri Function() urlBuilder,
+    required FutureOr<Uri> Function() urlBuilder,
     Map<String, String> Function()? headersBuilder,
   }) {
     _urlBuilder = urlBuilder;
@@ -195,7 +208,7 @@ class SseClient {
     _manualDisconnect = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
-    if (_transport != null) return;
+    if (_transport != null || _preparing) return;
     _openTransport();
   }
 
@@ -216,11 +229,40 @@ class SseClient {
           : SseConnectionState.reconnecting,
     );
 
+    final attempt = ++_attempt;
+    final FutureOr<Uri> url;
+    try {
+      url = _urlBuilder!();
+    } catch (_) {
+      _scheduleReconnect();
+      return;
+    }
+    if (url is Uri) {
+      _connectTransport(url);
+      return;
+    }
+    _preparing = true;
+    url.then(
+      (ready) {
+        if (attempt != _attempt) return;
+        _preparing = false;
+        _connectTransport(ready);
+      },
+      onError: (Object _) {
+        if (attempt != _attempt) return;
+        _preparing = false;
+        _scheduleReconnect();
+      },
+    );
+  }
+
+  void _connectTransport(Uri url) {
     final transport = _transportFactory();
     _transport = transport;
+    final headers = _headersBuilder?.call() ?? const <String, String>{};
     transport.connect(
-      url: _urlBuilder!(),
-      headers: _headersBuilder?.call() ?? const <String, String>{},
+      url: url,
+      headers: headers,
       onOpen: () {
         if (_transport != transport) return;
         _reconnectAttempts = 0;
@@ -236,7 +278,11 @@ class SseClient {
       onError: (err) {
         if (_transport != transport) return;
         _closeTransport();
-        if (err is SseHttpException && err.isUnauthorized) {
+        // Recusada a credencial de antes, e não a atual: é uma queda comum.
+        final refusedCurrent =
+            isCredentialChanging?.call() != true &&
+            mapEquals(headers, _headersBuilder?.call() ?? headers);
+        if (err is SseHttpException && err.isUnauthorized && refusedCurrent) {
           _manualDisconnect = true;
           _reconnectTimer?.cancel();
           _reconnectTimer = null;
@@ -268,6 +314,8 @@ class SseClient {
   }
 
   void _closeTransport() {
+    _attempt++;
+    _preparing = false;
     _transport?.close();
     _transport = null;
   }

@@ -52,7 +52,15 @@ class _ServerAddressesCardState extends ConsumerState<ServerAddressesCard> {
                   .fetchServerAddresses(force: true),
             )
           : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                if (!auth.isAdmin) ...<Widget>[
+                  const NestedPanel(
+                    tone: SemanticTone.info,
+                    child: Text('Só o administrador altera estes endereços.'),
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 for (final entry in settings.addresses) ...<Widget>[
                   KeyValueRow(
                     label: entry.label,

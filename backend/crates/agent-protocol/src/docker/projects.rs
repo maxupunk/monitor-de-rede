@@ -52,16 +52,52 @@ impl ProjectPruneRequest {
     pub fn validate(&self) -> Result<(), DockerError> {
         validate_project(&self.project)?;
         validate_helper_image(&self.image)?;
-        let valid_token =
-            self.token.len() == 64 && self.token.bytes().all(|byte| byte.is_ascii_hexdigit());
-        if valid_token {
-            Ok(())
-        } else {
-            Err(DockerError::Validation(
-                "Prévia da limpeza inválida: gere a prévia de novo".into(),
-            ))
-        }
+        validate_token(&self.token)
     }
+}
+
+/// O token tem a forma de um SHA-256?
+///
+/// # Errors
+///
+/// `Validation` para qualquer outra coisa.
+pub fn validate_token(token: &str) -> Result<(), DockerError> {
+    if token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(DockerError::Validation(
+            "Prévia da limpeza inválida: gere a prévia de novo".into(),
+        ))
+    }
+}
+
+/// O que o agente pode estar fazendo com um projeto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectOperation {
+    /// Um `StackDeploy`: ainda pode criar ou ligar containers.
+    Deploy,
+    /// Uma limpeza de resíduo: ainda pode apagar arquivos.
+    Prune,
+    /// Uma atualização de imagem: ainda pode criar e ligar o container novo.
+    Update,
+    /// Um `docker compose` pedido na tela.
+    Compose,
+}
+
+/// A resposta de `DockerCall::ProjectActivity`. Só leitura, e não depende de o
+/// disco das stacks aceitar escrita.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectActivity {
+    /// Em andamento agora. Continua valendo quando a central que pediu caiu.
+    pub operation: Option<ProjectOperation>,
+    /// Os caminhos da pasta deste projeto em `AGENT_STACKS_DIR`, em todas as
+    /// grafias que o compose pode ter gravado no label `working_dir`. Vazio: o
+    /// agente não sabe qual é a raiz.
+    pub stack_dirs: Vec<String>,
+    /// A pasta é de um deploy contínuo (tem um repositório dentro).
+    pub has_repository: bool,
 }
 
 /// Só a imagem auxiliar do NetMonitor roda a limpeza.

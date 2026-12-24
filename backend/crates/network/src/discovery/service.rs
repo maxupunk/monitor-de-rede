@@ -8,8 +8,8 @@
 use chrono::{Duration as ChronoDuration, Utc};
 use loco_rs::app::AppContext;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
 };
 use serde::Serialize;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -619,7 +619,14 @@ pub async fn complete_remote_discovery(
             "A execução de discovery pertence a outro probe",
         ));
     }
-    if run.status == "cancelled" || run.status == "completed" {
+    // O que esta notícia não pode sobrescrever: um fim já registrado nunca vira
+    // falha; uma falha aceita o resultado que chega depois, mas não outra falha.
+    let settled: &[&str] = if error.is_some() {
+        &["cancelled", "completed", "failed"]
+    } else {
+        &["cancelled", "completed"]
+    };
+    if settled.contains(&run.status.as_str()) {
         return Ok(());
     }
 
@@ -627,33 +634,52 @@ pub async fn complete_remote_discovery(
     // classificação com o registro do IEEE dela.
     vendors::service::ensure_loaded(&ctx.db).await;
     let hosts = &merge_hosts([hosts.to_vec()]);
+    // O estado e os hosts entram juntos, e a condição vai no UPDATE: outra
+    // notícia da mesma varredura pode ter chegado desde a leitura acima.
+    let txn = begin_write(&ctx.db).await?;
+    let changed = discovery_runs::Entity::update_many()
+        .col_expr(
+            RunColumn::Status,
+            Expr::value(if error.is_some() {
+                "failed"
+            } else {
+                "completed"
+            }),
+        )
+        .col_expr(
+            RunColumn::FinishedAt,
+            Expr::value(Utc::now().fixed_offset()),
+        )
+        .col_expr(
+            RunColumn::Error,
+            Expr::value(error.map(ToString::to_string)),
+        )
+        .filter(RunColumn::Id.eq(run_id))
+        .filter(RunColumn::Status.is_not_in(settled.iter().copied()))
+        .exec(&txn)
+        .await?
+        .rows_affected;
+    if changed == 0 {
+        txn.rollback().await?;
+        return Ok(());
+    }
     if error.is_none() {
-        persist_results(&ctx.db, run_id, hosts).await?;
+        replace_results(&txn, run_id, hosts).await?;
+    }
+    txn.commit().await?;
+
+    if error.is_none() {
         super::decider_identity::spawn(ctx, run_id, hosts.to_vec());
     }
-    discovery_runs::ActiveModel {
-        id: Set(run_id),
-        status: Set(if error.is_some() {
-            "failed"
-        } else {
-            "completed"
+    if let Ok(session) = ScanSessionService::from_context(ctx) {
+        if session.state().await.run_id == Some(run_id) {
+            if error.is_none() {
+                session.hosts(run_id, hosts).await;
+            }
+            session
+                .finish(Some(run_id), error.map(ToString::to_string))
+                .await;
         }
-        .into()),
-        finished_at: Set(Some(Utc::now().into())),
-        error: Set(error.map(ToString::to_string)),
-        ..Default::default()
-    }
-    .update(&ctx.db)
-    .await?;
-
-    let session = ScanSessionService::from_context(ctx)?;
-    if session.state().await.run_id == Some(run_id) {
-        if error.is_none() {
-            session.hosts(run_id, hosts).await;
-        }
-        session
-            .finish(Some(run_id), error.map(ToString::to_string))
-            .await;
     }
     publish_run_event(
         ctx,
@@ -700,11 +726,21 @@ async fn persist_results(
     hosts: &[DiscoveredHost],
 ) -> AppResult<()> {
     let txn = begin_write(db).await?;
+    replace_results(&txn, run_id, hosts).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+async fn replace_results<C: ConnectionTrait>(
+    txn: &C,
+    run_id: i64,
+    hosts: &[DiscoveredHost],
+) -> AppResult<()> {
     // discovery_results é o cache da última execução desta run; reexecuções não
     // acumulam entradas antigas que já não existem na rede.
     discovery_results::Entity::delete_many()
         .filter(ResultColumn::DiscoveryRunId.eq(run_id))
-        .exec(&txn)
+        .exec(txn)
         .await?;
     let now = Utc::now();
     let rows: Vec<_> = hosts
@@ -729,10 +765,9 @@ async fn persist_results(
     // Em lotes: o SQLite limita as variáveis por comando.
     for chunk in rows.chunks(50) {
         discovery_results::Entity::insert_many(chunk.to_vec())
-            .exec(&txn)
+            .exec(txn)
             .await?;
     }
-    txn.commit().await?;
     Ok(())
 }
 

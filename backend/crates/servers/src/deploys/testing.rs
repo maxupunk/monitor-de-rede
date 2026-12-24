@@ -9,7 +9,7 @@ use std::{
 use async_trait::async_trait;
 use chrono::Utc;
 use loco_rs::app::AppContext;
-use sea_orm::{ActiveModelTrait, ConnectOptions, Database, Set};
+use sea_orm::{ActiveModelTrait, ConnectOptions, Database, DatabaseTransaction, Set};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -439,4 +439,26 @@ impl ImageStore for FakeStore {
             .get(&(repository.to_string(), tag.to_string()))
             .map(|(_, origin)| origin.clone()))
     }
+
+    async fn move_namespace(
+        &self,
+        _txn: &DatabaseTransaction,
+        from: &str,
+        to: &str,
+    ) -> AppResult<()> {
+        let mut images = self.0.lock().expect("registry");
+        let moved = std::mem::take(&mut *images)
+            .into_iter()
+            .map(|((repository, tag), image)| {
+                let name = repository
+                    .strip_prefix(&format!("{from}/"))
+                    .map_or_else(|| repository.clone(), |rest| format!("{to}/{rest}"));
+                ((name, tag), image)
+            })
+            .collect();
+        *images = moved;
+        Ok(())
+    }
+
+    async fn namespace_moved(&self, _ctx: &AppContext, _from: &str, _to: &str) {}
 }

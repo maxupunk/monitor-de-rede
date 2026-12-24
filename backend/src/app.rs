@@ -29,6 +29,7 @@ use crate::{
     initializers::setup::SetupInitializer,
     initializers::syslog::SyslogInitializer,
     initializers::system_device::SystemDeviceInitializer,
+    initializers::version::VersionInitializer,
     spa, tasks,
     tasks::scheduler_run::{SchedulerLoop, SchedulerRun},
 };
@@ -163,6 +164,7 @@ impl Hooks for App {
             Box::new(SetupInitializer),
             Box::new(SecretsInitializer),
             Box::new(AreasInitializer),
+            Box::new(VersionInitializer),
             Box::new(MonitoringInitializer),
             Box::new(SystemDeviceInitializer),
             Box::new(SyslogInitializer),

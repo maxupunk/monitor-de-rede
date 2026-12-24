@@ -6,6 +6,7 @@ export 'app_dropdown_form_field.dart';
 export 'app_markdown.dart';
 export 'app_tab_bar.dart';
 export 'app_update_banner.dart';
+export 'web_update_banner.dart';
 export 'app_update_dialog.dart';
 export 'area_off_banner.dart';
 export 'choice_card.dart';

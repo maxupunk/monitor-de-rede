@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:netmonitor_app/core/utils/json_parsers.dart';
 import 'package:netmonitor_app/features/servers/models/deploy_models.dart';
+import 'package:netmonitor_app/features/servers/models/registry_models.dart';
 
 @immutable
 class DeployStoredImage {
@@ -585,6 +586,49 @@ class DeployCredentialInput {
     'username': username,
     'secret': secret,
   };
+}
+
+/// O que muda ao trocar o identificador de uma aplicação.
+@immutable
+class DeployIdentifierChange {
+  const DeployIdentifierChange({
+    required this.to,
+    required this.namespaceFrom,
+    required this.namespaceTo,
+    this.repositories = const <({String from, String to})>[],
+    this.containers = const <RegistryNamedContainer>[],
+    this.containersKnown = false,
+  });
+
+  final String to;
+
+  /// O nome no Registry antes e depois.
+  final String namespaceFrom;
+  final String namespaceTo;
+  final List<({String from, String to})> repositories;
+
+  /// Quem ainda cita o nome antigo.
+  final List<RegistryNamedContainer> containers;
+  final bool containersKnown;
+
+  factory DeployIdentifierChange.fromJson(Map<String, dynamic> json) =>
+      DeployIdentifierChange(
+        to: (json['to'] as String?) ?? '',
+        namespaceFrom: (json['namespaceFrom'] as String?) ?? '',
+        namespaceTo: (json['namespaceTo'] as String?) ?? '',
+        repositories: asJsonList(
+          json['repositories'],
+          (row) => (
+            from: (row['from'] as String?) ?? '',
+            to: (row['to'] as String?) ?? '',
+          ),
+        ),
+        containers: asJsonList(
+          json['containers'],
+          RegistryNamedContainer.fromJson,
+        ),
+        containersKnown: json['containersKnown'] == true,
+      );
 }
 
 @immutable

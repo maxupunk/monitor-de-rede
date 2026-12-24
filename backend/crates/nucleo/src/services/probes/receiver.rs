@@ -119,6 +119,53 @@ fn align_to_central_clock(
     aligned
 }
 
+/// Confere o dono, acerta o relógio e grava um resultado. `false` quando o
+/// monitor foi apagado no meio do caminho.
+async fn process_item(
+    ctx: &AppContext,
+    probe_id: i64,
+    owners: &HashMap<i64, Option<i64>>,
+    item: &ProbeResultPayload,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    match owners.get(&item.monitor_id) {
+        Some(Some(owner)) if *owner == probe_id => {}
+        Some(_) => return Err(AppError::unauthorized("monitor não pertence a este probe")),
+        None => return Err(AppError::not_found("monitor não encontrado")),
+    }
+    let mut result = align_to_central_clock(
+        &item.result,
+        dispatched_at(item.task_id.as_deref(), item.monitor_id, now),
+        now,
+    );
+    if is_execution_failure(&result) {
+        result.status = MonitorStatus::Unknown;
+    }
+    Ok(
+        process_result(ctx, item.monitor_id, &result, Some(probe_id))
+            .await?
+            .is_some(),
+    )
+}
+
+/// Um resultado cuja gravação alguém espera confirmar: o erro volta para quem
+/// chamou decidir se tenta de novo. `now` é o instante em que ele chegou — o
+/// mesmo em toda tentativa, porque o acerto de relógio depende dele.
+///
+/// # Errors
+///
+/// Monitor inexistente ou de outro probe, e erro do banco.
+pub async fn receive_result(
+    ctx: &AppContext,
+    probe_id: i64,
+    item: &ProbeResultPayload,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    let owners = load_monitor_owners(ctx, std::slice::from_ref(item)).await?;
+    process_item(ctx, probe_id, &owners, item, now).await?;
+    Ok(())
+}
+
 /// Processa um lote inteiro.
 ///
 /// Uma falha por item é registrada e o laço segue: um resultado malformado — ou
@@ -141,31 +188,9 @@ pub async fn receive_batch_results(
     let now = Utc::now();
     let mut processed = 0;
     for item in payloads {
-        let allowed = match owners.get(&item.monitor_id) {
-            Some(Some(owner)) if *owner == probe_id => Ok(()),
-            Some(_) => Err(AppError::unauthorized("monitor não pertence a este probe")),
-            None => Err(AppError::not_found("monitor não encontrado")),
-        };
-        if let Err(error) = allowed {
-            tracing::warn!(
-                %error,
-                monitor_id = item.monitor_id,
-                probe_id,
-                "resultado de probe rejeitado: monitor não pertence ao probe"
-            );
-            continue;
-        }
-        let mut result = align_to_central_clock(
-            &item.result,
-            dispatched_at(item.task_id.as_deref(), item.monitor_id, now),
-            now,
-        );
-        if is_execution_failure(&result) {
-            result.status = MonitorStatus::Unknown;
-        }
-        match process_result(ctx, item.monitor_id, &result, Some(probe_id)).await {
-            Ok(Some(_)) => processed += 1,
-            Ok(None) => {
+        match process_item(ctx, probe_id, &owners, item, now).await {
+            Ok(true) => processed += 1,
+            Ok(false) => {
                 tracing::debug!(
                     monitor_id = item.monitor_id,
                     probe_id,
@@ -186,11 +211,12 @@ pub async fn receive_batch_results(
 }
 
 /// Entrega à área que o trata cada retorno de varredura do probe (a Rede, pelo
-/// `AgentCommandDispatcher` registrado).
+/// `AgentCommandDispatcher` registrado). Como nos monitores, a falha de um item
+/// é registrada e não descarta os outros.
 ///
 /// # Errors
 ///
-/// Erro da área ao gravar o retorno.
+/// Nunca falha por causa de um item.
 pub async fn receive_discovery_results(
     ctx: &AppContext,
     probe_id: i64,
@@ -201,7 +227,14 @@ pub async fn receive_discovery_results(
         let event = AgentEvent::DiscoveryResult {
             result: Box::new(payload.clone()),
         };
-        dispatchers.receive(ctx, probe_id, &event).await?;
+        if let Err(error) = dispatchers.receive(ctx, probe_id, &event).await {
+            tracing::warn!(
+                %error,
+                run_id = payload.run_id,
+                probe_id,
+                "resultado de discovery do probe não processado"
+            );
+        }
     }
     Ok(())
 }

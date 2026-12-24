@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:netmonitor_app/core/auth/area_access.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/network/sse_client.dart';
 import 'package:netmonitor_app/core/network/sse_transport.dart';
@@ -353,6 +355,54 @@ void main() {
       expect(sent!['savedCredential'], isNull);
       // Comando aceito sem log chegando não é sucesso.
       expect(find.textContaining('nenhum log chegou'), findsOneWidget);
+    });
+
+    testWidgets('operador não usa a credencial salva e vê o motivo', (
+      tester,
+    ) async {
+      Map<String, dynamic>? sent;
+      final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+        'GET /logs/devices/1/provision-hints': (_) => <String, dynamic>{
+          'savedCredentials': <String>['ssh'],
+        },
+        'POST /logs/devices/1/provision': (c) {
+          sent = c.body! as Map<String, dynamic>;
+          return <String, dynamic>{'confirmed': true, 'transcript': 'ok'};
+        },
+      });
+      final container = withDevices(api);
+      container.read(authProvider.notifier).state = const AuthState(
+        token: 'jwt',
+        user: AuthUser(id: 2, email: 'op@local', role: UserRole.operator),
+      );
+      await pumpCore(
+        tester,
+        container,
+        Consumer(
+          builder: (context, ref, _) => TextButton(
+            onPressed: () => showLogAutoProvisionSheet(context, ref),
+            child: const Text('abrir'),
+          ),
+        ),
+      );
+      await tester.tap(find.text('abrir'));
+      await tester.pumpAndSettle();
+      expect(find.text('Usar credencial salva do equipamento'), findsNothing);
+      expect(
+        find.textContaining('só o administrador pode usá-la'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Lembrar este acesso'), findsNothing);
+
+      await tester.enterText(find.widgetWithText(TextField, 'Usuário'), 'adm');
+      await tester.enterText(find.widgetWithText(TextField, 'Senha'), 'x');
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Aplicar configuração'));
+      await tester.tap(find.text('Aplicar configuração'));
+      await tester.pumpAndSettle();
+      expect(sent!['savedCredential'], isNull);
+      expect(sent!['username'], 'adm');
+      expect(sent!['saveCredential'], isFalse);
     });
 
     testWidgets('a busca da auditoria vai ao servidor e volta com a tela', (

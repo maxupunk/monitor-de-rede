@@ -61,6 +61,20 @@ impl Coordination {
         }
     }
 
+    /// Uma trava entre os processos para algo que só um pode fazer por vez, pelo
+    /// nome; `None` no SQLite, que tem um processo só. Quem a segura confere
+    /// com `still_held` a cada poucos segundos: a sessão ociosa a perde.
+    #[must_use]
+    pub fn exclusive(&self, name: &str) -> Option<Arc<dyn LeaderLock>> {
+        match self {
+            Self::Standalone => None,
+            Self::Postgres(db) => Some(Arc::new(advisory::PgAdvisoryLock::new(
+                db.clone(),
+                named_lock_key(name),
+            ))),
+        }
+    }
+
     /// A trava de liderança de uma função; `None` quando o processo é sempre
     /// líder.
     #[must_use]
@@ -71,6 +85,31 @@ impl Coordination {
                 db.clone(),
                 role.lock_key(),
             ))),
+        }
+    }
+}
+
+/// A chave consultiva de um nome: metade alta `NX` (0x4E58), separada das de
+/// liderança (`NM`), e na baixa 31 bits do SHA-256 dele. Dois nomes que caiam na
+/// mesma chave só esperam um pelo outro.
+fn named_lock_key(name: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(name.as_bytes());
+    let low = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) & 0x7FFF_FFFF;
+    (0x4E58_i64 << 32) | i64::from(low)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trava_por_nome_nao_se_confunde_com_a_lideranca() {
+        let key = named_lock_key("docker-project-prune:agent-1/sgc");
+        assert_eq!(key, named_lock_key("docker-project-prune:agent-1/sgc"));
+        assert_ne!(key, named_lock_key("docker-project-prune:agent-2/sgc"));
+        for role in [LeaderRole::Scheduler, LeaderRole::Background] {
+            assert_ne!(key >> 32, role.lock_key() >> 32);
         }
     }
 }

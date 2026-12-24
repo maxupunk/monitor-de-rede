@@ -13,6 +13,7 @@ use netmonitor_nucleo::{
     services::agents::{
         background,
         connection::{self, HandshakeError},
+        delivery::DeliveryLedger,
         hub::AgentHub,
         inbound,
         policy::{Permission, Policy},
@@ -574,14 +575,16 @@ async fn rollup_do_agente_vira_historico_e_reenvio_nao_duplica() {
         let (probe, _) = enrolled_agent(&ctx, "srv-historico").await;
         let bucket = netmonitor_nucleo::services::telemetry::rollup::bucket_of(Utc::now());
         for cpu in [40.0, 60.0] {
-            inbound::handle(
+            inbound::store(
                 &ctx,
                 probe.id,
-                AgentEvent::MetricsRollup {
+                &AgentEvent::MetricsRollup {
                     rollup: Box::new(rollup(bucket, cpu)),
                 },
+                Utc::now(),
             )
-            .await;
+            .await
+            .expect("gravado");
         }
         session_with_role(&mut request, &ctx, Role::Viewer).await;
         let history = json_of(
@@ -661,14 +664,13 @@ async fn snapshot_do_agente_fica_guardado_para_quem_assinar_depois() {
             }))
             .unwrap(),
         };
-        inbound::handle(
+        inbound::publish_live(
             &ctx,
             77,
             AgentEvent::DockerLive {
                 snapshot: Box::new(snapshot),
             },
-        )
-        .await;
+        );
         let bus = EventBus::from_context(&ctx).unwrap();
         let stored = bus
             .current_snapshots()
@@ -865,6 +867,67 @@ async fn handshake_recusa_agente_de_outra_versao_do_protocolo() {
             .unwrap();
         assert_eq!(connected.refused_protocol, None);
         assert!(to_view(&connected, None, true).refusal.is_none());
+    })
+    .await;
+}
+
+/// O agente da versão anterior, num WebSocket de verdade, lê o código 4426 e a
+/// versão da central — o que dispara a autoatualização dele (ADR 031).
+#[tokio::test]
+#[serial]
+async fn agente_do_protocolo_anterior_recebe_o_fechamento_4426() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+        let (_, token) = enrolled_agent(&ctx, "srv-12").await;
+        let router = loco_rs::controller::AppRoutes::empty()
+            .add_route(netmonitor_nucleo::controllers::agents::agent_routes())
+            .to_router::<App>(ctx.clone(), axum::Router::new())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
+
+        let mut request = format!("ws://{address}/agents/connect")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("x-probe-token", token.parse().unwrap());
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let old = Envelope {
+            v: 12,
+            id: uuid::Uuid::new_v4(),
+            body: Body::Hello(Hello {
+                protocol: 12,
+                ..hello()
+            }),
+        };
+        socket
+            .send(Message::Text(old.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let close = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(message)) = socket.next().await {
+                if let Message::Close(frame) = message {
+                    return frame;
+                }
+            }
+            None
+        })
+        .await
+        .unwrap()
+        .expect("fechamento com motivo");
+        assert_eq!(u16::from(close.code), 4426);
+        assert_eq!(close.reason.as_str(), "protocolo 13");
+        server.abort();
     })
     .await;
 }
@@ -1211,6 +1274,374 @@ async fn agente_sem_permissao_de_monitor_explica_no_resultado() {
             .await
             .unwrap()
             .is_empty());
+    })
+    .await;
+}
+
+/// Conecta, manda as entregas em sequência e espera a confirmação da última.
+/// Devolve as confirmações recebidas, na ordem.
+async fn deliver(
+    ctx: &AppContext,
+    probe: &probes::Model,
+    events: &[(uuid::Uuid, AgentEvent)],
+) -> Vec<u64> {
+    let (to_server, mut from_server, serving) = dial(ctx, probe.clone());
+    to_server.send(hello_frame()).await.unwrap();
+    send_deliveries(&to_server, events).await;
+    let acks = acks_until(&mut from_server, events.len() as u64).await;
+    drop(to_server);
+    serving.await.unwrap();
+    acks
+}
+
+async fn send_deliveries(to_server: &mpsc::Sender<WireFrame>, events: &[(uuid::Uuid, AgentEvent)]) {
+    for (index, (id, event)) in events.iter().enumerate() {
+        let delivery = Envelope::reply(
+            *id,
+            Body::Delivery {
+                seq: index as u64 + 1,
+                event: event.clone(),
+            },
+        );
+        to_server
+            .send(WireFrame::Text(delivery.encode().unwrap()))
+            .await
+            .unwrap();
+    }
+}
+
+async fn acks_until(from_server: &mut mpsc::Receiver<WireFrame>, last: u64) -> Vec<u64> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut acks = Vec::new();
+        while acks.last() != Some(&last) {
+            let Some(WireFrame::Text(text)) = from_server.recv().await else {
+                panic!("a conexão caiu sem confirmar: {acks:?}");
+            };
+            if let Body::DeliveryAck { seq } = Envelope::decode(&text).unwrap().body {
+                acks.push(seq);
+            }
+        }
+        acks
+    })
+    .await
+    .expect("confirmação a tempo")
+}
+
+fn monitor_event(monitor_id: i64, seconds_ago: i64) -> (uuid::Uuid, AgentEvent) {
+    let started = Utc::now() - chrono::Duration::seconds(seconds_ago);
+    (
+        uuid::Uuid::new_v4(),
+        AgentEvent::MonitorResult {
+            monitor_id,
+            task_id: None,
+            result: serde_json::from_value(json!({
+                "success": true, "status": "up",
+                "startedAt": started,
+                "finishedAt": started + chrono::Duration::milliseconds(5),
+                "durationMs": 5, "message": null, "metrics": [], "data": {}
+            }))
+            .unwrap(),
+        },
+    )
+}
+
+/// O reenvio depois da queda não duplica: nem com a central de pé (memória da
+/// entrega), nem com ela reiniciada entre gravar e confirmar (chave natural).
+#[tokio::test]
+#[serial]
+async fn entrega_e_confirmada_depois_de_gravar_e_o_reenvio_nao_duplica() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let (probe, _) = enrolled_agent(&ctx, "srv-entrega").await;
+        let monitor = monitors::ActiveModel {
+            probe_id: Set(Some(probe.id)),
+            r#type: Set("ping".into()),
+            name: Set("gateway".into()),
+            configuration: Set(json!({ "host": "127.0.0.1" })),
+            interval_seconds: Set(60),
+            timeout_seconds: Set(5),
+            retry_count: Set(1),
+            enabled: Set(true),
+            status: Set("unknown".into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        // O do meio é de um monitor que não existe mais: recusado de vez, não
+        // pode segurar o seguinte.
+        let events = [
+            monitor_event(monitor.id, 30),
+            monitor_event(monitor.id + 999, 20),
+            monitor_event(monitor.id, 10),
+        ];
+        let stored = || async {
+            monitor_results::Entity::find()
+                .filter(monitor_results::Column::MonitorId.eq(monitor.id))
+                .all(&ctx.db)
+                .await
+                .unwrap()
+                .len()
+        };
+
+        let acks = deliver(&ctx, &probe, &events).await;
+        assert!(acks.is_sorted(), "cumulativa: {acks:?}");
+        assert_eq!(stored().await, 2);
+
+        deliver(&ctx, &probe, &events).await;
+        assert_eq!(stored().await, 2, "reenvio com a central de pé");
+
+        DeliveryLedger::install(&ctx);
+        deliver(&ctx, &probe, &events).await;
+        assert_eq!(stored().await, 2, "reenvio depois de a central reiniciar");
+    })
+    .await;
+}
+
+/// Sem gravar não há confirmação, e a que vem depois espera a vez: confirmada
+/// antes, o agente descartaria a que falhou.
+#[tokio::test]
+#[serial]
+async fn falha_do_banco_segura_a_confirmacao_ate_gravar() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        use netmonitor_core::models::host_metrics_1m;
+        use sea_orm::ConnectionTrait;
+
+        let (probe, _) = enrolled_agent(&ctx, "srv-banco").await;
+        let bucket = netmonitor_nucleo::services::telemetry::rollup::bucket_of(Utc::now());
+        let events: Vec<_> = [bucket - chrono::Duration::minutes(1), bucket]
+            .into_iter()
+            .map(|at| {
+                let event = AgentEvent::MetricsRollup {
+                    rollup: Box::new(rollup(at, 40.0)),
+                };
+                (uuid::Uuid::new_v4(), event)
+            })
+            .collect();
+        ctx.db
+            .execute_unprepared("ALTER TABLE host_metrics_1m RENAME TO host_metrics_1m_fora")
+            .await
+            .unwrap();
+        let (to_server, mut from_server, serving) = dial(&ctx, probe.clone());
+        to_server.send(hello_frame()).await.unwrap();
+        send_deliveries(&to_server, &events).await;
+        let early = tokio::time::timeout(
+            Duration::from_millis(800),
+            acks_until(&mut from_server, events.len() as u64),
+        )
+        .await;
+        ctx.db
+            .execute_unprepared("ALTER TABLE host_metrics_1m_fora RENAME TO host_metrics_1m")
+            .await
+            .unwrap();
+        assert!(early.is_err(), "confirmou sem gravar");
+
+        acks_until(&mut from_server, events.len() as u64).await;
+        let rows = host_metrics_1m::Entity::find().all(&ctx.db).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        drop(to_server);
+        serving.await.unwrap();
+    })
+    .await;
+}
+
+async fn event_count(ctx: &AppContext, kind: &str) -> usize {
+    use netmonitor_core::models::event_outbox;
+    event_outbox::Entity::find()
+        .all(&ctx.db)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|row| serde_json::to_string(row).unwrap().contains(kind))
+        .count()
+}
+
+/// O status do dispositivo falha depois de o resultado estar gravado: o erro
+/// não pode voltar, senão a repetição acharia a linha pronta e o alerta e o
+/// tempo real nunca sairiam.
+#[tokio::test]
+#[serial]
+async fn falha_depois_de_gravar_o_resultado_nao_pula_o_tempo_real() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        use sea_orm::ConnectionTrait;
+
+        let (probe, _) = enrolled_agent(&ctx, "srv-pos-commit").await;
+        let device = devices::ActiveModel {
+            name: Set("gateway".into()),
+            r#type: Set("router".into()),
+            status: Set("unknown".into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        let monitor = monitors::ActiveModel {
+            probe_id: Set(Some(probe.id)),
+            device_id: Set(Some(device.id)),
+            r#type: Set("ping".into()),
+            name: Set("gateway".into()),
+            configuration: Set(json!({ "host": "127.0.0.1" })),
+            interval_seconds: Set(60),
+            timeout_seconds: Set(5),
+            retry_count: Set(1),
+            enabled: Set(true),
+            status: Set("unknown".into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        let (_, event) = monitor_event(monitor.id, 5);
+        ctx.db
+            .execute_unprepared("ALTER TABLE devices RENAME TO devices_fora")
+            .await
+            .unwrap();
+        let stored = inbound::store(&ctx, probe.id, &event, Utc::now()).await;
+        ctx.db
+            .execute_unprepared("ALTER TABLE devices_fora RENAME TO devices")
+            .await
+            .unwrap();
+        stored.expect("o resultado foi gravado");
+        assert_eq!(event_count(&ctx, "monitor:result").await, 1);
+    })
+    .await;
+}
+
+/// A falha que chega atrasada (a conexão caiu, o agente entregou depois) não
+/// desfaz a varredura concluída, e o resultado atrasado substitui a falha.
+#[tokio::test]
+#[serial]
+async fn falha_atrasada_nao_sobrescreve_varredura_concluida() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        use netmonitor_core::models::{discovery_results, discovery_runs, networks};
+
+        let (probe, _) = enrolled_agent(&ctx, "srv-varredura").await;
+        let network = networks::ActiveModel {
+            name: Set("Filial".into()),
+            cidr: Set("10.20.0.0/24".into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        let run = discovery_runs::ActiveModel {
+            network_id: Set(network.id),
+            probe_id: Set(Some(probe.id)),
+            status: Set("running".into()),
+            started_at: Set(Utc::now().into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        let outcome = |error: Option<&str>| AgentEvent::DiscoveryResult {
+            result: serde_json::from_value(json!({
+                "runId": run.id,
+                "taskId": null,
+                "hosts": if error.is_some() { json!([]) } else { json!([{
+                    "ipAddress": "10.20.0.7", "macAddress": null, "hostname": null,
+                    "mdnsName": null, "vendor": null, "deviceType": null,
+                    "openPorts": [22], "confidence": 20, "data": {}
+                }]) },
+                "error": error,
+            }))
+            .unwrap(),
+        };
+        let mut seen = Vec::new();
+        for error in [Some("agente desconectado"), None, Some("tempo esgotado")] {
+            inbound::store(&ctx, probe.id, &outcome(error), Utc::now())
+                .await
+                .unwrap();
+            let run = discovery_runs::Entity::find_by_id(run.id)
+                .one(&ctx.db)
+                .await
+                .unwrap()
+                .unwrap();
+            seen.push((run.status, run.error));
+        }
+        assert_eq!(
+            seen,
+            [
+                (
+                    "failed".to_string(),
+                    Some("agente desconectado".to_string())
+                ),
+                ("completed".to_string(), None),
+                ("completed".to_string(), None),
+            ]
+        );
+        assert_eq!(event_count(&ctx, "discovery:failed").await, 1);
+        assert_eq!(event_count(&ctx, "discovery:completed").await, 1);
+        let hosts = discovery_results::Entity::find()
+            .all(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(hosts.len(), 1);
+    })
+    .await;
+}
+
+/// O banco recusa o conteúdo da varredura: a entrega é descartada, mas a run
+/// termina como falha, com o motivo, e não segura a próxima.
+#[tokio::test]
+#[serial]
+async fn varredura_recusada_pelo_banco_termina_como_falha() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        use netmonitor_core::models::{discovery_runs, networks};
+        use sea_orm::{ConnectionTrait, DbBackend};
+
+        // A recusa é forçada por um gatilho, na sintaxe do SQLite da suíte.
+        if ctx.db.get_database_backend() != DbBackend::Sqlite {
+            return;
+        }
+        let (probe, _) = enrolled_agent(&ctx, "srv-recusa").await;
+        let network = networks::ActiveModel {
+            name: Set("Filial".into()),
+            cidr: Set("10.21.0.0/24".into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        let run = discovery_runs::ActiveModel {
+            network_id: Set(network.id),
+            probe_id: Set(Some(probe.id)),
+            status: Set("running".into()),
+            started_at: Set(Utc::now().into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        ctx.db
+            .execute_unprepared(
+                "CREATE TRIGGER recusa BEFORE INSERT ON discovery_results \
+                 BEGIN SELECT RAISE(ABORT, 'recusado'); END",
+            )
+            .await
+            .unwrap();
+        let event = AgentEvent::DiscoveryResult {
+            result: serde_json::from_value(json!({
+                "runId": run.id, "taskId": null, "error": null,
+                "hosts": [{
+                    "ipAddress": "10.21.0.7", "macAddress": null, "hostname": null,
+                    "mdnsName": null, "vendor": null, "deviceType": null,
+                    "openPorts": [], "confidence": 20, "data": {}
+                }]
+            }))
+            .unwrap(),
+        };
+        deliver(&ctx, &probe, &[(uuid::Uuid::new_v4(), event)]).await;
+        ctx.db
+            .execute_unprepared("DROP TRIGGER recusa")
+            .await
+            .unwrap();
+        let run = discovery_runs::Entity::find_by_id(run.id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "failed");
+        assert!(run.error.unwrap().contains("recusou"));
     })
     .await;
 }

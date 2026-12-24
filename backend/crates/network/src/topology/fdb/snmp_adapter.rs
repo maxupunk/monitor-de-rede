@@ -134,6 +134,7 @@ mod tests {
             in_errors: None,
             out_errors: None,
             counters_at: None,
+            device_admin_status: None,
         };
         let by_index = BTreeMap::from([(12, iface)]);
         let raw = vec![

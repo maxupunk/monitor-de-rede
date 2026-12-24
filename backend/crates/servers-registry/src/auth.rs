@@ -20,7 +20,7 @@ use sha2::{Digest as _, Sha256};
 
 use netmonitor_core::{
     areas::Area,
-    models::users,
+    models::{registry_namespace_aliases, users},
     roles::{AreaAccess, Role},
     shared::{client_addr, crypto::encryption_key, errors::AppResult},
 };
@@ -124,6 +124,29 @@ pub fn grant(requested: &[Access], scope: &Scope, role: Option<Role>) -> Vec<Acc
         })
         .filter(|access| !access.actions.is_empty())
         .collect()
+}
+
+/// O escopo do token vale para o repositório inteiro, seja qual for o nome: o
+/// token criado para `loja/*` alcança `mercado/api` depois da troca, e o de
+/// `mercado/*` baixa por `loja/api`. O conteúdo é o mesmo, então nada se
+/// amplia; na dúvida (banco fora) fica o escopo gravado.
+pub async fn with_former_names(
+    db: &DatabaseConnection,
+    mut scope: Scope,
+    requested: &[Access],
+) -> Scope {
+    for access in requested {
+        if scope.covers(&access.name) {
+            continue;
+        }
+        let names = registry_namespace_aliases::equivalent_names(db, &access.name)
+            .await
+            .unwrap_or_default();
+        if names.iter().any(|name| scope.covers(name)) {
+            scope.repositories.push(access.name.clone());
+        }
+    }
+    scope
 }
 
 /// Emite o JWT.

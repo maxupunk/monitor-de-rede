@@ -9,6 +9,7 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set,
 };
 use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     config::{S3Config, StorageConfig},
@@ -456,7 +457,33 @@ pub async fn put_and_remember<C: ConnectionTrait>(
     key: &str,
     source: &std::path::Path,
 ) -> AppResult<()> {
-    explorer.put_file(key, source).await?;
+    put_and_remember_until(
+        db,
+        destination,
+        explorer,
+        key,
+        source,
+        &CancellationToken::new(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`put_and_remember`] que para quando `cancel` dispara, sem deixar pedaço do
+/// arquivo no destino.
+///
+/// # Errors
+///
+/// O destino recusou o arquivo, ou o envio foi cancelado.
+pub async fn put_and_remember_until<C: ConnectionTrait>(
+    db: &C,
+    destination: &Destination,
+    explorer: &dyn StorageExplorer,
+    key: &str,
+    source: &std::path::Path,
+    cancel: &CancellationToken,
+) -> Result<(), StorageError> {
+    explorer.put_file_until(key, source, cancel).await?;
     if let Err(error) = remember_identity(db, destination, explorer).await {
         tracing::warn!(
             %error,
@@ -629,7 +656,12 @@ mod tests {
         async fn test_connection(&self) -> Result<(), StorageError> {
             Err(StorageError::Backend("a identidade mudou".into()))
         }
-        async fn put_file(&self, key: &str, _: &std::path::Path) -> Result<(), StorageError> {
+        async fn put_file_until(
+            &self,
+            key: &str,
+            _: &std::path::Path,
+            _: &CancellationToken,
+        ) -> Result<(), StorageError> {
             match key {
                 "aceita" => Ok(()),
                 _ => Err(StorageError::InvalidConfig),

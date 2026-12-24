@@ -524,10 +524,14 @@ pub async fn collect_ssh_only_fdb(
     now: DateTime<Utc>,
     trigger_debounced: bool,
 ) -> AppResult<usize> {
-    let targets = eligible_ssh_only_devices(&ctx.db).await?;
+    let mut targets = eligible_ssh_only_devices(&ctx.db).await?;
     if targets.is_empty() {
         return Ok(0);
     }
+    // Peer cortado da VPN não responde até o acesso voltar.
+    let blocked =
+        netmonitor_core::models::vpn_peers::Entity::blocked_device_ids(&ctx.db, now).await?;
+    targets.retain(|(device, ..)| !blocked.contains(&device.id));
     let coordinator = FdbCoordinator::from_context(ctx);
     let adapters = Arc::new(FdbCollectorRegistry::ssh_registry());
     let updated_count = Arc::new(AtomicUsize::new(0));

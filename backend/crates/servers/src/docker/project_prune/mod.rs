@@ -5,13 +5,15 @@
 //! | [`plan`] | as regras, puras: o que é do projeto, o que impede, o que fica |
 //! | [`helper`] | o auxiliar sem rede que lista, lê e remove na pasta |
 //! | [`local`] | a prévia e a limpeza no agente, pela Engine local |
-//! | [`service`] | a central: imagem auxiliar, impedimentos do banco, auditoria |
+//! | [`service`] | a central: imagem auxiliar, impedimentos do banco, confirmação |
+//! | [`jobs`] | a limpeza em segundo plano, com o andamento pelo SSE |
 //!
 //! A central fala com isto pelo trait [`ProjectPruneHost`]: no agente, o
 //! [`LocalEngine`](super::source::LocalEngine) executa; na central, o
 //! [`AgentEngine`](super::remote_engine::AgentEngine) leva o pedido pelo canal.
 
 pub mod helper;
+pub mod jobs;
 pub mod local;
 pub mod plan;
 pub mod service;
@@ -51,6 +53,6 @@ impl ProjectPruneHost for LocalEngine {
         &self,
         request: &ProjectPruneRequest,
     ) -> Result<ProjectPruneOutcome, DockerError> {
-        local::prune(self, request).await
+        local::prune(request).await
     }
 }

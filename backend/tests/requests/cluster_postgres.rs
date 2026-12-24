@@ -360,3 +360,62 @@ async fn aviso_engolido_volta_para_a_fila_no_postgres() {
     db.close().await.ok();
     banco.apagar().await;
 }
+
+/// O líder que assume não toma por morta a restauração viva de outro processo.
+/// Outra trava com a mesma chave faz o papel do outro processo: a vez local
+/// (`RunGuard`) é deste, e sozinha não a veria.
+#[tokio::test]
+#[ignore = "precisa de NM_TEST_POSTGRES_URL"]
+async fn restauracao_viva_em_outro_processo_nao_e_dada_por_interrompida() {
+    use netmonitor_core::models::{database_backups, database_connections};
+    use netmonitor_servers::databases::{backups, jobs::DatabaseJobKind, turn};
+    use sea_orm::{ActiveModelTrait, Set};
+    let Some(banco) = Banco::criar("vez_do_banco").await else {
+        return;
+    };
+    let (aqui, outro) = (banco.processo().await, banco.processo().await);
+    let conexao = database_connections::ActiveModel {
+        name: Set("Loja".into()),
+        engine: Set("mysql".into()),
+        host: Set("db".into()),
+        port: Set(3306),
+        username: Set("u".into()),
+        password_encrypted: Set("x".into()),
+        ssl_mode: Set("prefer".into()),
+        databases: Set(serde_json::json!([])),
+        backup_enabled: Set(false),
+        backup_interval_hours: Set(24),
+        backup_retention: Set(2),
+        ..Default::default()
+    }
+    .insert(&aqui)
+    .await
+    .unwrap()
+    .id;
+    database_backups::ActiveModel {
+        connection_id: Set(conexao),
+        database_name: Set("loja".into()),
+        status: Set("running".into()),
+        warnings: Set(serde_json::json!([])),
+        trigger: Set("pre_restore".into()),
+        started_at: Set(chrono::Utc::now().into()),
+        ..Default::default()
+    }
+    .insert(&aqui)
+    .await
+    .unwrap();
+
+    let trava = Coordination::for_database(&outro)
+        .exclusive(&format!("database-connection:{conexao}"))
+        .expect("trava no PostgreSQL");
+    assert!(trava.try_acquire().await.unwrap());
+    assert_eq!(backups::recover_stuck_running(&aqui).await.unwrap(), 0);
+    let recusada = turn::acquire(&aqui, DatabaseJobKind::Restore, conexao).await;
+    assert!(matches!(recusada, Err(AppError::Conflict(_))));
+
+    trava.release().await;
+    assert_eq!(backups::recover_stuck_running(&aqui).await.unwrap(), 1);
+    aqui.close().await.ok();
+    outro.close().await.ok();
+    banco.apagar().await;
+}

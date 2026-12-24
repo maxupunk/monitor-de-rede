@@ -359,6 +359,13 @@ pub struct CentralUrlQuery {
     pub central_url: Option<String>,
 }
 
+/// O identificador novo de uma aplicação (na prévia, pela query).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentifierInput {
+    pub slug: String,
+}
+
 #[derive(Debug, Clone, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../frontend/src/bindings/")]

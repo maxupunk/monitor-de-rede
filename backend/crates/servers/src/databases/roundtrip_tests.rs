@@ -17,10 +17,12 @@ use sqlx::{AssertSqlSafe, Connection, MySqlConnection, PgConnection, Row};
 
 use super::{
     dump::{DumpFile, DumpStats, DumpWriter},
+    jobs::{DatabaseJobKind, Job},
     restore::{LineReader, RestoreStats},
     sql::quote_ident,
     DatabaseEngine, DatabaseError, DatabaseTarget, EngineFamily, NoProgress, RestoreMode, SslMode,
 };
+use netmonitor_core::shared::cancellation::CancelWindow;
 
 fn target_from_env(variable: &str, engine: DatabaseEngine) -> Option<DatabaseTarget> {
     let raw = std::env::var(variable).ok()?;
@@ -622,5 +624,139 @@ async fn mysql_banco_de_nome_incomum_volta_ao_lugar() {
         let value = my_text(&mut admin, &format!("SELECT v FROM {quoted}.t")).await;
         my_run(&mut admin, &format!("DROP DATABASE {quoted}")).await;
         assert_eq!(value, "7");
+    }
+}
+
+/// Restaura em `database` um script que demora um minuto no meio e cancela
+/// logo depois de ele começar.
+async fn cancel_midway(
+    target: &DatabaseTarget,
+    database: &str,
+    mode: RestoreMode,
+    slow: &str,
+) -> (DatabaseError, Job) {
+    let job = Job::start(None, DatabaseJobKind::Restore, 1, 1);
+    // Como no dump: a restauração do PostgreSQL esvazia o `search_path` e, ao
+    // substituir, apaga os esquemas que o próprio arquivo recria.
+    let (prelude, schema) = match target.engine {
+        DatabaseEngine::Postgres => ("CREATE SCHEMA IF NOT EXISTS public;\n", "public."),
+        DatabaseEngine::Mysql | DatabaseEngine::Mariadb => ("", ""),
+    };
+    let sql = format!(
+        "{prelude}CREATE TABLE {schema}novo (a int);\n{slow};\n\
+         CREATE TABLE {schema}outro (a int);\n"
+    );
+    let mut input = LineReader::plain(Box::pin(std::io::Cursor::new(sql.into_bytes())), None);
+    let asked = async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let window = job.snapshot().cancel;
+        assert!(job.switch().request("Ana", window));
+    };
+    let restoring = target
+        .engine
+        .driver()
+        .restore(target, database, mode, &mut input, &job);
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(40), async {
+        tokio::join!(restoring, asked)
+    })
+    .await
+    .expect("cancelar não espera o comando em curso terminar");
+    (result.expect_err("foi cancelada"), job)
+}
+
+/// No PostgreSQL cancelar desfaz a transação: o banco substituído fica como
+/// estava, sem trava presa, e o banco novo some.
+#[tokio::test]
+async fn postgres_cancelar_desfaz_a_substituicao_e_apaga_o_banco_novo() {
+    let Some(target) = target_from_env("NETMONITOR_TEST_POSTGRES", DatabaseEngine::Postgres) else {
+        return;
+    };
+    let (current, new) = (unique("nm_cancel"), unique("nm_novo"));
+    let mut admin = pg(&target, "postgres").await;
+    pg_run(&mut admin, &format!("CREATE DATABASE {current}")).await;
+    let mut conn = pg(&target, &current).await;
+    pg_run(&mut conn, "CREATE TABLE valioso AS SELECT 7 AS v").await;
+
+    let slow = "SELECT pg_sleep(60)";
+    let (error, _) = cancel_midway(&target, &current, RestoreMode::Replace, slow).await;
+    assert!(matches!(error, DatabaseError::Cancelled), "{error}");
+    pg_run(&mut conn, "SET lock_timeout = '2s'").await;
+    let value: i32 = sqlx::query_scalar("SELECT v FROM valioso")
+        .fetch_one(&mut conn)
+        .await
+        .expect("o conteúdo continua, sem trava");
+    assert_eq!(value, 7);
+
+    let (error, _) = cancel_midway(&target, &new, RestoreMode::NewDatabase, slow).await;
+    assert!(matches!(error, DatabaseError::Cancelled), "{error}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_database WHERE datname = $1")
+        .bind(&new)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    pg_run(&mut admin, &format!("DROP DATABASE {current} WITH (FORCE)")).await;
+    assert_eq!(left, 0);
+}
+
+/// No MySQL e no MariaDB o banco novo some; no que é substituído, o driver
+/// avisa que passou do ponto sem volta — quem o chamou devolve o conteúdo.
+#[tokio::test]
+async fn mysql_cancelar_apaga_o_banco_novo_e_marca_o_ponto_sem_volta() {
+    for (variable, engine) in [
+        ("NETMONITOR_TEST_MYSQL", DatabaseEngine::Mysql),
+        ("NETMONITOR_TEST_MARIADB", DatabaseEngine::Mariadb),
+    ] {
+        let Some(target) = target_from_env(variable, engine) else {
+            continue;
+        };
+        let (current, new) = (unique("nm_cancel"), unique("nm_novo"));
+        let mut admin = my(&target, None).await;
+        my_run(&mut admin, &format!("CREATE DATABASE {current}")).await;
+
+        let slow = "DO SLEEP(60)";
+        let (error, _) = cancel_midway(&target, &new, RestoreMode::NewDatabase, slow).await;
+        assert!(matches!(error, DatabaseError::Cancelled), "{error}");
+        let left = my_text(
+            &mut admin,
+            &format!(
+                "SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.SCHEMATA \
+                 WHERE SCHEMA_NAME = '{new}'"
+            ),
+        )
+        .await;
+        assert_eq!(left, "0");
+
+        let (error, job) = cancel_midway(&target, &current, RestoreMode::Replace, slow).await;
+        assert!(matches!(error, DatabaseError::Cancelled), "{error}");
+        assert_eq!(job.snapshot().cancel, CancelWindow::PutsBack);
+        my_run(&mut admin, &format!("DROP DATABASE {current}")).await;
+    }
+}
+
+/// Encerrar a sessão largada espera ela sair de verdade: só então a trava do
+/// banco está livre para quem devolve o conteúdo.
+#[tokio::test]
+async fn mysql_sessao_largada_solta_a_trava_do_banco() {
+    for (variable, engine) in [
+        ("NETMONITOR_TEST_MYSQL", DatabaseEngine::Mysql),
+        ("NETMONITOR_TEST_MARIADB", DatabaseEngine::Mariadb),
+    ] {
+        let Some(target) = target_from_env(variable, engine) else {
+            continue;
+        };
+        let name = unique("nm_trava");
+        let mut admin = my(&target, None).await;
+        my_run(&mut admin, &format!("CREATE DATABASE {name}")).await;
+        my_run(&mut admin, &format!("CREATE TABLE {name}.t (id int)")).await;
+        let mut stuck = my(&target, Some(&name)).await;
+        let id = super::mysql::connection_id(&mut stuck).await.expect("id");
+        // Aberta, a transação segura a trava de metadados da tabela.
+        my_run(&mut stuck, "START TRANSACTION").await;
+        my_run(&mut stuck, "INSERT INTO t VALUES (1)").await;
+        super::mysql::end_session(&mut admin, id).await.unwrap();
+        my_run(&mut admin, "SET SESSION lock_wait_timeout = 2").await;
+        my_run(&mut admin, &format!("DROP DATABASE {name}")).await;
+        // Já saiu: encerrar de novo não é erro.
+        super::mysql::end_session(&mut admin, id).await.unwrap();
     }
 }

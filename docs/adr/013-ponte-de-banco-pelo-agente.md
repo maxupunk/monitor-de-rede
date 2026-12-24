@@ -289,5 +289,53 @@ diferente.
   recusa o backup; o que fica fora do dump é dito em aviso.
 - **O destino só recebe o nome final depois de conferido** (provisório, fsync e
   tamanho no local e no SFTP; tamanho no S3 e na nuvem).
-- **Limite conhecido:** a exclusão entre backup e restauração da mesma conexão
-  vale por processo. Com várias instâncias da API, ela precisa ir para o banco.
+- **Um backup ou uma restauração por conexão**, em toda a central: a vez
+  (`databases/turn.rs`) é do processo e, no PostgreSQL, também uma trava
+  consultiva. O líder que assume só encerra o que ninguém mais segura.
+
+## Adendo — cancelar backup e restauração (2026-12-23)
+
+O operador cancela uma execução em andamento por
+`POST /api/databases/jobs/{id}/cancel` (só administrador, como iniciar; fica na
+auditoria). O corpo leva o efeito que a tela mostrou (`window`); se ele mudou
+entre o aviso e o clique, o pedido é recusado e a tela pergunta de novo.
+
+**O que cancelar faz em cada momento** (`shared::cancellation::CancelWindow`,
+publicado no `database_jobs:updated`):
+
+| Operação | Etapa | Cancelar |
+| :--- | :--- | :--- |
+| Backup | qualquer uma | para limpo: larga a conexão e a ponte, apaga o temporário e o pedaço que chegou ao destino |
+| Restauração, todos | baixar, conferir, alcançar o banco | para limpo |
+| PostgreSQL, substituir | até antes do `COMMIT` | para limpo: a transação se desfaz e a sessão é encerrada no servidor (`pg_terminate_backend`), que sem isso seguraria as travas |
+| PostgreSQL, substituir ou banco novo | o `COMMIT` | recusado: não daria para saber se valeu |
+| Banco novo, todos | até o último passo | o banco novo é apagado |
+| MySQL/MariaDB, substituir | até a cópia de segurança | para limpo |
+| MySQL/MariaDB, substituir | do `DROP DATABASE` em diante | devolve o conteúdo anterior pela cópia de segurança |
+| MySQL/MariaDB, substituir | devolvendo o conteúdo | recusado: parar ali deixaria o banco pela metade |
+
+- **Cancelar não é falha:** a linha do histórico fica `cancelled` ("Cancelado
+  por …"), sem aviso, e não conta como cópia na retenção. A exceção é o banco
+  que não pôde ser devolvido: aí é falha, com aviso, não importa quem a causou.
+- **A agenda:** o automático cancelado espera o próximo horário; cancelar um
+  backup manual não mexe na agenda nem esconde a falha anterior. O backup
+  pedido por um deploy, cancelado, encerra o deploy sem alterar nada.
+- **Vários processos (ADR 025):** o pedido vai pelo barramento
+  (`database_jobs:cancel`) e só a execução com aquele id o atende.
+- **Falha com o pedido pendente continua falha**, com aviso: só o que o
+  cancelamento parou é "cancelado".
+- **Servidor congelado não prende o job:** cada passo da faxina (`KILL`, espera
+  da sessão sair) tem teto de 30 s e usa uma conexão nova; criar, apagar e
+  confirmar, 10 min; devolver o conteúdo, 15 min sem avanço.
+  O banco novo que não pôde ser apagado é dito na mensagem; o conteúdo que não
+  voltou é falha. Banco em uso (1205) ao devolver é tentado até 4 vezes.
+- **Processo que morre no meio:** o líder, ao assumir, chama as execuções que o
+  barramento mostra em andamento; a que não responde é encerrada na tela.
+- **Envio ao destino:** `StorageExplorer::put_file_until` para e limpa — o
+  provisório no disco e no SFTP, as partes no armazenamento de objetos.
+- **Backup do NetMonitor:** cancela do mesmo jeito
+  (`/api/backup/system/run/{id}/cancel`, estado em `backup_plan:run`). A
+  **restauração do NetMonitor não se cancela**: ela roda numa transação que
+  apaga e bloqueia as tabelas da própria central — no completo, inclusive a de
+  usuários, da qual o pedido de cancelar depende para ser autorizado. O pedido
+  esperaria a restauração acabar. Uma falha antes do fim já desfaz tudo.

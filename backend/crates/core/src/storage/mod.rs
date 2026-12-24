@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 pub use config::{normalize_path, StorageConfig};
 pub use provider::StorageProvider;
@@ -185,6 +186,9 @@ pub enum StorageError {
     Backend(String),
     #[error("{operation} não é suportado por este tipo de armazenamento")]
     Unsupported { operation: &'static str },
+    /// Quem pediu o envio desistiu, e o que tinha chegado foi apagado.
+    #[error("Envio cancelado")]
+    Cancelled,
 }
 
 impl StorageError {
@@ -212,7 +216,8 @@ impl From<StorageError> for AppError {
             StorageError::NotFound(_) => Self::not_found(error.message()),
             StorageError::RootDeletion
             | StorageError::Backend(_)
-            | StorageError::Unsupported { .. } => Self::business_rule(error.message()),
+            | StorageError::Unsupported { .. }
+            | StorageError::Cancelled => Self::business_rule(error.message()),
         }
     }
 }
@@ -239,7 +244,24 @@ pub trait StorageExplorer: Send + Sync {
     async fn test_connection(&self) -> Result<(), StorageError>;
 
     /// Envia um arquivo local para o destino.
-    async fn put_file(&self, key: &str, source: &Path) -> Result<(), StorageError>;
+    async fn put_file(&self, key: &str, source: &Path) -> Result<(), StorageError> {
+        self.put_file_until(key, source, &CancellationToken::new())
+            .await
+    }
+
+    /// [`put_file`](Self::put_file) que para quando `cancel` dispara e apaga
+    /// o que já tinha chegado ao destino.
+    ///
+    /// Descartar o futuro não serve para isso: a cópia local segue numa tarefa
+    /// bloqueante, e o SFTP e o envio em partes deixariam o pedaço para trás.
+    /// Um pedido que chega com o arquivo já inteiro e no nome final não o
+    /// desfaz: volta `Ok`.
+    async fn put_file_until(
+        &self,
+        key: &str,
+        source: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(), StorageError>;
 
     /// Abre um objeto para leitura.
     async fn read_object(&self, key: &str) -> Result<ObjectReader, StorageError>;

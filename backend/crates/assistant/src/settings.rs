@@ -1,6 +1,8 @@
 //! Configurações do Assistente IA e gerenciamento de drivers.
 //!
-//! Armazenado em `system_settings`, chave [`STORAGE_KEY`], em formato JSON.
+//! Armazenado em `system_settings`, chave [`STORAGE_KEY`], em formato JSON. As
+//! chaves de API vão cifradas ([`sealed_keys`]): [`load`] e `persist` são as
+//! únicas portas de leitura e gravação.
 
 use sea_orm::{ConnectionTrait, DatabaseConnection};
 use serde::{Deserialize, Serialize};
@@ -11,12 +13,13 @@ use super::{
     response_style::AiResponseStyle,
 };
 use netmonitor_core::{
+    ai::sealed_keys,
     models::system_settings,
     shared::errors::{AppError, AppResult},
 };
 
 /// Chave em `system_settings`.
-pub const STORAGE_KEY: &str = "ai.settings";
+pub use sealed_keys::STORAGE_KEY;
 
 /// Valor exibido para chaves mascaradas no frontend.
 pub const MASKED_KEY: &str = "********";
@@ -76,6 +79,8 @@ struct AiSettingsHelper {
     opencode_base_url: Option<String>,
     #[serde(default)]
     opencode_api_key: Option<String>,
+    #[serde(default)]
+    opencode_api_key_unreadable: bool,
     #[serde(
         default = "default_opencode_model",
         deserialize_with = "deserialize_optional_model_id"
@@ -83,6 +88,8 @@ struct AiSettingsHelper {
     opencode_model: Option<String>,
     #[serde(default)]
     openrouter_api_key: Option<String>,
+    #[serde(default)]
+    openrouter_api_key_unreadable: bool,
     #[serde(
         default = "default_openrouter_model",
         deserialize_with = "deserialize_optional_model_id"
@@ -139,9 +146,16 @@ pub struct AiSettings {
 
     pub opencode_api_key: Option<String>,
 
+    /// Há uma chave gravada que a `ENCRYPTION_KEY` atual não abre: é preciso
+    /// salvá-la de novo.
+    pub opencode_api_key_unreadable: bool,
+
     pub opencode_model: Option<String>,
 
     pub openrouter_api_key: Option<String>,
+
+    /// O mesmo que `opencode_api_key_unreadable`, para o OpenRouter.
+    pub openrouter_api_key_unreadable: bool,
 
     pub openrouter_model: Option<String>,
 
@@ -203,8 +217,10 @@ impl<'de> Deserialize<'de> for AiSettings {
             active_driver: h.active_driver,
             opencode_base_url: h.opencode_base_url,
             opencode_api_key: h.opencode_api_key,
+            opencode_api_key_unreadable: h.opencode_api_key_unreadable,
             opencode_model: h.opencode_model,
             openrouter_api_key: h.openrouter_api_key,
+            openrouter_api_key_unreadable: h.openrouter_api_key_unreadable,
             openrouter_model: h.openrouter_model,
             ollama_base_url: h.ollama_base_url,
             ollama_model: h.ollama_model,
@@ -266,8 +282,10 @@ impl Default for AiSettings {
             active_driver: default_driver(),
             opencode_base_url: default_opencode_base_url(),
             opencode_api_key: None,
+            opencode_api_key_unreadable: false,
             opencode_model: default_opencode_model(),
             openrouter_api_key: None,
+            openrouter_api_key_unreadable: false,
             openrouter_model: default_openrouter_model(),
             ollama_base_url: default_ollama_base_url(),
             ollama_model: default_ollama_model(),
@@ -305,8 +323,13 @@ impl AiSettings {
     /// Devolve uma cópia segura para ser enviada ao frontend, com chaves secretas mascaradas.
     pub fn masked_view(&self) -> Self {
         let mut view = self.clone();
-        mask_secret(&mut view.opencode_api_key);
-        mask_secret(&mut view.openrouter_api_key);
+        mask_secret(&mut view.opencode_api_key, view.opencode_api_key_unreadable);
+        mask_secret(
+            &mut view.openrouter_api_key,
+            view.openrouter_api_key_unreadable,
+        );
+        // O Decisor vem junto: a chave dele também não sai.
+        view.decider = masked_decider(view.decider);
         view
     }
 
@@ -325,20 +348,44 @@ impl AiSettings {
             self.opencode_base_url.as_deref(),
             existing.opencode_base_url.as_deref(),
         ) {
-            restore_secret(&mut self.opencode_api_key, &existing.opencode_api_key);
+            restore_secret(
+                (
+                    &mut self.opencode_api_key,
+                    &mut self.opencode_api_key_unreadable,
+                ),
+                (
+                    &existing.opencode_api_key,
+                    existing.opencode_api_key_unreadable,
+                ),
+            );
         } else if self.opencode_api_key.as_deref() == Some(MASKED_KEY) {
             return Err(AppError::validation(RETYPE_KEY_OPENCODE));
+        } else {
+            self.opencode_api_key_unreadable = false;
         }
-        restore_secret(&mut self.openrouter_api_key, &existing.openrouter_api_key);
+        restore_secret(
+            (
+                &mut self.openrouter_api_key,
+                &mut self.openrouter_api_key_unreadable,
+            ),
+            (
+                &existing.openrouter_api_key,
+                existing.openrouter_api_key_unreadable,
+            ),
+        );
         Ok(())
     }
 }
 
 /// A URL do OpenCode mudou com a chave mascarada.
-const RETYPE_KEY_OPENCODE: &str = "A URL do OpenCode mudou: digite a API Key de novo.     A chave salva não é enviada a outro endereço.";
+const RETYPE_KEY_OPENCODE: &str = "A URL do OpenCode mudou: digite a API Key de novo. A chave salva não é enviada a outro endereço.";
+
+/// A chave gravada foi cifrada com outra `ENCRYPTION_KEY`.
+pub const KEY_UNREADABLE: &str = "A chave de API salva não pode ser lida, porque a chave de cifra \
+    do servidor (ENCRYPTION_KEY) mudou. Digite a chave de API de novo e salve.";
 
 /// O provedor ou a URL do Decisor mudou com a chave mascarada.
-const RETYPE_KEY_DECIDER: &str = "O provedor ou a URL do Decisor mudou: digite a API Key     de novo. A chave salva não é enviada a outro destino.";
+const RETYPE_KEY_DECIDER: &str = "O provedor ou a URL do Decisor mudou: digite a API Key de novo. A chave salva não é enviada a outro destino.";
 
 /// Normaliza uma URL para comparação de destino de segredo (trim + sem `/` final).
 fn normalize_secret_url<'a>(raw: Option<&'a str>, default: &'a str) -> &'a str {
@@ -388,17 +435,37 @@ impl netmonitor_core::ai::tools::ToolSettings for AiSettings {
     }
 }
 
-/// Troca uma chave preenchida pela máscara, para ir ao frontend.
-pub fn mask_secret(key: &mut Option<String>) {
-    if key.as_deref().is_some_and(|key| !key.trim().is_empty()) {
+/// Troca uma chave gravada pela máscara, para ir ao frontend. A ilegível também
+/// está gravada: devolvida a máscara, ela é mantida.
+pub fn mask_secret(key: &mut Option<String>, unreadable: bool) {
+    if unreadable || key.as_deref().is_some_and(|key| !key.trim().is_empty()) {
         *key = Some(MASKED_KEY.to_string());
     }
 }
 
-/// A máscara voltou do frontend: vale a chave que já estava gravada.
-pub fn restore_secret(key: &mut Option<String>, stored: &Option<String>) {
-    if key.as_deref() == Some(MASKED_KEY) {
+/// A máscara voltou do frontend: vale a chave que já estava gravada, legível ou
+/// não. Se a chave é ilegível, só o banco diz — nunca o formulário.
+fn restore_secret(
+    (key, unreadable): (&mut Option<String>, &mut bool),
+    (stored, stored_unreadable): (&Option<String>, bool),
+) {
+    let keep = key.as_deref() == Some(MASKED_KEY);
+    if keep {
         key.clone_from(stored);
+    }
+    *unreadable = keep && stored_unreadable;
+}
+
+/// A chave de que o provedor precisa, ou o motivo de não haver uma.
+///
+/// # Errors
+///
+/// Validação: chave ilegível ou ausente (`missing`).
+pub fn require_key(key: Option<&str>, unreadable: bool, missing: &str) -> AppResult<String> {
+    match key.filter(|key| !key.trim().is_empty()) {
+        Some(key) => Ok(key.to_owned()),
+        None if unreadable => Err(AppError::validation(KEY_UNREADABLE)),
+        None => Err(AppError::validation(missing)),
     }
 }
 
@@ -407,7 +474,8 @@ pub async fn load<C: ConnectionTrait>(db: &C) -> AppResult<AiSettings> {
     let mut s: AiSettings = system_settings::Model::get(db, STORAGE_KEY)
         .await?
         .and_then(|linha| linha.value)
-        .and_then(|texto| serde_json::from_str(&texto).ok())
+        .and_then(|texto| sealed_keys::open(&texto))
+        .and_then(|valor| serde_json::from_value(valor).ok())
         .unwrap_or_default();
 
     // Migração de modelos obsoletos / descontinuados no OpenRouter
@@ -449,17 +517,12 @@ pub async fn save(db: &DatabaseConnection, mut new_settings: AiSettings) -> AppR
             {
                 new_settings.opencode_model = Some(DEFAULT_OPENCODE_MODEL.to_string());
             }
-            if new_settings.enabled
-                && new_settings
-                    .opencode_api_key
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty()
-            {
-                return Err(AppError::validation(
+            if new_settings.enabled {
+                require_key(
+                    new_settings.opencode_api_key.as_deref(),
+                    new_settings.opencode_api_key_unreadable,
                     "Informe a API Key para o provedor OpenCode Go / Zen",
-                ));
+                )?;
             }
         }
         "openrouter" => {
@@ -474,17 +537,12 @@ pub async fn save(db: &DatabaseConnection, mut new_settings: AiSettings) -> AppR
             {
                 new_settings.openrouter_model = Some(DEFAULT_OPENROUTER_MODEL.to_string());
             }
-            if new_settings.enabled
-                && new_settings
-                    .openrouter_api_key
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty()
-            {
-                return Err(AppError::validation(
+            if new_settings.enabled {
+                require_key(
+                    new_settings.openrouter_api_key.as_deref(),
+                    new_settings.openrouter_api_key_unreadable,
                     "Informe a API Key para o provedor OpenRouter",
-                ));
+                )?;
             }
         }
         "ollama" => {
@@ -550,7 +608,7 @@ pub async fn save_decider(
 /// O Decisor como a tela vê: a chave mascarada.
 #[must_use]
 pub fn masked_decider(mut decider: AiDeciderSettings) -> AiDeciderSettings {
-    mask_secret(&mut decider.api_key);
+    mask_secret(&mut decider.api_key, decider.api_key_unreadable);
     decider
 }
 
@@ -575,8 +633,14 @@ fn with_stored_key(
     let same_url = normalize_secret_url(Some(&form.base_url), preset_url)
         .eq_ignore_ascii_case(normalize_secret_url(Some(&stored.base_url), preset_url));
     if form.provider == stored.provider && same_url {
-        restore_secret(&mut form.api_key, &stored.api_key);
-    } else if form.api_key.as_deref() == Some(MASKED_KEY) {
+        restore_secret(
+            (&mut form.api_key, &mut form.api_key_unreadable),
+            (&stored.api_key, stored.api_key_unreadable),
+        );
+        return Ok(form);
+    }
+    form.api_key_unreadable = false;
+    if form.api_key.as_deref() == Some(MASKED_KEY) {
         if form.preset().requires_key {
             return Err(AppError::validation(RETYPE_KEY_DECIDER));
         }
@@ -586,8 +650,12 @@ fn with_stored_key(
 }
 
 async fn persist<C: ConnectionTrait>(db: &C, settings: &AiSettings) -> AppResult<()> {
-    let texto = serde_json::to_string(settings)
+    let valor = serde_json::to_value(settings)
         .map_err(|error| AppError::Internal(anyhow::Error::new(error)))?;
+    let gravado = system_settings::Model::get(db, STORAGE_KEY)
+        .await?
+        .and_then(|linha| linha.value);
+    let texto = sealed_keys::seal(valor, gravado.as_deref())?;
     system_settings::Model::set(db, STORAGE_KEY, Some(texto)).await?;
     Ok(())
 }

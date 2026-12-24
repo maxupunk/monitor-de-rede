@@ -26,6 +26,7 @@ use futures::{StreamExt, TryStreamExt};
 use opendal::layers::{RetryEvent, RetryLayer};
 use opendal::{EntryMode, HttpTransporter, OperationContext, Operator};
 use regex::Regex;
+use tokio_util::sync::CancellationToken;
 
 use super::config::{join_key, StorageConfig};
 use super::http_deadline::DeadlineTransport;
@@ -38,6 +39,10 @@ use super::{
 
 /// Teto do teste de conexão, com as repetições: quem testa está olhando a tela.
 const TEST_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Teto de cada passo da faxina de um envio que não terminou: o serviço fora do
+/// ar não pode prender quem cancelou.
+const ABORT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Tamanho de cada parte do envio, e o mínimo que o S3 aceita.
 const MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
@@ -142,6 +147,24 @@ impl CloudExplorer {
             Err(error) => {
                 tracing::warn!(%error, "não foi possível conferir o arquivo enviado");
                 Ok(())
+            }
+        }
+    }
+}
+
+impl CloudExplorer {
+    /// Apaga o que um envio que não valeu pode ter deixado com o nome final.
+    async fn discard(&self, key: &str) {
+        match tokio::time::timeout(ABORT_TIMEOUT, self.delete_object(key, false)).await {
+            Ok(Ok(()) | Err(StorageError::NotFound(_))) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(key, %error, "cópia incompleta pode ter ficado no destino");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    key,
+                    "o destino não respondeu; uma cópia incompleta pode ter ficado lá"
+                );
             }
         }
     }
@@ -263,7 +286,12 @@ impl StorageExplorer for CloudExplorer {
             .map_err(|err| self.describe(&err))
     }
 
-    async fn put_file(&self, key: &str, source: &Path) -> Result<(), StorageError> {
+    async fn put_file_until(
+        &self,
+        key: &str,
+        source: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(), StorageError> {
         use tokio::io::AsyncReadExt;
 
         let mut file = tokio::fs::File::open(source)
@@ -280,7 +308,7 @@ impl StorageExplorer for CloudExplorer {
 
         // Move o `Vec<u8>` lido direto para o writer (sem segunda cópia via
         // `.to_vec()`), e aborta o multipart upload se qualquer etapa falhar.
-        let upload_result: Result<(), StorageError> = async {
+        let upload = async {
             loop {
                 let mut chunk = Vec::with_capacity(buf_cap);
                 let mut filled = 0;
@@ -297,6 +325,9 @@ impl StorageExplorer for CloudExplorer {
                 if chunk.is_empty() {
                     break;
                 }
+                if cancel.is_cancelled() {
+                    return Err(StorageError::Cancelled);
+                }
                 writer
                     .write(chunk)
                     .await
@@ -305,20 +336,50 @@ impl StorageExplorer for CloudExplorer {
 
             // `close` é o que finaliza o multipart upload. Sem ele o objeto não
             // aparece no bucket, e nenhum erro é levantado.
+            if cancel.is_cancelled() {
+                return Err(StorageError::Cancelled);
+            }
             writer.close().await.map_err(|err| self.describe(&err))?;
             Ok(())
-        }
-        .await;
+        };
+        let upload_result = {
+            tokio::pin!(upload);
+            tokio::select! {
+                result = &mut upload => result,
+                // O pedido em curso termina antes: largar a criação do envio em
+                // partes perderia o id dele, e ninguém mais o abortaria. O
+                // próximo passo já vê o cancelamento e para.
+                () = cancel.cancelled() => {
+                    match tokio::time::timeout(ABORT_TIMEOUT, &mut upload).await {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(_)) | Err(_) => Err(StorageError::Cancelled),
+                    }
+                }
+            }
+        };
 
         if let Err(err) = upload_result {
-            let _ = writer.abort().await;
+            match tokio::time::timeout(ABORT_TIMEOUT, writer.abort()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(abort)) => {
+                    let error = self.describe(&abort);
+                    tracing::warn!(key, %error, "partes de um envio interrompido podem ter ficado no destino");
+                }
+                Err(_) => {
+                    tracing::warn!(key, "o destino não respondeu ao abortar o envio; partes dele podem ter ficado lá");
+                }
+            }
+            if matches!(err, StorageError::Cancelled) {
+                // A conclusão pode ter sido largada a caminho.
+                self.discard(key).await;
+            }
             return Err(err);
         }
 
         let verified = self.verify(key, file_len).await;
         if verified.is_err() {
             // Truncado e com o nome de uma cópia, seria tomado por uma.
-            let _ = self.delete_object(key, false).await;
+            self.discard(key).await;
         }
         verified
     }

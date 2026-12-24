@@ -216,7 +216,10 @@ pub async fn run_until_shutdown(
     host: AgentHost,
     shutdown: CancellationToken,
 ) -> AgentExit {
-    let outbox = Arc::new(Outbox::open(config.outbox_path(), config.outbox_max));
+    let outbox = Arc::new(
+        Outbox::open(config.outbox_path(), config.outbox_max)
+            .with_legacy(config.legacy_outbox_path()),
+    );
     let deps = SessionDeps {
         executor: Arc::new(LocalExecutor::new(
             config.policy.clone(),
@@ -233,7 +236,7 @@ pub async fn run_until_shutdown(
     let sampler_handle = if sampler::enabled() {
         Some(sampler::spawn_with_shutdown(
             sampler::Sampler::new(HostMetricsReader::from_env(), host.docker.clone()),
-            Arc::new(OutboxSink(outbox)),
+            Arc::new(OutboxSink(outbox.clone())),
             shutdown.clone(),
         ))
     } else {
@@ -246,8 +249,10 @@ pub async fn run_until_shutdown(
         tokio::spawn(async move {
             tokio::time::sleep(STABLE_AFTER).await;
             update::confirm_staged(&state_dir);
+            outbox.discard_legacy();
         })
     };
+    host.docker.starting().await;
     let mut backoff = BACKOFF_MIN;
     let mut retried_reenroll = false;
     let mut last_update_try: Option<tokio::time::Instant> = None;
@@ -367,6 +372,15 @@ pub async fn run_until_shutdown(
             () = tokio::time::sleep(wait) => {}
         }
         backoff = next_backoff(backoff);
+    }
+
+    if exit == AgentExit::Upgrade {
+        // Trocar de binário com um `docker compose up` no ar o deixaria criando
+        // containers sem dono. Cada operação tem o seu prazo.
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            () = host.docker.settle() => {}
+        }
     }
 
     confirm.abort();

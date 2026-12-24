@@ -143,6 +143,41 @@ where
     Ok(())
 }
 
+/// Leva a observação ao status do dispositivo do monitor e o devolve.
+///
+/// Melhor esforço: a observação já está gravada, e um erro devolvido aqui faria
+/// quem repete encontrá-la pronta e pular os alertas e o tempo real.
+async fn refresh_device(
+    ctx: &AppContext,
+    monitor: &monitors::Model,
+    result: &CheckResult,
+) -> Option<devices::Model> {
+    let device = devices::Entity::find_by_id(monitor.device_id?)
+        .one(&ctx.db)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(%error, monitor_id = monitor.id, "falha ao ler o dispositivo do monitor");
+        })
+        .ok()??;
+    let observed = match result.status {
+        MonitorStatus::Up => Some(DeviceStatus::Online),
+        MonitorStatus::Down => Some(DeviceStatus::Offline),
+        MonitorStatus::Warning => Some(DeviceStatus::Warning),
+        MonitorStatus::Unknown | MonitorStatus::Disabled => None,
+    };
+    // Degradado também é resposta: o equipamento foi visto.
+    let seen_at = matches!(result.status, MonitorStatus::Up | MonitorStatus::Warning)
+        .then_some(result.finished_at);
+    if monitor.enabled {
+        if let Err(error) =
+            device_status::refresh_from_monitors(ctx, &device, observed, seen_at).await
+        {
+            tracing::warn!(%error, device_id = device.id, "falha ao atualizar o status do dispositivo");
+        }
+    }
+    Some(device)
+}
+
 /// Persiste uma observação e retorna `None` quando o monitor foi apagado entre
 /// a execução e a gravação — condição normal em uma operação concorrente.
 pub async fn process_result(
@@ -235,24 +270,7 @@ pub async fn process_result(
         return Ok(Some(stored));
     }
 
-    let mut loaded_device = None;
-    if let Some(device_id) = monitor.device_id {
-        if let Some(device) = devices::Entity::find_by_id(device_id).one(&ctx.db).await? {
-            let observed = match result.status {
-                MonitorStatus::Up => Some(DeviceStatus::Online),
-                MonitorStatus::Down => Some(DeviceStatus::Offline),
-                MonitorStatus::Warning => Some(DeviceStatus::Warning),
-                MonitorStatus::Unknown | MonitorStatus::Disabled => None,
-            };
-            // Degradado também é resposta: o equipamento foi visto.
-            let seen_at = matches!(result.status, MonitorStatus::Up | MonitorStatus::Warning)
-                .then_some(result.finished_at);
-            if monitor.enabled {
-                device_status::refresh_from_monitors(ctx, &device, observed, seen_at).await?;
-            }
-            loaded_device = Some(device);
-        }
-    }
+    let loaded_device = refresh_device(ctx, &monitor, result).await;
     let device_name = loaded_device.as_ref().map(|device| device.name.clone());
 
     // Avaliar alertas é best-effort pelo mesmo motivo da publicação: a

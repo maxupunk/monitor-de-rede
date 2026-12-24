@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
+import 'package:netmonitor_app/features/network/widgets/interface_link_state.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -31,9 +32,8 @@ class SnmpUplinkInterfaceSelector extends StatelessWidget {
 
   static String formatNegotiatedSpeed(DeviceInterfaceModel iface) {
     final speed = iface.speed;
-    if (speed == null || !speed.isFinite || speed <= 0) {
-      return iface.isUp ? '—' : 'Sem link';
-    }
+    // Sem velocidade, o motivo já está no selo de estado ao lado.
+    if (speed == null || !speed.isFinite || speed <= 0) return '—';
     return formatLinkSpeed(speed);
   }
 
@@ -47,7 +47,12 @@ class SnmpUplinkInterfaceSelector extends StatelessWidget {
         currentValue.isNotEmpty &&
         !sorted.any((iface) => iface.displayName == currentValue);
     final upCount = sorted.where((i) => i.isUp).length;
-    final downCount = sorted.length - upCount;
+    final disabledCount = sorted
+        .where((i) => i.linkState == InterfaceLinkState.disabled)
+        .length;
+    final downCount = sorted
+        .where((i) => i.linkState == InterfaceLinkState.noLink)
+        .length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -147,9 +152,15 @@ class SnmpUplinkInterfaceSelector extends StatelessWidget {
                 tone: SemanticTone.success,
               ),
               _InterfaceCountLegend(
-                label: '$downCount DOWN',
-                tone: SemanticTone.error,
+                label: '$downCount sem link',
+                tone: InterfaceLinkState.noLink.tone,
               ),
+              if (disabledCount > 0)
+                _InterfaceCountLegend(
+                  label:
+                      '$disabledCount ${disabledCount == 1 ? 'desligada' : 'desligadas'}',
+                  tone: InterfaceLinkState.disabled.tone,
+                ),
             ],
           ),
         ] else ...<Widget>[
@@ -214,7 +225,7 @@ class _SnmpInterfaceOptionRow extends StatelessWidget {
 
     return Row(
       children: <Widget>[
-        _InterfaceStatusBadge(isUp: iface.isUp),
+        _InterfaceStatusBadge(state: iface.linkState),
         const SizedBox(width: 8),
         Expanded(
           child: Text.rich(
@@ -303,17 +314,14 @@ class _CustomInterfaceOptionRow extends StatelessWidget {
 }
 
 class _InterfaceStatusBadge extends StatelessWidget {
-  const _InterfaceStatusBadge({required this.isUp});
+  const _InterfaceStatusBadge({required this.state});
 
-  final bool isUp;
+  final InterfaceLinkState state;
 
   @override
   Widget build(BuildContext context) {
     final scheme = context.colorScheme;
-    final colors = context.semanticColors.resolve(
-      isUp ? SemanticTone.success : SemanticTone.error,
-      scheme,
-    );
+    final colors = context.semanticColors.resolve(state.tone, scheme);
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -335,7 +343,7 @@ class _InterfaceStatusBadge extends StatelessWidget {
           ),
           const SizedBox(width: 4),
           Text(
-            isUp ? 'UP' : 'DOWN',
+            state.label,
             style: TextStyle(
               fontSize: 10.5,
               fontWeight: FontWeight.w800,

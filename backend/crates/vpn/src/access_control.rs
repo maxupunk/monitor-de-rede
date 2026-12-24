@@ -17,6 +17,7 @@ pub enum VpnAuditAction {
     KeyRotation,
     PeerRevoked,
     PeerCreated,
+    PeerAccessChanged,
 }
 
 impl VpnAuditAction {
@@ -28,6 +29,7 @@ impl VpnAuditAction {
             Self::KeyRotation => "key_rotation",
             Self::PeerRevoked => "peer_revoked",
             Self::PeerCreated => "peer_created",
+            Self::PeerAccessChanged => "peer_access_changed",
         }
     }
 }

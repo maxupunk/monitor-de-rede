@@ -17,7 +17,8 @@ class DatabaseBackupCardPresentation {
     required this.showBackupJobBanner,
   });
 
-  /// `'running' | 'success' | 'failed'` ou `null` quando nunca executou.
+  /// `'running' | 'success' | 'failed' | 'cancelled'` (automático cancelado) ou
+  /// `null` quando nunca executou.
   final String? effectiveStatus;
 
   /// Mensagem efetiva da última falha (job ao vivo atual ou `lastBackupError`).
@@ -92,7 +93,8 @@ DatabaseBackupCardPresentation resolveDatabaseBackupCardPresentation(
 ) {
   final jobIsCurrent =
       activeBackupJob != null && _isBackupJobCurrent(conn, activeBackupJob);
-  final effectiveStatus = jobIsCurrent
+  // Cancelar não resolve nem cria problema: vale o último resultado de verdade.
+  final effectiveStatus = jobIsCurrent && activeBackupJob.status != 'cancelled'
       ? activeBackupJob.status
       : conn.lastBackupStatus;
 
@@ -136,6 +138,34 @@ DatabaseBackupCardPresentation resolveDatabaseBackupCardPresentation(
     badgeTone: badgeTone,
     showLastBackupError: showLastBackupError,
     showBackupJobBanner: jobIsCurrent,
+  );
+}
+
+/// O que o cancelamento de [job] faz, para a pessoa confirmar sabendo.
+({String title, String message, String confirmLabel, String keepLabel})
+describeDatabaseJobCancel(DatabaseJobSnapshot job) {
+  if (job.kind == 'backup') {
+    return (
+      title: 'Cancelar o backup?',
+      message:
+          'A cópia em andamento é interrompida e o arquivo incompleto é '
+          'apagado. As cópias que já existem continuam guardadas.',
+      confirmLabel: 'Cancelar backup',
+      keepLabel: 'Continuar o backup',
+    );
+  }
+  final database = job.database ?? 'de destino';
+  return (
+    title: 'Cancelar a restauração?',
+    message: job.cancel == 'puts_back'
+        ? 'O conteúdo do banco $database já foi apagado para ser trocado. '
+              'Cancelar devolve o que ele tinha antes, pela cópia de segurança '
+              'feita no começo. Isso pode demorar, e até terminar o banco '
+              'fica incompleto.'
+        : 'Nenhum banco que já existia foi alterado, e continua assim. Se um '
+              'banco novo estava sendo criado, ele é apagado.',
+    confirmLabel: 'Cancelar restauração',
+    keepLabel: 'Continuar a restauração',
   );
 }
 

@@ -26,11 +26,13 @@ use crate::{
     deploys::{
         access, applications, catalog, credentials, env_versions, events,
         github::{self, app::normalize_origin, app::Scope},
-        next_revision, oidc, orchestrator, readiness, removal, runs, short_sha, webhook, workflow,
+        identifier, next_revision, oidc, orchestrator, readiness, removal, runs, short_sha,
+        webhook, workflow,
     },
     dtos::deploys::{
         ApplicationInput, ApproveInput, CentralUrlQuery, CredentialInput, DeployInput, DeployWhen,
-        EnvPreviewInput, EnvSaveInput, HookInput, RejectInput, SetupInput, TargetInput,
+        EnvPreviewInput, EnvSaveInput, HookInput, IdentifierInput, RejectInput, SetupInput,
+        TargetInput,
     },
     dtos::image_updates::ImageHookInput,
     views::deploys::{
@@ -212,6 +214,40 @@ async fn update_application(
     .await;
     events::publish_updated(&ctx);
     Ok(format::json(serde_json::json!({ "id": row.id }))?)
+}
+
+async fn identifier_preview(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Query(query): Query<IdentifierInput>,
+) -> AppResult<Response> {
+    Ok(format::json(
+        identifier::preview(&ctx, id, &query.slug).await?,
+    )?)
+}
+
+async fn change_identifier(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<IdentifierInput>,
+) -> AppResult<Response> {
+    let (before, after) = identifier::change(&ctx, id, &input.slug).await?;
+    audit(
+        &ctx,
+        &headers,
+        AuditAction::Update,
+        (after.id, &after.name),
+        format!(
+            "Identificador da aplicação '{}' trocado de '{}' para '{}'",
+            after.name, before.slug, after.slug
+        ),
+    )
+    .await;
+    events::publish_updated(&ctx);
+    Ok(format::json(
+        serde_json::json!({ "id": after.id, "slug": after.slug }),
+    )?)
 }
 
 async fn destroy_application(
@@ -730,6 +766,10 @@ pub fn routes() -> Routes {
         .add(
             "/applications/{id}",
             put(update_application).delete(destroy_application),
+        )
+        .add(
+            "/applications/{id}/identifier",
+            get(identifier_preview).put(change_identifier),
         )
         .add("/applications/{id}/workflow", get(workflow))
         .add("/applications/{id}/targets", post(store_target))

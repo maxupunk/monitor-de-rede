@@ -26,7 +26,7 @@
 //! InnoDB saem de um instante só, sem travar a escrita (é o `--single-transaction`
 //! do `mysqldump`). MyISAM não tem transação — é o mesmo limite do `mysqldump`.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -41,9 +41,10 @@ use super::{
     dump::{DumpStats, DumpWriter},
     restore::{apply_script, LineReader, RestoreSession, RestoreStats},
     sql::{order::dependency_order, quote_ident, validate_existing_name},
-    DatabaseEngine, DatabaseError, DatabaseTarget, Driver, EngineFamily, Probe, Progress,
-    RestoreMode, SslMode,
+    unless_cancelled, within, DatabaseEngine, DatabaseError, DatabaseTarget, Driver, EngineFamily,
+    Probe, Progress, RestoreMode, SslMode, CLEANUP_STEP, LONG_STEP,
 };
+use netmonitor_core::shared::cancellation::CancelWindow;
 
 const FAMILY: EngineFamily = EngineFamily::Mysql;
 
@@ -102,18 +103,25 @@ async fn drop_for_replace(conn: &mut MySqlConnection, quoted: &str) -> Result<()
     let Err(error) = sqlx::raw_sql(AssertSqlSafe(sql)).execute(conn).await else {
         return Ok(());
     };
-    let refused = error
+    let code = error
         .as_database_error()
         .and_then(|db| db.try_downcast_ref::<MySqlDatabaseError>())
-        .is_some_and(|db| is_refused_up_front(db.number()));
+        .map(MySqlDatabaseError::number);
     let error = DatabaseError::query(&error);
-    Err(if refused { error.untouched() } else { error })
+    Err(match code {
+        Some(LOCK_WAIT_TIMEOUT) => DatabaseError::Busy(error.to_string()).untouched(),
+        Some(code) if is_refused_up_front(code) => error.untouched(),
+        _ => error,
+    })
 }
 
-/// Sem privilégio (1044, 1227), trava que não veio no prazo (1205) ou servidor
-/// só de leitura (1290, 1792, 1836).
+/// A trava não veio no prazo de `lock_wait_timeout`.
+const LOCK_WAIT_TIMEOUT: u16 = 1205;
+
+/// Sem privilégio (1044, 1227), trava que não veio no prazo ou servidor só de
+/// leitura (1290, 1792, 1836).
 const fn is_refused_up_front(code: u16) -> bool {
-    matches!(code, 1044 | 1205 | 1227 | 1290 | 1792 | 1836)
+    matches!(code, 1044 | LOCK_WAIT_TIMEOUT | 1227 | 1290 | 1792 | 1836)
 }
 
 /// Ajuste que só um dos dois servidores conhece: a recusa não importa.
@@ -243,78 +251,215 @@ impl Driver for MysqlDriver {
     ) -> Result<RestoreStats, DatabaseError> {
         let name = validate_existing_name(FAMILY, database)?;
         let quoted = quote_ident(FAMILY, name);
-        let mut admin = connect(target, None).await?;
-        // Uma transação esquecida aberta seguraria o `DROP DATABASE` pelo prazo
-        // padrão do servidor, que é de um ano.
-        exec(&mut admin, "SET SESSION lock_wait_timeout = 120")
+        let Opened {
+            mut admin,
+            admin_id,
+            mut session,
+            session_id,
+            existing,
+        } = unless_cancelled(progress, open(target, name))
             .await
             .map_err(DatabaseError::untouched)?;
-        // Aberta antes de mexer em qualquer coisa: depois do `DROP DATABASE`,
-        // não conseguir conectar deixaria o banco vazio.
-        let mut session = MysqlSession {
-            conn: connect(target, None).await?,
-        };
-        let exists = sqlx::query("SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?")
-            .bind(name)
-            .fetch_optional(&mut admin)
-            .await
-            .map_err(|error| DatabaseError::query(&error).untouched())?
-            .is_some();
-        match (mode, exists) {
-            (RestoreMode::NewDatabase, true) => {
+        match (mode, existing) {
+            (RestoreMode::NewDatabase, Some(_)) => {
                 return Err(DatabaseError::Conflict(format!(
                     "Já existe um banco \"{name}\" — escolha outro nome ou substitua o existente"
                 )))
             }
-            (RestoreMode::Replace, false) => {
+            (RestoreMode::Replace, None) => {
                 return Err(DatabaseError::Conflict(format!(
                     "O banco \"{name}\" não existe para ser substituído"
                 )))
             }
-            (RestoreMode::Replace, true) => {
+            (RestoreMode::Replace, Some(Charset { charset, collation })) => {
                 // DDL no MySQL não volta atrás: substituir é apagar de fato. A
-                // tela diz isso e exige que o operador digite o nome.
+                // tela diz isso e exige que o operador digite o nome. Daqui em
+                // diante, cancelar é devolver o conteúdo pela cópia de segurança.
                 progress.stage("Apagando o conteúdo atual");
-                let row = sqlx::query(
-                    "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME \
-                     FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?",
-                )
-                .bind(name)
-                .fetch_one(&mut admin)
-                .await
-                .map_err(|error| DatabaseError::query(&error).untouched())?;
-                let charset = required_text(&row, 0).map_err(DatabaseError::untouched)?;
-                let collation = required_text(&row, 1).map_err(DatabaseError::untouched)?;
-                drop_for_replace(&mut admin, &quoted).await?;
-                exec(
-                    &mut admin,
-                    &format!(
+                progress
+                    .enter(CancelWindow::PutsBack)
+                    .map_err(DatabaseError::untouched)?;
+                let replaced = async {
+                    within(LONG_STEP, drop_for_replace(&mut admin, &quoted)).await?;
+                    let create = format!(
                         "CREATE DATABASE {quoted} CHARACTER SET {charset} COLLATE {collation}"
-                    ),
-                )
-                .await?;
+                    );
+                    within(LONG_STEP, exec(&mut admin, &create)).await
+                }
+                .await;
+                if let Err(cause) = replaced {
+                    if cause.is_transient() {
+                        end_abandoned(target, admin, admin_id).await;
+                    }
+                    return Err(cause);
+                }
             }
-            (RestoreMode::NewDatabase, false) => {
-                exec(
-                    &mut admin,
-                    &format!("CREATE DATABASE {quoted} CHARACTER SET utf8mb4"),
-                )
-                .await?;
+            (RestoreMode::NewDatabase, None) => {
+                let create = format!("CREATE DATABASE {quoted} CHARACTER SET utf8mb4");
+                within(LONG_STEP, exec(&mut admin, &create)).await?;
             }
         }
+        // Parada pelas horas da restauração, ela cairia; a faxina abre outra.
+        let _ = tokio::time::timeout(CLEANUP_STEP, admin.close()).await;
 
-        let result = async {
-            exec(&mut session.conn, &format!("USE {quoted}")).await?;
+        let quoted_name = quoted.clone();
+        let result = unless_cancelled(progress, async move {
+            exec(&mut session.conn, &format!("USE {quoted_name}")).await?;
             let stats = apply_script(&mut session, FAMILY, input, progress).await?;
-            let _ = session.conn.close().await;
+            progress.enter(CancelWindow::Closed)?;
+            let _ = tokio::time::timeout(CLEANUP_STEP, session.conn.close()).await;
             Ok(stats)
-        }
+        })
         .await;
-        if result.is_err() && mode == RestoreMode::NewDatabase {
-            let _ = exec(&mut admin, &format!("DROP DATABASE IF EXISTS {quoted}")).await;
+        let Err(cause) = result else {
+            return result;
+        };
+        let discard = (mode == RestoreMode::NewDatabase).then_some(quoted.as_str());
+        let cleanup = clean_up(target, session_id, discard).await;
+        if discard.is_some() {
+            return Err(cause.after_cleanup(name, cleanup));
         }
-        let _ = admin.close().await;
-        result
+        if let Err(error) = cleanup {
+            // Quem devolve o conteúdo espera a trava dela, se ainda houver.
+            tracing::warn!(%error, "sessão da restauração interrompida não foi encerrada no servidor");
+        }
+        Err(cause)
+    }
+}
+
+/// Como o banco que vai ser substituído guarda texto.
+struct Charset {
+    charset: String,
+    collation: String,
+}
+
+/// O que a restauração precisa ter à mão antes de mexer em qualquer coisa.
+struct Opened {
+    admin: MySqlConnection,
+    admin_id: Option<u64>,
+    /// Aberta já aqui: depois do `DROP DATABASE`, não conseguir conectar
+    /// deixaria o banco vazio.
+    session: MysqlSession,
+    session_id: Option<u64>,
+    /// O banco, quando ele existe.
+    existing: Option<Charset>,
+}
+
+async fn open(target: &DatabaseTarget, name: &str) -> Result<Opened, DatabaseError> {
+    let mut admin = connect(target, None).await?;
+    // Uma transação esquecida aberta seguraria o `DROP DATABASE` pelo prazo
+    // padrão do servidor, que é de um ano.
+    exec(&mut admin, "SET SESSION lock_wait_timeout = 120").await?;
+    let mut session = MysqlSession {
+        conn: connect(target, None).await?,
+    };
+    let session_id = connection_id(&mut session.conn).await;
+    let row = sqlx::query(
+        "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME \
+         FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?",
+    )
+    .bind(name)
+    .fetch_optional(&mut admin)
+    .await
+    .map_err(|error| DatabaseError::query(&error))?;
+    let existing = row
+        .map(|row| {
+            Ok::<_, DatabaseError>(Charset {
+                charset: required_text(&row, 0)?,
+                collation: required_text(&row, 1)?,
+            })
+        })
+        .transpose()?;
+    Ok(Opened {
+        admin_id: connection_id(&mut admin).await,
+        admin,
+        session,
+        session_id,
+        existing,
+    })
+}
+
+/// O id da sessão no servidor, como texto: o tipo da função muda entre MySQL e
+/// MariaDB. Sem ele, só não há como encerrá-la se a restauração parar.
+pub(super) async fn connection_id(conn: &mut MySqlConnection) -> Option<u64> {
+    let row = sqlx::query("SELECT CAST(CONNECTION_ID() AS CHAR)")
+        .fetch_one(conn)
+        .await
+        .ok()?;
+    text(&row, 0).ok().flatten()?.parse().ok()
+}
+
+/// Encerra a sessão administrativa largada no meio de um `DROP DATABASE`, e
+/// espera ela sair.
+///
+/// O servidor continuaria apagando: quem devolve o conteúdo disputaria a trava
+/// com ela, ou recriaria o banco para ela apagar em seguida.
+async fn end_abandoned(target: &DatabaseTarget, admin: MySqlConnection, id: Option<u64>) {
+    drop(admin);
+    let Some(id) = id else {
+        return;
+    };
+    let ended = async {
+        let mut conn = connect(target, None).await?;
+        within(LONG_STEP, end_session(&mut conn, id)).await?;
+        let _ = tokio::time::timeout(CLEANUP_STEP, conn.close()).await;
+        Ok::<_, DatabaseError>(())
+    };
+    if let Err(error) = ended.await {
+        tracing::warn!(%error, "sessão que apagava o banco não foi encerrada no servidor");
+    }
+}
+
+/// Desfaz no servidor o que uma restauração interrompida deixou: a sessão e,
+/// quando era um banco novo, ele.
+async fn clean_up(
+    target: &DatabaseTarget,
+    session_id: Option<u64>,
+    discard: Option<&str>,
+) -> Result<(), DatabaseError> {
+    let mut admin = connect(target, None).await?;
+    if let Some(id) = session_id {
+        let ended = within(CLEANUP_STEP, end_session(&mut admin, id)).await;
+        if discard.is_none() {
+            ended?;
+        } else if let Err(error) = ended {
+            // O `DROP` a seguir espera por ela e diz melhor o que ficou.
+            tracing::warn!(%error, "sessão da restauração interrompida não foi encerrada");
+        }
+    }
+    if let Some(quoted) = discard {
+        // Congelado, o servidor é descoberto aqui; vivo, apagar um banco grande
+        // demora, e desistir mandaria apagar à mão o que ele já está apagando.
+        let set = exec(&mut admin, "SET SESSION lock_wait_timeout = 120");
+        within(CLEANUP_STEP, set).await?;
+        let drop = format!("DROP DATABASE IF EXISTS {quoted}");
+        within(LONG_STEP, exec(&mut admin, &drop)).await?;
+    }
+    let _ = tokio::time::timeout(CLEANUP_STEP, admin.close()).await;
+    Ok(())
+}
+
+/// Encerra a sessão no servidor e espera ela sair. Quem chama põe o teto.
+///
+/// O servidor termina o comando em curso antes de notar que o cliente se foi,
+/// e até lá ela segura a trava que o `DROP DATABASE` seguinte pede. O `KILL`
+/// só marca a sessão: ela ainda desfaz o que estava fazendo.
+pub(super) async fn end_session(admin: &mut MySqlConnection, id: u64) -> Result<(), DatabaseError> {
+    // Recusado quando ela já saiu: quem responde é a lista abaixo.
+    let killed = exec(admin, &format!("KILL {id}")).await;
+    loop {
+        let alive = sqlx::query("SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ?")
+            .bind(id)
+            .fetch_optional(&mut *admin)
+            .await
+            .map_err(|error| DatabaseError::query(&error))?;
+        if alive.is_none() {
+            return Ok(());
+        }
+        if killed.is_err() {
+            return killed.map(|_| ());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 

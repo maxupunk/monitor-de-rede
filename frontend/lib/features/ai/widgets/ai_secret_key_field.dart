@@ -19,6 +19,7 @@ class AiSecretKeyField extends StatefulWidget {
     required this.label,
     required this.stored,
     required this.onRemove,
+    this.unreadable = false,
     this.onChanged,
   });
 
@@ -27,6 +28,9 @@ class AiSecretKeyField extends StatefulWidget {
 
   /// Há uma chave gravada na central.
   final bool stored;
+
+  /// A chave gravada não abre com a chave de cifra atual da central.
+  final bool unreadable;
 
   /// Esquece a chave gravada; vale ao salvar.
   final VoidCallback onRemove;
@@ -53,6 +57,10 @@ class _AiSecretKeyFieldState extends State<AiSecretKeyField> {
             ? 'Chave salva na central. Digite outra para trocar.'
             : null,
         helperMaxLines: 2,
+        errorText: widget.stored && widget.unreadable
+            ? 'A central não consegue mais ler a chave salva. Digite a chave de novo e salve.'
+            : null,
+        errorMaxLines: 3,
         suffixIcon: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[

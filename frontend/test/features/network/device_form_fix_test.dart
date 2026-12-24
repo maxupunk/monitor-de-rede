@@ -292,6 +292,26 @@ void main() {
     });
   });
 
+  testWidgets('sem ser administrador, o Syslog só aceita o login na hora', (
+    tester,
+  ) async {
+    await pumpWithApi(
+      tester,
+      _api(),
+      DeviceSyslogSetupPanel(
+        enabled: true,
+        loading: false,
+        accessMethod: SyslogAccessMethod.oneTimePassword,
+        canUseSavedAccess: false,
+        onToggle: (_) {},
+      ),
+      scroll: true,
+    );
+    expect(find.text('Chave SSH dedicada'), findsNothing);
+    expect(find.textContaining('é só para o administrador'), findsOneWidget);
+    expect(find.text('Protocolo'), findsOneWidget);
+  });
+
   group('resultado do Syslog automático', () {
     Future<void> show(WidgetTester tester, {required bool confirmed}) =>
         pumpWithApi(

@@ -451,13 +451,25 @@ async fn sync_device_monitor(
         Some(old) if row.name == format!("Ping {}", old.name) => format!("Ping {}", device.name),
         _ => row.name.clone(),
     };
-    if enabled == row.enabled && name == row.name && configuration == row.configuration {
+    // Desligar o monitoramento é uma escolha mesmo com o ping já parado: o
+    // horário nulo a registra, e quem o tinha pausado não o religa. O mesmo
+    // para o ping que ficou sem o que medir.
+    let turned_off =
+        (blocked || lost_target || (toggled && !device.is_monitored)) && row.next_run_at.is_some();
+    if enabled == row.enabled
+        && name == row.name
+        && configuration == row.configuration
+        && !turned_off
+    {
         return Ok(());
     }
     let mut active: monitors::ActiveModel = row.into();
     active.enabled = Set(enabled);
     active.name = Set(name);
     active.configuration = Set(configuration);
+    if turned_off {
+        active.next_run_at = Set(None);
+    }
     active.update(db).await?;
     Ok(())
 }

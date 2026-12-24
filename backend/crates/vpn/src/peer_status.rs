@@ -152,9 +152,8 @@ pub async fn sync_peers_loaded<C: ConnectionTrait + TransactionTrait>(
     vpn_server_id: i64,
 ) -> AppResult<(u64, Vec<vpn_peers::Model>)> {
     let statuses = read_status(sink, interface_name).await;
-    let mut peers = vpn_peers::Entity::find_enabled_for_server(vpn_server_id)
-        .all(db)
-        .await?;
+    let now = Utc::now();
+    let mut peers = vpn_peers::Entity::allowed_for_server(db, vpn_server_id, now).await?;
     if statuses.is_empty() || peers.is_empty() {
         return Ok((0, peers));
     }
@@ -163,7 +162,6 @@ pub async fn sync_peers_loaded<C: ConnectionTrait + TransactionTrait>(
         .map(|status| (status.public_key.as_str(), status))
         .collect();
 
-    let now = Utc::now();
     let pending: Vec<(usize, PeerChanges)> = peers
         .iter()
         .enumerate()
@@ -222,6 +220,10 @@ struct PeerChanges {
     last_seen_at: Option<DateTime<Utc>>,
 }
 
+/// Tempo que o watcher tem para aplicar a volta de um peer e publicar um dump
+/// novo (ele roda a cada 5 s).
+const STALE_DUMP_SECONDS: i64 = 15;
+
 fn compute_changes(
     peer: &vpn_peers::Model,
     status: &WgPeerStatus,
@@ -236,12 +238,18 @@ fn compute_changes(
     // Contador de RX subiu desde a leitura anterior: chegou pelo menos um
     // keepalive, então o túnel está vivo **agora** — independente de o handshake
     // ser antigo. Queda de contador significa interface reiniciada, não vida.
-    let received_new_bytes = status.bytes_rx > peer.bytes_rx;
+    //
+    // Logo depois de reativado, o dump ainda pode ser o de antes do corte: os
+    // contadores são guardados, mas não provam vida.
+    let resumed_at = peer.resumed_at.map(|value| value.to_utc());
+    let dump_is_current = resumed_at.is_none_or(|at| (now - at).num_seconds() > STALE_DUMP_SECONDS);
+    let received_new_bytes = dump_is_current && status.bytes_rx > peer.bytes_rx;
     let renegotiated = match (last_handshake_at, previous_handshake) {
         (Some(_), None) => true,
         (Some(current), Some(previous)) => current > previous,
         _ => false,
-    };
+    } && resumed_at
+        .is_none_or(|at| last_handshake_at.is_some_and(|handshake| handshake > at));
     let last_seen_at = (received_new_bytes || renegotiated).then_some(now);
 
     let changed = status.bytes_rx != peer.bytes_rx
@@ -322,6 +330,10 @@ PUB-B\tPSK-B\t(none)\t(none)\t0\t0\t0\toff";
             last_connection_status: None,
             created_at: now.into(),
             updated_at: now.into(),
+            expires_at: None,
+            suspended_at: None,
+            paused_monitor_ids: None,
+            resumed_at: None,
         }
     }
 
@@ -363,6 +375,24 @@ PUB-B\tPSK-B\t(none)\t(none)\t0\t0\t0\toff";
         let changes = compute_changes(&peer(100, Some(3_600)), &status(100, Some(now)), now)
             .expect("houve mudança");
         assert_eq!(changes.last_seen_at, Some(now));
+    }
+
+    #[test]
+    fn dump_de_antes_do_corte_nao_prova_vida() {
+        let volta = Utc::now();
+        let mut linha = peer(100, None);
+        linha.resumed_at = Some(volta.into());
+        let antigo = Some(volta - Duration::seconds(40));
+        let em = |segundos| volta + Duration::seconds(segundos);
+
+        let changes = compute_changes(&linha, &status(200, antigo), em(4)).expect("mudou");
+        assert_eq!(changes.bytes_rx, 200, "o contador é guardado");
+        assert_eq!(changes.last_seen_at, None);
+        // Handshake novo prova na hora; bytes, depois que o dump é o atual.
+        let changes = compute_changes(&linha, &status(100, Some(em(3))), em(4)).expect("mudou");
+        assert_eq!(changes.last_seen_at, Some(em(4)));
+        let changes = compute_changes(&linha, &status(200, antigo), em(20)).expect("mudou");
+        assert_eq!(changes.last_seen_at, Some(em(20)));
     }
 
     #[test]

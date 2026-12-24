@@ -8,6 +8,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -41,8 +42,12 @@ use super::{executor::CommandExecutor, outbox::Outbox, tunnel::TunnelOpener};
 
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTBOX_FLUSH: Duration = Duration::from_secs(5);
-/// Quantos eventos do buffer offline são enfileirados por ciclo sem bloquear a leitura.
-const OUTBOX_BATCH: usize = 32;
+/// Entregas enviadas e ainda não confirmadas. Metade da fila de saída: esvaziar
+/// o buffer depois de uma queda sempre deixa vaga para as respostas.
+const DELIVERY_WINDOW: usize = 32;
+/// O mesmo limite em bytes: o controle passa na frente das pontes, e um buffer
+/// grande não pode segurar um backup.
+const DELIVERY_WINDOW_BYTES: usize = 512 * 1024;
 /// Pedidos rápidos simultâneos (monitores, listagens, ações Docker, plugins).
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 /// Operações longas/de stream simultâneas (`FollowLogs`, `ImageBuild`, `StackDeploy`, etc.)
@@ -112,7 +117,7 @@ pub enum SessionError {
     Closed,
 }
 
-/// Como um resultado se refaz em evento se a resposta não puder sair.
+/// Como o resultado vira a entrega confirmada que o leva à central.
 enum Replay {
     Monitor { monitor_id: i64, task_id: String },
     Discovery { run_id: i64, task_id: String },
@@ -134,7 +139,7 @@ impl Replay {
         }
     }
 
-    fn event(self, result: Result<Value, RemoteError>) -> Option<AgentEvent> {
+    fn event(self, result: &Result<Value, RemoteError>) -> Option<AgentEvent> {
         match (self, result) {
             (
                 Self::Monitor {
@@ -142,7 +147,7 @@ impl Replay {
                     task_id,
                 },
                 Ok(value),
-            ) => serde_json::from_value::<CheckResult>(value)
+            ) => CheckResult::deserialize(value)
                 .ok()
                 .map(|result| AgentEvent::MonitorResult {
                     monitor_id,
@@ -151,8 +156,8 @@ impl Replay {
                 }),
             (Self::Discovery { run_id, task_id }, result) => {
                 let (hosts, error) = match result {
-                    Ok(value) => (serde_json::from_value(value).unwrap_or_default(), None),
-                    Err(error) => (Vec::new(), Some(error.message)),
+                    Ok(value) => (Vec::deserialize(value).unwrap_or_default(), None),
+                    Err(error) => (Vec::new(), Some(error.message.clone())),
                 };
                 Some(AgentEvent::DiscoveryResult {
                     result: Box::new(ProbeDiscoveryResultPayload {
@@ -287,6 +292,9 @@ pub async fn run_with_shutdown(
     let mut live_interval = welcome.live_interval_ms;
     let mut live_ticks: u32 = 0;
     let mut live_timer = live_ticker(live_interval);
+    // Nada foi enviado **nesta** conexão: o que a anterior mandou e a central
+    // não confirmou sai de novo.
+    let mut last_sent: u64 = 0;
     let mut flush_timer = tokio::time::interval(OUTBOX_FLUSH);
     flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -371,6 +379,10 @@ pub async fn run_with_shutdown(
                         }
                         tunnel_routes.remove(&envelope.id);
                     }
+                    Body::DeliveryAck { seq } => {
+                        deps.outbox.ack_through(seq.min(last_sent));
+                        last_sent = send_deliveries(&deps.outbox, &envelopes, last_sent);
+                    }
                     _ => {}
                 }
             }
@@ -388,8 +400,12 @@ pub async fn run_with_shutdown(
             () = live.finished() => {
                 live.collected(live_interval > 0);
             }
+            () = deps.outbox.pushed() => {
+                last_sent = send_deliveries(&deps.outbox, &envelopes, last_sent);
+            }
             _ = flush_timer.tick() => {
-                flush_outbox_step(&deps.outbox, &envelopes);
+                deps.outbox.save_acks();
+                last_sent = send_deliveries(&deps.outbox, &envelopes, last_sent);
             }
         }
     }
@@ -527,25 +543,45 @@ async fn publish_live(
     }
 }
 
-/// Despacha um lote pequeno do buffer offline sem bloquear o laço de leitura.
-/// Eventos só saem do disco depois de aceitos pela fila de saída.
-fn flush_outbox_step(outbox: &Outbox, envelopes: &mpsc::Sender<Envelope>) {
-    let pending = outbox.peek_batch(OUTBOX_BATCH);
-    if pending.is_empty() {
-        return;
-    }
-    let mut sent = Vec::with_capacity(pending.len());
-    for (seq, event) in pending {
-        if envelopes
-            .try_send(Envelope::new(Body::Event { event }))
-            .is_ok()
-        {
-            sent.push(seq);
-        } else {
+/// Envia o que cabe na janela sem bloquear o laço de leitura e devolve a última
+/// sequência enviada. Nada sai do buffer aqui: quem tira é a confirmação.
+fn send_deliveries(outbox: &Outbox, envelopes: &mpsc::Sender<Envelope>, last_sent: u64) -> u64 {
+    let mut sent = last_sent;
+    for pending in outbox.next_batch(last_sent, DELIVERY_WINDOW, DELIVERY_WINDOW_BYTES) {
+        let delivery = Envelope::reply(
+            pending.id,
+            Body::Delivery {
+                seq: pending.seq,
+                event: pending.event,
+            },
+        );
+        if envelopes.try_send(delivery).is_err() {
             break;
         }
+        sent = pending.seq;
     }
-    outbox.ack(&sent);
+    sent
+}
+
+/// Monitor e varredura chegam à central só pela entrega confirmada: o resultado
+/// vai ao buffer antes de o pedido ser respondido, e a resposta vira um aviso
+/// de fim (`null`). Um caminho só — os dois juntos gravariam em paralelo.
+async fn hand_over(
+    outbox: &Outbox,
+    replay: Replay,
+    result: Result<Value, RemoteError>,
+) -> Result<Value, RemoteError> {
+    let Some(event) = replay.event(&result) else {
+        return result;
+    };
+    if outbox.push(event).await {
+        Ok(Value::Null)
+    } else {
+        Err(RemoteError::new(
+            ErrorCode::Validation,
+            "O resultado é grande demais para o canal: divida a faixa da varredura",
+        ))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -643,42 +679,24 @@ async fn handle_request(
         let _ = forward.await;
     }
     let _ = finished.send(id);
-    if session_closed.is_cancelled() {
-        // O canal caiu (ou o agente encerra) com o pedido em curso: o
-        // resultado pronto vai para o buffer offline e sai na próxima
-        // conexão. Só o erro do próprio cancelamento é descartado.
-        let cancelled_error = token.is_cancelled() && result.is_err();
-        if !cancelled_error {
-            if let Some(event) = replay.event(result) {
-                deps.outbox.push(event).await;
-            }
-        }
+    if token.is_cancelled() && (result.is_err() || !session_closed.is_cancelled()) {
+        // Cancelado pela central, que já desistiu — ou é só o erro do próprio
+        // cancelamento, porque o canal caiu. Timeout local não cancela `token`
+        // e ainda avisa a central.
         return;
     }
-    // Cancelado pela central: ela já desistiu, não há resposta. Timeout
-    // local não cancela `token` e ainda avisa a central.
-    if token.is_cancelled() {
-        return;
-    }
+    let result = hand_over(&deps.outbox, replay, result).await;
     if mutates && result.is_ok() {
         refresh.notify_one();
     }
-    let response = Envelope::reply(
-        id,
-        Body::Response {
-            outcome: result.into(),
-        },
-    );
-    if let Err(mpsc::error::SendError(envelope)) = envelopes.send(response).await {
-        // O canal caiu com o resultado pronto: recupera o valor sem clonar no
-        // caminho feliz e guarda para a próxima conexão.
-        if let Body::Response { outcome } = envelope.body {
-            let result: Result<Value, RemoteError> = outcome.into();
-            if let Some(event) = replay.event(result) {
-                deps.outbox.push(event).await;
-            }
-        }
-    }
+    let _ = envelopes
+        .send(Envelope::reply(
+            id,
+            Body::Response {
+                outcome: result.into(),
+            },
+        ))
+        .await;
 }
 
 /// Entrega um quadro binário cru à ponte dele sem descomprimir no laço do
@@ -1286,16 +1304,217 @@ mod tests {
         let saved = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if !outbox.is_empty() {
-                    return outbox.drain();
+                    return outbox.next_batch(0, 10, usize::MAX);
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("o resultado pronto não pode se perder");
+        assert_eq!(saved.len(), 1);
         assert!(matches!(
-            saved.as_slice(),
-            [AgentEvent::MonitorResult { monitor_id: 42, .. }]
+            saved[0].event,
+            AgentEvent::MonitorResult { monitor_id: 42, .. }
         ));
+    }
+
+    type Wire = (
+        mpsc::Sender<WireFrame>,
+        mpsc::Receiver<WireFrame>,
+        tokio::task::JoinHandle<Result<Welcome, SessionError>>,
+    );
+
+    /// Uma conexão já apresentada, com o teste no lugar da central.
+    async fn connected(outbox: &Arc<Outbox>) -> Wire {
+        let (to_agent, incoming) = mpsc::channel(16);
+        let (outgoing, mut from_agent) = mpsc::channel(16);
+        let deps = SessionDeps {
+            executor: Arc::new(ListsNothing),
+            outbox: outbox.clone(),
+            live: Arc::new(NoLiveSource),
+            tunnels: Arc::new(NoTunnels),
+        };
+        let agent = tokio::spawn(run(deps, hello(), incoming, outgoing));
+        from_agent.recv().await.expect("hello");
+        to_agent
+            .send(text(&Envelope::new(Body::Welcome(Welcome {
+                probe_id: 1,
+                name: "srv".into(),
+                live_interval_ms: 0,
+            }))))
+            .await
+            .expect("welcome");
+        (to_agent, from_agent, agent)
+    }
+
+    async fn deliveries(
+        from_agent: &mut mpsc::Receiver<WireFrame>,
+        count: usize,
+    ) -> Vec<(Uuid, u64)> {
+        let mut received = Vec::new();
+        while received.len() < count {
+            let frame = tokio::time::timeout(Duration::from_secs(2), from_agent.recv())
+                .await
+                .expect("entrega a tempo");
+            let Some(WireFrame::Text(raw)) = frame else {
+                panic!("canal encerrado");
+            };
+            let envelope = Envelope::decode(&raw).expect("quadro");
+            if let Body::Delivery { seq, .. } = envelope.body {
+                received.push((envelope.id, seq));
+            }
+        }
+        received
+    }
+
+    async fn outbox_with(count: i64) -> Arc<Outbox> {
+        let outbox = Arc::new(Outbox::in_memory(1_000));
+        for run_id in 0..count {
+            outbox
+                .push(AgentEvent::DiscoveryResult {
+                    result: Box::new(ProbeDiscoveryResultPayload {
+                        run_id,
+                        task_id: None,
+                        hosts: Vec::new(),
+                        error: None,
+                    }),
+                })
+                .await;
+        }
+        outbox
+    }
+
+    #[tokio::test]
+    async fn resultado_vai_ao_buffer_antes_da_resposta_e_sobrevive_a_queda() {
+        let outbox = Arc::new(Outbox::in_memory(10));
+        let (to_agent, incoming) = mpsc::channel(16);
+        let (outgoing, mut from_agent) = mpsc::channel(16);
+        let deps = SessionDeps {
+            executor: Arc::new(SlowMonitor),
+            outbox: outbox.clone(),
+            live: Arc::new(NoLiveSource),
+            tunnels: Arc::new(NoTunnels),
+        };
+        let agent = tokio::spawn(run(deps, hello(), incoming, outgoing));
+        from_agent.recv().await.expect("hello");
+        to_agent
+            .send(text(&Envelope::new(Body::Welcome(Welcome {
+                probe_id: 1,
+                name: "srv".into(),
+                live_interval_ms: 0,
+            }))))
+            .await
+            .expect("welcome");
+        let request = Envelope::new(Body::Request {
+            deadline_ms: 5_000,
+            command: Command::Monitor {
+                task: agent_protocol::probes::ProbeTask {
+                    id: "t-1".into(),
+                    monitor_id: 42,
+                    task_type: "ping".into(),
+                    timeout_ms: 1_000,
+                    payload: Value::Null,
+                },
+            },
+        });
+        to_agent.send(text(&request)).await.expect("pedido");
+        let (mut delivered, mut answered) = (false, false);
+        while !(delivered && answered) {
+            let frame = tokio::time::timeout(Duration::from_secs(2), from_agent.recv()).await;
+            let Ok(Some(WireFrame::Text(raw))) = frame else {
+                panic!("resultado a tempo");
+            };
+            match Envelope::decode(&raw).expect("quadro").body {
+                Body::Delivery { .. } => delivered = true,
+                Body::Response { outcome } => {
+                    answered = true;
+                    assert_eq!(outcome, Outcome::Ok { value: Value::Null });
+                }
+                _ => {}
+            }
+        }
+        // Respondido e entregue, mas não confirmado: a queda não o perde.
+        drop(to_agent);
+        let _ = tokio::time::timeout(Duration::from_secs(2), agent).await;
+        assert_eq!(outbox.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn falha_de_varredura_e_entregue_e_a_de_monitor_so_respondida() {
+        let outbox = Outbox::in_memory(10);
+        let failure = || Err(RemoteError::timeout());
+        let discovery = Replay::Discovery {
+            run_id: 1,
+            task_id: "d-1".into(),
+        };
+        assert!(hand_over(&outbox, discovery, failure()).await.is_ok());
+        assert_eq!(outbox.len(), 1);
+        let monitor = Replay::Monitor {
+            monitor_id: 1,
+            task_id: "t-1".into(),
+        };
+        assert!(hand_over(&outbox, monitor, failure()).await.is_err());
+        assert_eq!(outbox.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn o_que_a_central_nao_confirmou_sai_de_novo_com_a_mesma_identidade() {
+        let outbox = outbox_with(3).await;
+        let (to_agent, mut from_agent, agent) = connected(&outbox).await;
+        let first = deliveries(&mut from_agent, 3).await;
+        to_agent
+            .send(text(&Envelope::new(Body::DeliveryAck { seq: first[0].1 })))
+            .await
+            .expect("confirmação");
+        // O canal cai com duas entregas escritas no socket e não confirmadas.
+        drop(to_agent);
+        let _ = tokio::time::timeout(Duration::from_secs(2), agent).await;
+        assert_eq!(outbox.len(), 2);
+
+        let (_to_agent, mut from_agent, _agent) = connected(&outbox).await;
+        assert_eq!(deliveries(&mut from_agent, 2).await, first[1..]);
+    }
+
+    #[tokio::test]
+    async fn a_janela_espera_a_confirmacao_e_o_controle_continua_livre() {
+        let total = DELIVERY_WINDOW + 5;
+        let outbox = outbox_with(i64::try_from(total).expect("total")).await;
+        let (to_agent, mut from_agent, _agent) = connected(&outbox).await;
+        let first = deliveries(&mut from_agent, DELIVERY_WINDOW).await;
+
+        // Janela cheia: o próximo quadro é a resposta, não outra entrega.
+        let request = Envelope::new(Body::Request {
+            deadline_ms: 5_000,
+            command: Command::Docker {
+                call: DockerCall::ListContainers,
+            },
+        });
+        to_agent.send(text(&request)).await.expect("pedido");
+        let Some(WireFrame::Text(raw)) = from_agent.recv().await else {
+            panic!("resposta");
+        };
+        let answer = Envelope::decode(&raw).expect("quadro");
+        assert_eq!(answer.id, request.id);
+
+        let last = first.last().expect("lote").1;
+        to_agent
+            .send(text(&Envelope::new(Body::DeliveryAck { seq: last })))
+            .await
+            .expect("confirmação");
+        assert_eq!(deliveries(&mut from_agent, 5).await.len(), 5);
+        assert_eq!(outbox.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn confirmacao_alem_do_enviado_nao_apaga_o_que_nao_saiu() {
+        let outbox = outbox_with(i64::try_from(DELIVERY_WINDOW + 3).expect("total")).await;
+        let (to_agent, mut from_agent, _agent) = connected(&outbox).await;
+        deliveries(&mut from_agent, DELIVERY_WINDOW).await;
+        to_agent
+            .send(text(&Envelope::new(Body::DeliveryAck { seq: u64::MAX })))
+            .await
+            .expect("confirmação");
+        assert_eq!(deliveries(&mut from_agent, 3).await.len(), 3);
+        assert_eq!(outbox.len(), 3);
     }
 }

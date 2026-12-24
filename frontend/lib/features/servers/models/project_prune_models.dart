@@ -75,17 +75,76 @@ class ProjectPrunePlan {
       );
 }
 
-/// O resultado da limpeza.
+/// Uma limpeza de resíduo em segundo plano: o andamento e, no fim, o resultado.
 @immutable
-class ProjectPruneOutcome {
-  const ProjectPruneOutcome({required this.removed, required this.freedBytes});
+class ProjectPruneRun {
+  const ProjectPruneRun({
+    required this.runId,
+    required this.hostKey,
+    required this.project,
+    required this.state,
+    this.stage = 'preparing',
+    this.removed = 0,
+    this.freedBytes = 0,
+    this.error,
+    this.startedBy,
+    this.startedAt,
+    this.finishedAt,
+  });
 
+  final String runId;
+  final String hostKey;
+  final String project;
+
+  /// `running`, `succeeded`, `failed` ou [lostState].
+  final String state;
+
+  /// `preparing` ou `removing`.
+  final String stage;
   final int removed;
   final int freedBytes;
+  final String? error;
+  final String? startedBy;
+  final String? startedAt;
+  final String? finishedAt;
 
-  factory ProjectPruneOutcome.fromJson(Map<String, dynamic> json) =>
-      ProjectPruneOutcome(
+  /// A conexão caiu no meio: não se sabe como terminou.
+  static const String lostState = 'lost';
+
+  bool get isRunning => state == 'running';
+  bool get succeeded => state == 'succeeded';
+  bool get isLost => state == lostState;
+
+  ProjectPruneRun asLost() => ProjectPruneRun(
+    runId: runId,
+    hostKey: hostKey,
+    project: project,
+    state: lostState,
+    stage: stage,
+    startedBy: startedBy,
+    startedAt: startedAt,
+  );
+
+  /// Nulo sem o que a identifica.
+  static ProjectPruneRun? tryFromJson(Map<String, dynamic> json) {
+    final run = ProjectPruneRun.fromJson(json);
+    return run.runId.isEmpty || run.hostKey.isEmpty || run.project.isEmpty
+        ? null
+        : run;
+  }
+
+  factory ProjectPruneRun.fromJson(Map<String, dynamic> json) =>
+      ProjectPruneRun(
+        runId: (json['runId'] as String?) ?? '',
+        hostKey: (json['hostKey'] as String?) ?? '',
+        project: (json['project'] as String?) ?? '',
+        state: (json['state'] as String?) ?? 'running',
+        stage: (json['stage'] as String?) ?? 'preparing',
         removed: parseIntOrNull(json['removed']) ?? 0,
         freedBytes: parseIntOrNull(json['freedBytes']) ?? 0,
+        error: json['error'] as String?,
+        startedBy: json['startedBy'] as String?,
+        startedAt: json['startedAt'] as String?,
+        finishedAt: json['finishedAt'] as String?,
       );
 }

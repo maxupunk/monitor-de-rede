@@ -112,3 +112,29 @@ pasta".
 A imagem auxiliar só tem o `busybox`, sem os atalhos dos comandos. Os scripts
 chamavam `rm`, `du`, `cut` e `head` direto e a remoção não apagava nada; agora
 usam `busybox <comando>`.
+
+## Adendo (2026-12-23) — A limpeza roda em segundo plano
+
+`POST .../prune` confere o que dá para recusar na hora (nome digitado, forma do
+token, `cleanup`, impedimentos do banco) e volta com `202`. O resto — entregar a
+imagem auxiliar, a prévia refeita no agente e a remoção — segue em segundo
+plano (`project_prune/jobs.rs`). O andamento e o resultado vão pelo SSE no
+snapshot `docker:project-prune`, um por projeto: a tela pode ser fechada e
+reaberta. O último resultado fica 24 h.
+
+- **Uma por projeto**, em qualquer processo da central (`409` na segunda): uma
+  trava consultiva do PostgreSQL por projeto (`Coordination::exclusive`) e, no
+  agente, a mesma vez do deploy (`docker/project_turn.rs`), que só é solta quando
+  o auxiliar acaba — mesmo que a central tenha desistido.
+- **Sem dono, não fica "em andamento":** quem acompanha dá sinal a cada 10 s; sem
+  ele por 2 min, a limpeza deixa de travar o projeto e a tela pede outra prévia.
+- **Nunca junto com um deploy ou uma migração do mesmo projeto.** Projeto do
+  deploy contínuo ou preso a uma migração é recusado, no pedido e de novo antes
+  de remover; a migração recusa a origem ou o destino em limpeza, na conferência
+  e ao executar; o despachante deixa o deploy na fila até a limpeza acabar.
+- **Central reiniciada no meio:** o agente termina o que recebeu, mas o
+  andamento se perde — não há tabela para isto. A tela diz que não sabe como
+  terminou e pede uma prévia, que mostra o que sobrou. O pedido já está na
+  auditoria.
+- `DockerCall::ProjectActivity` (protocolo 13, só leitura) deixa a central ver uma
+  limpeza que o agente ainda executa sem ela.

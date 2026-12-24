@@ -596,9 +596,7 @@ async fn local_storage(request: &TestServer) -> i64 {
 #[tokio::test]
 #[serial]
 async fn conexao_em_uso_nao_sai_e_a_com_copias_nao_troca_de_sgbd() {
-    use netmonitor_servers::databases::{
-        backups::acquire_exclusive, jobs::DatabaseJobKind, DatabaseEngine,
-    };
+    use netmonitor_servers::databases::{jobs::DatabaseJobKind, turn, DatabaseEngine};
     let root = tempfile::tempdir().unwrap();
     std::env::set_var("STORAGE_LOCAL_ROOT", root.path());
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
@@ -631,7 +629,7 @@ async fn conexao_em_uso_nao_sai_e_a_com_copias_nao_troca_de_sgbd() {
         assert!(refused.text().contains("PostgreSQL"), "{}", refused.text());
 
         for kind in [DatabaseJobKind::Backup, DatabaseJobKind::Restore] {
-            let running = acquire_exclusive(kind, id).unwrap();
+            let running = turn::acquire(&ctx.db, kind, id).await.unwrap();
             let busy = request.delete(&url).await;
             assert_eq!(busy.status_code(), 409, "{}", busy.text());
             assert!(busy.text().contains("removê-la"), "{}", busy.text());

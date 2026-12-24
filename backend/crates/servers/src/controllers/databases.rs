@@ -32,7 +32,7 @@ use crate::{
     },
     dtos::databases::{
         DatabaseConnectionInput, DatabaseContainerLinkInput, DatabaseContainerResolveInput,
-        DatabaseProbeInput, DatabaseRestoreInput,
+        DatabaseJobCancelInput, DatabaseProbeInput, DatabaseRestoreInput,
     },
     views::databases::{
         DatabaseBackupImportResponse, DatabaseBackupResponse, DatabaseConnectionResponse,
@@ -398,6 +398,35 @@ async fn run_backup(
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
+/// "Cancelar" um backup ou uma restauração em andamento. Responde `202` com o
+/// estado de agora; o "cancelando" e o fim chegam pelo SSE.
+async fn cancel_job(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+    Json(input): Json<DatabaseJobCancelInput>,
+) -> AppResult<Response> {
+    let user = netmonitor_core::audit::authenticated_user(&ctx, &headers).await?;
+    let reply = jobs::request_cancel(&ctx, &job_id, &user.name, input.window)?;
+    let job = reply.snapshot;
+    if reply.sent {
+        let row = service::find(&ctx.db, job.connection_id).await?;
+        let what = match job.kind {
+            DatabaseJobKind::Backup => "do backup",
+            DatabaseJobKind::Restore => "da restauração",
+        };
+        audit(
+            &ctx,
+            &headers,
+            AuditAction::Execute,
+            (row.id, &row.name),
+            format!("Cancelamento {what} da conexão '{}' pedido", row.name),
+        )
+        .await;
+    }
+    Ok((StatusCode::ACCEPTED, Json(job)).into_response())
+}
+
 async fn restore(
     State(ctx): State<AppContext>,
     headers: HeaderMap,
@@ -446,4 +475,5 @@ pub fn routes() -> Routes {
         )
         .add("/{id}/container/follow", post(follow_container))
         .add("/backups/{backup_id}/restore", post(restore))
+        .add("/jobs/{job_id}/cancel", post(cancel_job))
 }

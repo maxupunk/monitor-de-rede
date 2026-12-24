@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/servers/models/docker_transfer_models.dart';
+import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_transfers_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_transfer_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
@@ -122,6 +123,36 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
     );
   }
 
+  Future<void> _abort() async {
+    final transfer = widget.transfer;
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Cancelar a migração?',
+      message: dockerTransferCancelEffect(transfer),
+      confirmLabel: 'Cancelar migração',
+      cancelLabel: 'Continuar migrando',
+      tone: SemanticTone.warning,
+      icon: Icons.cancel_outlined,
+    );
+    if (!confirmed || !mounted) return;
+    await _run(() => _notifier.abort(transfer.id), 'Cancelando a migração…');
+  }
+
+  Future<void> _dropCleanup() async {
+    final transfer = widget.transfer;
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Encerrar sem limpar o destino?',
+      message: dockerTransferDropEffect(transfer),
+      confirmLabel: 'Encerrar sem limpar',
+      cancelLabel: 'Continuar tentando',
+      tone: SemanticTone.error,
+      icon: Icons.warning_amber_rounded,
+    );
+    if (!confirmed || !mounted) return;
+    await _run(() => _notifier.dropCleanup(transfer.id), 'Encerrando…');
+  }
+
   Future<void> _undo() async {
     final transfer = widget.transfer;
     final confirmed = await showConfirmActionDialog(
@@ -195,7 +226,18 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
             ),
           ),
           const SizedBox(height: 12),
-          if (transfer.status == 'running' || transfer.status == 'failed') ...[
+          if (isCancellingTransfer(transfer) &&
+              !isTransferPending(transfer)) ...[
+            _Working(
+              text: transfer.finishedAt == null
+                  ? 'Cancelando: a central desfaz o que a migração fez e '
+                        'devolve a origem. Acompanhe no console.'
+                  : 'A migração foi cancelada, mas a origem ainda não voltou. A '
+                        'central tenta de novo sozinha, a cada poucos minutos.',
+            ),
+            const SizedBox(height: 12),
+          ] else if (transfer.status == 'running' ||
+              transfer.status == 'failed') ...[
             DockerTransferSteps(transfer: transfer),
             const SizedBox(height: 12),
           ],
@@ -224,15 +266,18 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
           if (transfer.error != null && transfer.error!.isNotEmpty) ...[
             NestedPanel(
               // Agendada: o motivo da espera, não uma falha.
-              tone: transfer.status == 'scheduled'
-                  ? SemanticTone.warning
-                  : SemanticTone.error,
+              tone: switch (transfer.status) {
+                'scheduled' => SemanticTone.warning,
+                'cancelled' || 'undone' => SemanticTone.info,
+                _ => SemanticTone.error,
+              },
               child: Text(transfer.error!),
             ),
             const SizedBox(height: 12),
           ],
           ..._decision(context, transfer, busy),
           if (widget.canDecide &&
+              !isTransferHalfUndone(transfer) &&
               const <String>{
                 'awaiting_decision',
                 'source_retired',
@@ -266,6 +311,180 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
     );
   }
 
+  /// O que dá para fazer numa que parou com dúvida: nenhuma fica sem botão.
+  List<Widget> _pendingActions(DockerTransferView transfer) => <Widget>[
+    SymmetricalActionBar(
+      children: <Widget>[
+        FilledButton.icon(
+          onPressed: () => _run(
+            () => _notifier.retryPending(transfer.id),
+            'Tentando de novo…',
+          ),
+          icon: const Icon(Icons.refresh, size: 18),
+          label: const Text('Tentar agora'),
+        ),
+        if (isTransferSourceLost(transfer))
+          _ToneButton(
+            tone: SemanticTone.warning,
+            icon: Icons.check_circle_outline,
+            label: 'Ficar com o destino',
+            onPressed: _keepTarget,
+          ),
+        if (!isTransferCleanupPending(transfer))
+          _ToneButton(
+            tone: SemanticTone.error,
+            icon: Icons.settings_backup_restore,
+            label: 'Religar a origem assim mesmo',
+            onPressed: _forceSource,
+          ),
+        _ToneButton(
+          tone: SemanticTone.error,
+          icon: Icons.link_off,
+          label: 'Encerrar sem limpar o destino',
+          onPressed: _dropCleanup,
+        ),
+      ],
+    ),
+    const SizedBox(height: 8),
+  ];
+
+  /// Com o desfazer pela metade a origem pode ser a única cópia: nada de
+  /// derrubá-la nem de removê-la.
+  List<Widget> _halfUndoneActions(DockerTransferView transfer) => <Widget>[
+    ..._reviveAction(transfer),
+    NestedPanel(
+      tone: SemanticTone.warning,
+      child: Text(
+        transfer.spec.targetGone
+            ? '${transfer.targetProject} já saiu do ar em '
+                  '${transfer.targetHostName}. Falta terminar de desfazer: '
+                  'conferir a origem em ${transfer.sourceHostName} e limpar o '
+                  'que foi copiado.'
+            : 'O desfazer foi interrompido. A central termina sozinha quando os '
+                  'dois servidores responderem.',
+      ),
+    ),
+    const SizedBox(height: 12),
+    SymmetricalActionBar(
+      children: <Widget>[
+        FilledButton.icon(
+          onPressed: _undo,
+          icon: const Icon(Icons.undo, size: 18),
+          label: const Text('Desfazer de novo'),
+        ),
+        if (transfer.status == 'awaiting_decision' && transfer.spec.targetGone)
+          _ToneButton(
+            tone: SemanticTone.error,
+            icon: Icons.link_off,
+            label: 'Encerrar sem limpar o destino',
+            onPressed: _dropCleanup,
+          ),
+      ],
+    ),
+    const SizedBox(height: 8),
+  ];
+
+  Future<void> _keepTarget() async {
+    final transfer = widget.transfer;
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Ficar com o destino?',
+      message:
+          '${transfer.targetProject} em ${transfer.targetHostName} passa a ser '
+          'o que vale, e a migração termina. O que resta da origem em '
+          '${transfer.sourceHostName} continua parado. Confira antes se o '
+          'destino está funcionando e com os dados.',
+      confirmLabel: 'Ficar com o destino',
+      tone: SemanticTone.warning,
+      icon: Icons.check_circle_outline,
+    );
+    if (!confirmed || !mounted) return;
+    await _run(() => _notifier.keepTarget(transfer.id), 'Encerrando…');
+  }
+
+  Future<void> _forceSource() async {
+    final transfer = widget.transfer;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (_) => _RiskDialog(
+        title: 'Religar a origem assim mesmo?',
+        message:
+            'A central não tem certeza de que ${transfer.targetProject} parou '
+            'em ${transfer.targetHostName}. A origem volta a rodar em '
+            '${transfer.sourceHostName} agora, e a central segue tentando '
+            'tirar o destino do ar.',
+      ),
+    );
+    if (accepted != true || !mounted) return;
+    await _run(() => _notifier.forceSource(transfer.id), 'Religando a origem…');
+  }
+
+  Future<void> _reviveSource() async {
+    final transfer = widget.transfer;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (_) => _RiskDialog(
+        title: 'Religar a origem?',
+        message:
+            '${transfer.targetHostName} está fora do ar. A origem volta a rodar '
+            'em ${transfer.sourceHostName} com os dados de quando parou: o que '
+            'foi gravado no destino depois disso não está nela. Quando o '
+            'servidor voltar, os containers do destino saem do ar, e os '
+            'volumes dele ficam guardados.',
+      ),
+    );
+    if (accepted != true || !mounted) return;
+    await _run(
+      () => _notifier.reviveSource(transfer.id),
+      'Religando a origem…',
+    );
+  }
+
+  /// O destino está fora do alcance: servidor removido da central, agente
+  /// desconectado ou Docker sem responder. Sem a lista de servidores, não se
+  /// afirma.
+  bool _targetOffline(DockerTransferView transfer) => ref.watch(
+    dockerProvider.select((s) {
+      if (!s.hostsLoaded) return false;
+      final host = s.hosts
+          .where((h) => h.key == transfer.targetHostKey)
+          .firstOrNull;
+      return host == null ||
+          !host.online ||
+          !host.dockerAvailable ||
+          s.hostStates[host.key]?.status?.available == false;
+    }),
+  );
+
+  List<Widget> _reviveAction(DockerTransferView transfer) =>
+      _targetOffline(transfer)
+      ? <Widget>[
+          NestedPanel(
+            tone: SemanticTone.error,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  '${transfer.targetHostName} está fora do ar. Se ele não '
+                  'volta logo, a origem pode assumir de novo.',
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: _ToneButton(
+                    tone: SemanticTone.error,
+                    icon: Icons.settings_backup_restore,
+                    label: 'Religar a origem',
+                    onPressed: _reviveSource,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+        ]
+      : const <Widget>[];
+
   List<Widget> _decision(
     BuildContext context,
     DockerTransferView transfer,
@@ -274,30 +493,35 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
     if (!widget.canDecide) return const <Widget>[];
     if (busy) {
       return const <Widget>[
-        NestedPanel(
-          tone: SemanticTone.info,
-          child: Row(
-            children: <Widget>[
-              SizedBox.square(
-                dimension: 18,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              ),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Executando a sua decisão nos servidores… Acompanhe no '
-                  'console.',
-                ),
-              ),
-            ],
-          ),
+        _Working(
+          text:
+              'Executando a sua decisão nos servidores… Acompanhe no '
+              'console.',
         ),
         SizedBox(height: 8),
       ];
     }
     switch (transfer.status) {
+      case _ when isTransferHalfUndone(transfer):
+        return _halfUndoneActions(transfer);
+      case 'running' when isTransferPending(transfer):
+        return _pendingActions(transfer);
+      case 'running' when canCancelTransfer(transfer):
+        return <Widget>[
+          Align(
+            alignment: Alignment.centerLeft,
+            child: _ToneButton(
+              tone: SemanticTone.warning,
+              icon: Icons.cancel_outlined,
+              label: 'Cancelar migração',
+              onPressed: _abort,
+            ),
+          ),
+          const SizedBox(height: 8),
+        ];
       case 'awaiting_decision':
         return <Widget>[
+          if (transfer.isMove) ..._reviveAction(transfer),
           NestedPanel(
             tone: SemanticTone.warning,
             child: Column(
@@ -352,6 +576,7 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
       case 'source_retired':
         final expired = dockerTransferRetentionExpired(transfer);
         return <Widget>[
+          ..._reviveAction(transfer),
           NestedPanel(
             tone: expired ? SemanticTone.warning : SemanticTone.caution,
             child: Column(
@@ -407,6 +632,28 @@ class _DockerTransferCardState extends ConsumerState<DockerTransferCard> {
         return const <Widget>[];
     }
   }
+}
+
+/// A central trabalhando nos servidores.
+class _Working extends StatelessWidget {
+  const _Working({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => NestedPanel(
+    tone: SemanticTone.info,
+    child: Row(
+      children: <Widget>[
+        const SizedBox.square(
+          dimension: 18,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+        const SizedBox(width: 10),
+        Expanded(child: Text(text)),
+      ],
+    ),
+  );
 }
 
 /// O que ainda aponta para a origem (monitores de container, alvo do deploy
@@ -584,6 +831,63 @@ class DockerTransferSteps extends StatelessWidget {
       ],
     );
   }
+}
+
+/// O termo de quem religa a origem sem a certeza de que o destino parou.
+class _RiskDialog extends StatefulWidget {
+  const _RiskDialog({required this.title, required this.message});
+
+  final String title;
+  final String message;
+
+  @override
+  State<_RiskDialog> createState() => _RiskDialogState();
+}
+
+class _RiskDialogState extends State<_RiskDialog> {
+  bool _accepted = false;
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    shape: RoundedRectangleBorder(borderRadius: AppTheme.borderRadius),
+    icon: Icon(Icons.warning_amber_rounded, color: context.colorScheme.error),
+    title: Text(widget.title),
+    content: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 440),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(widget.message),
+            const SizedBox(height: 12),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: _accepted,
+              onChanged: (value) => setState(() => _accepted = value ?? false),
+              title: const Text(
+                'Entendo que as duas cópias podem rodar e gravar dados ao '
+                'mesmo tempo',
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+    actions: <Widget>[
+      TextButton(
+        onPressed: () => Navigator.of(context).pop(false),
+        child: const Text('Voltar'),
+      ),
+      _ToneButton(
+        tone: SemanticTone.error,
+        icon: Icons.settings_backup_restore,
+        label: 'Religar a origem',
+        onPressed: _accepted ? () => Navigator.of(context).pop(true) : null,
+      ),
+    ],
+  );
 }
 
 /// Por quanto tempo guardar a origem.

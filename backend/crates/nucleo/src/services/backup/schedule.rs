@@ -10,10 +10,11 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use loco_rs::app::AppContext;
 
-use super::{copies, notify, plan};
+use super::{copies, notify, plan, running};
 use crate::{
     models::system_backup_plan,
     services::{
+        events::EventBus,
         shared::{
             errors::{AppError, AppResult},
             run_guard::RunGuard,
@@ -32,10 +33,18 @@ const TICK: Duration = Duration::from_secs(60);
 /// restart em sequência não deve disparar uma rajada de backups.
 const FIRST_TICK_DELAY: Duration = Duration::from_secs(120);
 
+/// Quanto esperar, a cada chamada, a resposta de quem ainda roda uma cópia.
+const ORPHAN_WAIT: Duration = Duration::from_secs(5);
+
 /// O ciclo, para sempre. Rotina do processo líder (ADR 024): quem o sobe é o
 /// ponto de montagem, fora do ambiente de teste — lá, quem testa chama
 /// [`run_due`] diretamente.
 pub async fn run(ctx: AppContext) {
+    if let Ok(bus) = EventBus::from_context(&ctx) {
+        if running::settle_orphans(&bus, ORPHAN_WAIT).await > 0 {
+            tracing::warn!("cópia do NetMonitor interrompida pela queda de outro processo");
+        }
+    }
     tokio::time::sleep(FIRST_TICK_DELAY).await;
     loop {
         if let Err(error) = run_due(&ctx, Utc::now()).await {
@@ -60,15 +69,23 @@ pub async fn run_plan(
     destination: &storage::service::Destination,
     trigger: &'static str,
 ) -> AppResult<copies::RunOutcome> {
-    let result = copies::run(&ctx.db, current, destination, crate::app_version()).await;
+    let result = copies::run(
+        &ctx.db,
+        current,
+        destination,
+        crate::app_version(),
+        trigger,
+        EventBus::from_context(ctx).ok(),
+    )
+    .await;
     // O resultado — inclusive a falha — já foi gravado no plano: as outras
     // abas precisam ver o novo status nos dois casos.
     plan::publish_updated(ctx).await;
     if let Err(AppError::Conflict(ref busy)) = result {
-        // Outra cópia ou uma restauração segurava a vez: nada foi tentado nem
-        // gravado no plano, e notificar "backup falhou" a cada minuto de uma
-        // restauração longa seria alarme falso.
-        tracing::info!(trigger, busy = %busy, "backup do NetMonitor adiado: outra operação em andamento");
+        // Outra cópia ou uma restauração segurava a vez — e notificar "backup
+        // falhou" a cada minuto de uma restauração longa seria alarme falso —,
+        // ou o operador cancelou, que também não é falha.
+        tracing::info!(trigger, motivo = %busy, "backup do NetMonitor não foi feito");
     } else if let Err(ref error) = result {
         tracing::warn!(%error, trigger, "backup do NetMonitor falhou");
         notify::notify_system_backup_failed(

@@ -22,7 +22,7 @@ use futures::{stream, StreamExt};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
     areas::{self, Area},
-    models::{devices, monitors},
+    models::{devices, monitors, vpn_peers},
     monitoring::{execution_guard::try_acquire_snmp_device, MonitorGroup},
     routines::{
         cadence::{is_due, DeviceCadence},
@@ -127,6 +127,13 @@ pub async fn due_unmonitored_snmp_devices(
         .filter(devices::Column::IsMonitored.eq(true))
         .all(&ctx.db)
         .await?;
+    // Peer cortado da VPN: o endereço é o do túnel, e cada tentativa seguraria
+    // o ciclo até o tempo limite.
+    let cortados = if candidatos.is_empty() {
+        HashSet::new()
+    } else {
+        vpn_peers::Entity::blocked_device_ids(&ctx.db, now).await?
+    };
     let cadence = DeviceCadence::from_context(ctx);
     Ok(candidatos
         .into_iter()
@@ -136,7 +143,7 @@ pub async fn due_unmonitored_snmp_devices(
                 .as_deref()
                 .is_some_and(|ip| !ip.trim().is_empty())
         })
-        .filter(|device| !agendados.contains(&device.id))
+        .filter(|device| !agendados.contains(&device.id) && !cortados.contains(&device.id))
         .filter(|device| {
             cadence.is_due(device.id, i64::from(device.snmp_poll_interval_seconds), now)
         })

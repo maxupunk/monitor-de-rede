@@ -6,13 +6,14 @@
 //! `interface_speed_downgrade`), podendo ser ajustadas ou desligadas pelo
 //! operador sem alterar código.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 use loco_rs::app::AppContext;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{json, Value};
 
+use super::service::SyncedInterface;
 use crate::central::Central;
 use netmonitor_core::{
     alerts::{
@@ -25,6 +26,23 @@ use netmonitor_core::{
     monitoring::link_speed::format_speed,
     shared::errors::AppResult,
 };
+
+/// O estado anterior que serve de comparação para esta leitura.
+///
+/// A porta que estava desligada no equipamento e voltou ligada sem link não
+/// caiu: ela ainda não subiu. Sem base não há transição, e a próxima queda de
+/// verdade parte da leitura em que o link aparecer. Se ela já voltou com link,
+/// o estado vale, para o retorno contar como recuperação — a velocidade não: a
+/// lida com a porta desligada não foi negociada com ninguém.
+#[must_use]
+pub fn baseline(saved: &SyncedInterface) -> (Option<&str>, Option<i64>) {
+    let previous_oper_status = saved.previous_oper_status.as_deref();
+    if !saved.was_disabled {
+        return (previous_oper_status, saved.previous_speed);
+    }
+    let came_back = saved.interface.oper_status.as_deref() == Some("up");
+    (previous_oper_status.filter(|_| came_back), None)
+}
 
 /// Avalia o que mudou na interface desde a coleta anterior.
 ///
@@ -89,11 +107,10 @@ const MISSING_INTERFACE_GRACE: Duration = Duration::days(7);
 
 /// Por que ninguém mais vai observar a volta desta interface, se for o caso.
 /// `observed` é a linha dela nesta leitura; `None`, quando não veio.
-/// `disabled_on_device` vem da leitura: o `admin_status` da linha é a escolha
-/// do operador na central, não o estado do equipamento.
+/// O `admin_status` da linha é a escolha do operador na central; o estado no
+/// equipamento é o `device_admin_status`.
 fn unobserved_reason(
     observed: Option<&device_interfaces::Model>,
-    disabled_on_device: bool,
     alert_started_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<&'static str> {
@@ -101,7 +118,9 @@ fn unobserved_reason(
         Some(interface) if interface.admin_status.as_deref() == Some("down") => {
             Some("A interface deixou de ser monitorada.")
         }
-        Some(_) if disabled_on_device => Some("A interface foi desativada no equipamento."),
+        Some(interface) if interface.is_disabled_on_device() => {
+            Some("A interface foi desativada no equipamento.")
+        }
         None if now - alert_started_at >= MISSING_INTERFACE_GRACE => {
             Some("A interface não existe mais no equipamento.")
         }
@@ -119,7 +138,6 @@ pub async fn close_unobserved(
     ctx: &AppContext,
     device_id: i64,
     observed: &BTreeMap<i32, device_interfaces::Model>,
-    disabled_on_device: &HashSet<i32>,
     now: DateTime<Utc>,
 ) -> AppResult<()> {
     // Tabela vazia é falha de leitura, não equipamento sem portas.
@@ -136,12 +154,10 @@ pub async fn close_unobserved(
         let Some(scope_key) = event.scope_key else {
             continue;
         };
-        let interface = observed
-            .iter()
-            .find(|(_, interface)| AlertScopeKey::interface(interface.id) == scope_key);
-        let disabled = interface.is_some_and(|(index, _)| disabled_on_device.contains(index));
-        let row = interface.map(|(_, interface)| interface);
-        if let Some(reason) = unobserved_reason(row, disabled, event.started_at.to_utc(), now) {
+        let row = observed
+            .values()
+            .find(|interface| AlertScopeKey::interface(interface.id) == scope_key);
+        if let Some(reason) = unobserved_reason(row, event.started_at.to_utc(), now) {
             Central::from_context(ctx)?
                 .close_alert_scope(ctx, &scope_key, reason)
                 .await?;
@@ -220,5 +236,52 @@ async fn publish_transitions(
 async fn emit(ctx: &AppContext, bus: &EventBus, kind: &str, payload: Value) {
     if let Err(error) = bus.publish(&ctx.db, kind, payload).await {
         tracing::warn!(%error, event = kind, "falha ao publicar transição de interface");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lida(was_disabled: bool, oper: &str) -> SyncedInterface {
+        let now = Utc::now();
+        SyncedInterface {
+            interface: device_interfaces::Model {
+                id: 1,
+                device_id: 1,
+                snmp_index: Some(1),
+                name: "ether1".into(),
+                description: None,
+                alias: None,
+                mac_address: None,
+                r#type: None,
+                speed: Some(100_000_000),
+                admin_status: Some("up".into()),
+                oper_status: Some(oper.into()),
+                last_seen_at: None,
+                created_at: now.into(),
+                updated_at: now.into(),
+                in_octets: None,
+                out_octets: None,
+                in_errors: None,
+                out_errors: None,
+                counters_at: None,
+                device_admin_status: Some("up".into()),
+            },
+            previous_oper_status: Some("down".into()),
+            previous_speed: Some(1_000_000_000),
+            was_disabled,
+            previous_octets: None,
+        }
+    }
+
+    #[test]
+    fn religada_com_link_conta_o_retorno_mas_nao_a_velocidade() {
+        assert_eq!(baseline(&lida(true, "up")), (Some("down"), None));
+        assert_eq!(baseline(&lida(true, "down")), (None, None));
+        assert_eq!(
+            baseline(&lida(false, "up")),
+            (Some("down"), Some(1_000_000_000))
+        );
     }
 }

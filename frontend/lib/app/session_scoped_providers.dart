@@ -11,6 +11,7 @@ import 'package:netmonitor_app/core/notifications/web_notifications_interop.dart
 import 'package:netmonitor_app/core/pwa/pwa_install_service.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/update/app_update_provider.dart';
+import 'package:netmonitor_app/core/update/web_update_provider.dart';
 import 'package:netmonitor_app/core/utils/theme_preference.dart';
 
 /// O que é do aplicativo, e não da conta: atravessa a troca de sessão. Cada um
@@ -36,6 +37,9 @@ final Set<ProviderBase<Object?>> _appScopedProviders = <ProviderBase<Object?>>{
   appUpdatePlatformProvider,
   appUpdateServiceProvider,
   appUpdateProvider,
+  webUpdatePlatformProvider,
+  loadedBuildVersionProvider,
+  webUpdateProvider,
 };
 
 /// Sabe quais providers existem para esvaziar os da sessão anterior.

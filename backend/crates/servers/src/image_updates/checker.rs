@@ -21,7 +21,7 @@ use agent_protocol::{
 };
 use netmonitor_core::{
     agents::HostKey,
-    models::{deploy_targets, image_update_checks, registry_repositories, registry_tags},
+    models::{deploy_targets, image_update_checks, registry_namespace_aliases, registry_tags},
     shared::{errors::AppResult, transaction::begin_write},
 };
 
@@ -73,9 +73,8 @@ pub async fn resolve_internal_digest(
     repository: &str,
     tag: &str,
 ) -> Result<RemoteDigest, RegistryError> {
-    let repo = registry_repositories::Entity::find()
-        .filter(registry_repositories::Column::Name.eq(repository))
-        .one(&ctx.db)
+    // O container criado antes de o identificador mudar cita o nome antigo.
+    let repo = registry_namespace_aliases::find_repository(&ctx.db, repository)
         .await
         .map_err(|error| RegistryError::Unreachable(error.to_string()))?;
     let Some(repo) = repo else {

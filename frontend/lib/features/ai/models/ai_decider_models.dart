@@ -69,6 +69,7 @@ class AiDeciderSettings {
     this.customProtocol = 'systemone',
     this.baseUrl = 'http://ollaya:11435',
     this.apiKey,
+    this.apiKeyUnreadable = false,
     this.accountId,
     this.model = 'netmonitor/decima-network:v15',
     this.minConfidence = 60,
@@ -81,6 +82,9 @@ class AiDeciderSettings {
   final String customProtocol;
   final String baseUrl;
   final String? apiKey;
+
+  /// Há chave gravada, mas a central não consegue abri-la.
+  final bool apiKeyUnreadable;
   final String? accountId;
   final String model;
   final int minConfidence;
@@ -107,6 +111,7 @@ class AiDeciderSettings {
       customProtocol: customProtocol ?? this.customProtocol,
       baseUrl: baseUrl ?? this.baseUrl,
       apiKey: clearApiKey ? null : (apiKey ?? this.apiKey),
+      apiKeyUnreadable: apiKeyUnreadable,
       accountId: clearAccountId ? null : (accountId ?? this.accountId),
       model: model ?? this.model,
       minConfidence: minConfidence ?? this.minConfidence,
@@ -135,6 +140,7 @@ class AiDeciderSettings {
       customProtocol: (json['customProtocol'] as String?) ?? 'systemone',
       baseUrl: (json['baseUrl'] as String?) ?? 'http://ollaya:11435',
       apiKey: json['apiKey'] as String?,
+      apiKeyUnreadable: parseBool(json['apiKeyUnreadable']),
       accountId: json['accountId'] as String?,
       model: (json['model'] as String?) ?? 'netmonitor/decima-network:v15',
       minConfidence: parseIntOrNull(json['minConfidence']) ?? 60,
@@ -154,8 +160,10 @@ class AiSettings {
     this.activeDriver = 'ollama',
     this.opencodeBaseUrl = 'https://opencode.ai/zen/v1',
     this.opencodeApiKey,
+    this.opencodeApiKeyUnreadable = false,
     this.opencodeModel = 'muse-spark-1.3-contributor-free',
     this.openrouterApiKey,
+    this.openrouterApiKeyUnreadable = false,
     this.openrouterModel = 'openrouter/free',
     this.ollamaBaseUrl = 'http://ollama:11434/v1',
     this.ollamaModel = '',
@@ -176,8 +184,12 @@ class AiSettings {
   final String activeDriver; // 'ollama' | 'openrouter' | 'opencode'
   final String? opencodeBaseUrl;
   final String? opencodeApiKey;
+
+  /// Há chave gravada, mas a central não consegue abri-la.
+  final bool opencodeApiKeyUnreadable;
   final String? opencodeModel;
   final String? openrouterApiKey;
+  final bool openrouterApiKeyUnreadable;
   final String? openrouterModel;
   final String? ollamaBaseUrl;
   final String? ollamaModel;
@@ -237,8 +249,10 @@ class AiSettings {
       activeDriver: activeDriver ?? this.activeDriver,
       opencodeBaseUrl: opencodeBaseUrl ?? this.opencodeBaseUrl,
       opencodeApiKey: opencodeApiKey ?? this.opencodeApiKey,
+      opencodeApiKeyUnreadable: opencodeApiKeyUnreadable,
       opencodeModel: opencodeModel ?? this.opencodeModel,
       openrouterApiKey: openrouterApiKey ?? this.openrouterApiKey,
+      openrouterApiKeyUnreadable: openrouterApiKeyUnreadable,
       openrouterModel: openrouterModel ?? this.openrouterModel,
       ollamaBaseUrl: ollamaBaseUrl ?? this.ollamaBaseUrl,
       ollamaModel: ollamaModel ?? this.ollamaModel,
@@ -295,10 +309,12 @@ class AiSettings {
       opencodeBaseUrl:
           (json['opencodeBaseUrl'] as String?) ?? 'https://opencode.ai/zen/v1',
       opencodeApiKey: json['opencodeApiKey'] as String?,
+      opencodeApiKeyUnreadable: parseBool(json['opencodeApiKeyUnreadable']),
       opencodeModel:
           (json['opencodeModel'] as String?) ??
           'muse-spark-1.3-contributor-free',
       openrouterApiKey: json['openrouterApiKey'] as String?,
+      openrouterApiKeyUnreadable: parseBool(json['openrouterApiKeyUnreadable']),
       openrouterModel: openrouterModel ?? 'openrouter/free',
       ollamaBaseUrl:
           (json['ollamaBaseUrl'] as String?) ?? 'http://ollama:11434/v1',

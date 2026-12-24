@@ -134,7 +134,7 @@ async fn inscricao_sem_dono_pode_ser_removida_por_quem_tem_o_endpoint() {
 
 /// Um serviço de push local que conta as entregas. A chave pública VAPID serve
 /// de chave do navegador: é um ponto P-256 válido, e ninguém decifra nada aqui.
-async fn navegador_inscrito(
+pub(super) async fn navegador_inscrito(
     ctx: &loco_rs::app::AppContext,
     user_id: i64,
 ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {

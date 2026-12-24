@@ -31,7 +31,8 @@ use netmonitor_core::{
 use super::vpn_peer::{self, VpnPeerDataset, VpnPeerFacts};
 use crate::central::Central;
 
-/// Avalia todos os peers habilitados de um servidor.
+/// Avalia os peers de um servidor que têm acesso à VPN: o desativado e o
+/// vencido estão fora do ar de propósito, e o silêncio deles não é queda.
 ///
 /// Devolve quantos mudaram de estado.
 ///
@@ -39,9 +40,7 @@ use crate::central::Central;
 ///
 /// Propaga erro do banco.
 pub async fn evaluate_server_peers(ctx: &AppContext, vpn_server_id: i64) -> AppResult<usize> {
-    let peers = vpn_peers::Entity::find_enabled_for_server(vpn_server_id)
-        .all(&ctx.db)
-        .await?;
+    let peers = vpn_peers::Entity::allowed_for_server(&ctx.db, vpn_server_id, Utc::now()).await?;
     evaluate_server_peers_loaded(ctx, peers).await
 }
 

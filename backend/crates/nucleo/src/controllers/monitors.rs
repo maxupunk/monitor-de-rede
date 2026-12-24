@@ -283,7 +283,9 @@ async fn update(
         // Regravar o status lido no começo desfaria o de uma checagem que
         // terminou no meio da edição.
         status: input.status.map_or(NotSet, Set),
-        next_run_at: if measures_differently {
+        // Desligado, o horário nulo registra que foi uma escolha; editar um que
+        // já estava desligado não a faz.
+        next_run_at: if (enabled && measures_differently) || (!enabled && current.enabled) {
             Set(None)
         } else {
             NotSet
@@ -488,8 +490,10 @@ async fn toggle(
     )?;
     let mut active: monitors::ActiveModel = current.clone().into();
     active.enabled = Set(enabled);
-    if enabled && !current.enabled {
+    if !enabled || !current.enabled {
         // Como no `PUT`: um monitor de uma hora só voltaria a medir na próxima.
+        // Ao desligar, o nulo registra a escolha de quem desligou — inclusive
+        // a de um que o sistema já tinha pausado.
         active.next_run_at = Set(None);
     }
     let row = active.update(&ctx.db).await?;

@@ -36,6 +36,7 @@ use crate::{
     services::{
         agents::local as local_agent,
         devices::system_device::{self, SystemDeviceService},
+        maintenance::history_retention,
         monitoring::managed::ensure_system_health_monitor,
         shared::{
             errors::{AppError, AppResult},
@@ -429,6 +430,8 @@ pub struct Loader {
     held_devices: Rows,
     /// O que não está no arquivo e volta no fim (só na configuração).
     carryover: Option<Carryover>,
+    /// Os prazos de guarda de antes: a restauração não pode encurtá-los.
+    retention: history_retention::BeforeRestore,
 }
 
 impl Loader {
@@ -444,6 +447,7 @@ impl Loader {
     ) -> AppResult<Self> {
         let main = begin_write(db).await?;
         keep_while_idle(&main).await?;
+        let retention = history_retention::BeforeRestore::read(&main).await?;
         let mut carryover = None;
         let logs = match scope {
             BackupScope::Config => {
@@ -488,6 +492,7 @@ impl Loader {
             waiting_bytes: 0,
             held_devices: Vec::new(),
             carryover,
+            retention,
         })
     }
 
@@ -759,6 +764,9 @@ impl Loader {
         }
 
         let compact_logs = matches!(self.logs, LogsTarget::Separate(_));
+        // Backup antigo traz as chaves da IA em texto puro.
+        netmonitor_core::ai::sealed_keys::seal_stored(&self.main).await?;
+        warnings.extend(self.retention.settle(&self.main, Utc::now()).await?);
         self.main.commit().await?;
         if let LogsTarget::Separate(logs_txn) = self.logs {
             if let Err(error) = logs_txn.commit().await {

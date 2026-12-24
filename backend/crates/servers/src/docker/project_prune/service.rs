@@ -7,7 +7,10 @@ use loco_rs::app::AppContext;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use agent_protocol::{
-    docker::{projects::ProjectPrunePlanRequest, stacks::validate_project},
+    docker::{
+        projects::{validate_token, ProjectPrunePlanRequest},
+        stacks::validate_project,
+    },
     policy::Permission,
 };
 use netmonitor_core::{
@@ -18,7 +21,11 @@ use netmonitor_core::{
 
 use super::{ProjectPruneOutcome, ProjectPrunePlan, ProjectPruneRequest};
 use crate::{
-    docker::{hosts::DockerHost, transfers::rsync_image},
+    docker::{
+        hosts::DockerHost,
+        project_turn::busy_text,
+        transfers::{repository::HeldContainers, rsync_image},
+    },
     image_updates::CheckStatus,
 };
 
@@ -39,7 +46,7 @@ fn require_cleanup(ctx: &AppContext, host: &DockerHost) -> AppResult<()> {
 
 /// A imagem auxiliar no host — entregue pela central na primeira vez, pelo
 /// mesmo `ImageImport` da migração (ADR 026).
-async fn helper_image(host: &DockerHost) -> AppResult<String> {
+pub(super) async fn helper_image(host: &DockerHost) -> AppResult<String> {
     let image = rsync_image::available(&rsync_image::architecture_of(host).await?)?;
     rsync_image::ensure_on(host, &image)
         .await
@@ -139,30 +146,55 @@ pub async fn plan(
             other => other.into(),
         })?;
     merge_blockers(&mut plan, central_blockers(ctx, host, project).await?);
+    let held = HeldContainers::load(&ctx.db).await?;
+    if let Some(transfer) = held.transfer_of_project(host.key.probe_id(), project) {
+        plan.blockers.push(held_message(transfer));
+    }
     Ok(plan)
 }
 
-/// Remove o resíduo de `project`: a prévia aprovada (`token`) e o nome
-/// digitado como confirmação.
+/// O que dá para recusar sem falar com o servidor: o nome digitado, a prévia e
+/// a política.
 ///
 /// # Errors
 ///
-/// `Validation` com a confirmação errada, um impedimento ou a prévia que
-/// mudou.
-pub async fn prune(
+/// `Validation` com o primeiro problema.
+pub(super) fn check_request(
     ctx: &AppContext,
     host: &DockerHost,
     project: &str,
     token: &str,
     confirm: &str,
-) -> AppResult<ProjectPruneOutcome> {
+) -> AppResult<()> {
     validate_project(project)?;
     if confirm.trim() != project {
         return Err(AppError::validation(
             "Digite o nome do projeto para confirmar a limpeza",
         ));
     }
-    require_cleanup(ctx, host)?;
+    validate_token(token)?;
+    require_cleanup(ctx, host)
+}
+
+fn held_message(transfer: i64) -> String {
+    format!("A migração #{transfer} usa este projeto: conclua-a antes de limpar")
+}
+
+/// Recusa o projeto do deploy contínuo, o que roda imagem compilada no servidor
+/// e o que uma migração usa.
+///
+/// # Errors
+///
+/// `Validation` com o impedimento; `Conflict` com a migração.
+pub(super) async fn refuse_busy(
+    ctx: &AppContext,
+    host: &DockerHost,
+    project: &str,
+) -> AppResult<()> {
+    let held = HeldContainers::load(&ctx.db).await?;
+    if let Some(transfer) = held.transfer_of_project(host.key.probe_id(), project) {
+        return Err(AppError::conflict(held_message(transfer)));
+    }
     if let Some(blocker) = central_blockers(ctx, host, project)
         .await?
         .into_iter()
@@ -170,7 +202,28 @@ pub async fn prune(
     {
         return Err(AppError::validation(blocker));
     }
-    let image = helper_image(host).await?;
+    // O agente pode ainda executar o que a central deixou de acompanhar.
+    match host.stacks.project_activity(project).await?.operation {
+        None => Ok(()),
+        Some(operation) => Err(AppError::conflict(format!(
+            "{}: espere terminar",
+            busy_text(project, operation)
+        ))),
+    }
+}
+
+/// Remove o resíduo de `project` pela prévia aprovada (`token`), que o agente
+/// refaz e confere.
+///
+/// # Errors
+///
+/// `Validation` com um impedimento ou a prévia que mudou.
+pub(super) async fn prune(
+    host: &DockerHost,
+    project: &str,
+    image: String,
+    token: &str,
+) -> AppResult<ProjectPruneOutcome> {
     let request = ProjectPruneRequest {
         project: project.to_string(),
         image,

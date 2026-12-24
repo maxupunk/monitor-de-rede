@@ -759,7 +759,7 @@ async fn a_interface_so_conta_como_monitorada_quando_tem_monitor_habilitado() {
         client::SnmpConfig,
         collectors::SnmpInterface,
         service::{
-            interface_monitor_name, list_interfaces, set_interface_monitoring, sync_interface,
+            interface_monitor_name, list_interfaces, set_interfaces_monitoring, sync_interface,
             DeviceInterfaceView,
         },
     };
@@ -826,11 +826,11 @@ async fn a_interface_so_conta_como_monitorada_quando_tem_monitor_habilitado() {
 
     // Remover do monitoramento desliga o monitor e a coluna, sem passar pela
     // tela de descoberta. (Só a inclusão precisa falar com o agente.)
-    set_interface_monitoring(
+    set_interfaces_monitoring(
         ctx,
         &device,
         SnmpConfig::v2c("10.0.0.1", "public", 161),
-        criada.id,
+        &[criada.id],
         false,
     )
     .await
@@ -937,4 +937,53 @@ async fn busca_metricas_anteriores_de_interfaces_em_uma_query_sozinha() {
     .await
     .expect("buscar linhas mais recentes");
     assert_eq!(linhas.len(), 4, "o histórico não pode atravessar a query");
+}
+
+/// Acompanhar várias portas é um pedido só: ou todas entram, ou nenhuma muda.
+#[tokio::test]
+#[serial]
+async fn acompanhar_em_lote_recusa_porta_de_outro_equipamento_sem_mudar_nada() {
+    use netmonitor_core::models::device_interfaces;
+    use netmonitor_network::snmp::{
+        client::SnmpConfig,
+        service::{list_interfaces, set_interfaces_monitoring},
+    };
+
+    let boot = boot_test::<App>().await.expect("subir app de teste");
+    let ctx = &boot.app_context;
+    let um = dispositivo(&ctx.db, "sw-lote-1", "online").await;
+    let outro = dispositivo(&ctx.db, "sw-lote-2", "online").await;
+    let mut ids = Vec::new();
+    for (device_id, index) in [(um.id, 1), (um.id, 2), (outro.id, 1)] {
+        ids.push(
+            device_interfaces::ActiveModel {
+                device_id: Set(device_id),
+                snmp_index: Set(Some(index)),
+                name: Set(format!("Gi0/{index}")),
+                admin_status: Set(Some("up".into())),
+                ..Default::default()
+            }
+            .insert(&ctx.db)
+            .await
+            .unwrap()
+            .id,
+        );
+    }
+    let escolhas = || async {
+        list_interfaces(ctx, um.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|porta| porta.admin_status.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let config = || SnmpConfig::v2c("127.0.0.1", "public", 161);
+    assert!(set_interfaces_monitoring(ctx, &um, config(), &ids, false)
+        .await
+        .is_err());
+    assert_eq!(escolhas().await, ["up", "up"]);
+    set_interfaces_monitoring(ctx, &um, config(), &ids[..2], false)
+        .await
+        .unwrap();
+    assert_eq!(escolhas().await, ["down", "down"]);
 }

@@ -22,6 +22,7 @@ class DeviceSyslogSetupPanel extends StatelessWidget {
     this.guide,
     this.mode = SyslogSetupMode.automatic,
     this.accessMethod = SyslogAccessMethod.dedicatedSshKey,
+    this.canUseSavedAccess = true,
     this.isExistingDevice = false,
     this.resolvedServerAddress,
     this.serverPort = 514,
@@ -63,6 +64,10 @@ class DeviceSyslogSetupPanel extends StatelessWidget {
   final SetupGuide? guide;
   final SyslogSetupMode mode;
   final SyslogAccessMethod accessMethod;
+
+  /// Sem isto, só o login digitado na hora: a credencial salva e a chave
+  /// dedicada são do administrador.
+  final bool canUseSavedAccess;
   final bool isExistingDevice;
   final String? resolvedServerAddress;
   final int serverPort;
@@ -291,6 +296,7 @@ class DeviceSyslogSetupPanel extends StatelessWidget {
               _SyslogAutomaticSetupSection(
                 isExistingDevice: isExistingDevice,
                 accessMethod: accessMethod,
+                canUseSavedAccess: canUseSavedAccess,
                 existingCredential: existingCredential,
                 reuseExistingAccess: reuseExistingAccess,
                 sshAdminUserController: sshAdminUserController,
@@ -451,6 +457,7 @@ class _SyslogAutomaticSetupSection extends StatelessWidget {
   const _SyslogAutomaticSetupSection({
     required this.isExistingDevice,
     required this.accessMethod,
+    required this.canUseSavedAccess,
     required this.existingCredential,
     required this.reuseExistingAccess,
     required this.sshAdminUserController,
@@ -475,6 +482,7 @@ class _SyslogAutomaticSetupSection extends StatelessWidget {
 
   final bool isExistingDevice;
   final SyslogAccessMethod accessMethod;
+  final bool canUseSavedAccess;
   final DeviceCredentialView? existingCredential;
   final bool reuseExistingAccess;
   final TextEditingController? sshAdminUserController;
@@ -514,7 +522,18 @@ class _SyslogAutomaticSetupSection extends StatelessWidget {
           ),
           const SizedBox(height: 12),
         ],
-        if (!usingExisting) ...<Widget>[
+        if (!canUseSavedAccess) ...<Widget>[
+          const NestedPanel(
+            tone: SemanticTone.info,
+            child: Text(
+              'Informe o login do equipamento para esta configuração; ele não '
+              'fica salvo. Usar a credencial salva ou criar uma chave '
+              'dedicada é só para o administrador.',
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (!usingExisting && canUseSavedAccess) ...<Widget>[
           Text(
             'Como liberar o acesso do NetMonitor ao equipamento?',
             style: context.textTheme.titleSmall?.copyWith(
@@ -548,6 +567,8 @@ class _SyslogAutomaticSetupSection extends StatelessWidget {
                 onAccessMethodChanged?.call(SyslogAccessMethod.oneTimePassword),
           ),
           const SizedBox(height: 12),
+        ],
+        if (!usingExisting) ...<Widget>[
           if (accessMethod == SyslogAccessMethod.dedicatedSshKey)
             _SyslogDedicatedSshFields(
               userController: sshAdminUserController,

@@ -10,7 +10,7 @@
 //! | `AGENT_ALLOW`         | `read,lifecycle,monitor,discovery` (`device_io` libera plugins de dispositivo; `throughput`, testes de vazão) |
 //! | `AGENT_DEVICE_CIDRS`  | vazio = qualquer rede privada; restringe o alvo dos plugins e dos testes de vazão |
 //! | `AGENT_DATABASE_TARGETS` | vazio = nenhum; `IP:porta` ou `faixa:porta` liberados para a ponte de banco (exige `database` em `AGENT_ALLOW`) |
-//! | `AGENT_OUTBOX_MAX`    | 10 000 eventos                  |
+//! | `AGENT_OUTBOX_MAX`    | 10 000 eventos (e, sempre, no máximo 64 MiB); acima disso saem os mais antigos |
 //! | `HOST_PROC`/`HOST_ROOT` | `/proc` e `/`                 |
 
 use std::path::PathBuf;
@@ -77,6 +77,12 @@ impl AgentConfig {
 
     #[must_use]
     pub fn outbox_path(&self) -> PathBuf {
+        self.state_dir.join("deliveries.jsonl")
+    }
+
+    /// O buffer dos agentes até o protocolo 12, noutro formato.
+    #[must_use]
+    pub fn legacy_outbox_path(&self) -> PathBuf {
         self.state_dir.join("outbox.json")
     }
 

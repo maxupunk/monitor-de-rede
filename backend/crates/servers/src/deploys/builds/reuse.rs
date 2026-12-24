@@ -97,10 +97,11 @@ pub async fn finished_build(
     Ok(stored_images(ctx, application, &build.commit_sha)
         .await?
         .filter(|stored| {
+            // Pelo nome da imagem: o do repositório muda com o identificador.
             stored.iter().all(|image| {
                 produced
                     .iter()
-                    .any(|made| made.repository == image.repository && made.digest == image.digest)
+                    .any(|made| made.name == image.name && made.digest == image.digest)
             })
         })
         .map(|images| Finished {

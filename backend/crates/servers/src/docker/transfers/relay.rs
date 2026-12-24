@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 use agent_protocol::docker::transfers::{
     ImageSaveRequest, SyncRole, VolumeImportReport, VolumeImportRequest, VolumeSyncRequest,
@@ -21,7 +22,7 @@ use netmonitor_core::{
     shared::errors::{AppError, AppResult},
 };
 
-use super::{TransferHost, VolumeCopy};
+use super::{cancel::interrupted, TransferHost, VolumeCopy};
 use crate::docker::{
     builds::{read_report, ImageHost, ImageImportRequest},
     maintenance::DockerMaintenance,
@@ -108,15 +109,19 @@ pub fn verify(volume: &str, sent: &Relayed, report: &VolumeImportReport) -> AppR
 
 /// Copia um volume da origem para o destino e confere o SHA-256.
 ///
+/// Com `cancel`, a cópia para e o destino é avisado do fim: esperar o relatório
+/// dele garante que o auxiliar já largou o volume, que então pode sair.
+///
 /// # Errors
 ///
 /// `503` com a ponte que não abriu; `Validation` com a gravação recusada ou
-/// com o conteúdo divergente.
+/// com o conteúdo divergente; `Conflict` com a migração cancelada.
 pub async fn copy_volume(
     source: &dyn DockerMaintenance,
     target: &dyn TransferHost,
     transfer: i64,
     copy: &VolumeCopy,
+    cancel: &CancellationToken,
     progress: &(dyn Fn(u64) + Send + Sync),
 ) -> AppResult<Relayed> {
     // A marca da migração: só ela autoriza desfazer (apagar) o volume depois.
@@ -134,14 +139,27 @@ pub async fn copy_volume(
         })
         .await
         .map_err(unavailable)?;
-    let sent = pump(&mut archive.reader, &mut stream, progress)
-        .await
-        .map_err(|error| {
-            AppError::service_unavailable(format!(
-                "A cópia do volume {} caiu no meio: {error}",
-                copy.source
-            ))
-        })?;
+    let sent = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        sent = pump(&mut archive.reader, &mut stream, progress) => Some(sent),
+    };
+    let Some(sent) = sent else {
+        drop(archive);
+        let _ = stream.shutdown().await;
+        let _ = tokio::time::timeout(
+            FINISH_GRACE,
+            read_tail_json::<VolumeImportReport, _>(&mut stream, "cópia cancelada"),
+        )
+        .await;
+        return Err(interrupted());
+    };
+    let sent = sent.map_err(|error| {
+        AppError::service_unavailable(format!(
+            "A cópia do volume {} caiu no meio: {error}",
+            copy.source
+        ))
+    })?;
     let report: VolumeImportReport =
         read_tail_json(&mut stream, "O destino não confirmou a gravação do volume")
             .await
@@ -260,11 +278,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counting<'_, S> {
 /// # Errors
 ///
 /// `503` com a ponte que não abriu; `Validation` com o `rsync` que falhou de
-/// algum lado (a mensagem dele vem na ponte).
+/// algum lado (a mensagem dele vem na ponte); `Conflict` com a migração
+/// cancelada: largar as pontes encerra os dois auxiliares.
 pub async fn sync_volume(
     source: &dyn TransferHost,
     target: &dyn TransferHost,
     pass: &SyncPass<'_>,
+    cancel: &CancellationToken,
     progress: &(dyn Fn(u64) + Send + Sync),
 ) -> AppResult<u64> {
     let request = |name: &str, role: SyncRole| VolumeSyncRequest {
@@ -300,7 +320,11 @@ pub async fn sync_volume(
     };
     // As duas pontes são cruas: quando um lado acaba, o fim chega na hora ao
     // outro, que então também acaba.
-    let copied = tokio::io::copy_bidirectional(&mut counted, &mut receiver.stream).await;
+    let copied = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(interrupted()),
+        copied = tokio::io::copy_bidirectional(&mut counted, &mut receiver.stream) => copied,
+    };
     let moved = counted.bytes;
     progress(moved);
     let finish = |tunnel: RawTunnel| async move {

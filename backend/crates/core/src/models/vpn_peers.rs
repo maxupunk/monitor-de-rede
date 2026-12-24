@@ -5,7 +5,9 @@
 //! WireGuard e da cadência real do pipeline de coleta; mexer neles sem medir
 //! faz o status piscar na tela.
 
-use chrono::Utc;
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
 use sea_orm::{entity::prelude::*, QueryOrder};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -63,6 +65,19 @@ pub enum VpnPeerConnectionStatus {
     Awaiting,
 }
 
+/// O acesso do peer à VPN, que não se confunde com o estado do túnel: um peer
+/// ativo pode estar desconectado, e um desativado não caiu — foi desligado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub enum VpnPeerAccess {
+    Active,
+    /// Desligado por alguém.
+    Disabled,
+    /// O prazo acabou.
+    Expired,
+}
+
 #[async_trait::async_trait]
 impl ActiveModelBehavior for ActiveModel {
     async fn before_save<C>(self, _db: &C, insert: bool) -> std::result::Result<Self, DbErr>
@@ -80,6 +95,25 @@ impl ActiveModelBehavior for ActiveModel {
 }
 
 impl Model {
+    /// O acesso em `now`. Desativado vence vencido: com os dois, renovar o
+    /// prazo não bastaria para o túnel voltar.
+    #[must_use]
+    pub fn access(&self, now: DateTime<Utc>) -> VpnPeerAccess {
+        if !self.enabled {
+            VpnPeerAccess::Disabled
+        } else if self.expires_at.is_some_and(|at| at.to_utc() <= now) {
+            VpnPeerAccess::Expired
+        } else {
+            VpnPeerAccess::Active
+        }
+    }
+
+    /// O peer pode entrar na VPN em `now`?
+    #[must_use]
+    pub fn is_allowed(&self, now: DateTime<Utc>) -> bool {
+        self.access(now) == VpnPeerAccess::Active
+    }
+
     /// Chave pré-compartilhada em texto claro.
     ///
     /// A coluna guarda o criptograma; o valor claro só existe em memória, na
@@ -97,13 +131,15 @@ impl Model {
 
     /// Sinal de vida mais recente: keepalive contabilizado ou renegociação de
     /// chaves, o que tiver acontecido por último.
+    ///
+    /// Depois de reativado, o que veio antes da volta não conta: é do túnel que
+    /// foi cortado, e lido como atual diria "conectado" ou "caiu" para quem
+    /// ainda está discando.
     #[must_use]
     pub fn last_activity_at(&self) -> Option<DateTimeWithTimeZone> {
-        match (self.last_handshake_at, self.last_seen_at) {
-            (None, seen) => seen,
-            (handshake, None) => handshake,
-            (Some(handshake), Some(seen)) => Some(if seen > handshake { seen } else { handshake }),
-        }
+        self.last_handshake_at
+            .max(self.last_seen_at)
+            .filter(|at| self.resumed_at.is_none_or(|resumed| *at > resumed))
     }
 
     /// Há keepalive contabilizado, ou só resta o handshake como régua?
@@ -203,11 +239,47 @@ impl ActiveModel {
 impl Entity {
     /// Peers ativos de um servidor, em ordem estável — lido a cada ciclo de
     /// sincronia do WireGuard. Desenhada para `vpn_peers_server_enabled_index`.
-    pub fn find_enabled_for_server(vpn_server_id: i64) -> Select<Entity> {
+    fn find_enabled_for_server(vpn_server_id: i64) -> Select<Entity> {
         Entity::find()
             .filter(Column::VpnServerId.eq(vpn_server_id))
             .filter(Column::Enabled.eq(true))
             .order_by_asc(Column::Id)
+    }
+
+    /// Os peers de um servidor que podem entrar na VPN em `now`: habilitados e
+    /// dentro do prazo. O prazo é conferido aqui, e não no `WHERE`: são poucas
+    /// linhas, e assim a regra é uma só ([`Model::access`]) nos dois bancos.
+    ///
+    /// # Errors
+    ///
+    /// Erro do banco.
+    pub async fn allowed_for_server<C: ConnectionTrait>(
+        db: &C,
+        vpn_server_id: i64,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<Vec<Model>, DbErr> {
+        let mut peers = Self::find_enabled_for_server(vpn_server_id).all(db).await?;
+        peers.retain(|peer| peer.is_allowed(now));
+        Ok(peers)
+    }
+
+    /// Os dispositivos cujo acesso à VPN está cortado em `now`. O endereço
+    /// deles é o do túnel: consultá-los só gastaria o tempo limite.
+    ///
+    /// # Errors
+    ///
+    /// Erro do banco.
+    pub async fn blocked_device_ids<C: ConnectionTrait>(
+        db: &C,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<HashSet<i64>, DbErr> {
+        Ok(Entity::find()
+            .all(db)
+            .await?
+            .into_iter()
+            .filter(|peer| !peer.is_allowed(now))
+            .map(|peer| peer.device_id)
+            .collect())
     }
 }
 
@@ -234,7 +306,30 @@ mod tests {
             last_connection_status: None,
             created_at: now.into(),
             updated_at: now.into(),
+            expires_at: None,
+            suspended_at: None,
+            paused_monitor_ids: None,
+            resumed_at: None,
         }
+    }
+
+    #[test]
+    fn o_acesso_depende_da_chave_e_do_prazo() {
+        let now = Utc::now();
+        let mut p = peer(25, None, None);
+        assert_eq!(p.access(now), VpnPeerAccess::Active);
+
+        p.expires_at = Some((now + Duration::seconds(1)).into());
+        assert_eq!(p.access(now), VpnPeerAccess::Active);
+        // No próprio instante do prazo já venceu.
+        assert_eq!(p.access(now + Duration::seconds(1)), VpnPeerAccess::Expired);
+
+        p.enabled = false;
+        assert_eq!(
+            p.access(now + Duration::seconds(1)),
+            VpnPeerAccess::Disabled
+        );
+        assert!(!p.is_allowed(now));
     }
 
     #[test]
@@ -301,6 +396,17 @@ mod tests {
         let p = peer(25, Some(10), Some(120));
         let elapsed = (Utc::now() - p.last_activity_at().unwrap().to_utc()).num_seconds();
         assert!(elapsed <= 11, "devia ter usado o last_seen_at (10 s atrás)");
+    }
+
+    #[test]
+    fn atividade_de_antes_da_volta_nao_conta() {
+        let mut p = peer(25, Some(20), Some(30));
+        assert_eq!(p.connection_status(), VpnPeerConnectionStatus::Connected);
+        p.resumed_at = Some((Utc::now() - Duration::seconds(10)).into());
+        assert_eq!(p.connection_status(), VpnPeerConnectionStatus::Awaiting);
+        assert!(!p.has_fresh_proof_of_life());
+        p.last_handshake_at = Some((Utc::now() - Duration::seconds(5)).into());
+        assert_eq!(p.connection_status(), VpnPeerConnectionStatus::Connected);
     }
 
     #[test]

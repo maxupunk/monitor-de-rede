@@ -13,14 +13,11 @@ use sea_orm::{
 };
 
 use super::{
-    backups::{Trigger, RESTORE_SCOPE, STATUS_SUCCESS},
+    backups::{Trigger, STATUS_SUCCESS},
     notify::{self, FailureKind},
-    service,
+    service, turn,
 };
-use netmonitor_core::{
-    models::database_backups,
-    shared::{errors::AppResult, run_guard::RunGuard},
-};
+use netmonitor_core::{models::database_backups, shared::errors::AppResult};
 
 /// A substituição está em curso — ou o processo morreu nela.
 const REPLACING: &str = "O banco está sendo substituído; esta cópia tem o conteúdo de antes";
@@ -106,7 +103,15 @@ pub async fn report_interrupted(ctx: &AppContext) -> AppResult<usize> {
         .await?;
     let mut reported = 0;
     for row in rows {
-        if RunGuard::is_running(RESTORE_SCOPE, row.connection_id) {
+        let Some(_turn) = turn::acquire_abandoned(&ctx.db, row.connection_id).await? else {
+            continue;
+        };
+        // Lida antes da vez: quem a rodava pode ter acabado nesse meio-tempo.
+        let still = database_backups::Entity::find_by_id(row.id)
+            .filter(database_backups::Column::Error.eq(REPLACING))
+            .one(&ctx.db)
+            .await?;
+        if still.is_none() {
             continue;
         }
         mark(&ctx.db, row.id, Some(UNFINISHED)).await?;

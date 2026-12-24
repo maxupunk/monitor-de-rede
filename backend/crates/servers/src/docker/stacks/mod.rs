@@ -38,9 +38,12 @@ pub use agent_protocol::docker::stacks::{
     StackStage,
 };
 
+use agent_protocol::docker::{projects::ProjectActivity, stacks::validate_project};
+
 use super::{
+    project_turn,
     source::{DockerEngine, LocalEngine},
-    DockerError,
+    to_completion, DockerError,
 };
 
 /// Variável com a raiz das stacks no host (e no container, mesmo caminho).
@@ -65,6 +68,10 @@ pub trait StackHost: Send + Sync {
     ) -> Result<StackDeployOutcome, DockerError>;
 
     async fn stack_readiness(&self, project: &str) -> Result<StackReadiness, DockerError>;
+
+    /// O que este host está fazendo com o projeto agora, e onde fica a stack
+    /// dele.
+    async fn project_activity(&self, project: &str) -> Result<ProjectActivity, DockerError>;
 }
 
 /// A raiz das stacks deste host.
@@ -126,6 +133,37 @@ impl StacksRoot {
         Ok(Self(host))
     }
 
+    /// Todas as grafias da raiz: a daqui, a do host e as duas com os links
+    /// resolvidos (o compose pode gravar qualquer uma). Vazio quando o agente
+    /// está num container e a Engine não disse de onde vem a montagem: melhor
+    /// não saber do que responder só a de dentro.
+    async fn known_paths(engine: &dyn DockerEngine) -> Vec<PathBuf> {
+        let mounted = Self::from_env().0;
+        let mountinfo = tokio::fs::read_to_string("/proc/self/mountinfo")
+            .await
+            .unwrap_or_default();
+        let mut roots = vec![mounted.clone()];
+        if let Some(id) = host_path::own_container_id(&mountinfo) {
+            let source = engine
+                .inspect_container_raw(&id)
+                .await
+                .ok()
+                .and_then(|inspected| host_path::mount_source(&inspected, &mounted));
+            match source {
+                Some(source) => roots.push(source),
+                None => return Vec::new(),
+            }
+        }
+        for root in roots.clone() {
+            if let Ok(resolved) = tokio::fs::canonicalize(&root).await {
+                roots.push(resolved);
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
     /// O diretório de um projeto já validado
     /// ([`agent_protocol::docker::stacks::validate_project`]).
     #[must_use]
@@ -169,11 +207,32 @@ impl StackHost for LocalEngine {
         let root = StacksRoot::resolve(self)
             .await
             .map_err(DockerError::Validation)?;
-        deploy::run(self, &root, request, &events).await
+        // Até o fim, mesmo que a central desista: largar no meio soltaria a vez
+        // do projeto com o compose ainda criando containers.
+        let request = request.clone();
+        to_completion(async move { deploy::run(&LocalEngine, &root, &request, &events).await })
+            .await
     }
 
     async fn stack_readiness(&self, project: &str) -> Result<StackReadiness, DockerError> {
         readiness::inspect(self, StacksRoot::resolve(self).await, project).await
+    }
+
+    async fn project_activity(&self, project: &str) -> Result<ProjectActivity, DockerError> {
+        validate_project(project)?;
+        let dirs: Vec<PathBuf> = StacksRoot::known_paths(self)
+            .await
+            .into_iter()
+            .map(|root| root.join(project))
+            .collect();
+        Ok(ProjectActivity {
+            operation: project_turn::current(project),
+            has_repository: dirs.iter().any(|dir| dir.join(".git").exists()),
+            stack_dirs: dirs
+                .iter()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .collect(),
+        })
     }
 }
 

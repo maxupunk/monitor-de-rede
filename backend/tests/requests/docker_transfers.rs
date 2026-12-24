@@ -62,6 +62,28 @@ struct Seen {
     gone: bool,
     /// Canal derrubado quando este host recebe o deploy.
     cut_on_deploy: Option<tokio::task::JoinHandle<()>>,
+    /// A leitura do volume começa e nunca termina.
+    stall_volume: bool,
+    /// O deploy só responde depois deste aviso.
+    hold_deploy: Option<Arc<tokio::sync::Notify>>,
+    /// Containers que aparecem neste host depois do deploy.
+    after_deploy: Vec<Value>,
+    /// O que o agente diz estar fazendo com o projeto (`deploy`, `prune`).
+    operation: Option<&'static str>,
+    /// O agente não sabe onde fica a raiz das stacks.
+    unknown_root: bool,
+    /// O `stop` fica sem resposta e o container segue rodando.
+    stop_unanswered: bool,
+    /// A leitura de uma imagem começa e nunca termina.
+    stall_image: bool,
+    /// O container é ligado e cai em seguida.
+    start_fails: bool,
+    /// Um volume que não existe mais neste host.
+    lost_volume: Option<&'static str>,
+    /// O volume não sai (em uso por outro).
+    keeps_volumes: bool,
+    /// A Engine deste host não responde.
+    engine_down: bool,
 }
 
 /// A Engine de mentira de um host: um projeto (ou nada) e o registro.
@@ -183,7 +205,7 @@ impl FakeEngine {
             .running
             .lock()
             .unwrap()
-            .get(id)
+            .get(inspect["Id"].as_str().unwrap_or(id))
             .copied()
             .unwrap_or(false);
         inspect["State"] = json!({ "Running": running });
@@ -207,7 +229,21 @@ impl CommandExecutor for FakeEngine {
                 "version": { "Version": "29.0.0" },
                 "info": { "Architecture": self.arch }
             })),
-            DockerCall::ListContainers => Ok(json!(self.containers)),
+            DockerCall::ListContainers => {
+                let mut containers = self.containers.clone();
+                let seen = self.seen.lock().unwrap();
+                if seen.engine_down {
+                    return Err(RemoteError::new(ErrorCode::Unavailable, "Engine parada"));
+                }
+                if !seen.deploys.is_empty() {
+                    containers.extend(
+                        seen.after_deploy
+                            .iter()
+                            .map(|container| stamped_by(container, seen.deploys.last())),
+                    );
+                }
+                Ok(json!(containers))
+            }
             DockerCall::InspectContainer { id } => self.inspect(&id),
             DockerCall::InspectImage { id } => self
                 .images
@@ -219,6 +255,9 @@ impl CommandExecutor for FakeEngine {
             DockerCall::DiskUsage => Ok(json!({ "volumes": { "sgc_pgdata": 1_048_576 } })),
             DockerCall::InspectVolume { name } => {
                 let seen = self.seen.lock().unwrap();
+                if seen.lost_volume == Some(name.as_str()) {
+                    return Err(RemoteError::new(ErrorCode::NotFound, "sem volume"));
+                }
                 let labels = seen
                     .imports
                     .iter()
@@ -247,14 +286,46 @@ impl CommandExecutor for FakeEngine {
                 "servicesWithoutHealthcheck": [],
                 "protected": false
             })),
+            DockerCall::ProjectActivity { project } => {
+                let seen = self.seen.lock().unwrap();
+                let dirs = if seen.unknown_root {
+                    Vec::new()
+                } else {
+                    vec![format!("/stacks/{project}")]
+                };
+                Ok(json!({
+                    "operation": seen.operation,
+                    "stackDirs": dirs,
+                    "hasRepository": false
+                }))
+            }
+            DockerCall::CreateNetwork { name, .. } => {
+                self.record(format!("create-network:{name}"));
+                Ok(Value::Null)
+            }
+            DockerCall::RemoveNetwork { id } => {
+                self.record(format!("remove-network:{id}"));
+                Ok(Value::Null)
+            }
             DockerCall::ContainerAction { id, action } => {
+                if matches!(action, ContainerAction::Stop)
+                    && self.seen.lock().unwrap().stop_unanswered
+                {
+                    return Err(RemoteError::new(ErrorCode::Timeout, "sem resposta"));
+                }
+                if matches!(action, ContainerAction::Remove { .. }) {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.after_deploy
+                        .retain(|container| container["Id"] != id.as_str());
+                }
                 match action {
                     ContainerAction::Stop if self.ignores_stop => {}
                     ContainerAction::Stop => {
                         self.running.lock().unwrap().insert(id.clone(), false);
                     }
                     ContainerAction::Start => {
-                        self.running.lock().unwrap().insert(id.clone(), true);
+                        let up = !self.seen.lock().unwrap().start_fails;
+                        self.running.lock().unwrap().insert(id.clone(), up);
                     }
                     _ => {}
                 }
@@ -262,15 +333,21 @@ impl CommandExecutor for FakeEngine {
                 Ok(Value::Null)
             }
             DockerCall::RemoveVolume { name, .. } => {
+                if self.seen.lock().unwrap().keeps_volumes {
+                    return Err(RemoteError::new(ErrorCode::Validation, "o volume não saiu"));
+                }
                 self.record(format!("remove-volume:{name}"));
                 Ok(Value::Null)
             }
             DockerCall::StackDeploy { request } => {
-                let cut = {
+                let (cut, hold) = {
                     let mut seen = self.seen.lock().unwrap();
                     seen.deploys.push(request.clone());
-                    seen.cut_on_deploy.take()
+                    (seen.cut_on_deploy.take(), seen.hold_deploy.clone())
                 };
+                if let Some(hold) = hold {
+                    hold.notified().await;
+                }
                 if let Some(link) = cut {
                     link.abort();
                     let _ = link.await;
@@ -295,6 +372,43 @@ impl CommandExecutor for FakeEngine {
     }
 }
 
+/// O container da stack como a Engine o mostraria: com a marca que o compose
+/// recebido pede. O de outra pasta não é dela.
+fn stamped_by(container: &Value, deploy: Option<&StackDeployRequest>) -> Value {
+    let mut container = container.clone();
+    let from_stack = container["Labels"]["com.docker.compose.project.working_dir"] == "/stacks/sgc";
+    let marker = "com.netmonitor.transfer:";
+    let id = deploy.and_then(|deploy| match &deploy.source {
+        StackSource::Inline { files } => files.first().and_then(|file| {
+            let text = file.content.expose();
+            let rest = &text[text.find(marker)? + marker.len()..];
+            Some(
+                rest.trim_start_matches([' ', '\'', '"'])
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>(),
+            )
+        }),
+        StackSource::Git(_) => None,
+    });
+    if let (true, Some(id)) = (from_stack, id) {
+        container["Labels"]["com.netmonitor.transfer"] = json!(id);
+    }
+    container
+}
+
+/// Uma leitura que manda alguns bytes e nunca termina.
+fn stalled() -> tokio::io::DuplexStream {
+    let (mut writer, reader) = tokio::io::duplex(1024);
+    tokio::spawn(async move {
+        writer.write_all(VOLUME_BYTES).await.unwrap();
+        // Segura a ponta aberta.
+        std::future::pending::<()>().await;
+        drop(writer);
+    });
+    reader
+}
+
 /// As pontes de um host: entrega o volume da origem e grava o do destino.
 struct FakeTunnels {
     seen: Arc<Mutex<Seen>>,
@@ -309,6 +423,9 @@ impl TunnelOpener for FakeTunnels {
     async fn open_volume(&self, name: &str) -> Result<TunnelStream, RemoteError> {
         if name != "sgc_pgdata" {
             return Err(RemoteError::new(ErrorCode::NotFound, "volume inexistente"));
+        }
+        if self.seen.lock().unwrap().stall_volume {
+            return Ok(Box::new(tokio::io::join(stalled(), tokio::io::sink())));
         }
         Ok(Box::new(tokio::io::join(VOLUME_BYTES, tokio::io::sink())))
     }
@@ -335,6 +452,16 @@ impl TunnelOpener for FakeTunnels {
         Ok(Box::new(agent_side))
     }
 
+    async fn open_image_save(
+        &self,
+        _request: &agent_protocol::docker::transfers::ImageSaveRequest,
+    ) -> Result<TunnelStream, RemoteError> {
+        if self.seen.lock().unwrap().stall_image {
+            return Ok(Box::new(tokio::io::join(stalled(), tokio::io::sink())));
+        }
+        Ok(Box::new(tokio::io::join(VOLUME_BYTES, tokio::io::sink())))
+    }
+
     /// Uma passada do rsync de mentira: a origem manda os bytes e espera o
     /// "ok"; o destino recebe até o fim e responde.
     async fn open_volume_sync(
@@ -358,6 +485,10 @@ impl TunnelOpener for FakeTunnels {
             match request.role {
                 SyncRole::Sender => {
                     writer.write_all(VOLUME_BYTES).await.unwrap();
+                    let stall = seen.lock().unwrap().stall_volume;
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
                     writer.shutdown().await.unwrap();
                     let mut ack = Vec::new();
                     reader.read_to_end(&mut ack).await.unwrap();
@@ -478,7 +609,7 @@ fn settled(id: i64) -> bool {
 
 /// Espera uma migração parada em `status` ganhar um erro.
 async fn wait_error(ctx: &AppContext, id: i64, status: &str) -> String {
-    for _ in 0..100 {
+    for _ in 0..400 {
         let transfer = docker_transfers::Entity::find_by_id(id)
             .one(&ctx.db)
             .await
@@ -493,7 +624,7 @@ async fn wait_error(ctx: &AppContext, id: i64, status: &str) -> String {
 }
 
 async fn wait_status(ctx: &AppContext, id: i64, wanted: &str) -> docker_transfers::Model {
-    for _ in 0..100 {
+    for _ in 0..400 {
         let transfer = docker_transfers::Entity::find_by_id(id)
             .one(&ctx.db)
             .await
@@ -935,6 +1066,7 @@ async fn so_o_administrador_migra_e_ve_os_arquivos() {
         assert_eq!(plan.status_code(), 403, "{}", plan.text());
         let files = request.get("/api/docker/transfers/1/files").await;
         assert_eq!(files.status_code(), 403, "{}", files.text());
+        assert_eq!(abort(&request, 1).await.0, 403, "cancelar também");
     })
     .await;
 }
@@ -1586,6 +1718,7 @@ async fn rsync_de_verdade_pelas_pontes_do_canal() {
                         copy: &copy,
                         hot,
                     },
+                    &CancellationToken::new(),
                     &|_| {},
                 ),
             )
@@ -1641,11 +1774,13 @@ async fn rsync_de_verdade_pelas_pontes_do_canal() {
             copy: &partial_copy,
             hot: true,
         };
+        let never = CancellationToken::new();
         tokio::select! {
             finished = relay::sync_volume(
                 source.transfers.as_ref(),
                 target.transfers.as_ref(),
                 &pass,
+                &never,
                 &|_| {},
             ) => panic!("a passada terminou antes da queda: {finished:?}"),
             waited = tokio::time::timeout(Duration::from_secs(120), started) => {
@@ -1787,7 +1922,9 @@ async fn recuperacao_so_toca_a_migracao_sem_sinal_de_vida() {
 
         netmonitor_servers::docker::transfers::runner::recover_interrupted(
             &ctx,
-            chrono::Utc::now(),
+            // Passou a suspeita sobre o agente que acabou de conectar, e a
+            // outra ainda não está velha.
+            chrono::Utc::now() + chrono::Duration::seconds(150),
         )
         .await
         .unwrap();
@@ -1911,6 +2048,1379 @@ async fn origem_que_recebe_imagem_nova_nao_migra() {
             .await;
         assert_eq!(started.status_code(), 409, "{}", started.text());
         assert!(started.text().contains("imagem nova"), "{}", started.text());
+    })
+    .await;
+}
+
+/// Pede o cancelamento e devolve o status HTTP e o corpo.
+async fn abort(request: &TestServer, id: i64) -> (u16, Value) {
+    let response = request
+        .post(&format!("/api/docker/transfers/{id}/abort"))
+        .await;
+    let body = serde_json::from_str(&response.text()).unwrap_or(Value::Null);
+    (response.status_code().as_u16(), body)
+}
+
+/// Espera a condição do roteiro (o host recebeu o pedido que interessa).
+async fn until(what: &str, ready: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if ready() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("não aconteceu: {what}");
+}
+
+fn target_container(id: &str, name: &str, working_dir: &str) -> Value {
+    json!({
+        "Id": id,
+        "Names": [format!("/{name}")],
+        "Image": "postgres:16",
+        "State": "running",
+        "Labels": {
+            "com.docker.compose.project": "sgc",
+            "com.docker.compose.service": "db",
+            "com.docker.compose.project.working_dir": working_dir
+        }
+    })
+}
+
+#[tokio::test]
+#[serial]
+async fn cancelar_no_meio_da_copia_religa_a_origem_e_limpa_o_destino() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        source_seen.lock().unwrap().stall_volume = true;
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        until("a origem parar", || {
+            actions(&source_seen).contains("db0001:Stop")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Dois cliques: o segundo não é erro nem pede de novo.
+        let ((first, body), (second, _)) = tokio::join!(abort(&request, id), abort(&request, id));
+        assert_eq!((first, second), (202, 202), "{body}");
+
+        let done = wait_status(&ctx, id, "cancelled").await;
+        let error = done.error.unwrap_or_default();
+        assert!(error.starts_with("Cancelada por "), "{error}");
+        assert!(error.contains("A origem foi devolvida"), "{error}");
+        assert!(done.finished_at.is_some());
+        assert!(
+            actions(&source_seen)
+                .ends_with("db0001:SetRestartPolicy { policy: UnlessStopped } | db0001:Start"),
+            "{}",
+            actions(&source_seen)
+        );
+        assert!(
+            !actions(&source_seen).contains("remove"),
+            "a origem nunca perde dado"
+        );
+        assert_eq!(actions(&target_seen), "remove-volume:sgc_pgdata");
+        assert!(target_seen.lock().unwrap().deploys.is_empty());
+
+        let (late, body) = abort(&request, id).await;
+        assert_eq!(late, 409, "{body}");
+        // A origem está livre para outra migração.
+        source_seen.lock().unwrap().stall_volume = false;
+        let again = start_transfer(&request, &plan_body(&source, &target)).await;
+        wait_status(&ctx, again, "awaiting_decision").await;
+        let (up, body) = abort(&request, again).await;
+        assert_eq!(up, 409, "{body}");
+        assert!(body.to_string().contains("Desfazer"), "{body}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn cancelar_com_o_destino_subindo_so_tira_o_que_e_da_migracao() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut seen = target_seen.lock().unwrap();
+            seen.hold_deploy = Some(release.clone());
+            seen.after_deploy = vec![target_container("novo01", "sgc-db-1", "/stacks/sgc"), {
+                let mut stopped = target_container("alheio", "sgc-outro-1", "/home/ana/sgc");
+                stopped["State"] = json!("exited");
+                stopped
+            }];
+        }
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        until("o deploy chegar", || {
+            !target_seen.lock().unwrap().deploys.is_empty()
+        })
+        .await;
+
+        let (code, body) = abort(&request, id).await;
+        assert_eq!(code, 202, "{body}");
+        assert_eq!(body["status"], "running");
+        assert_eq!(body["stage"], "cancelling");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !actions(&source_seen).contains("db0001:Start"),
+            "com o destino ainda subindo, a origem não volta"
+        );
+        release.notify_one();
+
+        let done = wait_status(&ctx, id, "cancelled").await;
+        let error = done.error.unwrap_or_default();
+        assert!(error.contains("sgc-outro-1"), "o que ficou é dito: {error}");
+        let target_actions = actions(&target_seen);
+        assert!(
+            target_actions.contains("novo01:Remove { force: true }"),
+            "{target_actions}"
+        );
+        assert!(!target_actions.contains("alheio"), "{target_actions}");
+        assert!(actions(&source_seen).ends_with("db0001:Start"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn cancelar_com_a_origem_fora_do_ar_termina_quando_ela_volta() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let release = Arc::new(tokio::sync::Notify::new());
+        target_seen.lock().unwrap().hold_deploy = Some(release.clone());
+        let (source, link) = host_with_link(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        until("o deploy chegar", || {
+            !target_seen.lock().unwrap().deploys.is_empty()
+        })
+        .await;
+        link.abort();
+        let _ = link.await;
+        assert_eq!(abort(&request, id).await.0, 202);
+        release.notify_one();
+        let error = wait_error(&ctx, id, "running").await;
+        assert!(error.starts_with("Cancelada por "), "{error}");
+        assert!(error.contains("ainda não voltou"), "{error}");
+        assert_eq!(
+            abort(&request, id).await.0,
+            202,
+            "clicar de novo não quebra"
+        );
+
+        // O agente volta (ou a central reinicia): a rotina termina.
+        let engine = FakeEngine::with_project(source_seen.clone());
+        engine
+            .running
+            .lock()
+            .unwrap()
+            .insert("db0001".into(), false);
+        let _link = connect(&ctx, &source, engine).await;
+        let later = chrono::Utc::now() + chrono::Duration::minutes(10);
+        netmonitor_servers::docker::transfers::runner::recover_interrupted(&ctx, later)
+            .await
+            .unwrap();
+        let done = wait_status(&ctx, id, "cancelled").await;
+        let error = done.error.unwrap_or_default();
+        assert!(error.contains("A origem foi devolvida"), "{error}");
+        assert!(actions(&source_seen).ends_with("db0001:Start"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn central_que_reinicia_com_o_cancelamento_pedido_termina_cancelada() {
+    use netmonitor_servers::docker::transfers::{
+        repository::{self, Change, NewTransfer},
+        CopyMethod, TransferKind, TransferMode, TransferSpec, TransferStage, TransferStatus,
+    };
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        // Registrada e sem ninguém executando: o processo caiu.
+        let orphan = repository::create(
+            &ctx.db,
+            NewTransfer {
+                kind: TransferKind::Project,
+                mode: TransferMode::Move,
+                source_host_key: format!("agent-{}", source.id),
+                source_host_name: "vps-antiga".into(),
+                source_ref: "sgc".into(),
+                target_host_key: format!("agent-{}", target.id),
+                target_host_name: "vps-nova".into(),
+                target_project: "sgc".into(),
+                spec: TransferSpec::default(),
+                compose: "services: {}".into(),
+                env: String::new(),
+                retain_days: Some(7),
+                created_by: None,
+                copy_method: CopyMethod::Direct,
+                scheduled_for: None,
+            },
+        )
+        .await
+        .unwrap();
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        assert_eq!(abort(&request, orphan.id).await.0, 202);
+
+        // Nem a etapa seguinte nem o fim do deploy apagam o pedido.
+        repository::set_stage(&ctx.db, orphan.id, TransferStage::Verify)
+            .await
+            .unwrap();
+        assert!(repository::is_cancelling(&ctx.db, orphan.id).await.unwrap());
+        let up = repository::transition(
+            &ctx.db,
+            orphan.id,
+            &[TransferStatus::Running],
+            TransferStatus::AwaitingDecision,
+            Change {
+                unless_cancelling: true,
+                ..Change::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!up, "o cancelamento venceu");
+
+        let later = chrono::Utc::now() + chrono::Duration::minutes(10);
+        netmonitor_servers::docker::transfers::runner::recover_interrupted(&ctx, later)
+            .await
+            .unwrap();
+        wait_status(&ctx, orphan.id, "cancelled").await;
+    })
+    .await;
+}
+
+fn has(seen: &Arc<Mutex<Seen>>, entry: &str) -> bool {
+    actions(seen).contains(entry)
+}
+
+/// A rotina do líder, dez minutos depois.
+async fn recover(ctx: &AppContext) {
+    let later = chrono::Utc::now() + chrono::Duration::minutes(10);
+    netmonitor_servers::docker::transfers::runner::recover_interrupted(ctx, later)
+        .await
+        .unwrap();
+}
+
+async fn pending_of(ctx: &AppContext, id: i64) -> Value {
+    let transfer = docker_transfers::Entity::find_by_id(id)
+        .one(&ctx.db)
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_str::<Value>(&transfer.spec).unwrap()["pending"].clone()
+}
+
+/// Uma migração em andamento no banco, sem ninguém a executando: o processo
+/// caiu com o destino subindo e a origem parada.
+async fn orphan(
+    ctx: &AppContext,
+    request: &TestServer,
+    source: &probes::Model,
+    target: &probes::Model,
+    change: impl FnOnce(&mut netmonitor_servers::docker::transfers::TransferSpec),
+) -> i64 {
+    use netmonitor_servers::docker::transfers::{
+        repository::{self, NewTransfer},
+        CopyMethod, TransferKind, TransferMode,
+    };
+    let plan = request
+        .post("/api/docker/transfers/plan")
+        .json(&plan_body(source, target))
+        .await;
+    let plan: Value = serde_json::from_str(&plan.text()).unwrap();
+    let mut spec = serde_json::from_value(plan["spec"].clone()).unwrap();
+    change(&mut spec);
+    repository::create(
+        &ctx.db,
+        NewTransfer {
+            kind: TransferKind::Project,
+            mode: TransferMode::Move,
+            source_host_key: format!("agent-{}", source.id),
+            source_host_name: "vps-antiga".into(),
+            source_ref: "sgc".into(),
+            target_host_key: format!("agent-{}", target.id),
+            target_host_name: "vps-nova".into(),
+            target_project: "sgc".into(),
+            spec,
+            compose: plan["compose"].as_str().unwrap().to_string(),
+            env: String::new(),
+            retain_days: Some(7),
+            created_by: None,
+            copy_method: CopyMethod::Direct,
+            scheduled_for: None,
+        },
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+fn stopped_source(seen: Arc<Mutex<Seen>>) -> FakeEngine {
+    let engine = FakeEngine::with_project(seen);
+    engine
+        .running
+        .lock()
+        .unwrap()
+        .insert("db0001".into(), false);
+    engine
+}
+
+#[tokio::test]
+#[serial]
+async fn central_que_volta_com_o_up_no_ar_espera_o_agente_acabar() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let source = host(&ctx, "vps-antiga", stopped_source(source_seen.clone())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = orphan(&ctx, &request, &source, &target, |spec| {
+            spec.target_started = Some(true);
+            // Rodava quando a migração começou; agora está parada por ela.
+            spec.containers[0].running = true;
+        })
+        .await;
+        {
+            let mut seen = target_seen.lock().unwrap();
+            seen.operation = Some("deploy");
+            seen.imports.push((
+                VolumeImportRequest {
+                    name: "sgc_pgdata".into(),
+                    labels: [("com.netmonitor.transfer".to_string(), id.to_string())].into(),
+                    replace: false,
+                },
+                Vec::new(),
+            ));
+        }
+        recover(&ctx).await;
+        let error = wait_error(&ctx, id, "running").await;
+        assert!(error.contains("ainda sobe"), "{error}");
+        assert_eq!(actions(&target_seen), "", "nem o volume é tocado");
+        assert!(
+            !has(&source_seen, "db0001:Start"),
+            "as duas cópias não rodam juntas"
+        );
+        assert_eq!(pending_of(&ctx, id).await, "source_return");
+
+        // O agente acabou: agora dá para limpar e devolver.
+        {
+            let mut seen = target_seen.lock().unwrap();
+            seen.operation = None;
+            seen.deploys.push(StackDeployRequest {
+                project: "sgc".into(),
+                source: StackSource::Inline { files: Vec::new() },
+                compose_files: Vec::new(),
+                env_file: None,
+                image_tag_variable: String::new(),
+                image_tag: String::new(),
+                registry: None,
+                wait_timeout_secs: 1,
+                keep_images: 0,
+                pull: false,
+            });
+            seen.after_deploy = vec![target_container("novo01", "sgc-db-1", "/stacks/sgc")];
+        }
+        recover(&ctx).await;
+        wait_status(&ctx, id, "failed").await;
+        assert_eq!(
+            actions(&target_seen),
+            "novo01:Remove { force: true } | remove-volume:sgc_pgdata"
+        );
+        assert!(actions(&source_seen).ends_with("db0001:Start"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn container_sem_prova_rodando_segura_a_origem() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        target_seen.lock().unwrap().after_deploy =
+            vec![target_container("alheio", "sgc-db-1", "/home/ana/sgc")];
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let mut failing = FakeEngine::empty(target_seen.clone());
+        failing.deploy_fails = true;
+        let target = host(&ctx, "vps-nova", failing).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        let error = wait_error(&ctx, id, "running").await;
+        assert!(error.contains("não há prova"), "{error}");
+        assert!(!has(&source_seen, "db0001:Start"), "{error}");
+        assert!(!has(&target_seen, "remove-volume"), "{error}");
+
+        // Nem um mês depois ela encerra sozinha.
+        let month = chrono::Utc::now() + chrono::Duration::days(30);
+        netmonitor_servers::docker::transfers::runner::recover_interrupted(&ctx, month)
+            .await
+            .unwrap();
+        wait_error(&ctx, id, "running").await;
+
+        // O dono o parou; "Tentar agora" termina sem esperar a rotina.
+        target_seen.lock().unwrap().after_deploy[0]["State"] = json!("exited");
+        let retry = request
+            .post(&format!("/api/docker/transfers/{id}/retry"))
+            .await;
+        assert_eq!(retry.status_code(), 202, "{}", retry.text());
+        let done = wait_status(&ctx, id, "failed").await;
+        assert!(done.error.unwrap().contains("sgc-db-1"));
+        assert!(!has(&target_seen, "alheio:"), "o que não é dela fica");
+        assert!(actions(&source_seen).ends_with("db0001:Start"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn destino_que_cai_subindo_deixa_a_limpeza_pendente_e_avisada() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        {
+            let mut seen = target_seen.lock().unwrap();
+            seen.hold_deploy = Some(Arc::new(tokio::sync::Notify::new()));
+            seen.after_deploy = vec![target_container("novo01", "sgc-db-1", "/stacks/sgc")];
+        }
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let (target, link) =
+            host_with_link(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        until("o deploy chegar", || {
+            !target_seen.lock().unwrap().deploys.is_empty()
+        })
+        .await;
+        // O socket cai com o pedido no ar (abortar só a tarefa do agente deixaria o
+        // pedido em curso segurando o canal de mentira).
+        netmonitor_core::agents::hub::AgentHub::from_context(&ctx)
+            .unwrap()
+            .get(target.id)
+            .expect("sessão")
+            .close();
+        link.abort();
+        let _ = link.await;
+
+        let error = wait_error(&ctx, id, "running").await;
+        assert!(error.contains("podem estar rodando"), "{error}");
+        assert!(error.contains("volume sgc_pgdata"), "o que sobrou: {error}");
+        assert_eq!(pending_of(&ctx, id).await, "target_cleanup");
+        assert!(
+            actions(&source_seen).ends_with("db0001:Start"),
+            "sem o destino para conversar, o serviço volta"
+        );
+
+        // Dias depois, sem o agente: continua pendente, nunca encerra sozinha.
+        let much_later = chrono::Utc::now() + chrono::Duration::days(3);
+        netmonitor_servers::docker::transfers::runner::recover_interrupted(&ctx, much_later)
+            .await
+            .unwrap();
+        wait_error(&ctx, id, "running").await;
+        let before = actions(&source_seen);
+
+        let _link = connect(&ctx, &target, FakeEngine::empty(target_seen.clone())).await;
+        recover(&ctx).await;
+        wait_status(&ctx, id, "failed").await;
+        assert!(has(&target_seen, "novo01:Remove"));
+        assert!(has(&target_seen, "remove-volume:sgc_pgdata"));
+        assert_eq!(
+            actions(&source_seen),
+            before,
+            "a origem não é mexida de novo"
+        );
+        assert_eq!(pending_of(&ctx, id).await, Value::Null);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn limpeza_pendente_so_o_operador_encerra() {
+    use netmonitor_servers::docker::transfers::PendingReturn;
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = orphan(&ctx, &request, &source, &target, |_| {}).await;
+        let url = format!("/api/docker/transfers/{id}/drop-cleanup");
+        let early = request.post(&url).await;
+        assert_eq!(early.status_code(), 409, "{}", early.text());
+        netmonitor_servers::docker::transfers::repository::set_pending(
+            &ctx.db,
+            id,
+            Some(PendingReturn::TargetCleanup),
+        )
+        .await
+        .unwrap();
+        let done = request.post(&url).await;
+        assert_eq!(done.status_code(), 202, "{}", done.text());
+        let closed = wait_status(&ctx, id, "failed").await;
+        assert!(closed.error.unwrap().contains("podem estar rodando"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn stop_sem_resposta_nao_conta_como_origem_de_volta() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source_seen = seen();
+        source_seen.lock().unwrap().stop_unanswered = true;
+        let (source, link) = host_with_link(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        let error = wait_error(&ctx, id, "running").await;
+        assert!(error.contains("ainda pode parar"), "{error}");
+        assert_eq!(pending_of(&ctx, id).await, "source_return");
+
+        // O `stop` atrasado aconteceu; a rotina religa.
+        link.abort();
+        let _ = link.await;
+        let _link = connect(&ctx, &source, stopped_source(source_seen.clone())).await;
+        recover(&ctx).await;
+        wait_status(&ctx, id, "failed").await;
+        assert!(actions(&source_seen).ends_with("db0001:Start"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn migracao_nao_comeca_com_o_projeto_ocupado() {
+    use netmonitor_servers::docker::transfers::runner;
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source_seen = seen();
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        for operation in ["prune", "deploy", "update", "compose"] {
+            source_seen.lock().unwrap().operation = Some(operation);
+            let refused = request
+                .post("/api/docker/transfers")
+                .json(&plan_body(&source, &target))
+                .await;
+            assert_eq!(
+                refused.status_code(),
+                409,
+                "{operation}: {}",
+                refused.text()
+            );
+        }
+
+        // Ocupado entre a conferência e o começo: espera e confere de novo.
+        source_seen.lock().unwrap().operation = None;
+        let id = orphan(&ctx, &request, &source, &target, |_| {}).await;
+        source_seen.lock().unwrap().operation = Some("update");
+        let running = tokio::spawn(runner::run(ctx.clone(), id));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(actions(&source_seen), "", "nada é mexido enquanto espera");
+        source_seen.lock().unwrap().operation = None;
+        running.await.unwrap();
+        let done = wait_status(&ctx, id, "awaiting_decision").await;
+        assert!(done.log.unwrap().contains("Conferindo de novo"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn cancelar_no_meio_do_rsync_e_da_imagem_nao_para_a_origem() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let rootfs = std::env::temp_dir().join(format!(
+            "nm-teste-cancela-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&rootfs).unwrap();
+        std::fs::write(
+            rootfs.join(format!("{}.tar", std::env::consts::ARCH)),
+            vec![7_u8; 4096],
+        )
+        .unwrap();
+        let _env = RestoreEnv::set("RSYNC_ROOTFS_DIR", &rootfs);
+        let (source_seen, target_seen) = (seen(), seen());
+        source_seen.lock().unwrap().stall_volume = true;
+        let mut engine = FakeEngine::with_project(source_seen.clone());
+        // Sem digest de registry, a imagem vai pela central.
+        engine.images.get_mut("sha256:pg").unwrap()["RepoDigests"] = json!([]);
+        let source = host(&ctx, "vps-antiga", engine).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let mut body = plan_body(&source, &target);
+        body["copyMethod"] = json!("rsync");
+
+        let id = start_transfer(&request, &body).await;
+        until("o rsync começar", || {
+            has(&source_seen, "rsync:Sender:sgc_pgdata:quente")
+        })
+        .await;
+        assert_eq!(abort(&request, id).await.0, 202);
+        let done = wait_status(&ctx, id, "cancelled").await;
+        let error = done.error.unwrap_or_default();
+        assert!(error.contains("ficou como estava"), "{error}");
+        assert!(error.contains("imagens levadas"), "{error}");
+
+        source_seen.lock().unwrap().stall_image = true;
+        let id = start_transfer(&request, &body).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(abort(&request, id).await.0, 202);
+        wait_status(&ctx, id, "cancelled").await;
+        assert!(!has(&source_seen, "db0001:"), "a origem nem foi tocada");
+        assert!(target_seen.lock().unwrap().deploys.is_empty());
+        let _ = std::fs::remove_dir_all(&rootfs);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn rede_criada_pela_migracao_sai_na_devolucao() {
+    use netmonitor_servers::docker::transfers::{runner, NetworkNeed};
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let target_seen = seen();
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let mut failing = FakeEngine::empty(target_seen.clone());
+        failing.deploy_fails = true;
+        let target = host(&ctx, "vps-nova", failing).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = orphan(&ctx, &request, &source, &target, |spec| {
+            spec.networks = vec![NetworkNeed {
+                name: "proxy".into(),
+                driver: "bridge".into(),
+            }];
+        })
+        .await;
+        runner::run(ctx.clone(), id).await;
+        wait_status(&ctx, id, "failed").await;
+        assert_eq!(
+            actions(&target_seen),
+            "create-network:proxy | remove-volume:sgc_pgdata | remove-network:proxy"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn container_avulso_segura_a_pasta_do_projeto_dele() {
+    use netmonitor_servers::docker::transfers::repository::HeldContainers;
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let mut body = plan_body(&source, &target);
+        body["kind"] = json!("container");
+        body["sourceRef"] = json!("sgc-db-1");
+        body["targetProject"] = json!("avulso");
+        let id = start_transfer(&request, &body).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+        let held = HeldContainers::load(&ctx.db).await.unwrap();
+        assert_eq!(held.transfer_of_project(source.id, "sgc"), Some(id));
+        assert_eq!(
+            held.transfer_of(source.id, "sgc-web-1", Some("sgc")),
+            None,
+            "os outros containers do projeto seguem atualizáveis"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn religar_assim_mesmo_pede_o_termo_e_deixa_a_limpeza_pendente() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let source = host(&ctx, "vps-antiga", stopped_source(source_seen.clone())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = orphan(&ctx, &request, &source, &target, |spec| {
+            spec.target_started = Some(true);
+            spec.containers[0].running = true;
+        })
+        .await;
+        target_seen.lock().unwrap().operation = Some("compose");
+        recover(&ctx).await;
+        wait_error(&ctx, id, "running").await;
+        assert_eq!(pending_of(&ctx, id).await, "source_return");
+
+        let url = format!("/api/docker/transfers/{id}/force-source");
+        let refused = request.post(&url).json(&json!({})).await;
+        assert_eq!(refused.status_code(), 422, "{}", refused.text());
+        assert!(!has(&source_seen, "db0001:Start"));
+        let forced = request
+            .post(&url)
+            .json(&json!({ "acceptRisk": true }))
+            .await;
+        assert_eq!(forced.status_code(), 202, "{}", forced.text());
+        until("a origem voltar", || has(&source_seen, "db0001:Start")).await;
+        until("a ação terminar", || settled(id)).await;
+        let error = wait_error(&ctx, id, "running").await;
+        assert!(error.contains("podem estar rodando"), "{error}");
+        assert_eq!(pending_of(&ctx, id).await, "target_cleanup");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn origem_que_sumiu_com_o_destino_no_ar_pede_decisao() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let source = host(&ctx, "vps-antiga", stopped_source(source_seen.clone())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = orphan(&ctx, &request, &source, &target, |spec| {
+            spec.target_started = Some(true);
+        })
+        .await;
+        source_seen.lock().unwrap().gone = true;
+        recover(&ctx).await;
+        let error = wait_error(&ctx, id, "running").await;
+        assert!(error.contains("ficar com o destino"), "{error}");
+        assert_eq!(pending_of(&ctx, id).await, "source_lost");
+        assert_eq!(actions(&target_seen), "", "pode ser a única cópia");
+
+        let keep = request
+            .post(&format!("/api/docker/transfers/{id}/keep-target"))
+            .await;
+        assert_eq!(keep.status_code(), 202, "{}", keep.text());
+        wait_status(&ctx, id, "completed").await;
+        assert_eq!(actions(&target_seen), "");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn origem_guardada_volta_com_o_destino_morto() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        target_seen.lock().unwrap().after_deploy =
+            vec![target_container("novo01", "sgc-db-1", "/stacks/sgc")];
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let (target, link) =
+            host_with_link(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+        request
+            .post(&format!("/api/docker/transfers/{id}/retire-source"))
+            .json(&json!({}))
+            .await;
+        wait_status(&ctx, id, "source_retired").await;
+        let url = format!("/api/docker/transfers/{id}/revive-source");
+        let accept = json!({ "acceptRisk": true });
+        let alive = request.post(&url).json(&accept).await;
+        assert_eq!(alive.status_code(), 409, "{}", alive.text());
+        assert!(alive.text().contains("Desfazer"), "{}", alive.text());
+
+        link.abort();
+        let _ = link.await;
+        until("o destino cair", || {
+            netmonitor_core::agents::hub::AgentHub::from_context(&ctx)
+                .unwrap()
+                .get(target.id)
+                .is_none()
+        })
+        .await;
+        let revived = request.post(&url).json(&accept).await;
+        assert_eq!(revived.status_code(), 202, "{}", revived.text());
+        let pending = wait_status(&ctx, id, "running").await;
+        assert!(pending.error.unwrap().contains("podem estar rodando"));
+        assert_eq!(pending_of(&ctx, id).await, "target_cleanup");
+        assert!(actions(&source_seen).ends_with("db0001:Start"));
+
+        // O servidor volta: os containers saem, os volumes (talvez mais novos)
+        // ficam.
+        let _link = connect(&ctx, &target, FakeEngine::empty(target_seen.clone())).await;
+        recover(&ctx).await;
+        let done = wait_status(&ctx, id, "undone").await;
+        assert!(done.error.unwrap().contains("volume sgc_pgdata"));
+        assert!(has(&target_seen, "novo01:Remove"));
+        assert!(!has(&target_seen, "remove-volume"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn desfazer_so_apaga_volume_com_a_origem_no_ar() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+        source_seen.lock().unwrap().start_fails = true;
+        let undo = format!("/api/docker/transfers/{id}/undo");
+        request.post(&undo).json(&json!({})).await;
+        let error = wait_error(&ctx, id, "awaiting_decision").await;
+        assert!(error.contains("volumes copiados ficaram"), "{error}");
+        assert!(!has(&target_seen, "remove-volume"));
+
+        source_seen.lock().unwrap().start_fails = false;
+        request.post(&undo).json(&json!({})).await;
+        wait_status(&ctx, id, "undone").await;
+        assert!(has(&target_seen, "remove-volume:sgc_pgdata"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn projeto_preso_recusa_compose_inicio_e_segura_o_deploy() {
+    use netmonitor_servers::deploys::{
+        orchestrator,
+        runs::{self, NewRun},
+        RunStatus, RunTrigger,
+    };
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+
+        for probe in [source.id, target.id] {
+            let compose = request
+                .post(&format!("/api/docker/hosts/agent-{probe}/compose/sgc"))
+                .json(&json!({ "action": "up" }))
+                .await;
+            assert_eq!(compose.status_code(), 409, "{}", compose.text());
+        }
+        let start = request
+            .post(&format!(
+                "/api/docker/hosts/agent-{}/containers/db0001/start",
+                source.id
+            ))
+            .await;
+        assert_eq!(start.status_code(), 409, "{}", start.text());
+        // O destino está no ar, à espera da decisão: ligar o dele pode.
+        let held = netmonitor_servers::docker::transfers::repository::HeldContainers::load(&ctx.db)
+            .await
+            .unwrap();
+        assert!(held
+            .refuse_start(target.id, "sgc-db-1", Some("sgc"))
+            .is_ok());
+        assert!(held
+            .refuse_start(source.id, "sgc-db-1", Some("sgc"))
+            .is_err());
+
+        let application = deploy_application(&ctx).await;
+        let mut queued = Vec::new();
+        for (name, probe) in [("origem", source.id), ("destino", target.id)] {
+            let alvo = deploy_target(&ctx, application, name, probe, "sgc").await;
+            let run = runs::insert(
+                &ctx.db,
+                NewRun {
+                    application_id: application,
+                    target_id: alvo,
+                    trigger: RunTrigger::Manual,
+                    triggered_by: None,
+                    reference: None,
+                    commit_sha: "a".repeat(40),
+                    commit_message: None,
+                    image_tag: "a".repeat(40),
+                    build_id: None,
+                    env_version_id: None,
+                    status: RunStatus::Queued,
+                    rollback_of_run_id: None,
+                    after_run_id: None,
+                    approved_by: None,
+                    scheduled_for: None,
+                },
+            )
+            .await
+            .unwrap();
+            queued.push(run.id);
+        }
+        orchestrator::dispatch(&ctx, chrono::Utc::now())
+            .await
+            .unwrap();
+        for run in &queued {
+            let run = runs::find(&ctx.db, *run).await.unwrap();
+            assert_eq!(runs::status_of(&run), RunStatus::Queued);
+            let why = run.error.unwrap();
+            assert!(
+                why.contains(&format!("Esperando a migração #{id}")),
+                "{why}"
+            );
+        }
+
+        // Derrubada a origem, publicá-la de novo a religaria.
+        request
+            .post(&format!("/api/docker/transfers/{id}/retire-source"))
+            .json(&json!({}))
+            .await;
+        wait_status(&ctx, id, "source_retired").await;
+        orchestrator::dispatch(&ctx, chrono::Utc::now())
+            .await
+            .unwrap();
+        let run = runs::find(&ctx.db, queued[0]).await.unwrap();
+        assert_eq!(runs::status_of(&run), RunStatus::Failed);
+        assert!(run.error.unwrap().contains("aponte o alvo"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn conflito_ve_a_cadeia_e_os_containers() {
+    use netmonitor_servers::docker::transfers::{
+        repository::{active_conflict, Place},
+        SourceContainer, TransferKind, TransferSpec,
+    };
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = orphan(&ctx, &request, &source, &target, |_| {}).await;
+        let (a, b) = (
+            format!("agent-{}", source.id),
+            format!("agent-{}", target.id),
+        );
+        let clash = |places: [Place; 2]| {
+            let db = ctx.db.clone();
+            async move {
+                active_conflict(&db, None, &places)
+                    .await
+                    .unwrap()
+                    .map(|transfer| transfer.id)
+            }
+        };
+        let empty = TransferSpec::default();
+        let project = TransferKind::Project;
+        assert_eq!(
+            clash(Place::both(
+                project,
+                (&b, "sgc"),
+                ("agent-99", "sgc"),
+                &empty
+            ))
+            .await,
+            Some(id),
+            "o destino de uma é a origem da outra"
+        );
+        assert_eq!(
+            clash(Place::both(project, ("agent-99", "x"), (&a, "sgc"), &empty)).await,
+            Some(id),
+            "o destino novo é a origem dela"
+        );
+        assert_eq!(
+            clash(Place::both(project, (&a, "outro"), (&b, "outro"), &empty)).await,
+            None
+        );
+        let single = TransferSpec {
+            containers: vec![SourceContainer {
+                id: "db0001".into(),
+                name: "sgc-db-1".into(),
+                service: "db".into(),
+                restart: "no".into(),
+                running: true,
+            }],
+            ..TransferSpec::default()
+        };
+        assert_eq!(
+            clash(Place::both(
+                TransferKind::Container,
+                (&a, "sgc-db-1"),
+                ("agent-99", "avulso"),
+                &single,
+            ))
+            .await,
+            Some(id),
+            "o mesmo container, por outro caminho"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn estado_mudado_por_fora_nao_deixa_o_destino_sem_dono() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut seen = target_seen.lock().unwrap();
+            seen.hold_deploy = Some(release.clone());
+            seen.after_deploy = vec![target_container("novo01", "sgc-db-1", "/stacks/sgc")];
+        }
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        until("o deploy chegar", || {
+            !target_seen.lock().unwrap().deploys.is_empty()
+        })
+        .await;
+        let mut row = docker_transfers::Entity::find_by_id(id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        row.status = Set("failed".into());
+        row.update(&ctx.db).await.unwrap();
+        release.notify_one();
+        until("a origem voltar", || has(&source_seen, "db0001:Start")).await;
+        until("a ação terminar", || settled(id)).await;
+        assert!(has(&target_seen, "novo01:Remove"));
+        let done = wait_status(&ctx, id, "failed").await;
+        assert!(done.error.unwrap().contains("mudou por fora"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_visao_nao_leva_caminhos_do_servidor() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        let row = wait_status(&ctx, id, "awaiting_decision").await;
+        assert!(
+            row.spec.contains("/stacks/sgc"),
+            "gravado para a recuperação"
+        );
+        let view = request.get(&format!("/api/docker/transfers/{id}")).await;
+        assert!(!view.text().contains("/stacks/sgc"), "{}", view.text());
+    })
+    .await;
+}
+
+/// O destino tem o volume que a migração `id` copiou.
+fn with_copied_volume(seen: &Arc<Mutex<Seen>>, id: i64) {
+    seen.lock().unwrap().imports.push((
+        VolumeImportRequest {
+            name: "sgc_pgdata".into(),
+            labels: [("com.netmonitor.transfer".to_string(), id.to_string())].into(),
+            replace: false,
+        },
+        Vec::new(),
+    ));
+}
+
+async fn act(request: &TestServer, id: i64, action: &str, body: Value) -> u16 {
+    let response = request
+        .post(&format!("/api/docker/transfers/{id}/{action}"))
+        .json(&body)
+        .await;
+    until("a ação terminar", || settled(id)).await;
+    response.status_code().as_u16()
+}
+
+/// Dias depois de derrubar a origem, o servidor novo pode ter morrido: o volume
+/// guardado é a última cópia, mesmo com o nome digitado.
+#[tokio::test]
+#[serial]
+async fn remover_a_origem_guarda_o_volume_se_o_destino_nao_prova_a_copia() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source_seen = Arc::new(Mutex::new(Seen::default()));
+        let engine = FakeEngine::with_project(source_seen.clone());
+        let source = host(&ctx, "vps-antiga", engine).await;
+        let engine = FakeEngine::empty(Arc::new(Mutex::new(Seen::default())));
+        let (target, link) = host_with_link(&ctx, "vps-nova", engine).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+        let retire = json!({ "keepUntilCleared": true });
+        assert_eq!(act(&request, id, "retire-source", retire).await, 202);
+        wait_status(&ctx, id, "source_retired").await;
+
+        link.abort();
+        let _ = link.await;
+        let remove = json!({ "confirm": "sgc", "removeVolumes": true });
+        assert_eq!(act(&request, id, "remove-source", remove).await, 202);
+        wait_status(&ctx, id, "completed").await;
+
+        let done = actions(&source_seen);
+        assert!(done.contains("db0001:Remove"), "{done}");
+        assert!(!done.contains("remove-volume"), "{done}");
+        let log = request
+            .get(&format!("/api/docker/transfers/{id}/log"))
+            .await;
+        assert!(log.text().contains("única cópia"), "{}", log.text());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn origem_incompleta_nunca_custa_o_volume_do_destino() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let source = host(&ctx, "vps-antiga", stopped_source(source_seen.clone())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = orphan(&ctx, &request, &source, &target, |spec| {
+            spec.target_started = Some(true);
+            spec.containers[0].running = true;
+        })
+        .await;
+        with_copied_volume(&target_seen, id);
+        source_seen.lock().unwrap().lost_volume = Some("sgc_pgdata");
+        recover(&ctx).await;
+        wait_error(&ctx, id, "running").await;
+        assert_eq!(pending_of(&ctx, id).await, "source_lost");
+
+        // O operador religa o que resta, com o destino ainda ocupado.
+        target_seen.lock().unwrap().operation = Some("deploy");
+        assert_eq!(
+            act(&request, id, "force-source", json!({ "acceptRisk": true })).await,
+            202
+        );
+        wait_error(&ctx, id, "running").await;
+        assert_eq!(pending_of(&ctx, id).await, "target_cleanup");
+
+        // Livre, o destino para — mas a cópia dele é a única que há.
+        target_seen.lock().unwrap().operation = None;
+        recover(&ctx).await;
+        let done = wait_status(&ctx, id, "failed").await;
+        assert!(
+            !has(&target_seen, "remove-volume"),
+            "{}",
+            actions(&target_seen)
+        );
+        let error = done.error.unwrap();
+        assert!(
+            error.contains("não existe mais o volume sgc_pgdata"),
+            "{error}"
+        );
+        assert!(error.contains("única cópia"), "{error}");
+        assert!(!error.contains("remova à mão"), "{error}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn origem_que_some_durante_a_limpeza_pendente_guarda_os_volumes() {
+    use netmonitor_servers::docker::transfers::PendingReturn;
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        for gone in [true, false] {
+            let (source_seen, target_seen) = (seen(), seen());
+            let name = if gone { "sumiu" } else { "parou" };
+            let engine = if gone {
+                FakeEngine::with_project(source_seen.clone())
+            } else {
+                stopped_source(source_seen.clone())
+            };
+            let source = host(&ctx, &format!("vps-antiga-{name}"), engine).await;
+            let target = host(
+                &ctx,
+                &format!("vps-nova-{name}"),
+                FakeEngine::empty(target_seen.clone()),
+            )
+            .await;
+            if gone {
+                session_with_role(&mut request, &ctx, Role::Admin).await;
+            }
+            let id = orphan(&ctx, &request, &source, &target, |spec| {
+                spec.target_started = Some(true);
+                spec.containers[0].running = true;
+                spec.pending = Some(PendingReturn::TargetCleanup);
+            })
+            .await;
+            with_copied_volume(&target_seen, id);
+            source_seen.lock().unwrap().gone = gone;
+            recover(&ctx).await;
+            let done = wait_status(&ctx, id, "failed").await;
+            assert!(!has(&target_seen, "remove-volume"), "{name}");
+            assert!(done.error.unwrap().contains("não está inteira"), "{name}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn desfazer_interrompido_e_retomado() {
+    use netmonitor_servers::docker::transfers::{repository, runner};
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let (source_seen, target_seen) = (seen(), seen());
+        let source = host(
+            &ctx,
+            "vps-antiga",
+            FakeEngine::with_project(source_seen.clone()),
+        )
+        .await;
+        let (target, link) =
+            host_with_link(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+        assert_eq!(act(&request, id, "retire-source", json!({})).await, 202);
+        wait_status(&ctx, id, "source_retired").await;
+        // A central caiu no meio do "Desfazer".
+        repository::edit_spec(&ctx.db, id, |spec| spec.undoing = true)
+            .await
+            .unwrap();
+        let remove = json!({ "confirm": "sgc", "removeVolumes": true });
+        assert_eq!(act(&request, id, "remove-source", remove).await, 409);
+
+        link.abort();
+        let _ = link.await;
+        until("o destino cair", || {
+            netmonitor_core::agents::hub::AgentHub::from_context(&ctx)
+                .unwrap()
+                .get(target.id)
+                .is_none()
+        })
+        .await;
+        let later = chrono::Utc::now() + chrono::Duration::minutes(10);
+        runner::resume_undoing(&ctx, later).await.unwrap();
+        let waiting = repository::find(&ctx.db, id).await.unwrap();
+        assert_eq!(waiting.status, "source_retired");
+        assert!(waiting.reminded_at.is_some(), "avisou");
+        assert!(
+            repository::spec_of(&waiting).unwrap().undoing,
+            "ainda preso"
+        );
+
+        let _link = connect(&ctx, &target, FakeEngine::empty(target_seen.clone())).await;
+        runner::resume_undoing(&ctx, later).await.unwrap();
+        let done = wait_status(&ctx, id, "undone").await;
+        assert!(!repository::spec_of(&done).unwrap().undoing);
+        assert!(has(&target_seen, "remove-volume:sgc_pgdata"));
+        assert!(actions(&source_seen).ends_with("db0001:Start"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn desfazer_que_so_falhou_no_volume_protege_a_origem() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let target_seen = seen();
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+        target_seen.lock().unwrap().keeps_volumes = true;
+        assert_eq!(act(&request, id, "undo", json!({})).await, 202);
+        wait_error(&ctx, id, "awaiting_decision").await;
+        for refused in ["retire-source", "keep-both"] {
+            assert_eq!(
+                act(&request, id, refused, json!({})).await,
+                409,
+                "{refused}"
+            );
+        }
+        assert_eq!(act(&request, id, "drop-cleanup", json!({})).await, 202);
+        let done = wait_status(&ctx, id, "undone").await;
+        let error = done.error.unwrap();
+        assert!(error.contains("A origem está no ar"), "{error}");
+        assert!(error.contains("volume sgc_pgdata"), "{error}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn engine_parada_no_destino_deixa_religar_a_origem() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let target_seen = seen();
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(target_seen.clone())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let id = start_transfer(&request, &plan_body(&source, &target)).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+        let accept = json!({ "acceptRisk": true });
+        assert_eq!(
+            act(&request, id, "revive-source", accept.clone()).await,
+            409
+        );
+        target_seen.lock().unwrap().engine_down = true;
+        assert_eq!(act(&request, id, "revive-source", accept).await, 202);
+        wait_status(&ctx, id, "running").await;
+        assert_eq!(pending_of(&ctx, id).await, "target_cleanup");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn no_clonar_a_origem_pode_ser_religada_ate_ser_derrubada() {
+    use netmonitor_servers::docker::transfers::repository::HeldContainers;
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let source = host(&ctx, "vps-antiga", FakeEngine::with_project(seen())).await;
+        let target = host(&ctx, "vps-nova", FakeEngine::empty(seen())).await;
+        session_with_role(&mut request, &ctx, Role::Admin).await;
+        let mut body = plan_body(&source, &target);
+        body["mode"] = json!("clone");
+        let id = start_transfer(&request, &body).await;
+        wait_status(&ctx, id, "awaiting_decision").await;
+        let held = HeldContainers::load(&ctx.db).await.unwrap();
+        assert!(held
+            .refuse_start(source.id, "sgc-db-1", Some("sgc"))
+            .is_ok());
+        assert_eq!(act(&request, id, "retire-source", json!({})).await, 202);
+        wait_status(&ctx, id, "source_retired").await;
+        let held = HeldContainers::load(&ctx.db).await.unwrap();
+        assert!(held
+            .refuse_start(source.id, "sgc-db-1", Some("sgc"))
+            .is_err());
     })
     .await;
 }

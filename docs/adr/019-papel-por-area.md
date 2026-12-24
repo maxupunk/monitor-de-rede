@@ -97,3 +97,16 @@ rede, ou cuida da rede e não deve ver os túneis da VPN.
   (`ai:approval_*`) só chega ao dono da conversa.
 - `tests/requests/route_access.rs` lê as rotas da aplicação: rota nova sem
   sessão, escrita aberta ao visualizador ou recurso sem área declarada falha.
+
+## Adendo (2026-12-23) — o que o operador não faz no Núcleo
+
+- Ativar o syslog com a **credencial salva** do equipamento
+  (`POST /api/logs/devices/{id}/provision` com `savedCredential`), alterar os
+  **endereços do servidor** (`PUT /api/server-addresses`) e mudar os **prazos do
+  histórico** (`PUT /api/settings/history-retention`) é só do administrador. O
+  controller recusa com `require_admin`, e o `403` diz o motivo.
+- Com a senha digitada na hora, o operador ativa o syslog como antes, mas não
+  pode **guardar** esse acesso (`saveCredential`): trocaria a credencial do
+  equipamento. O
+  endereço que ele usar fica lembrado só no dispositivo: não entra na lista de
+  endereços do servidor.

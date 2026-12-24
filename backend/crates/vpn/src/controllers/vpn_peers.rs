@@ -5,6 +5,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
+use chrono::{DateTime, Utc};
 use loco_rs::prelude::*;
 use qrcode::{render::svg, QrCode};
 use serde::Deserialize;
@@ -16,6 +17,7 @@ use netmonitor_core::{
         AuditAction, AuditActor, AuditChanges, AuditEntryInput, AuditService, ResourceType,
         AUTHENTICATED_USER_HEADER,
     },
+    models::vpn_peers,
     shared::{
         body::AppJson,
         errors::{AppError, AppResult},
@@ -25,7 +27,9 @@ use netmonitor_core::{
 use crate::{
     access_control::{audit, sensitive_endpoint_limiter, VpnAuditAction, VpnAuditEntry},
     central::Central,
-    ip_allocator, peer_name,
+    ip_allocator,
+    peer_access::{self, AccessChange},
+    peer_name,
     peer_service::{self, CreatePeerPayload, PeerAgent},
     server_service, traffic_recorder,
     views::{
@@ -64,6 +68,24 @@ struct CreatePeerInput {
 #[serde(rename_all = "camelCase")]
 struct RenamePeerInput {
     name: Option<String>,
+}
+
+/// Campo ausente fica como está; `expiresAt: null` tira o prazo.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerAccessInput {
+    enabled: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    expires_at: Option<Option<DateTime<Utc>>>,
+}
+
+/// Separa o campo ausente do campo enviado como `null`.
+fn present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -190,6 +212,7 @@ async fn index(State(ctx): State<AppContext>) -> AppResult<Response> {
             peer: VpnPeerResponse::from(&item.peer),
             hints: item.hints,
             address_misplaced: item.address_misplaced,
+            agent_name: item.agent_name,
             device,
         });
     }
@@ -325,6 +348,79 @@ async fn update(
     )
     .await;
 
+    Ok(format::json(VpnPeerWithDevice {
+        peer: VpnPeerResponse::from(&peer),
+        device,
+    })?)
+}
+
+/// O que mudou no acesso, para a auditoria.
+fn access_description(peer: &vpn_peers::Model, previous: &vpn_peers::Model) -> String {
+    let what = match (previous.enabled, peer.enabled) {
+        (true, false) => "desativado",
+        (false, true) => "reativado",
+        _ => "com a validade alterada",
+    };
+    match peer.expires_at {
+        Some(at) => format!(
+            "Peer VPN #{} {what}; acesso válido até {}",
+            peer.id,
+            at.to_utc().format("%d/%m/%Y %H:%M UTC")
+        ),
+        None => format!("Peer VPN #{} {what}; sem prazo", peer.id),
+    }
+}
+
+/// `PATCH /api/vpn/peers/:id/access` — desativa, reativa ou dá prazo ao
+/// acesso, mantendo o IP, as chaves e o histórico.
+async fn access(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    AppJson(input): AppJson<PeerAccessInput>,
+) -> AppResult<Response> {
+    let central = Central::from_context(&ctx)?;
+    if input.enabled.is_none() && input.expires_at.is_none() {
+        return Err(AppError::validation(
+            "Informe se o acesso fica ativo ou até quando ele vale.",
+        ));
+    }
+    let changed = peer_access::change_access(
+        &ctx,
+        id,
+        AccessChange {
+            enabled: input.enabled,
+            expires_at: input.expires_at,
+        },
+        Utc::now(),
+    )
+    .await?;
+    traffic_recorder::notify_peers_changed(&ctx);
+
+    let peer = changed.peer;
+    audit_entry(
+        VpnAuditAction::PeerAccessChanged,
+        Some(id),
+        &requester_id(&headers),
+        json!({ "enabled": peer.enabled, "expiresAt": peer.expires_at }),
+    );
+    log_peer_audit(
+        &ctx,
+        &headers,
+        AuditAction::Update,
+        id,
+        access_description(&peer, &changed.previous),
+        Some(AuditChanges {
+            old: serde_json::to_value(VpnPeerResponse::from(&changed.previous)).ok(),
+            new: serde_json::to_value(VpnPeerResponse::from(&peer)).ok(),
+        }),
+    )
+    .await;
+
+    let device = match changed.device {
+        Some(device) => central.present_device(&ctx.db, device).await?,
+        None => None,
+    };
     Ok(format::json(VpnPeerWithDevice {
         peer: VpnPeerResponse::from(&peer),
         device,
@@ -537,6 +633,7 @@ pub fn routes() -> Routes {
         .add("/next-ip", get(next_ip))
         .add("/", get(index).post(store))
         .add("/{id}", patch(update).delete(destroy))
+        .add("/{id}/access", patch(access))
         .add("/{id}/config", get(config))
         .add("/{id}/qrcode", get(qrcode))
         .add("/{id}/rotate", post(rotate))

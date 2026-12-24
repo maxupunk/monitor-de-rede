@@ -30,7 +30,7 @@ pub struct SystemBackupPlanResponse {
     pub backup_interval_hours: i32,
     pub backup_retention: i32,
     pub last_backup_at: Option<String>,
-    /// `success` | `failed`.
+    /// `success` | `failed` | `cancelled` (só o automático).
     pub last_backup_status: Option<String>,
     pub last_backup_error: Option<String>,
     pub next_backup_at: Option<String>,

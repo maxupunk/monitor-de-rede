@@ -363,11 +363,15 @@ class _DeciderSettingsCardState extends ConsumerState<DeciderSettingsCard> {
                   ),
                   const SizedBox(height: 12),
                 ],
-                if (provider?.requiresKey == true) ...<Widget>[
+                // Chave ilegível aparece mesmo onde é opcional (Ollaya): é aqui
+                // que se troca ou remove.
+                if (provider?.requiresKey == true ||
+                    (_keyStored && _form.apiKeyUnreadable)) ...<Widget>[
                   AiSecretKeyField(
                     controller: _apiKeyCtrl,
                     label: 'Chave de API',
                     stored: _keyStored,
+                    unreadable: _form.apiKeyUnreadable,
                     onRemove: () => setState(() => _keyStored = false),
                     onChanged: (_) => setState(() {}),
                   ),

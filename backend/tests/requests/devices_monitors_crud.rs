@@ -17,7 +17,7 @@ use super::prepare_data;
 
 #[tokio::test]
 #[serial]
-async fn rotas_de_negocio_exigem_jwt_por_header_ou_query() {
+async fn rotas_de_negocio_exigem_jwt_no_cabecalho_e_recusam_na_url() {
     request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
         let denied = request.get("/api/sites").await;
         assert_eq!(denied.status_code(), 401);
@@ -32,8 +32,9 @@ async fn rotas_de_negocio_exigem_jwt_por_header_ou_query() {
         assert_eq!(request.get("/api/sites").await.status_code(), 200);
 
         request.clear_headers();
+        // Na URL o token acabaria no log de qualquer proxy: não vale mais.
         request.add_query_param("token", session.token);
-        assert_eq!(request.get("/api/events").await.status_code(), 200);
+        assert_eq!(request.get("/api/events").await.status_code(), 401);
     })
     .await;
 }

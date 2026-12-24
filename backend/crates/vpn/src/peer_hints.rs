@@ -81,6 +81,10 @@ mod tests {
             last_connection_status: None,
             created_at: now.into(),
             updated_at: now.into(),
+            expires_at: None,
+            suspended_at: None,
+            paused_monitor_ids: None,
+            resumed_at: None,
         }
     }
 

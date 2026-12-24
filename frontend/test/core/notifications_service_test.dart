@@ -14,6 +14,7 @@ import 'package:netmonitor_app/core/notifications/notifications_service.dart';
 import 'package:netmonitor_app/core/notifications/web_notifications_interop.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/features/core/presentation/settings/widgets/notifications_and_catalogs_cards.dart';
+import 'package:netmonitor_app/shared/widgets/push_restore_banner.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -257,6 +258,53 @@ ApiClient _buildMockApiClient({
   );
 }
 
+/// Sessão aberta num navegador já inscrito no push.
+(ProviderContainer, _FakeWebNotificationsBridge, List<_RecordedRequest>)
+_signOutScenario({bool offline = false}) {
+  final bridge = _FakeWebNotificationsBridge()
+    ..permission = NotificationPermissionState.granted
+    ..currentSubscription = const BrowserPushSubscription(
+      endpoint: 'https://push.example.test/sub/1',
+      p256dh: 'k',
+      auth: 'a',
+    );
+  final requests = <_RecordedRequest>[];
+  final api = offline
+      ? ApiClient(
+          baseUrlProvider: () => 'http://127.0.0.1:5150/api',
+          tokenProvider: () => 'test-jwt-token',
+          onUnauthorized: () {},
+          dio: Dio()
+            ..httpClientAdapter = _MockHttpAdapter((options) {
+              requests.add(
+                _RecordedRequest(
+                  method: options.method,
+                  path: options.uri.path.replaceFirst('/api', ''),
+                  data: options.data,
+                ),
+              );
+              throw DioException.connectionError(
+                requestOptions: options,
+                reason: 'sem rede',
+              );
+            }),
+        )
+      : _buildMockApiClient(
+          requests: requests,
+          subscriptionCountProvider: () => 1,
+        );
+  final container = ProviderContainer(
+    overrides: [
+      webNotificationsBridgeProvider.overrideWithValue(bridge),
+      authProvider.overrideWith(() => _TestAuthNotifier(_authenticatedState())),
+      apiClientProvider.overrideWithValue(api),
+    ],
+  );
+  addTearDown(container.dispose);
+  container.read(notificationsProvider);
+  return (container, bridge, requests);
+}
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
@@ -398,6 +446,123 @@ void main() {
         expect(bridge.shownNotifications.single.title, 'Notificações Ativadas');
       },
     );
+
+    for (final offline in <bool>[false, true]) {
+      test('Sair cancela o push deste aparelho '
+          '${offline ? 'mesmo sem rede' : 'aqui e na central'}', () async {
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          pushRegisteredForPrefKey: '1|chave|https://push.example.test/sub/1',
+        });
+        final (container, bridge, requests) = _signOutScenario(
+          offline: offline,
+        );
+        await container.read(authProvider.notifier).logout();
+
+        expect(bridge.unsubscribeCalls, 1);
+        expect(container.read(authProvider).isAuthenticated, isFalse);
+        expect(container.read(notificationsProvider).isSubscribed, isFalse);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString(pushRegisteredForPrefKey), isNull);
+        final removal = requests.singleWhere((r) => r.method == 'DELETE');
+        expect(removal.path, '/push/subscriptions');
+        expect(removal.data, <String, String>{
+          'endpoint': 'https://push.example.test/sub/1',
+        });
+      });
+    }
+
+    group('religar o push depois de sair', () {
+      Future<(ProviderContainer, _FakeWebNotificationsBridge)> back({
+        int offeredTo = 1,
+        NotificationPermissionState permission =
+            NotificationPermissionState.granted,
+      }) async {
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          pushRestoreOfferPrefKey: offeredTo,
+        });
+        final (container, bridge, _) = _signOutScenario();
+        bridge
+          ..currentSubscription = null
+          ..permission = permission;
+        await container.read(notificationsProvider.notifier).refreshStatus();
+        return (container, bridge);
+      }
+
+      test('Sair com o push ligado deixa a oferta para a conta', () async {
+        SharedPreferences.setMockInitialValues(<String, Object>{});
+        final (container, _, _) = _signOutScenario();
+        await container.read(authProvider.notifier).logout();
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getInt(pushRestoreOfferPrefKey), 1);
+      });
+
+      test('só oferece à mesma conta e sem a permissão negada', () async {
+        final (same, _) = await back();
+        expect(same.read(notificationsProvider).canRestorePush, isTrue);
+        final (other, _) = await back(offeredTo: 2);
+        expect(other.read(notificationsProvider).canRestorePush, isFalse);
+        final (denied, _) = await back(
+          permission: NotificationPermissionState.denied,
+        );
+        expect(denied.read(notificationsProvider).canRestorePush, isFalse);
+      });
+
+      Future<void> pumpBanner(WidgetTester tester, ProviderContainer c) =>
+          tester.pumpWidget(
+            UncontrolledProviderScope(
+              container: c,
+              child: MaterialApp(
+                theme: AppTheme.light(),
+                home: const Scaffold(body: PushRestoreBanner()),
+              ),
+            ),
+          );
+
+      testWidgets('um toque religa, e só o toque pede a permissão', (
+        tester,
+      ) async {
+        final (container, bridge) = (await tester.runAsync(
+          () => back(permission: NotificationPermissionState.defaultState),
+        ))!;
+        await pumpBanner(tester, container);
+        expect(find.textContaining('foram desligados'), findsOneWidget);
+        expect(bridge.permission, NotificationPermissionState.defaultState);
+
+        await tester.runAsync(() async {
+          await tester.tap(find.text('Religar'));
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        });
+        await tester.pump();
+        expect(bridge.permission, NotificationPermissionState.granted);
+        expect(container.read(notificationsProvider).isSubscribed, isTrue);
+        expect(find.text('Religar'), findsNothing);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getInt(pushRestoreOfferPrefKey), isNull);
+      });
+
+      testWidgets('Depois não volta a oferecer', (tester) async {
+        final (container, bridge) = (await tester.runAsync(back))!;
+        await pumpBanner(tester, container);
+        await tester.runAsync(() async {
+          await tester.tap(find.text('Depois'));
+          await container.read(notificationsProvider.notifier).refreshStatus();
+        });
+        await tester.pump();
+        expect(find.text('Religar'), findsNothing);
+        expect(bridge.subscribedVapidKeys, isEmpty);
+      });
+    });
+
+    test('Sair não cancela o push de outra conta deste navegador', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        pushRegisteredForPrefKey: '2|chave|https://push.example.test/sub/1',
+      });
+      final (container, bridge, requests) = _signOutScenario();
+      await container.read(authProvider.notifier).logout();
+      expect(bridge.unsubscribeCalls, 0);
+      expect(requests.where((r) => r.method == 'DELETE'), isEmpty);
+      expect(container.read(authProvider).isAuthenticated, isFalse);
+    });
 
     test(
       'unsubscribeFromWebPush sends DELETE /push/subscriptions with endpoint and updates state',

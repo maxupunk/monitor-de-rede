@@ -1,6 +1,6 @@
 use crate::shared::{crypto::sha256_hex, transaction::begin_write};
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use loco_rs::{auth::jwt, hash, prelude::*};
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
@@ -10,10 +10,65 @@ pub use super::_entities::users::{self, ActiveModel, Entity, Model};
 
 pub const MAGIC_LINK_LENGTH: i8 = 32;
 pub const MAGIC_LINK_EXPIRATION_MIN: i8 = 5;
-pub const RESET_TOKEN_EXPIRATION_MIN: i64 = 30;
 
 /// Campo do JWT com a marca da senha — ver [`Model::accepts_session`].
 const SESSION_STAMP_CLAIM: &str = "pwd";
+/// Campo do JWT com a identidade da sessão: nasce no login e atravessa as
+/// renovações e a troca da própria senha. Não é segredo.
+const SESSION_ID_CLAIM: &str = "sid";
+/// Campo do JWT com o instante da emissão (segundos).
+const ISSUED_AT_CLAIM: &str = "iat";
+/// Campo do JWT com o instante em que a pessoa provou a senha (segundos): o do
+/// login, que a renovação repete.
+const SIGNED_IN_AT_CLAIM: &str = "auth_time";
+
+/// Por quanto tempo uma sessão se renova sem a pessoa digitar a senha de novo.
+pub const MAX_RENEWAL_DAYS: i64 = 90;
+
+/// Quando a sessão começou. Token de antes do campo conta da emissão; sem ela,
+/// de agora.
+#[must_use]
+pub fn signed_in_at(claims: &Map<String, serde_json::Value>, now: DateTime<Utc>) -> i64 {
+    [SIGNED_IN_AT_CLAIM, ISSUED_AT_CLAIM]
+        .iter()
+        .find_map(|field| claims.get(*field)?.as_i64())
+        .unwrap_or_else(|| now.timestamp())
+}
+
+/// A sessão a que o token pertence; `None` no que foi emitido antes de o campo
+/// existir.
+#[must_use]
+pub fn session_id_of(claims: &Map<String, serde_json::Value>) -> Option<&str> {
+    claims.get(SESSION_ID_CLAIM)?.as_str()
+}
+
+/// O token já gastou um sétimo da validade (um dia, com os sete dias padrão)?
+///
+/// Sem o instante da emissão (token antigo), renova já. Sem a marca da senha,
+/// nunca: não há como saber se a senha mudou desde que ele foi emitido. Nem
+/// depois de [`MAX_RENEWAL_DAYS`] do login: um token copiado não vale para
+/// sempre.
+#[must_use]
+pub fn session_needs_renewal(
+    claims: &Map<String, serde_json::Value>,
+    lifetime_seconds: u64,
+    now: DateTime<Utc>,
+) -> bool {
+    let signed_in_for = now.timestamp().saturating_sub(signed_in_at(claims, now));
+    if !claims.contains_key(SESSION_STAMP_CLAIM)
+        || signed_in_for >= Duration::days(MAX_RENEWAL_DAYS).num_seconds()
+    {
+        return false;
+    }
+    let Some(issued_at) = claims
+        .get(ISSUED_AT_CLAIM)
+        .and_then(serde_json::Value::as_i64)
+    else {
+        return true;
+    };
+    let age = now.timestamp().saturating_sub(issued_at);
+    u64::try_from(age).is_ok_and(|age| age >= lifetime_seconds / 7)
+}
 
 /// Valida a política de senha do sistema: no mínimo 8 caracteres e ao menos 1 letra maiúscula.
 pub fn validate_password(password: &str) -> std::result::Result<(), validator::ValidationError> {
@@ -213,41 +268,6 @@ impl Model {
         }
     }
 
-    /// finds a user by the provided reset token
-    ///
-    /// # Errors
-    ///
-    /// When could not find user by the given token or DB query error
-    pub async fn find_by_reset_token(db: &DatabaseConnection, token: &str) -> ModelResult<Self> {
-        let user = users::Entity::find()
-            .filter(
-                model::query::condition()
-                    .eq(users::Column::ResetToken, token)
-                    .build(),
-            )
-            .one(db)
-            .await?;
-
-        let user = user.ok_or_else(|| ModelError::EntityNotFound)?;
-        if let Some(sent_at) = user.reset_sent_at {
-            if sent_at + Duration::minutes(RESET_TOKEN_EXPIRATION_MIN) >= Utc::now() {
-                Ok(user)
-            } else {
-                tracing::debug!(
-                    user_pid = user.pid.to_string(),
-                    "reset token expired for the user."
-                );
-                Err(ModelError::msg("reset token expired"))
-            }
-        } else {
-            tracing::error!(
-                user_pid = user.pid.to_string(),
-                "reset token sent time does not exist"
-            );
-            Err(ModelError::msg("reset token sent time not exists"))
-        }
-    }
-
     /// finds a user by the provided pid
     ///
     /// # Errors
@@ -394,14 +414,35 @@ impl Model {
         Ok(user)
     }
 
-    /// Creates a JWT
+    /// O JWT de uma sessão nova.
     ///
     /// # Errors
     ///
     /// when could not convert user claims to jwt token
     pub fn generate_jwt(&self, secret: &str, expiration: u64) -> ModelResult<String> {
-        let claims =
-            Map::from_iter([(SESSION_STAMP_CLAIM.to_owned(), self.session_stamp().into())]);
+        let session_id = Uuid::new_v4().to_string();
+        self.generate_jwt_for_session(secret, expiration, &session_id, Utc::now().timestamp())
+    }
+
+    /// O JWT que continua a sessão `session_id` (renovação, troca da própria
+    /// senha), iniciada em `signed_in_at`.
+    ///
+    /// # Errors
+    ///
+    /// when could not convert user claims to jwt token
+    pub fn generate_jwt_for_session(
+        &self,
+        secret: &str,
+        expiration: u64,
+        session_id: &str,
+        signed_in_at: i64,
+    ) -> ModelResult<String> {
+        let claims = Map::from_iter([
+            (SESSION_STAMP_CLAIM.to_owned(), self.session_stamp().into()),
+            (SESSION_ID_CLAIM.to_owned(), session_id.into()),
+            (ISSUED_AT_CLAIM.to_owned(), Utc::now().timestamp().into()),
+            (SIGNED_IN_AT_CLAIM.to_owned(), signed_in_at.into()),
+        ]);
         jwt::JWT::new(secret)
             .generate_token(expiration, self.pid.to_string(), claims)
             .map_err(ModelError::from)
@@ -445,24 +486,6 @@ impl ActiveModel {
         self.update(db).await.map_err(ModelError::from)
     }
 
-    /// Sets the information for a reset password request,
-    /// generates a unique reset password token, and updates it in the
-    /// database.
-    ///
-    /// This method records the timestamp when the reset password token is sent
-    /// and generates a unique token for the user.
-    ///
-    /// # Arguments
-    ///
-    /// # Errors
-    ///
-    /// when has DB query error
-    pub async fn set_forgot_password_sent(mut self, db: &DatabaseConnection) -> ModelResult<Model> {
-        self.reset_sent_at = ActiveValue::set(Some(Utc::now().into()));
-        self.reset_token = ActiveValue::Set(Some(Uuid::new_v4().to_string()));
-        self.update(db).await.map_err(ModelError::from)
-    }
-
     /// Records the verification time when a user verifies their
     /// email and updates it in the database.
     ///
@@ -479,16 +502,13 @@ impl ActiveModel {
         self.update(db).await.map_err(ModelError::from)
     }
 
-    /// Resets the current user password with a new password and
-    /// updates it in the database.
-    ///
-    /// This method hashes the provided password and sets it as the new password
-    /// for the user.
+    /// Grava a senha nova, em hash. As sessões abertas com a anterior deixam de
+    /// valer (ver [`Model::accepts_session`]).
     ///
     /// # Errors
     ///
-    /// when has DB query error or could not hashed the given password
-    pub async fn reset_password(
+    /// Senha fora da política, falha do hash ou erro do banco.
+    pub async fn change_password(
         mut self,
         db: &DatabaseConnection,
         password: &str,
@@ -498,14 +518,7 @@ impl ActiveModel {
             errors.add("password", e);
             ModelError::Validation(errors.into())
         })?;
-        let raw_password = password.to_owned();
-        let hashed = tokio::task::spawn_blocking(move || hash::hash_password(&raw_password))
-            .await
-            .map_err(|e| ModelError::Any(e.into()))?
-            .map_err(|e| ModelError::Any(e.into()))?;
-        self.password = ActiveValue::set(hashed);
-        self.reset_token = ActiveValue::Set(None);
-        self.reset_sent_at = ActiveValue::Set(None);
+        self.password = ActiveValue::set(hash_password_off_runtime(password.to_owned()).await?);
         self.update(db).await.map_err(ModelError::from)
     }
 
@@ -566,5 +579,62 @@ mod tests {
         assert!(debug.contains("user@example.com"));
         assert!(!debug.contains("SenhaForte1"));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    fn claims(value: serde_json::Value) -> Map<String, serde_json::Value> {
+        value.as_object().cloned().expect("objeto")
+    }
+
+    #[test]
+    fn a_sessao_renova_depois_de_um_setimo_da_validade() {
+        const WEEK: u64 = 604_800;
+        let now = Utc::now();
+        let issued = |age: Duration| {
+            claims(serde_json::json!({ "pwd": "x", "iat": (now - age).timestamp() }))
+        };
+        assert!(!session_needs_renewal(
+            &issued(Duration::hours(23)),
+            WEEK,
+            now
+        ));
+        assert!(session_needs_renewal(
+            &issued(Duration::hours(25)),
+            WEEK,
+            now
+        ));
+        // Relógio que andou para trás não renova a cada pedido.
+        assert!(!session_needs_renewal(
+            &issued(Duration::hours(-2)),
+            WEEK,
+            now
+        ));
+    }
+
+    #[test]
+    fn token_antigo_renova_so_se_a_senha_dele_for_conhecida() {
+        let now = Utc::now();
+        let with_stamp = claims(serde_json::json!({ "pwd": "x" }));
+        assert!(session_needs_renewal(&with_stamp, 604_800, now));
+        let without_stamp = claims(serde_json::json!({ "iat": 0 }));
+        assert!(!session_needs_renewal(&without_stamp, 604_800, now));
+    }
+
+    #[test]
+    fn a_renovacao_para_noventa_dias_depois_do_login() {
+        let now = Utc::now();
+        let ago = |days| (now - Duration::days(days)).timestamp();
+        let due = |value| session_needs_renewal(&claims(value), 604_800, now);
+        assert!(due(
+            serde_json::json!({ "pwd": "x", "iat": ago(2), "auth_time": ago(89) })
+        ));
+        assert!(!due(
+            serde_json::json!({ "pwd": "x", "iat": ago(2), "auth_time": ago(90) })
+        ));
+
+        // Token antigo: conta da emissão; sem ela, da renovação.
+        let old = claims(serde_json::json!({ "pwd": "x", "iat": ago(5) }));
+        assert_eq!(signed_in_at(&old, now), ago(5));
+        let older = claims(serde_json::json!({ "pwd": "x" }));
+        assert_eq!(signed_in_at(&older, now), now.timestamp());
     }
 }

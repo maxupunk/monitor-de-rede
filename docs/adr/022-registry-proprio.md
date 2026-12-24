@@ -112,3 +112,43 @@ atravessa o Cloudflare Tunnel, que limita cada requisição a 100 MB.
 - `AGENTS.md` §7 ganha a regra do registry: origem pública só com OIDC, PAT
   só interno, entrega só pelo canal do agente, varredura sem executar
   conteúdo.
+
+## Adendo (2026-12-23) — trocar o identificador de uma aplicação
+
+O identificador (slug) da aplicação é o namespace dela no registry. Trocá-lo
+renomeia `loja/*` para `mercado/*`, e o nome antigo vira um **apelido só de
+leitura** (`registry_namespace_aliases`).
+
+- **Só o nome muda.** Manifests, tags (as de commit seguem imutáveis), camadas,
+  envios em andamento, versões fixadas e achados apontam para o id do
+  repositório. Repositórios, apelidos e aplicação mudam na mesma transação
+  (`deploys::identifier` e `registry::namespace`).
+- **Pelo nome antigo se baixa, não se envia nem se apaga.** O `docker push`
+  recebe `denied` com o nome novo na mensagem. Um push que já começou termina de
+  subir as camadas e é recusado no manifest; ao repetir com o nome novo, nada é
+  reenviado.
+- **Containers no ar não mudam.** Os do deploy usam o `image:` do compose, que
+  não depende do identificador. Os que baixam da central por `loja/…` continuam
+  funcionando, e a atualização de imagens (ADR 030) os reconhece pelos dois
+  nomes.
+- **Deploy ou compilação em andamento**, que leu o identificador antes, encontra
+  e guarda as imagens pelo apelido.
+- **Coleta.** O que está em uso é lido com o repositório travado. Antes era lido
+  uma vez, no começo da passada: uma troca no meio faria a versão no ar parecer
+  sem uso.
+- **Tokens pessoais** valem para o repositório, seja qual for o nome: o escopo
+  `loja/*` alcança `mercado/api`, e o inverso. Ao liberar o nome antigo, o escopo
+  gravado passa a citar o atual na mesma transação: sem isso, o token valeria nas
+  imagens do projeto que adotasse o nome depois.
+- **O nome antigo fica reservado** até o administrador liberá-lo em Registry ›
+  Nomes antigos; trocas seguidas mantêm todos apontando para o nome atual, e
+  voltar ao anterior inverte os dois.
+- A edição comum da aplicação (`PUT`) recusa identificador diferente. Antes ela
+  aceitava e deixava as imagens no nome antigo, fora do alcance do deploy e
+  sujeitas à coleta.
+
+| Alternativa | Por que não |
+| :--- | :--- |
+| Renomear sem apelido | Quebra na hora todo compose e container que baixa pelo nome antigo. |
+| Copiar os repositórios para o nome novo | Duplica manifests e tags, e as duas cópias divergem no envio seguinte. |
+| Apelido por repositório | A imagem que ainda não existia na troca (a primeira compilação dela em andamento) nasceria no nome antigo. |

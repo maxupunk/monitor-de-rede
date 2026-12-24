@@ -390,7 +390,7 @@ void main() {
         expect(downPort.subtitleText, isNull);
         expect(
           SnmpUplinkInterfaceSelector.formatNegotiatedSpeed(downPort),
-          'Sem link',
+          '—',
         );
       },
     );
@@ -585,7 +585,7 @@ void main() {
 
   group('SnmpUplinkInterfaceSelector widget (360px mobile & custom value)', () {
     testWidgets(
-      'renders Material 3 select with UP/DOWN badges & canonical speeds at 360px with zero overflow',
+      'renders Material 3 select with state badges & canonical speeds at 360px with zero overflow',
       (tester) async {
         tester.view.physicalSize = const Size(360, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -656,14 +656,13 @@ void main() {
         expect(find.text('custom-wan0'), findsOneWidget);
         expect(find.text('ATUAL'), findsOneWidget);
         expect(find.text('2 UP'), findsOneWidget);
-        expect(find.text('1 DOWN'), findsOneWidget);
+        expect(find.text('1 sem link'), findsOneWidget);
 
         await tester.tap(find.byType(AppDropdownFormField<String>));
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
         expect(find.text('UP'), findsAtLeastNWidgets(2));
-        expect(find.text('DOWN'), findsAtLeastNWidgets(1));
         expect(find.text('1 Gbps'), findsAtLeastNWidgets(1));
         expect(find.text('100 Mbps'), findsAtLeastNWidgets(1));
         expect(find.text('Sem link'), findsAtLeastNWidgets(1));
@@ -843,7 +842,7 @@ void main() {
         expect(snmpStub.lastQueryProfileId, 7);
         expect(osStub.identifyCalls, greaterThanOrEqualTo(2));
 
-        // Campo de uplink agora é select com UP/DOWN e velocidades canônicas
+        // Campo de uplink agora é select com estado e velocidades canônicas
         final uplinkSelect = find.byWidgetPredicate(
           (w) =>
               w is AppDropdownFormField<String> &&
@@ -852,7 +851,7 @@ void main() {
         await tester.ensureVisible(uplinkSelect);
         expect(uplinkSelect, findsOneWidget);
         expect(find.text('2 UP'), findsOneWidget);
-        expect(find.text('1 DOWN'), findsOneWidget);
+        expect(find.text('1 sem link'), findsOneWidget);
 
         await tester.tap(uplinkSelect);
         await tester.pumpAndSettle();

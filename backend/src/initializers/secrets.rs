@@ -55,10 +55,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     use netmonitor_core::{
+        ai::sealed_keys,
         migrations::MigratorTrait,
+        models::system_settings,
         shared::{
             crypto,
-            secret_audit::{unreadable, HISTORY_TABLES, LIVE_SECRETS},
+            secret_audit::{unreadable, AI_KEYS_LABEL, HISTORY_TABLES, LIVE_SECRETS},
         },
     };
     use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
@@ -131,5 +133,24 @@ mod tests {
         assert_eq!(found, [("armazenamentos de backup", 1)]);
         let text = warning(&found);
         assert!(text.contains("armazenamentos de backup (1)"), "{text}");
+    }
+
+    /// As chaves de API da IA moram num JSON, fora das colunas `*_encrypted`.
+    #[tokio::test]
+    async fn chave_de_api_da_ia_de_outra_chave_e_apontada() {
+        use base64::Engine as _;
+        let db = schema().await;
+        let mine = crypto::encrypt("sk-minha").expect("cifra");
+        let foreign = base64::engine::general_purpose::STANDARD.encode([7_u8; 64]);
+        let value = format!(
+            r#"{{"opencodeApiKeyEncrypted":"{mine}","decider":{{"apiKeyEncrypted":"{foreign}"}}}}"#
+        );
+        system_settings::Model::set(&db, sealed_keys::STORAGE_KEY, Some(value))
+            .await
+            .expect("grava");
+        assert_eq!(
+            unreadable(&db).await.expect("confere"),
+            [(AI_KEYS_LABEL, 1)]
+        );
     }
 }

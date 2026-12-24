@@ -22,9 +22,14 @@ use super::{
     catalog::BackupScope,
     plan::PLAN_ID,
     restore::{self as file_restore, Preview, Restored},
+    running::SystemRun,
     service as backup,
 };
-use netmonitor_core::{agents::identity, memory::IdKeyedMemories};
+use netmonitor_core::{
+    agents::identity,
+    memory::IdKeyedMemories,
+    shared::cancellation::{CancelSwitch, Halted},
+};
 
 use crate::{
     models::{
@@ -35,6 +40,7 @@ use crate::{
         system_backup_plan,
     },
     services::{
+        events::EventBus,
         monitoring::managed::SYSTEM_HEALTH,
         shared::{
             crypto::{encryption_key, sha256_hex},
@@ -66,6 +72,8 @@ const MAX_BACKUP_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const STATUS_SUCCESS: &str = "success";
 pub const STATUS_FAILED: &str = "failed";
+/// O operador cancelou o automático: nem cópia, nem falha.
+pub const STATUS_CANCELLED: &str = "cancelled";
 
 /// Escopo da trava de execução (ver [`RunGuard`]): uma cópia do sistema por vez.
 pub const RUN_SCOPE: &str = "system-backup";
@@ -159,22 +167,52 @@ fn parse_name(name: &str) -> Option<(&str, Option<&str>)> {
 ///
 /// # Errors
 ///
-/// `409` com outra cópia em andamento; qualquer falha da exportação, do envio
-/// ou do banco. A falha da **retenção** não falha o backup: a cópia nova já
+/// `409` com outra cópia em andamento ou com esta cancelada; qualquer falha da
+/// exportação, do envio ou do banco. A falha da **retenção** não falha o backup: a cópia nova já
 /// está lá, e é ela que importa.
 pub async fn run(
     db: &DatabaseConnection,
     plan: &system_backup_plan::Model,
     destination: &Destination,
     app_version: String,
+    trigger: &str,
+    bus: Option<EventBus>,
 ) -> AppResult<RunOutcome> {
     let _guard = RunGuard::acquire(
         RUN_SCOPE,
         PLAN_ID,
         "Já há um backup do NetMonitor em andamento",
     )?;
+    let running = SystemRun::start(bus);
     let started = Utc::now();
-    let result = upload(db, destination, plan.backup_retention, app_version, started).await;
+    let result = upload(
+        db,
+        destination,
+        plan.backup_retention,
+        app_version,
+        started,
+        &running,
+    )
+    .await;
+
+    let result = match result {
+        Ok(outcome) => Ok(outcome),
+        Err(Halted::Failed(error)) => Err(error),
+        Err(Halted::Cancelled) => {
+            // Só o automático registra: sem isso ele estaria vencido e recomeçaria
+            // no minuto seguinte. O manual não adia o próximo nem esconde a falha
+            // que ainda está sem conserto.
+            if trigger == "scheduled" {
+                let mut row: system_backup_plan::ActiveModel = plan.clone().into();
+                row.last_backup_at = Set(Some(started.into()));
+                row.last_backup_status = Set(Some(STATUS_CANCELLED.to_string()));
+                row.last_backup_error = Set(None);
+                row.update(db).await?;
+            }
+            let by = running.switch().requested_by().unwrap_or_default();
+            return Err(AppError::conflict(format!("Cancelado por {by}")));
+        }
+    };
 
     let mut row: system_backup_plan::ActiveModel = plan.clone().into();
     row.last_backup_at = Set(Some(started.into()));
@@ -256,13 +294,23 @@ async fn upload(
     retention: i32,
     app_version: String,
     at: DateTime<Utc>,
-) -> AppResult<RunOutcome> {
+    running: &SystemRun,
+) -> Result<RunOutcome, Halted> {
     let explorer = destination.explorer()?;
     // Instalação recém-refeita, com a chave de antes: as cópias que estão lá
     // são as dela, e é por uma delas que o operador vai voltar. A de um sistema
     // ainda vazio não as empurra para fora.
     let retention = has_registrations(db).await?.then_some(retention);
-    let entry = send(db, destination, explorer.as_ref(), app_version, at).await?;
+    let entry = send(
+        db,
+        destination,
+        explorer.as_ref(),
+        app_version,
+        at,
+        running.switch(),
+    )
+    .await?;
+    running.close_cancel();
     let pruned =
         confirm_and_prune(explorer.as_ref(), destination.row.id, &entry, retention).await?;
     Ok(RunOutcome { entry, pruned })
@@ -319,19 +367,34 @@ pub async fn safety_copy(
         return Ok(None);
     }
     let explorer = destination.explorer()?;
-    let entry = send(db, destination, explorer.as_ref(), app_version, Utc::now()).await?;
+    // Faz parte da restauração, que não se cancela.
+    let entry = send(
+        db,
+        destination,
+        explorer.as_ref(),
+        app_version,
+        Utc::now(),
+        &CancelSwitch::default(),
+    )
+    .await
+    .map_err(|halted| match halted {
+        Halted::Cancelled => StorageError::Cancelled.into(),
+        Halted::Failed(error) => error,
+    })?;
     Ok(Some(entry.name))
 }
 
-/// Exporta a configuração e a envia.
+/// Exporta a configuração e a envia. Cancelado por `switch`, não deixa nada no
+/// destino nem na pasta temporária.
 async fn send(
     db: &DatabaseConnection,
     destination: &Destination,
     explorer: &dyn StorageExplorer,
     app_version: String,
     at: DateTime<Utc>,
-) -> AppResult<BackupEntry> {
-    let file = backup::export(db, app_version).await?;
+    switch: &CancelSwitch,
+) -> Result<BackupEntry, Halted> {
+    let file = switch.guard(backup::export(db, app_version)).await??;
     let body = tokio::task::spawn_blocking(move || serde_json::to_vec(&file))
         .await
         .map_err(|err| AppError::Internal(anyhow::anyhow!("serializar backup: {err}")))?
@@ -349,7 +412,8 @@ async fn send(
         uuid::Uuid::new_v4()
     ));
     let temp = write_private_temp(temp_path, body).await?;
-    service::put_and_remember(db, destination, explorer, &key, temp.path()).await?;
+    service::put_and_remember_until(db, destination, explorer, &key, temp.path(), switch.token())
+        .await?;
     drop(temp);
 
     Ok(BackupEntry {

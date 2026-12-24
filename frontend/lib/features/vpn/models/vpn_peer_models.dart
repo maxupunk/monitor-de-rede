@@ -30,6 +30,20 @@ class VpnPeerDevice {
   }
 }
 
+/// O acesso do peer à VPN (`VpnPeerAccess`), que não é o estado do túnel: um
+/// peer desativado não caiu, foi desligado.
+enum VpnPeerAccess {
+  active,
+  disabled,
+  expired;
+
+  static VpnPeerAccess fromRaw(Object? raw) => switch (raw?.toString()) {
+    'disabled' => VpnPeerAccess.disabled,
+    'expired' => VpnPeerAccess.expired,
+    _ => VpnPeerAccess.active,
+  };
+}
+
 /// Peer WireGuard listado (`VpnPeerListItem`).
 @immutable
 class VpnPeer {
@@ -53,6 +67,10 @@ class VpnPeer {
     this.pingOutsideTunnel = false,
     this.addressMisplaced = false,
     this.pingMonitorId,
+    this.access = VpnPeerAccess.active,
+    this.expiresAt,
+    this.suspendedAt,
+    this.agentName,
   });
 
   final VpnPeerDevice? device;
@@ -76,6 +94,18 @@ class VpnPeer {
   /// O IP do cadastro do dispositivo está ausente ou fora da faixa da VPN.
   final bool addressMisplaced;
   final int? pingMonitorId;
+  final VpnPeerAccess access;
+
+  /// Até quando o acesso vale; `null` é sem prazo.
+  final String? expiresAt;
+
+  /// Desde quando o acesso está cortado.
+  final String? suspendedAt;
+
+  /// Agente NetMonitor instalado no dispositivo.
+  final String? agentName;
+
+  bool get isActive => access == VpnPeerAccess.active;
 
   String get displayName =>
       device?.name.isNotEmpty == true ? device!.name : 'Peer #$id';
@@ -94,7 +124,9 @@ class VpnPeer {
     bool? pingOutsideTunnel,
     int? pingMonitorId,
     bool clearPingMonitorId = false,
+    VpnPeer? accessFrom,
   }) {
+    final accessSource = accessFrom ?? this;
     return VpnPeer(
       device: device ?? this.device,
       id: id,
@@ -109,7 +141,11 @@ class VpnPeer {
       lastSeenAt: clearLastSeenAt ? null : (lastSeenAt ?? this.lastSeenAt),
       bytesRx: bytesRx ?? this.bytesRx,
       bytesTx: bytesTx ?? this.bytesTx,
-      enabled: enabled,
+      enabled: accessSource.enabled,
+      access: accessSource.access,
+      expiresAt: accessSource.expiresAt,
+      suspendedAt: accessSource.suspendedAt,
+      agentName: agentName,
       createdAt: createdAt,
       updatedAt: updatedAt,
       connectionStatus: connectionStatus ?? this.connectionStatus,
@@ -146,8 +182,20 @@ class VpnPeer {
       pingOutsideTunnel: parseBool(json['pingOutsideTunnel']),
       addressMisplaced: parseBool(json['addressMisplaced']),
       pingMonitorId: parseIntOrNull(json['pingMonitorId']),
+      access: VpnPeerAccess.fromRaw(json['access']),
+      expiresAt: json['expiresAt'] as String?,
+      suspendedAt: json['suspendedAt'] as String?,
+      agentName: json['agentName'] as String?,
     );
   }
+}
+
+/// O prazo escolhido para um peer; `at` nulo é "sem prazo".
+@immutable
+class VpnPeerExpiry {
+  const VpnPeerExpiry(this.at);
+
+  final DateTime? at;
 }
 
 /// Política do agente remoto embarcada no instalador VPN (`InstallPolicyView`).

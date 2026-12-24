@@ -22,13 +22,13 @@ use netmonitor_core::{
 
 use crate::{
     docker::transfers::{
-        followers, repository,
+        cancel, followers, repository,
         runner::{self, Decision, PlanRequest, StartOptions},
         TransferKind, TransferMode, TransferStatus, DEFAULT_RETAIN_DAYS,
     },
     dtos::docker_transfers::{
         DockerTransferPageQuery, DockerTransferPlanInput, DockerTransferRemoveInput,
-        DockerTransferRetireInput, DockerTransferStartInput,
+        DockerTransferRetireInput, DockerTransferRiskInput, DockerTransferStartInput,
     },
     views::docker_transfers::{DockerTransferFilesView, DockerTransferLogView, DockerTransferView},
 };
@@ -187,6 +187,12 @@ async fn repoint(
             "Só depois do destino no ar os monitores e o deploy vão para ele",
         ));
     }
+    let spec = repository::spec_of(&transfer)?;
+    if spec.undoing || spec.target_gone {
+        return Err(AppError::conflict(
+            "Esta migração está sendo desfeita: o destino não recebe mais os monitores e o deploy",
+        ));
+    }
     if runner::running_here(id) {
         return Err(AppError::conflict(
             "Esta migração está executando uma ação: espere ela terminar",
@@ -284,7 +290,7 @@ async fn undo(
     .await
 }
 
-async fn cancel(
+async fn cancel_schedule(
     State(ctx): State<AppContext>,
     headers: HeaderMap,
     Path(id): Path<i64>,
@@ -299,6 +305,89 @@ async fn cancel(
         "Agendamento cancelado",
     )
     .await
+}
+
+/// Encerra uma migração cuja limpeza do destino não tem como terminar (o
+/// servidor não volta mais).
+async fn drop_cleanup(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    decide(
+        &ctx,
+        &headers,
+        id,
+        Decision::DropCleanup,
+        None,
+        None,
+        "Encerrada sem limpar o destino",
+    )
+    .await
+}
+
+/// "Tentar agora": sem esperar a rotina.
+async fn retry_pending(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    let what = "Nova tentativa pedida";
+    decide(&ctx, &headers, id, Decision::RetryPending, None, None, what).await
+}
+
+/// Parte da origem sumiu: o destino fica no lugar dela.
+async fn keep_target(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    let what = "Ficou com o destino: parte da origem tinha sumido";
+    decide(&ctx, &headers, id, Decision::KeepTarget, None, None, what).await
+}
+
+/// Religa a origem sem a certeza de que o destino parou, com o termo aceito.
+async fn force_source(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<DockerTransferRiskInput>,
+) -> AppResult<Response> {
+    input.accepted()?;
+    let what = "Origem religada assim mesmo, com o risco aceito de as duas cópias rodarem juntas";
+    decide(&ctx, &headers, id, Decision::ForceSource, None, None, what).await
+}
+
+/// Religa a origem guardada com o destino fora do ar, com o termo aceito.
+async fn revive_source(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<DockerTransferRiskInput>,
+) -> AppResult<Response> {
+    input.accepted()?;
+    let what = "Origem religada com o destino fora do ar, com o risco aceito";
+    decide(&ctx, &headers, id, Decision::ReviveSource, None, None, what).await
+}
+
+/// Cancela uma migração em andamento: para a transferência e devolve a origem.
+async fn abort(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> AppResult<Response> {
+    let user = author(&ctx, &headers).await;
+    let (view, fresh) = cancel::request(&ctx, id, user.as_deref()).await?;
+    if fresh {
+        audit(
+            &ctx,
+            &headers,
+            &view,
+            "Cancelamento da migração em andamento pedido".into(),
+        )
+        .await;
+    }
+    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
 }
 
 async fn remove_source(
@@ -339,7 +428,13 @@ pub fn routes() -> Routes {
         .add("/{id}/retire-source", post(retire_source))
         .add("/{id}/keep-both", post(keep_both))
         .add("/{id}/undo", post(undo))
-        .add("/{id}/cancel", post(cancel))
+        .add("/{id}/cancel", post(cancel_schedule))
+        .add("/{id}/abort", post(abort))
+        .add("/{id}/drop-cleanup", post(drop_cleanup))
+        .add("/{id}/retry", post(retry_pending))
+        .add("/{id}/keep-target", post(keep_target))
+        .add("/{id}/force-source", post(force_source))
+        .add("/{id}/revive-source", post(revive_source))
         .add("/{id}/remove-source", post(remove_source))
 }
 

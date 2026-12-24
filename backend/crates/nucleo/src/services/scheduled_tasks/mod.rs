@@ -11,6 +11,7 @@
 //! - [`arguments`]: os argumentos conferidos contra o JSON Schema.
 //! - [`service`]: catálogo, conferência, cadastro e histórico.
 //! - [`runner`]: o laço que roda o que venceu e o "rodar agora".
+//! - [`failure_notice`]: o push da primeira falha de uma sequência.
 //!
 //! [`UnattendedTools`]: netmonitor_core::ai::tools::UnattendedTools
 
@@ -18,6 +19,7 @@ pub mod access;
 pub mod areas;
 pub mod arguments;
 pub mod events;
+pub mod failure_notice;
 pub mod model;
 pub mod runner;
 pub mod schedule;

@@ -272,6 +272,57 @@ pub fn parse(compose: &str) -> AppResult<ComposeSummary> {
     Ok(summary)
 }
 
+/// Marca cada serviço com o label `name=value`, no formato em que os labels dele
+/// já estão: é a prova de que um container é desta migração.
+///
+/// # Errors
+///
+/// `Validation` para compose inválido.
+pub fn stamp(compose: &str, name: &str, value: &str) -> AppResult<String> {
+    let mut document = document(compose)?;
+    if let Some(Yaml::Mapping(services)) = document.get_mut(Yaml::String("services".into())) {
+        for (_, service) in services.iter_mut() {
+            let Yaml::Mapping(service) = service else {
+                continue;
+            };
+            let labels = service
+                .entry(Yaml::String("labels".into()))
+                .or_insert_with(|| Yaml::Mapping(Mapping::new()));
+            match labels {
+                Yaml::Sequence(items) => {
+                    let prefix = format!("{name}=");
+                    items.retain(|item| {
+                        !matches!(item, Yaml::String(label) if label == name || label.starts_with(&prefix))
+                    });
+                    items.push(Yaml::String(format!("{prefix}{value}")));
+                }
+                Yaml::Mapping(labels) => {
+                    labels.insert(Yaml::String(name.into()), Yaml::String(value.into()));
+                }
+                // `labels:` vazio.
+                other => {
+                    let mut labels = Mapping::new();
+                    labels.insert(Yaml::String(name.into()), Yaml::String(value.into()));
+                    *other = Yaml::Mapping(labels);
+                }
+            }
+        }
+    }
+    render(compose, document)
+}
+
+/// O documento de volta em texto, com o cabeçalho de comentários.
+fn render(original: &str, document: Mapping) -> AppResult<String> {
+    let header: String = original
+        .lines()
+        .take_while(|line| line.starts_with('#'))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    serde_yaml_ng::to_string(&Yaml::Mapping(document))
+        .map(|body| format!("{header}{body}"))
+        .map_err(|error| AppError::Internal(anyhow::anyhow!("compose não serializou: {error}")))
+}
+
 /// Troca `nome:tag@sha256:…` por `nome:tag` nas imagens de `references`:
 /// depois que a central levou a imagem da origem, o destino a tem pelo nome,
 /// mas não pelo digest do registry (o `docker load` não o traz).
@@ -301,14 +352,7 @@ pub fn pin_local(compose: &str, references: &[String]) -> AppResult<String> {
     if !changed {
         return Ok(compose.to_string());
     }
-    let header: String = compose
-        .lines()
-        .take_while(|line| line.starts_with('#'))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    serde_yaml_ng::to_string(&Yaml::Mapping(document))
-        .map(|body| format!("{header}{body}"))
-        .map_err(|error| AppError::Internal(anyhow::anyhow!("compose não serializou: {error}")))
+    render(compose, document)
 }
 
 #[cfg(test)]
@@ -393,6 +437,28 @@ networks:
         assert!(parse("services: [").is_err());
         assert!(parse("version: '3'").is_err());
         assert!(parse("services:\n  api:\n").is_err());
+    }
+
+    #[test]
+    fn cada_servico_ganha_a_marca_da_migracao() {
+        let stamped = stamp(
+            "# cabeçalho\nservices:\n  a:\n    image: x\n  b:\n    image: y\n    labels:\n      - papel=web\n      - marca=1\n  c:\n    image: z\n    labels:\n      papel: db\n  d:\n    image: w\n    labels:\n    ports: [\"8080:80\"]\n",
+            "marca",
+            "7",
+        )
+        .expect("marcado");
+        assert!(stamped.starts_with("# cabeçalho\n"), "{stamped}");
+        let document: Yaml = serde_yaml_ng::from_str(&stamped).expect("yaml");
+        for service in ["a", "c", "d"] {
+            assert_eq!(
+                document["services"][service]["labels"]["marca"], "7",
+                "{stamped}"
+            );
+        }
+        assert_eq!(document["services"]["c"]["labels"]["papel"], "db");
+        assert_eq!(document["services"]["b"]["labels"][0], "papel=web");
+        assert_eq!(document["services"]["b"]["labels"][1], "marca=7");
+        assert_eq!(document["services"]["d"]["ports"][0], "8080:80");
     }
 
     #[test]

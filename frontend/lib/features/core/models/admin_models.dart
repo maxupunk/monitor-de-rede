@@ -194,6 +194,35 @@ String auditResourceLabel(String? resource) {
   return resource;
 }
 
+/// A cópia do NetMonitor em andamento, ao vivo (SSE `backup_plan:run`).
+@immutable
+class SystemBackupRun {
+  const SystemBackupRun({
+    required this.id,
+    required this.running,
+    required this.cancellable,
+    required this.cancelling,
+  });
+
+  final String id;
+  final bool running;
+  final bool cancellable;
+
+  /// O cancelamento foi pedido e o servidor está parando.
+  final bool cancelling;
+
+  static SystemBackupRun? tryFromJson(Map<String, dynamic> json) {
+    final id = json['id'];
+    if (id is! String) return null;
+    return SystemBackupRun(
+      id: id,
+      running: json['running'] == true,
+      cancellable: json['cancellable'] == true,
+      cancelling: json['cancelling'] == true,
+    );
+  }
+}
+
 @immutable
 class SystemBackupPlan {
   const SystemBackupPlan({

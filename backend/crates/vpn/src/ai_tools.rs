@@ -38,12 +38,14 @@ impl PlatformSection for VpnStatus {
             return Ok(json!({ "configured": false }));
         };
         let mut peers = peer_service::list_with_sync(&ctx.db, false).await?;
-        // Quem precisa de atenção primeiro.
+        let now = Utc::now();
+        // Quem precisa de atenção primeiro; desligado de propósito não precisa.
         peers.sort_by_key(|item| {
-            matches!(
-                item.peer.connection_status(),
-                netmonitor_core::models::vpn_peers::VpnPeerConnectionStatus::Connected
-            )
+            !item.peer.is_allowed(now)
+                || matches!(
+                    item.peer.connection_status(),
+                    netmonitor_core::models::vpn_peers::VpnPeerConnectionStatus::Connected
+                )
         });
         Ok(json!({
             "configured": true,
@@ -59,7 +61,8 @@ impl PlatformSection for VpnStatus {
             "peers": peers.iter().take(limit).map(|item| json!({
                 "device": item.device.as_ref().map(|device| device.name.clone()),
                 "status": item.peer.connection_status(),
-                "enabled": item.peer.enabled,
+                "access": item.peer.access(now),
+                "expires_at": item.peer.expires_at.as_ref().map(rfc3339),
                 "last_handshake_at": item.peer.last_handshake_at.as_ref().map(rfc3339),
                 "rx_mib": mib(item.peer.bytes_rx),
                 "tx_mib": mib(item.peer.bytes_tx),

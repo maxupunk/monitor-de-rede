@@ -362,6 +362,20 @@ class DatabasesNotifier extends Notifier<DatabasesState> {
     return snap;
   }
 
+  /// Pede o cancelamento de [job]. Vai junto o efeito que a tela mostrou: se
+  /// ele mudou nesse meio-tempo, o servidor recusa e a pessoa lê o novo aviso.
+  /// O "cancelando" e o fim chegam pelo SSE.
+  Future<void> cancelJob(DatabaseJobSnapshot job) async {
+    final raw = await _api.post<Map<String, dynamic>>(
+      '/databases/jobs/${job.id}/cancel',
+      data: <String, dynamic>{'window': job.cancel},
+    );
+    final snap = DatabaseJobSnapshot.tryFromJson(raw);
+    // Só interessa o que já terminou: o "em andamento" da resposta é de antes
+    // do pedido, e o SSE pode já ter trazido o "cancelando".
+    if (snap != null && !snap.isRunning) _applyJobSnapshot(snap);
+  }
+
   Future<List<DatabaseBackupResponse>> history(int id) async {
     final raw = await _api.get<List<dynamic>>('/databases/$id/backups');
     return List<DatabaseBackupResponse>.unmodifiable(

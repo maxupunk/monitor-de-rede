@@ -269,6 +269,11 @@ static FULL: &[TableIo] = &[
         _entities::registry_repositories,
         "registry_repositories"
     ),
+    table_io!(
+        Store::Main,
+        _entities::registry_namespace_aliases,
+        "registry_namespace_aliases"
+    ),
     table_io!(Store::Main, _entities::registry_blobs, "registry_blobs"),
     table_io!(
         Store::Main,

@@ -97,6 +97,21 @@ class VpnRepository {
     return VpnPeer.fromJson(json);
   }
 
+  Future<VpnPeer> setPeerAccess(
+    int peerId, {
+    bool? enabled,
+    VpnPeerExpiry? expiry,
+  }) async {
+    final json = await _api.patch<Map<String, dynamic>>(
+      '/vpn/peers/$peerId/access',
+      data: <String, dynamic>{
+        'enabled': ?enabled,
+        if (expiry != null) 'expiresAt': expiry.at?.toUtc().toIso8601String(),
+      },
+    );
+    return VpnPeer.fromJson(json);
+  }
+
   Future<VpnArtifact> fetchConfig(int peerId) async {
     final json = await _api.get<Map<String, dynamic>>(
       '/vpn/peers/$peerId/config',

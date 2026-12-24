@@ -76,6 +76,7 @@ const Map<String, String> _typeLabels = <String, String>{
   'deploys:run': 'Execução de deploy',
   'deploys:build': 'Compilação de imagem',
   'docker:operation': 'Operação no Docker',
+  'docker:project-prune': 'Limpeza de resíduo de projeto',
   'docker:transfer': 'Migração entre servidores',
   'docker:updates': 'Atualizações de imagem',
   'registry:changed': 'Registry alterado',

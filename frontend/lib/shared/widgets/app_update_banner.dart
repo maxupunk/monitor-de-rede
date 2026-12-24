@@ -3,8 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/update/app_update_models.dart';
 import 'package:netmonitor_app/core/update/app_update_provider.dart';
 import 'package:netmonitor_app/shared/widgets/app_update_dialog.dart';
-import 'package:netmonitor_app/shared/widgets/nested_panel.dart';
-import 'package:netmonitor_app/theme/app_theme.dart';
+import 'package:netmonitor_app/shared/widgets/update_notice_panel.dart';
 
 /// Banner compacto exibido no topo do `AdaptiveAppShell` quando uma versão
 /// mais nova do APK Android está disponível e não foi dispensada.
@@ -22,11 +21,6 @@ class AppUpdateBanner extends ConsumerWidget {
     if (!state.shouldShowBanner) return const SizedBox.shrink();
 
     final release = state.availableRelease!;
-    final colors = context.semanticColors.resolve(
-      SemanticTone.primary,
-      context.colorScheme,
-    );
-
     final headline = switch (state.status) {
       AppUpdateStatus.downloading =>
         state.downloadPercent != null
@@ -49,69 +43,15 @@ class AppUpdateBanner extends ConsumerWidget {
       _ => 'Atualizar',
     };
 
-    return Padding(
+    return UpdateNoticePanel(
       padding: padding,
-      child: SizedBox(
-        width: double.infinity,
-        child: NestedPanel(
-          tone: SemanticTone.primary,
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          child: Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 10,
-            runSpacing: 8,
-            children: <Widget>[
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(
-                    Icons.system_update_outlined,
-                    size: 18,
-                    color: colors.onContainer,
-                  ),
-                  const SizedBox(width: 10),
-                  Flexible(
-                    child: Text(
-                      headline,
-                      style: context.textTheme.bodySmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                        color: colors.onContainer,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: <Widget>[
-                  FilledButton(
-                    onPressed: () => showAppUpdateDialog(context),
-                    style: FilledButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                    ),
-                    child: Text(primaryActionLabel),
-                  ),
-                  if (!state.isBusy)
-                    TextButton(
-                      onPressed: () =>
-                          ref.read(appUpdateProvider.notifier).dismissBanner(),
-                      style: TextButton.styleFrom(
-                        foregroundColor: colors.onContainer,
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                      ),
-                      child: const Text('Depois'),
-                    ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
+      icon: Icons.system_update_outlined,
+      message: headline,
+      actionLabel: primaryActionLabel,
+      onAction: () => showAppUpdateDialog(context),
+      onLater: state.isBusy
+          ? null
+          : () => ref.read(appUpdateProvider.notifier).dismissBanner(),
     );
   }
 }

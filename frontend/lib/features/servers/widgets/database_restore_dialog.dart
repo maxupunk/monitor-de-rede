@@ -9,17 +9,60 @@ import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 /// Widget reutilizável de progresso ao vivo (via SSE `database_jobs:updated`).
-class DatabaseJobProgressBanner extends StatelessWidget {
+/// Enquanto dá para cancelar, traz o botão — e o aviso do que cancelar faz.
+class DatabaseJobProgressBanner extends ConsumerStatefulWidget {
   const DatabaseJobProgressBanner({super.key, required this.job});
 
   final DatabaseJobSnapshot job;
 
   @override
+  ConsumerState<DatabaseJobProgressBanner> createState() =>
+      _DatabaseJobProgressBannerState();
+}
+
+class _DatabaseJobProgressBannerState
+    extends ConsumerState<DatabaseJobProgressBanner> {
+  bool _sending = false;
+
+  Future<void> _cancel() async {
+    if (_sending) return;
+    // O efeito confirmado é o que estava na tela, mesmo que ele mude com o
+    // diálogo aberto: aí o servidor recusa.
+    final job = widget.job;
+    final text = describeDatabaseJobCancel(job);
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: text.title,
+      message: text.message,
+      confirmLabel: text.confirmLabel,
+      cancelLabel: text.keepLabel,
+      tone: job.cancel == 'puts_back'
+          ? SemanticTone.error
+          : SemanticTone.warning,
+    );
+    if (!confirmed || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _sending = true);
+    try {
+      await ref.read(databasesProvider.notifier).cancelJob(job);
+    } catch (err) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('Não cancelado: ${describeActionError(err)}')),
+      );
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final job = widget.job;
+    final cancelling = job.isRunning && job.cancelling;
     final tone = switch (job.status) {
       'success' => SemanticTone.success,
       'failed' => SemanticTone.error,
-      _ => SemanticTone.info,
+      'cancelled' => SemanticTone.warning,
+      _ => cancelling ? SemanticTone.warning : SemanticTone.info,
     };
     final kindLabel = job.kind == 'restore' ? 'Restauração' : 'Backup';
     // Com um banco só, "0 de 1" pareceria parado até o fim.
@@ -41,12 +84,11 @@ class DatabaseJobProgressBanner extends StatelessWidget {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               else
-                Icon(
-                  job.status == 'success'
-                      ? Icons.check_circle
-                      : Icons.error_outline,
-                  size: 18,
-                ),
+                Icon(switch (job.status) {
+                  'success' => Icons.check_circle,
+                  'cancelled' => Icons.cancel_outlined,
+                  _ => Icons.error_outline,
+                }, size: 18),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
@@ -57,9 +99,12 @@ class DatabaseJobProgressBanner extends StatelessWidget {
                 ),
               ),
               Text(
-                job.isRunning
-                    ? 'Em andamento'
-                    : (job.status == 'success' ? 'Concluído' : 'Falhou'),
+                switch (job.status) {
+                  'running' => cancelling ? 'Cancelando...' : 'Em andamento',
+                  'success' => 'Concluído',
+                  'cancelled' => 'Cancelado',
+                  _ => 'Falhou',
+                },
                 style: context.textTheme.labelSmall?.copyWith(
                   fontWeight: FontWeight.w700,
                 ),
@@ -77,6 +122,21 @@ class DatabaseJobProgressBanner extends StatelessWidget {
                     '${job.databasesTotal > 1 ? ' · ${job.databasesDone}/${job.databasesTotal} bancos' : ''}',
             style: context.textTheme.bodySmall,
           ),
+          if (job.canCancel) ...<Widget>[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: context.semanticColors.error,
+                  side: BorderSide(color: context.semanticColors.error),
+                ),
+                onPressed: _sending ? null : _cancel,
+                icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                label: Text(_sending ? 'Pedindo...' : 'Cancelar'),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -278,6 +338,11 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
             : 'O motivo acima diz como o banco ficou. Se algo se perdeu, a '
                   'cópia feita antes da troca está no histórico da conexão.',
       ),
+      'cancelled' => (
+        SemanticTone.info,
+        'A restauração foi interrompida a pedido; o texto acima diz como o '
+            'servidor ficou. Para restaurar esta cópia, comece de novo.',
+      ),
       _ => (
         SemanticTone.info,
         'Pode fechar esta janela: a restauração continua no servidor e o '
@@ -298,7 +363,7 @@ class _DatabaseRestoreBodyState extends ConsumerState<_DatabaseRestoreBody> {
           spacing: 8,
           runSpacing: 8,
           children: <Widget>[
-            if (job?.status == 'failed')
+            if (job?.status == 'failed' || job?.status == 'cancelled')
               OutlinedButton.icon(
                 onPressed: () => setState(() {
                   _started = false;

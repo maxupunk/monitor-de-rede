@@ -553,6 +553,8 @@ class DatabaseJobSnapshot {
     required this.databasesDone,
     required this.databasesTotal,
     required this.status,
+    this.cancel = 'closed',
+    this.cancelling = false,
     this.message,
     required this.startedAt,
     this.finishedAt,
@@ -567,12 +569,21 @@ class DatabaseJobSnapshot {
   final int bytes;
   final int databasesDone;
   final int databasesTotal;
-  final String status; // 'running' | 'success' | 'failed'
+  final String status; // 'running' | 'success' | 'failed' | 'cancelled'
+
+  /// O que cancelar faria agora: `'clean'` (para limpo), `'puts_back'`
+  /// (devolve o conteúdo anterior) ou `'closed'` (já não dá).
+  final String cancel;
+
+  /// O cancelamento foi pedido e o servidor está parando.
+  final bool cancelling;
   final String? message;
   final String startedAt;
   final String? finishedAt;
 
   bool get isRunning => status == 'running';
+
+  bool get canCancel => isRunning && !cancelling && cancel != 'closed';
 
   static DatabaseJobSnapshot? tryFromJson(Map<String, dynamic> json) {
     final id = json['id'];
@@ -596,6 +607,8 @@ class DatabaseJobSnapshot {
       databasesDone: parseIntOrNull(json['databasesDone']) ?? 0,
       databasesTotal: parseIntOrNull(json['databasesTotal']) ?? 0,
       status: status,
+      cancel: (json['cancel'] as String?) ?? 'closed',
+      cancelling: json['cancelling'] == true,
       message: json['message'] as String?,
       startedAt: (json['startedAt'] as String?) ?? '',
       finishedAt: json['finishedAt'] as String?,

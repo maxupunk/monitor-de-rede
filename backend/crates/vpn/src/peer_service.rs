@@ -18,6 +18,7 @@ use netmonitor_core::shared::transaction::begin_write;
 use netmonitor_core::{
     agents::{
         enrollment,
+        identity::is_agent,
         registration::{self, tunnel_server_url},
     },
     maintenance::resource_cleanup::ResourceCleanupService,
@@ -89,6 +90,8 @@ pub struct PeerListItem {
     pub hints: PeerHints,
     /// O IP do cadastro não serve para o túnel ([`ip_allocator::is_misplaced`]).
     pub address_misplaced: bool,
+    /// Nome do agente ativo instalado no dispositivo, se houver.
+    pub agent_name: Option<String>,
 }
 
 /// Carrega peer + servidor + rede + dispositivo de uma vez.
@@ -251,6 +254,16 @@ pub async fn list_with_sync(db: &DatabaseConnection, sync: bool) -> AppResult<Ve
         .filter_map(|monitor| monitor.device_id.map(|id| (id, monitor)))
         .collect();
 
+    let mut agents: HashMap<i64, String> = probes::Entity::find()
+        .filter(probes::Column::DeviceId.is_in(devices_by_id.keys().copied()))
+        .filter(probes::Column::Status.ne(probes::STATUS_REVOKED))
+        .all(db)
+        .await?
+        .into_iter()
+        .filter(is_agent)
+        .filter_map(|agent| agent.device_id.map(|id| (id, agent.name)))
+        .collect();
+
     // Sem a rede não há faixa a conferir, e a lista precisa abrir mesmo assim.
     let cidr = match server_service::find(db).await? {
         Some(server) => server_service::network_of(db, &server)
@@ -275,6 +288,7 @@ pub async fn list_with_sync(db: &DatabaseConnection, sync: bool) -> AppResult<Ve
                 ip_allocator::is_misplaced(cidr, ip)
             });
             PeerListItem {
+                agent_name: agents.remove(&peer.device_id),
                 peer,
                 device,
                 hints,
@@ -838,6 +852,10 @@ mod tests {
                 last_connection_status: None,
                 created_at: now.into(),
                 updated_at: now.into(),
+                expires_at: None,
+                suspended_at: None,
+                paused_monitor_ids: None,
+                resumed_at: None,
             },
             device,
             agent: None,

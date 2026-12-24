@@ -220,9 +220,7 @@ async fn sync_and_watch(
         Ok((_, peers)) => peers,
         Err(error) => {
             tracing::warn!(%error, server_id = server.id, "falha ao sincronizar telemetria da VPN");
-            vpn_peers::Entity::find_enabled_for_server(server.id)
-                .all(&ctx.db)
-                .await?
+            vpn_peers::Entity::allowed_for_server(&ctx.db, server.id, Utc::now()).await?
         }
     };
     if let Err(error) = watcher::evaluate_server_peers_loaded(ctx, peers.clone()).await {

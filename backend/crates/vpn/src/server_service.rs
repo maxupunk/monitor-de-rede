@@ -419,7 +419,8 @@ pub async fn create_or_update(
     Ok((server, network))
 }
 
-/// Reescreve o arquivo de configuração com todos os peers habilitados.
+/// Reescreve o arquivo de configuração com os peers que têm acesso (habilitados e
+/// dentro do prazo).
 ///
 /// Serializada por [`config_lock`] para evitar sobrescrita fora de ordem entre
 /// mutações concorrentes. O servidor é relido dentro da trava: quem chama o
@@ -445,7 +446,7 @@ async fn apply_configuration_locked(
         .one(db)
         .await?
         .ok_or_else(|| AppError::business_rule("Servidor VPN ainda não foi configurado"))?;
-    let rendered = render_configuration(db, &server).await?;
+    let rendered = render_configuration(db, &server, Utc::now()).await?;
     write_configuration(db, &sink(), server, &rendered).await?;
     Ok(rendered.contents)
 }
@@ -489,7 +490,8 @@ async fn write_configuration(
 /// Dispositivos, trocar o IP dele, restaurar um backup e apagar todos os itens
 /// mexem só no banco. Sem esta conferência o dispositivo excluído continuaria
 /// entrando na VPN até a próxima alteração feita por aqui — o mesmo vale para
-/// uma revogação cuja escrita no volume falhou.
+/// uma revogação cuja escrita no volume falhou. É também aqui que a validade
+/// de um peer age sozinha: passado o prazo em `now`, ele sai do arquivo.
 ///
 /// # Errors
 ///
@@ -497,6 +499,7 @@ async fn write_configuration(
 pub async fn reconcile_configuration(
     db: &sea_orm::DatabaseConnection,
     sink: &FileConfigSink,
+    now: DateTime<Utc>,
 ) -> AppResult<bool> {
     // Processo sem o volume do WireGuard não tem o que conferir — e criar o
     // diretório gravaria a chave do servidor num lugar que ninguém lê.
@@ -507,7 +510,7 @@ pub async fn reconcile_configuration(
     let Some(server) = find(db).await? else {
         return remove_orphan_peers(sink).await;
     };
-    let expected = render_configuration(db, &server).await?;
+    let expected = render_configuration(db, &server, now).await?;
     let current = sink.read(&config_file_name(&server.interface_name)).await;
     if current.as_deref() == Some(expected.contents.as_str()) {
         return Ok(false);
@@ -534,14 +537,13 @@ async fn remove_orphan_peers(sink: &FileConfigSink) -> AppResult<bool> {
 async fn render_configuration(
     db: &sea_orm::DatabaseConnection,
     server: &vpn_servers::Model,
+    now: DateTime<Utc>,
 ) -> AppResult<RenderedConfiguration> {
     let network = network_of(db, server).await?;
     // Servidor desativado: a interface fica sem peer nenhum, que é o que corta
     // o acesso — o watcher só aplica o arquivo, não sabe derrubá-la.
     let peers = if server.active {
-        vpn_peers::Entity::find_enabled_for_server(server.id)
-            .all(db)
-            .await?
+        vpn_peers::Entity::allowed_for_server(db, server.id, now).await?
     } else {
         Vec::new()
     };
@@ -642,16 +644,18 @@ pub async fn get_state_with_sync(
         .modified_at(&status_file_name(&server.interface_name))
         .await;
 
+    let now = Utc::now();
     Ok(VpnServerState {
-        interface_up: interface_up(&server, status_at, Utc::now()),
+        interface_up: interface_up(&server, status_at, now),
         cidr: Some(network.cidr.clone()),
         server_address: Some(server_address(&network)?.to_string()),
         peers_total: peers.len(),
         peers_connected: peers
             .iter()
             .filter(|peer| {
-                peer.connection_status()
-                    == netmonitor_core::models::vpn_peers::VpnPeerConnectionStatus::Connected
+                peer.is_allowed(now)
+                    && peer.connection_status()
+                        == netmonitor_core::models::vpn_peers::VpnPeerConnectionStatus::Connected
             })
             .count(),
         bytes_rx: peers.iter().map(|peer| peer.bytes_rx).sum(),

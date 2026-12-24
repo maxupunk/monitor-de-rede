@@ -21,6 +21,109 @@
     notify();
   });
 
+  function withTimeout(promise, ms) {
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        reject(new Error('tempo esgotado'));
+      }, ms);
+      promise.then(
+        function (value) {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        function (error) {
+          clearTimeout(timer);
+          reject(error);
+        }
+      );
+    });
+  }
+
+  // Baixa de novo ignorando o cache HTTP do navegador, que passa a guardar esta
+  // cópia. O corpo precisa ser lido até o fim para ela ser gravada.
+  function refetch(url) {
+    return fetch(url, { cache: 'reload', credentials: 'same-origin' }).then(
+      function (response) {
+        if (!response.ok) {
+          throw new Error('HTTP ' + response.status);
+        }
+        return response.arrayBuffer();
+      }
+    );
+  }
+
+  // Os arquivos do app que esta página carregou (nomes fixos, sem hash).
+  function appFiles() {
+    var files = {};
+    ['flutter_bootstrap.js', 'main.dart.js'].forEach(function (name) {
+      files[new URL(name, document.baseURI).href] = true;
+    });
+    window.performance.getEntriesByType('resource').forEach(function (entry) {
+      var url = new URL(entry.name, document.baseURI);
+      if (
+        url.origin === window.location.origin &&
+        !/^\/(api|v2)(\/|$)/.test(url.pathname)
+      ) {
+        files[url.href] = true;
+      }
+    });
+    return Object.keys(files);
+  }
+
+  // Recarrega já com a versão nova. `false`: a central não respondeu, e a
+  // página fica como está. O service worker do push não guarda arquivos; um
+  // antigo, de outra versão do painel, poderia guardar, então os caches saem.
+  function reloadFresh() {
+    return withTimeout(refetch(window.location.href.split('#')[0]), 15000)
+      .then(
+        function () {
+          var ignore = function () {};
+          var jobs = appFiles().map(function (url) {
+            return refetch(url).catch(ignore);
+          });
+          if ('serviceWorker' in navigator) {
+            jobs.push(
+              navigator.serviceWorker
+                .getRegistrations()
+                .then(function (registrations) {
+                  return Promise.all(
+                    registrations.map(function (registration) {
+                      return registration.update().catch(ignore);
+                    })
+                  );
+                })
+                .catch(ignore)
+            );
+          }
+          if ('caches' in window) {
+            jobs.push(
+              window.caches
+                .keys()
+                .then(function (keys) {
+                  return Promise.all(
+                    keys.map(function (key) {
+                      return window.caches.delete(key);
+                    })
+                  );
+                })
+                .catch(ignore)
+            );
+          }
+          // Rede lenta: recarrega assim mesmo; o navegador confere cada
+          // arquivo com a central (`Cache-Control: no-cache`).
+          return withTimeout(Promise.all(jobs), 60000)
+            .catch(ignore)
+            .then(function () {
+              window.location.reload();
+              return true;
+            });
+        },
+        function () {
+          return false;
+        }
+      );
+  }
+
   window.__netmonitorPwa = {
     canInstall: function () {
       return deferredPrompt !== null;
@@ -56,7 +159,8 @@
     },
     subscribe: function (cb) {
       listeners.push(cb);
-    }
+    },
+    reloadFresh: reloadFresh
   };
 
   var PUSH_SW_URL = '/netmonitor_push_sw.js';

@@ -21,6 +21,7 @@ pub mod ingest;
 pub mod manifest;
 pub mod migrations;
 pub mod names;
+pub mod namespace;
 pub mod retention;
 pub mod scan;
 pub mod settings;

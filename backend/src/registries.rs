@@ -5,7 +5,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use loco_rs::app::AppContext;
+use loco_rs::app::{AppContext, SharedStore};
 use netmonitor_assistant::{
     central as assistant,
     mentions::{ContainerDirectory, MentionContainer},
@@ -99,6 +99,15 @@ impl CentralServices for VpnCentral {
     ) -> AppResult<()> {
         alert_recovery::close_for_removal(ctx, alert_recovery::Removal::Device(device_id), reason)
             .await
+    }
+
+    async fn close_alert_scope(
+        &self,
+        ctx: &AppContext,
+        scope_key: &str,
+        reason: &str,
+    ) -> AppResult<usize> {
+        alert_recovery::close_scope(ctx, scope_key, reason).await
     }
 
     async fn present_device(
@@ -354,6 +363,7 @@ pub fn install_id_keyed_memories(ctx: &AppContext) {
     let memories: Vec<Arc<dyn IdKeyedMemory>> = vec![
         Arc::new(AlertMemory::install(ctx)),
         Arc::new(MacLearnCooldown::install(ctx)),
+        Arc::new(netmonitor_nucleo::services::agents::delivery::DeliveryLedger::install(ctx)),
         Arc::new(DeviceCadence::install(ctx)),
         Arc::new(netmonitor_nucleo::services::syslog::SyslogMemory::new(ctx)),
         // Instalado antes, com o worker de resolução da topologia.
@@ -387,15 +397,21 @@ pub fn install_id_keyed_memories(ctx: &AppContext) {
 /// (ADR 017, registro de rotinas): a coleta SNMP sem monitor, a varredura, o
 /// vigia do Wi-Fi e os testes de enlace agendados, da Rede (base e
 /// submódulos); a telemetria dos túneis, da VPN; a retenção do histórico de
-/// enlace e do roaming Wi-Fi.
+/// enlace e do roaming Wi-Fi. As retenções do núcleo com prazo ajustável na
+/// tela entram aqui também: a dos padrões de log precisa do banco de logs, que
+/// ela busca em `store` quando roda.
 #[must_use]
-pub fn area_routines() -> AreaRoutines {
+pub fn area_routines(store: &Arc<SharedStore>) -> AreaRoutines {
     let mut routines = netmonitor_network::routines::routines();
     routines.extend(netmonitor_network_wifi::routines::routines());
     routines.extend(netmonitor_network_link_tests::routines::routines());
     routines.extend(netmonitor_vpn::routines::routines());
     routines.extend(netmonitor_servers_registry::retention::routines());
-    let mut retention = netmonitor_network::routines::retention();
+    let mut retention = netmonitor_nucleo::services::maintenance::history_retention::retention(
+        Arc::downgrade(store),
+    );
+    // Antes da purga das linhas de log, que roda depois de todas estas.
+    retention.extend(netmonitor_network::routines::retention());
     retention.extend(netmonitor_network_link_tests::routines::retention());
     retention.extend(netmonitor_network_wifi::routines::retention());
     AreaRoutines::new(routines, retention)
@@ -691,7 +707,7 @@ mod tests {
 
     #[test]
     fn rotinas_e_retencao_fdb_estao_montadas_na_area_rede() {
-        let registered = area_routines();
+        let registered = area_routines(&Arc::new(SharedStore::default()));
         assert!(registered
             .routines()
             .any(|routine| routine.name() == "coleta_fdb_ssh" && routine.area() == Area::Network));

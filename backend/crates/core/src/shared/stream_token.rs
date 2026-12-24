@@ -1,59 +1,83 @@
-//! O token de sessão que chega na URL dos streams.
+//! A credencial que chega na URL dos streams.
 //!
 //! O `EventSource` do navegador não manda cabeçalho, então a tela abre o SSE
-//! com `?token=`. O log de requisições grava a URL inteira: sem esta camada,
-//! quem lê o log do container teria a sessão de quem está com a tela aberta.
+//! com `?ticket=` — um bilhete de uso único, de segundos. O log de requisições
+//! grava a URL inteira: esta camada, por fora dele, tira o bilhete da URL e o
+//! entrega ao guarda por dentro da requisição.
+//!
+//! O `?token=` de antes (o token de login) **não abre mais nada**, mas continua
+//! saindo da URL: uma aba que ficou aberta na versão anterior segue tentando
+//! reconectar com ele, e o token ainda vale no cabeçalho.
 
 use axum::{
     extract::Request,
-    http::{header::AUTHORIZATION, HeaderMap, HeaderValue, Uri},
+    http::{Method, Uri},
     middleware::Next,
     response::Response,
 };
 
-const TOKEN_PARAM: &str = "token";
+const TICKET_PARAM: &str = "ticket";
+const LEGACY_TOKEN_PARAM: &str = "token";
 
-/// Passa o `?token=` dos streams para o cabeçalho e o tira da URL. Entra por
-/// fora do log de requisições.
+/// O bilhete que veio na URL do stream, já fora dela.
+#[derive(Clone)]
+pub struct PresentedTicket(pub String);
+
+/// O stream foi pedido com o `?token=` da versão anterior: é uma aba que ficou
+/// aberta na atualização, e ela insiste até recarregar.
+#[derive(Clone, Copy)]
+pub struct LegacyTokenPresented;
+
+/// O que saiu da URL de um stream.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Credentials {
+    ticket: Option<String>,
+    legacy_token: bool,
+}
+
+/// Tira a credencial da URL dos streams. Entra por fora do log de requisições.
 pub async fn hide(mut request: Request, next: Next) -> Response {
-    if let Some((uri, token)) = split_token(request.uri()) {
-        if !has_session(request.headers()) {
-            if let Ok(mut value) = HeaderValue::from_str(&format!("Bearer {token}")) {
-                value.set_sensitive(true);
-                request.headers_mut().insert(AUTHORIZATION, value);
-            }
+    if let Some((uri, credentials)) = split_credentials(request.uri()) {
+        // Só abre conexão de leitura: o `POST` do chat também termina em
+        // `/stream`, e a tela o manda com o cabeçalho.
+        if let Some(ticket) = credentials
+            .ticket
+            .filter(|_| request.method() == Method::GET)
+        {
+            request.extensions_mut().insert(PresentedTicket(ticket));
+        }
+        if credentials.legacy_token {
+            request.extensions_mut().insert(LegacyTokenPresented);
         }
         *request.uri_mut() = uri;
     }
     next.run(request).await
 }
 
-/// Já veio uma sessão no cabeçalho? O `Basic` de um proxy com senha não conta.
-fn has_session(headers: &HeaderMap) -> bool {
-    headers
-        .get(AUTHORIZATION)
-        .is_some_and(|value| value.as_bytes().starts_with(b"Bearer "))
-}
-
-/// A URL de stream sem o token, e o token; `None` quando não há o que tirar.
-fn split_token(uri: &Uri) -> Option<(Uri, String)> {
+/// A URL de stream sem credencial, e o que ela trazia; `None` quando
+/// não há o que tirar.
+fn split_credentials(uri: &Uri) -> Option<(Uri, Credentials)> {
     let path = uri.path();
     if !(path.starts_with("/api/") && path.ends_with("/stream")) {
         return None;
     }
-    let mut token = None;
+    let mut found = Credentials::default();
     let kept: Vec<&str> = uri
         .query()?
         .split('&')
-        .filter(|pair| match pair.split_once('=') {
-            Some((TOKEN_PARAM, value)) => {
-                token = Some(value.to_owned());
-                false
+        .filter(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match name {
+                TICKET_PARAM => found.ticket = Some(value.to_owned()),
+                LEGACY_TOKEN_PARAM => found.legacy_token = true,
+                _ => return true,
             }
-            _ => true,
+            false
         })
         .collect();
-    let token = token?;
+    if found == Credentials::default() {
+        return None;
+    }
     let target = if kept.is_empty() {
         path.to_owned()
     } else {
@@ -61,43 +85,58 @@ fn split_token(uri: &Uri) -> Option<(Uri, String)> {
     };
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = Some(target.parse().ok()?);
-    Some((Uri::from_parts(parts).ok()?, token))
+    Some((Uri::from_parts(parts).ok()?, found))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn split(uri: &str) -> Option<(String, String)> {
-        split_token(&uri.parse().expect("uri")).map(|(uri, token)| (uri.to_string(), token))
+    fn split(uri: &str) -> Option<(String, Credentials)> {
+        split_credentials(&uri.parse().expect("uri")).map(|(uri, found)| (uri.to_string(), found))
+    }
+
+    fn with_ticket(ticket: &str) -> Credentials {
+        Credentials {
+            ticket: Some(ticket.into()),
+            legacy_token: false,
+        }
     }
 
     #[test]
-    fn o_token_sai_da_url_do_stream_e_o_resto_fica() {
+    fn o_bilhete_sai_da_url_do_stream_e_o_resto_fica() {
         assert_eq!(
-            split("/api/events/stream?token=a.b-c_d"),
-            Some(("/api/events/stream".into(), "a.b-c_d".into()))
+            split("/api/events/stream?ticket=a.b-c_d"),
+            Some(("/api/events/stream".into(), with_ticket("a.b-c_d")))
         );
         assert_eq!(
-            split("/api/logs/stream?q=x%20y&token=abc&deviceId=3"),
-            Some(("/api/logs/stream?q=x%20y&deviceId=3".into(), "abc".into()))
+            split("/api/logs/stream?q=x%20y&ticket=abc&deviceId=3"),
+            Some((
+                "/api/logs/stream?q=x%20y&deviceId=3".into(),
+                with_ticket("abc")
+            ))
         );
     }
 
     #[test]
-    fn a_senha_do_proxy_nao_passa_por_sessao() {
-        let mut headers = HeaderMap::new();
-        assert!(!has_session(&headers));
-        headers.insert(AUTHORIZATION, HeaderValue::from_static("Basic YTpi"));
-        assert!(!has_session(&headers));
-        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer a.b.c"));
-        assert!(has_session(&headers));
+    fn o_token_de_login_sai_da_url_e_nao_vira_credencial() {
+        assert_eq!(
+            split("/api/events/stream?token=a.b.c&interest=docker"),
+            Some((
+                "/api/events/stream?interest=docker".into(),
+                Credentials {
+                    ticket: None,
+                    legacy_token: true
+                }
+            ))
+        );
     }
 
     #[test]
     fn fora_dos_streams_nada_muda() {
         assert_eq!(split("/api/events/stream"), None);
-        assert_eq!(split("/api/devices?token=abc"), None);
-        assert_eq!(split("/v2/stream?token=abc"), None);
+        assert_eq!(split("/api/events/stream?interest=docker"), None);
+        assert_eq!(split("/api/devices?ticket=abc"), None);
+        assert_eq!(split("/v2/stream?ticket=abc"), None);
     }
 }

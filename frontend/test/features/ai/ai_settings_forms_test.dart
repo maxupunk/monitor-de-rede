@@ -20,11 +20,15 @@ class _FakeDeciderRepository extends FakeAiRepository {
   final List<(String, Completer<DeciderModelsResponse>)> modelCalls =
       <(String, Completer<DeciderModelsResponse>)>[];
   Object? deciderError;
+  AiDeciderSettings deciderSettings = const AiDeciderSettings(
+    enabled: true,
+    model: 'gravado:v1',
+  );
 
   @override
   Future<AiDeciderSettings> fetchDeciderSettings() async {
     if (deciderError != null) throw deciderError!;
-    return const AiDeciderSettings(enabled: true, model: 'gravado:v1');
+    return deciderSettings;
   }
 
   @override
@@ -128,6 +132,35 @@ void main() {
       },
     );
 
+    testWidgets('chave que a central não abre pede para digitar de novo', (
+      tester,
+    ) async {
+      final repo = FakeAiRepository()
+        ..settings = AiSettings.fromJson(const <String, dynamic>{
+          'enabled': true,
+          'activeDriver': 'openrouter',
+          'openrouterApiKey': aiSecretMask,
+          'openrouterApiKeyUnreadable': true,
+        });
+      await _pump(tester, _container(repo), const AiSettingsCard());
+      expect(find.textContaining('Digite a chave de novo'), findsOneWidget);
+      expect(find.textContaining('Chave salva na central'), findsNothing);
+
+      repo.settings = const AiSettings(
+        enabled: true,
+        activeDriver: 'openrouter',
+        openrouterApiKey: aiSecretMask,
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Chave de API OpenRouter'),
+        'sk-nova',
+      );
+      await tester.tap(find.text('Salvar'));
+      await tester.pumpAndSettle();
+      expect(repo.saved!.openrouterApiKey, 'sk-nova');
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('quem não administra vê a configuração, sem formulário', (
       tester,
     ) async {
@@ -161,6 +194,22 @@ void main() {
       await tester.pump();
       expect(tester.widget<TextField>(model).controller!.text, 'editado:v2');
       expect(find.textContaining('Conexão recusada'), findsOneWidget);
+    });
+
+    testWidgets('chave ilegível aparece também no Ollaya, onde é opcional', (
+      tester,
+    ) async {
+      final repo = _FakeDeciderRepository()
+        ..deciderSettings = AiDeciderSettings.fromJson(const <String, dynamic>{
+          'provider': 'ollaya',
+          'apiKey': aiSecretMask,
+          'apiKeyUnreadable': true,
+        });
+      await _pump(tester, _container(repo), const DeciderSettingsCard());
+      expect(find.textContaining('Digite a chave de novo'), findsOneWidget);
+      await tester.tap(find.byTooltip('Remover a chave salva'));
+      await tester.pump();
+      expect(find.textContaining('Digite a chave de novo'), findsNothing);
     });
 
     testWidgets('sem a configuração gravada, erro com nova tentativa', (

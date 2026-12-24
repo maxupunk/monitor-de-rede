@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loco_rs::app::AppContext;
+use sea_orm::DatabaseTransaction;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -367,6 +368,23 @@ pub trait ImageStore: Send + Sync {
         repository: &str,
         tag: &str,
     ) -> AppResult<Option<Value>>;
+
+    /// Renomeia os repositórios de `from/…` para `to/…`, na transação de quem
+    /// troca o identificador da aplicação.
+    ///
+    /// # Errors
+    ///
+    /// `Conflict` quando já há imagens em `to`; erro do banco.
+    async fn move_namespace(
+        &self,
+        txn: &DatabaseTransaction,
+        from: &str,
+        to: &str,
+    ) -> AppResult<()>;
+
+    /// A troca foi confirmada: recolhe o que um envio criou no nome antigo
+    /// enquanto ela acontecia e avisa as telas.
+    async fn namespace_moved(&self, ctx: &AppContext, from: &str, to: &str);
 }
 
 /// O registry do processo, no `shared_store`.

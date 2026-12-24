@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use netmonitor_core::{
     models::{
-        registry_blobs, registry_manifests, registry_repositories, registry_repository_blobs,
-        registry_tags,
+        registry_blobs, registry_manifests, registry_namespace_aliases, registry_repositories,
+        registry_repository_blobs, registry_tags,
     },
     shared::errors::{AppError, AppResult},
 };
@@ -27,7 +27,8 @@ use crate::{
     names,
 };
 
-/// O repositório pelo nome.
+/// O repositório, pelo nome atual ou por um antigo (só para ler: o antigo é
+/// um apelido, ver [`registry_namespace_aliases`]).
 ///
 /// # Errors
 ///
@@ -36,17 +37,24 @@ pub async fn repository<C: ConnectionTrait>(
     db: &C,
     name: &str,
 ) -> AppResult<Option<registry_repositories::Model>> {
-    Ok(registry_repositories::Entity::find()
-        .filter(registry_repositories::Column::Name.eq(name))
-        .one(db)
-        .await?)
+    Ok(registry_namespace_aliases::find_repository(db, name).await?)
+}
+
+/// O nome antigo não recebe imagem nem apaga: quem escreve usa o atual.
+#[must_use]
+pub fn renamed(old: &str, current: &str) -> AppError {
+    AppError::conflict(format!(
+        "O repositório {old} agora se chama {current}: use o nome novo (o antigo só serve para \
+         baixar)"
+    ))
 }
 
 /// O repositório, criado se ainda não existe.
 ///
 /// # Errors
 ///
-/// `Validation` com nome fora da regra; erro do banco.
+/// `Validation` com nome fora da regra; `Conflict` com um nome antigo; erro do
+/// banco.
 pub async fn ensure_repository<C: ConnectionTrait>(
     db: &C,
     name: &str,
@@ -57,13 +65,16 @@ pub async fn ensure_repository<C: ConnectionTrait>(
             "Nome de repositório inválido: {name}"
         )));
     }
-    if let Some(found) = repository(db, name).await? {
+    if let Some(found) = registry_repositories::by_name(db, name).await? {
         if found.application_id.is_none() && application_id.is_some() {
             let mut active: registry_repositories::ActiveModel = found.into();
             active.application_id = Set(application_id);
             return Ok(active.update(db).await?);
         }
         return Ok(found);
+    }
+    if let Some(current) = registry_namespace_aliases::renamed_to(db, name).await? {
+        return Err(renamed(name, &current));
     }
     let now = Utc::now().into();
     registry_repositories::Entity::insert(registry_repositories::ActiveModel {
@@ -80,7 +91,17 @@ pub async fn ensure_repository<C: ConnectionTrait>(
     )
     .exec_without_returning(db)
     .await?;
-    repository(db, name)
+    // A troca do identificador pode ter sido confirmada entre a conferência e a
+    // inserção: a linha vazia sai (se a troca já não a levou) e quem envia usa
+    // o nome novo.
+    if let Some(current) = registry_namespace_aliases::renamed_to(db, name).await? {
+        registry_repositories::Entity::delete_many()
+            .filter(registry_repositories::Column::Name.eq(name))
+            .exec(db)
+            .await?;
+        return Err(renamed(name, &current));
+    }
+    registry_repositories::by_name(db, name)
         .await?
         .ok_or_else(|| AppError::not_found("Repositório não encontrado"))
 }

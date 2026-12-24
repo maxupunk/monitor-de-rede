@@ -10,8 +10,10 @@ use futures::StreamExt;
 use loco_rs::app::AppContext;
 use serde_json::{json, Value};
 
-use super::{blobs::parse_digest, existing, query_value, Code, OciError, OciResult};
-use netmonitor_core::shared::transaction::begin_write;
+use super::{
+    blobs::parse_digest, existing, existing_for_removal, query_value, Code, OciError, OciResult,
+};
+use netmonitor_core::{models::registry_namespace_aliases, shared::transaction::begin_write};
 use netmonitor_servers::deploys::images::OriginKind;
 
 use crate::{
@@ -154,9 +156,12 @@ pub(super) async fn put(
         ),
     };
     let txn = begin_write(&ctx.db).await.map_err(OciError::internal)?;
-    catalog::lock_repository(&txn, repo.id)
+    // O nome vem de dentro da trava: o identificador pode ter mudado durante o
+    // envio, e a imagem é deste repositório de qualquer forma.
+    let current = catalog::lock_repository(&txn, repo.id)
         .await
-        .map_err(OciError::from_app)?;
+        .map_err(OciError::from_app)?
+        .name;
     let stored = catalog::put_manifest(&txn, repo.id, &content, &parsed, &push)
         .await
         .map_err(OciError::from_app)?;
@@ -169,13 +174,19 @@ pub(super) async fn put(
     if reference_digest.is_none() {
         // Imagem nova com tag: analisa em segundo plano e avisa políticas de atualização (ADR 030).
         scan::schedule(ctx, repo.id, stored.digest.clone());
-        netmonitor_servers::image_updates::auto::internal_tag_moved(
-            ctx,
-            name,
-            reference,
-            digest.as_str(),
-        )
-        .await;
+        // Os containers no ar podem citar a imagem por um nome antigo.
+        let names = registry_namespace_aliases::equivalent_names(&ctx.db, &current)
+            .await
+            .unwrap_or_else(|_| vec![current]);
+        for name in &names {
+            netmonitor_servers::image_updates::auto::internal_tag_moved(
+                ctx,
+                name,
+                reference,
+                digest.as_str(),
+            )
+            .await;
+        }
     }
     events::publish_changed(ctx);
     let mut response = StatusCode::CREATED.into_response();
@@ -202,7 +213,7 @@ pub(super) async fn put(
 }
 
 pub(super) async fn delete(ctx: &AppContext, name: &str, reference: &str) -> OciResult<Response> {
-    let repo = existing(ctx, name).await?;
+    let repo = existing_for_removal(ctx, name).await?;
     let removed = crate::browse::remove_reference(&ctx.db, &repo, reference)
         .await
         .map_err(OciError::from_app)?;

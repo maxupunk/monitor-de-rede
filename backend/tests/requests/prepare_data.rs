@@ -20,8 +20,8 @@ pub struct LoggedInUser {
 
 /// Cria um usuário direto pelo modelo — sem passar pelo HTTP.
 ///
-/// `POST /api/auth/register` exige sessão desde que o cadastro deixou de ser
-/// aberto (o primeiro usuário nasce em `/auth/setup`, com token de instalação).
+/// Criar usuário (`POST /api/users`) exige um administrador, e o primeiro nasce
+/// em `/auth/setup`, com token de instalação.
 /// Um teste que precisa de um usuário para *poder* chamar a API não tem como
 /// tirá-lo da própria API sem cair nesse círculo, então ele entra por baixo.
 pub async fn create_user(
@@ -58,7 +58,7 @@ pub async fn init_operator(ctx: &AppContext) -> LoggedInUser {
     LoggedInUser { user, token }
 }
 
-/// Usuário de teste no mesmo estado em que o `register` o deixaria: token de
+/// Usuário de teste no estado em que a `task user:create` o deixa: token de
 /// verificação emitido e e-mail de boas-vindas entregue.
 pub async fn init_user_login(request: &TestServer, ctx: &AppContext) -> LoggedInUser {
     let user = create_user(ctx, "loco", USER_EMAIL, USER_PASSWORD).await;

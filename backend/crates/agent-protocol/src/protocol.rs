@@ -3,9 +3,13 @@
 //! Tudo o que atravessa o WebSocket é um [`Envelope`] em JSON. Um pedido da
 //! central (`Request`) recebe zero ou mais `Chunk` com o mesmo `id` (progresso,
 //! linhas de log em follow) e termina em exatamente um `Response`. `Cancel`
-//! interrompe um pedido em andamento. Eventos (`Event`) são espontâneos do
-//! agente: snapshots ao vivo, rollups de métricas, resultados que ficaram
-//! presos no buffer offline.
+//! interrompe um pedido em andamento.
+//!
+//! O que o agente manda por conta própria tem dois caminhos. `Event` é o que
+//! só vale agora (snapshots ao vivo): perdido, o próximo o substitui.
+//! `Delivery` é o que não pode se perder (rollups de métricas, resultados de
+//! monitor e de varredura): fica no buffer do agente até a central
+//! responder `DeliveryAck`, que ela só manda depois de gravar.
 //!
 //! Os dados de uma ponte de banco (`Command::DatabaseTunnel`, ADR 013) não
 //! viajam em JSON: vão em quadros **binários** ([`TunnelFrame`]) com o `id` do
@@ -79,14 +83,19 @@ use crate::{
 ///   `revertTo` e devolve `ContainerUpdateOutcome`;
 /// * **12** — limpar o resíduo de um projeto compose (ADR 032):
 ///   `DockerCall::ProjectPrunePlan` e `DockerCall::ProjectPrune` sob a
-///   permissão `cleanup`.
-pub const PROTOCOL_VERSION: u16 = 12;
+///   permissão `cleanup`;
+/// * **13** — confirmação de entrega (ADR 011): `Body::Delivery` e
+///   `Body::DeliveryAck`; rollups e resultados de monitor e de varredura
+///   só vão por aí, e o `Response` destes dois vira um aviso de fim. Traz
+///   também `DockerCall::ProjectActivity`: se o agente ainda executa um
+///   deploy ou uma limpeza de um projeto.
+pub const PROTOCOL_VERSION: u16 = 13;
 
 /// Código do quadro `Close` do WebSocket com que a central recusa um agente
 /// de outro protocolo (ADR 031). Fica na camada do WebSocket, fora do
 /// envelope, para valer entre quaisquer duas versões: é o que o agente lê
 /// para saber que precisa se atualizar. A razão do quadro leva a versão da
-/// central (`"protocolo 12"`).
+/// central (`"protocolo 13"`).
 pub const CLOSE_OUTDATED: u16 = 4426;
 
 /// Código do quadro `Close` do WebSocket com que a central pede a um agente
@@ -351,8 +360,20 @@ pub enum Body {
         outcome: Outcome,
     },
     Cancel,
+    /// Efêmero (snapshot ao vivo): sem confirmação.
     Event {
         event: AgentEvent,
+    },
+    /// Um evento do buffer do agente. O `id` do envelope é a identidade do
+    /// evento, a mesma em todo reenvio; `seq` cresce ao longo da conexão.
+    Delivery {
+        seq: u64,
+        event: AgentEvent,
+    },
+    /// A central gravou (ou recusou de vez) toda entrega desta conexão até
+    /// `seq`, inclusive: o agente pode descartá-las.
+    DeliveryAck {
+        seq: u64,
     },
 }
 
@@ -602,6 +623,11 @@ pub enum DockerCall {
     StackReadiness {
         project: String,
     },
+    /// O que o agente está fazendo com `project` agora e onde fica a stack dele
+    /// (ADR 026/032). Responde `ProjectActivity`.
+    ProjectActivity {
+        project: String,
+    },
     /// Compila as imagens de um commit no builder dedicado (ADR 023).
     ImageBuild {
         request: ImageBuildRequest,
@@ -718,6 +744,7 @@ impl DockerCall {
             Self::Compose { .. } => "docker.compose",
             Self::StackDeploy { .. } => "docker.stack_deploy",
             Self::StackReadiness { .. } => "docker.stack_readiness",
+            Self::ProjectActivity { .. } => "docker.project_activity",
             Self::ImageBuild { .. } => "docker.image_build",
             Self::BuilderReadiness => "docker.builder_readiness",
             Self::DiskUsage => "docker.disk_usage",
@@ -747,6 +774,7 @@ impl DockerCall {
             | Self::ListImages
             | Self::InspectImage { .. }
             | Self::BuilderReadiness
+            | Self::ProjectActivity { .. }
             | Self::DiskUsage => Permission::Read,
             Self::ContainerAction { .. }
             | Self::ClearLogs { .. }
@@ -788,8 +816,8 @@ pub enum AgentEvent {
     MetricsRollup {
         rollup: Box<MetricsRollup>,
     },
-    /// Resultado de monitor que não conseguiu voltar como `Response` (o
-    /// canal caiu no meio) e foi reenviado do buffer offline.
+    /// Resultado de `Command::Monitor`. Como o da varredura, só chega por
+    /// aqui: o `Response` do pedido é um aviso de fim (`null`).
     MonitorResult {
         #[serde(rename = "monitorId")]
         monitor_id: i64,
@@ -1088,6 +1116,37 @@ mod tests {
             value["body"]["command"]["call"]["action"]["action"],
             "remove"
         );
+    }
+
+    #[test]
+    fn entrega_leva_a_identidade_no_envelope_e_a_confirmacao_e_cumulativa() {
+        let id = Uuid::new_v4();
+        let delivery = Envelope::reply(
+            id,
+            Body::Delivery {
+                seq: 7,
+                event: AgentEvent::DiscoveryResult {
+                    result: Box::new(ProbeDiscoveryResultPayload {
+                        run_id: 3,
+                        task_id: None,
+                        hosts: Vec::new(),
+                        error: None,
+                    }),
+                },
+            },
+        );
+        let text = delivery.encode().expect("codifica");
+        let value: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value["v"], 13);
+        assert_eq!(value["id"], id.to_string());
+        assert_eq!(value["body"]["kind"], "delivery");
+        assert_eq!(value["body"]["seq"], 7);
+        assert_eq!(value["body"]["event"]["type"], "discovery_result");
+        assert_eq!(Envelope::decode(&text).expect("decodifica").id, id);
+
+        let ack = Envelope::new(Body::DeliveryAck { seq: 7 });
+        let value = serde_json::to_value(&ack).expect("json");
+        assert_eq!(value["body"], json!({ "kind": "delivery_ack", "seq": 7 }));
     }
 
     #[test]

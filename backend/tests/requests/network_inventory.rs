@@ -672,6 +672,77 @@ async fn alerta_de_interface_que_ninguem_mais_observa_fecha() {
     .await;
 }
 
+/// Desligada no equipamento não é queda: não alerta ao desligar, nem ao voltar
+/// ligada sem cabo. O link que sobe e cai depois disso alerta normalmente.
+#[tokio::test]
+#[serial]
+async fn porta_desligada_no_equipamento_nao_alerta_e_a_queda_depois_dela_sim() {
+    use netmonitor_core::models::_entities::alert_events;
+    use netmonitor_network::snmp::{
+        collectors::SnmpInterface,
+        service::{apply_reading, list_interfaces, SnmpScanResult},
+    };
+    fn leitura(admin: Option<u64>, oper: u64) -> SnmpScanResult {
+        SnmpScanResult {
+            snmp_responded: true,
+            interfaces: vec![SnmpInterface {
+                if_index: 1,
+                if_name: "ether1".into(),
+                if_descr: None,
+                if_alias: None,
+                if_type: Some(6),
+                if_speed: None,
+                if_admin_status: admin,
+                if_oper_status: Some(oper),
+                mac_address: None,
+                is_monitored: false,
+            }],
+            ..Default::default()
+        }
+    }
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        autenticado(&mut request, &ctx).await;
+        let id = cria_dispositivo(&request, json!({"name":"Switch","type":"switch"})).await;
+        let device = devices::Entity::find_by_id(id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        // A regra "Interface de rede caiu" vem no conjunto recomendado.
+        let passo = |admin: Option<u64>, oper: u64| {
+            let (ctx, device) = (&ctx, &device);
+            async move {
+                apply_reading(ctx, device, leitura(admin, oper), None)
+                    .await
+                    .unwrap();
+                let porta = list_interfaces(ctx, device.id).await.unwrap().remove(0);
+                let abertos = alert_events::Entity::find()
+                    .filter(alert_events::Column::ResolvedAt.is_null())
+                    .filter(alert_events::Column::ScopeKey.eq(format!("interface:{}", porta.id)))
+                    .all(&ctx.db)
+                    .await
+                    .unwrap()
+                    .len();
+                (porta.device_admin_status, abertos)
+            }
+        };
+        let estado = |texto: &str| Some(texto.to_owned());
+        // Nasce desligada, e é acompanhada mesmo assim depois de religada.
+        assert_eq!(passo(Some(2), 2).await, (estado("down"), 0));
+        assert_eq!(passo(Some(1), 1).await, (estado("up"), 0));
+        assert_eq!(passo(Some(2), 2).await, (estado("down"), 0), "desligar");
+        assert_eq!(passo(Some(1), 2).await, (estado("up"), 0), "sem cabo");
+        assert_eq!(passo(Some(1), 1).await, (estado("up"), 0));
+        assert_eq!(passo(Some(1), 2).await, (estado("up"), 1), "caiu");
+        // Desligar a porta caída fecha o alerta.
+        assert_eq!(passo(Some(2), 2).await, (estado("down"), 0));
+        // Quem não informa fica desconhecido e alerta como sempre.
+        assert_eq!(passo(None, 1).await, (None, 0));
+        assert_eq!(passo(None, 2).await, (None, 1));
+    })
+    .await;
+}
+
 /// Equipamento que parou de responder há dias: o mapa não mostra o tráfego
 /// daquela época como se fosse o de agora.
 #[tokio::test]

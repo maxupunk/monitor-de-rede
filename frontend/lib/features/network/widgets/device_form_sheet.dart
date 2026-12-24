@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/utils/device_presentation.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/form_validators.dart';
@@ -150,7 +151,16 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
       !_ipFixedByVpn &&
       !_isInVpnRange(_ipCtrl.text);
 
+  /// A credencial salva e a chave dedicada são do administrador: os outros
+  /// papéis ativam o log com o login digitado na hora.
+  bool get _canUseSavedAccess => ref.read(authProvider).canUseSavedDeviceAccess;
+
+  SyslogAccessMethod get _effectiveAccessMethod => _canUseSavedAccess
+      ? _syslogAccessMethod
+      : SyslogAccessMethod.oneTimePassword;
+
   DeviceCredentialView? get _reusableSyslogCredential {
+    if (!_canUseSavedAccess) return null;
     final creds =
         _existingAccessView?.credentials ?? const <DeviceCredentialView>[];
     for (final c in creds) {
@@ -511,7 +521,7 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
       return null;
     }
 
-    if (_syslogAccessMethod == SyslogAccessMethod.dedicatedSshKey) {
+    if (_effectiveAccessMethod == SyslogAccessMethod.dedicatedSshKey) {
       if (ip.isEmpty) {
         return 'Informe o endereço IP do dispositivo para provisionar a chave SSH dedicada.';
       }
@@ -557,7 +567,7 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
       _syslogProvisionError = null;
       _syslogProvisionStep = reusable != null
           ? 'Aplicando configuração de Syslog com acesso já configurado...'
-          : (_syslogAccessMethod == SyslogAccessMethod.dedicatedSshKey
+          : (_effectiveAccessMethod == SyslogAccessMethod.dedicatedSshKey
                 ? '1/2 · Instalando chave SSH dedicada no equipamento...'
                 : 'Conectando ao equipamento e aplicando Syslog...');
     });
@@ -577,7 +587,7 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
               'operatingSystem': ?effectiveOsId,
               'serverAddress': ?serverAddress,
             });
-      } else if (_syslogAccessMethod == SyslogAccessMethod.dedicatedSshKey) {
+      } else if (_effectiveAccessMethod == SyslogAccessMethod.dedicatedSshKey) {
         final sshPort = int.tryParse(_sshDedicatedPortCtrl.text.trim()) ?? 22;
         final platform =
             DeviceSyslogSetupPanel.inferDedicatedPlatform(
@@ -642,7 +652,7 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
       _sshAdminPassCtrl.clear();
       _oneTimePassCtrl.clear();
       DeviceAccessViewModel? refreshedAccess = _existingAccessView;
-      if (_syslogAccessMethod == SyslogAccessMethod.dedicatedSshKey &&
+      if (_effectiveAccessMethod == SyslogAccessMethod.dedicatedSshKey &&
           reusable == null) {
         try {
           refreshedAccess = await ref
@@ -1382,7 +1392,8 @@ class _DeviceFormBodyState extends ConsumerState<_DeviceFormBody> {
             loading: _loadingSyslogGuide,
             guide: syslogGuide,
             mode: _syslogMode,
-            accessMethod: _syslogAccessMethod,
+            accessMethod: _effectiveAccessMethod,
+            canUseSavedAccess: _canUseSavedAccess,
             isExistingDevice: _effectiveDeviceId != null,
             resolvedServerAddress: resolvedSyslogAddress,
             serverPort: syslogPort,

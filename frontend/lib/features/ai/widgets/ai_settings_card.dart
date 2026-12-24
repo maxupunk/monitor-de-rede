@@ -474,6 +474,7 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
                     controller: _openRouterKeyCtrl,
                     label: 'Chave de API OpenRouter',
                     stored: _openRouterKeyStored,
+                    unreadable: _form.openrouterApiKeyUnreadable,
                     onRemove: () =>
                         setState(() => _openRouterKeyStored = false),
                   ),
@@ -512,6 +513,7 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
                     controller: _openCodeKeyCtrl,
                     label: 'Chave de API OpenCode',
                     stored: _openCodeKeyStored,
+                    unreadable: _form.opencodeApiKeyUnreadable,
                     onRemove: () => setState(() => _openCodeKeyStored = false),
                   ),
                   const SizedBox(height: 12),

@@ -416,11 +416,13 @@ class ShellUserAccountMenu extends ConsumerWidget {
     super.key,
     required this.auth,
     required this.onOpenOnboarding,
+    required this.onChangePassword,
     required this.onLogout,
   });
 
   final AuthState auth;
   final VoidCallback onOpenOnboarding;
+  final VoidCallback onChangePassword;
   final VoidCallback onLogout;
 
   @override
@@ -436,6 +438,8 @@ class ShellUserAccountMenu extends ConsumerWidget {
         switch (value) {
           case 'onboarding':
             onOpenOnboarding();
+          case 'change_password':
+            onChangePassword();
           case 'theme_light':
             ref
                 .read(themePreferenceProvider.notifier)
@@ -483,6 +487,15 @@ class ShellUserAccountMenu extends ConsumerWidget {
               title: Text('Assistente Inicial'),
             ),
           ),
+        const PopupMenuItem<String>(
+          value: 'change_password',
+          child: ListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            leading: Icon(Icons.lock_reset_outlined),
+            title: Text('Trocar minha senha'),
+          ),
+        ),
         PopupMenuItem<String>(
           value: 'theme_dark',
           child: ListTile(

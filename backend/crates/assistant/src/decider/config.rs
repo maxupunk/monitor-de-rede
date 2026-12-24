@@ -107,6 +107,9 @@ pub struct AiDeciderSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub api_key: Option<String>,
+    /// Há uma chave gravada que a `ENCRYPTION_KEY` atual não abre: é preciso
+    /// salvá-la de novo.
+    pub api_key_unreadable: bool,
     /// ID da conta (Cloudflare).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -127,6 +130,7 @@ impl Default for AiDeciderSettings {
             custom_protocol: DecisionProtocol::Systemone,
             base_url: DEFAULT_DECIDER_BASE_URL.to_string(),
             api_key: None,
+            api_key_unreadable: false,
             account_id: None,
             model: DEFAULT_DECIDER_MODEL.to_string(),
             min_confidence: DEFAULT_DECIDER_MIN_CONFIDENCE,

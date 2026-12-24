@@ -26,6 +26,7 @@ pub struct Model {
     pub in_errors: Option<i64>,
     pub out_errors: Option<i64>,
     pub counters_at: Option<DateTimeWithTimeZone>,
+    pub device_admin_status: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

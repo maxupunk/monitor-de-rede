@@ -175,6 +175,21 @@ class RegistryNotifier extends Notifier<RegistryState> {
     return parseIntOrNull(raw['freedBytes']) ?? 0;
   }
 
+  /// Os tokens cujo escopo muda ao liberar o nome.
+  Future<List<RegistryAliasToken>> aliasTokens(int id) async => asJsonList(
+    await _api.get<List<dynamic>>('/registry/aliases/$id/tokens'),
+    RegistryAliasToken.fromJson,
+  );
+
+  /// Libera um nome antigo: baixar por ele deixa de funcionar.
+  Future<void> releaseAlias(int id) async {
+    await _api.delete<dynamic>('/registry/aliases/$id');
+    await Future.wait<void>(<Future<void>>[
+      fetchOverview(),
+      if (state.tokensLoaded) fetchTokens(),
+    ]);
+  }
+
   Future<void> syncAdvisories() async {
     await _api.post<dynamic>(
       '/registry/advisories/sync',

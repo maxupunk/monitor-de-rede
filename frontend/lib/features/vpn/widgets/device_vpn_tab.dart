@@ -7,6 +7,7 @@ import 'package:netmonitor_app/core/utils/error_utils.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/vpn/models/vpn_models.dart';
 import 'package:netmonitor_app/features/vpn/providers/vpn_provider.dart';
+import 'package:netmonitor_app/features/vpn/widgets/vpn_peer_access.dart';
 import 'package:netmonitor_app/features/vpn/widgets/vpn_peer_actions.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -137,6 +138,7 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           const VpnServerHealthNotice(),
+          VpnPeerAccessNotice(peer: peer),
           VpnPeerAddressNotice(peer: peer),
           if (peer.needsFirewallHint) ...<Widget>[
             NestedPanel(
@@ -171,12 +173,7 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab>
             title: 'Túnel WireGuard',
             subtitle: vpnProfileLabel(peer.deviceProfile, vpn.profiles),
             icon: Icons.vpn_lock_outlined,
-            trailing: SemanticChip(
-              label: peer.connectionStatus.label,
-              tone: peer.connectionStatus.tone,
-              icon: peer.connectionStatus.icon,
-              compact: true,
-            ),
+            trailing: VpnPeerStatusChips(peer: peer),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
@@ -211,8 +208,16 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab>
                     monospace: true,
                   ),
                 KeyValueRow(
-                  label: 'Situação',
-                  value: peer.enabled ? 'Ativo' : 'Revogado',
+                  label: 'Acesso',
+                  value: switch (peer.access) {
+                    VpnPeerAccess.active => 'Ativo',
+                    VpnPeerAccess.disabled => 'Desativado',
+                    VpnPeerAccess.expired => 'Vencido',
+                  },
+                ),
+                KeyValueRow(
+                  label: 'Validade',
+                  value: formatDateTime(peer.expiresAt, fallback: 'Sem prazo'),
                 ),
                 const Divider(height: 20),
                 ResponsiveGrid(
@@ -252,6 +257,27 @@ class _DeviceVpnTabState extends ConsumerState<DeviceVpnTab>
                         icon: const Icon(Icons.key_outlined, size: 18),
                         label: const Text('Rotacionar chaves'),
                       ),
+                      OutlinedButton.icon(
+                        onPressed: busy ? null : () => togglePeerAccess(peer),
+                        icon: Icon(
+                          peer.isActive
+                              ? Icons.pause_circle_outline
+                              : Icons.play_circle_outline,
+                          size: 18,
+                        ),
+                        label: Text(
+                          peer.isActive
+                              ? 'Desativar acesso'
+                              : 'Reativar acesso',
+                        ),
+                      ),
+                      // Vencido, a nova data vem no "Reativar".
+                      if (peer.access != VpnPeerAccess.expired)
+                        OutlinedButton.icon(
+                          onPressed: busy ? null : () => editPeerExpiry(peer),
+                          icon: const Icon(Icons.event_outlined, size: 18),
+                          label: const Text('Validade'),
+                        ),
                       OutlinedButton.icon(
                         style: OutlinedButton.styleFrom(
                           foregroundColor: context.colorScheme.error,

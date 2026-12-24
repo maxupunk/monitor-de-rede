@@ -102,6 +102,39 @@ void main() {
       },
     );
 
+    test('401 da credencial antiga, ou durante a troca, reagenda', () async {
+      var token = 'antigo';
+      var changing = false;
+      var unauthorized = 0;
+      final transport = _StubSseTransport();
+      final client = SseClient(
+        transportFactory: () => transport,
+        backoffCalculator: (_) => Duration.zero,
+        onUnauthorized: () => unauthorized++,
+        isCredentialChanging: () => changing,
+      );
+      addTearDown(client.dispose);
+      client.connect(
+        urlBuilder: () => Uri.parse('http://127.0.0.1/api/events/stream'),
+        headersBuilder: () => <String, String>{'Authorization': token},
+      );
+      Future<void> refuse() async {
+        transport.triggerError(const SseHttpException(401));
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+
+      token = 'novo';
+      await refuse();
+      expect((unauthorized, transport.connectCalls), (0, 2));
+      changing = true;
+      await refuse();
+      expect((unauthorized, transport.connectCalls), (0, 3));
+      changing = false;
+      await refuse();
+      expect((unauthorized, transport.connectCalls), (1, 3));
+      expect(client.state, SseConnectionState.disconnected);
+    });
+
     test(
       'ApiClient handles 204 for List<dynamic> and ignores malformed NDJSON lines',
       () async {

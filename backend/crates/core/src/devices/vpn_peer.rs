@@ -2,6 +2,7 @@
 //! lista de dispositivos o embute. Declarado campo a campo: a chave
 //! pré-compartilhada não tem lugar aqui.
 
+use chrono::Utc;
 use serde::Serialize;
 use ts_rs::TS;
 
@@ -31,6 +32,12 @@ pub struct VpnPeerResponse {
     pub created_at: String,
     pub updated_at: String,
     pub connection_status: vpn_peers::VpnPeerConnectionStatus,
+    /// Se o peer pode entrar na VPN: ativo, desativado ou vencido.
+    pub access: vpn_peers::VpnPeerAccess,
+    /// Até quando o acesso vale; `null` é sem prazo.
+    pub expires_at: Option<String>,
+    /// Quando o acesso foi cortado; `null` com ele valendo.
+    pub suspended_at: Option<String>,
 }
 
 impl From<&vpn_peers::Model> for VpnPeerResponse {
@@ -50,6 +57,9 @@ impl From<&vpn_peers::Model> for VpnPeerResponse {
             created_at: row.created_at.to_rfc3339(),
             updated_at: row.updated_at.to_rfc3339(),
             connection_status: row.connection_status(),
+            access: row.access(Utc::now()),
+            expires_at: row.expires_at.map(|value| value.to_rfc3339()),
+            suspended_at: row.suspended_at.map(|value| value.to_rfc3339()),
         }
     }
 }

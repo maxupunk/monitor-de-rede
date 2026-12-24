@@ -3,7 +3,7 @@
 //! * [`process_deps`] — roda em **todo** modo, via `Hooks::after_context`.
 //!   Dependências que qualquer processo precisa (socket ICMP, barramento de
 //!   eventos, sessão de scan).
-//! * [`ai`], [`areas`], [`monitoring`], [`secrets`], [`syslog`] e [`btest`] — rodam **só no servidor**, via
+//! * [`ai`], [`areas`], [`monitoring`], [`secrets`], [`syslog`], [`version`] e [`btest`] — rodam **só no servidor**, via
 //!   `Initializer`. Conveniências de boot e laços que dependem do processo que
 //!   atende HTTP — ou, no caso do syslog e do btest, que abre porta.
 
@@ -17,3 +17,4 @@ pub mod secrets;
 pub mod setup;
 pub mod syslog;
 pub mod system_device;
+pub mod version;

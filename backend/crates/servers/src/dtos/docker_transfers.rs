@@ -5,6 +5,8 @@ use ts_rs::TS;
 
 use chrono::{DateTime, Utc};
 
+use netmonitor_core::shared::errors::{AppError, AppResult};
+
 use crate::docker::transfers::{CopyMethod, TransferKind, TransferMode};
 
 /// O que o assistente pede para conferir — e de novo para começar.
@@ -81,4 +83,28 @@ pub struct DockerTransferPageQuery {
     pub page: Option<u64>,
     #[ts(type = "number | null")]
     pub limit: Option<u64>,
+}
+
+/// O termo de quem religa a origem sem a certeza de que o destino parou.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct DockerTransferRiskInput {
+    #[serde(default)]
+    pub accept_risk: bool,
+}
+
+impl DockerTransferRiskInput {
+    /// # Errors
+    ///
+    /// `Validation` sem o aceite.
+    pub fn accepted(&self) -> AppResult<()> {
+        if self.accept_risk {
+            Ok(())
+        } else {
+            Err(AppError::validation(
+                "Confirme que entende o risco: as duas cópias podem rodar e gravar ao mesmo tempo",
+            ))
+        }
+    }
 }

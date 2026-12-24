@@ -29,12 +29,30 @@ pub fn access_change_for(event: &DomainEvent, user_id: i64) -> Option<AreaAccess
     AreaAccess::from_stored(role, event.payload.get("areaRoles")).ok()
 }
 
+/// Campo do aviso de fim de sessão com a única que continua: a de quem trocou a
+/// própria senha. As conexões dela também fecham — uma pode ser de uma cópia do
+/// token —, mas sem o aviso: a tela verdadeira reconecta com o token novo, e a
+/// cópia é recusada.
+pub const KEPT_SESSION_FIELD: &str = "keptSession";
+
+/// O aviso é de uma troca de senha feita por esta sessão?
+fn keeps_session(event: &DomainEvent, session_id: Option<&str>) -> bool {
+    let kept = event
+        .payload
+        .get(KEPT_SESSION_FIELD)
+        .and_then(serde_json::Value::as_str);
+    kept.is_some() && kept == session_id
+}
+
 fn owner_of(event: &DomainEvent) -> Option<i64> {
     event.payload.get("userId")?.as_i64()
 }
 
 pub struct EventAudience {
     user_id: Option<i64>,
+    session_id: Option<String>,
+    /// Fechar sem avisar: o token desta conexão já não vale.
+    closed: bool,
     access: AreaAccess,
     policies: AreaPolicies,
 }
@@ -44,9 +62,18 @@ impl EventAudience {
     pub const fn new(user_id: Option<i64>, access: AreaAccess, policies: AreaPolicies) -> Self {
         Self {
             user_id,
+            session_id: None,
+            closed: false,
             access,
             policies,
         }
+    }
+
+    /// A sessão do login que abriu esta conexão — ver [`KEPT_SESSION_FIELD`].
+    #[must_use]
+    pub fn of_session(mut self, session_id: Option<&str>) -> Self {
+        self.session_id = session_id.map(str::to_owned);
+        self
     }
 
     /// Troca o acesso pelo do banco — para quem pode ter perdido um
@@ -58,10 +85,10 @@ impl EventAudience {
         }
     }
 
-    /// A sessão desta conexão acabou: feche-a.
+    /// O token desta conexão não vale mais: feche-a.
     #[must_use]
     pub const fn is_revoked(&self) -> bool {
-        self.access.is_revoked()
+        self.closed || self.access.is_revoked()
     }
 
     /// O evento pode ir a esta conexão? Atualiza o acesso quando o evento é a
@@ -78,6 +105,10 @@ impl EventAudience {
                 return false;
             };
             if let Some(access) = access_change_for(event, user_id) {
+                if keeps_session(event, self.session_id.as_deref()) {
+                    self.closed = true;
+                    return false;
+                }
                 self.access = access;
             }
             return owner_of(event) == Some(user_id);
@@ -220,6 +251,24 @@ mod tests {
         }
         for tipo in ["user:menu_updated", "ai:approval_pending"] {
             assert!(!minha.admits(&evento(tipo, json!({ "userId": 7 }))));
+        }
+    }
+
+    #[test]
+    fn trocar_a_propria_senha_fecha_sem_avisar_a_sessao_que_trocou() {
+        let end = evento(
+            ACCESS_UPDATED_EVENT,
+            json!({ "userId": 7, "role": REVOKED_ROLE, "areaRoles": {}, "keptSession": "a" }),
+        );
+        let mut mine = plateia(&[]).of_session(Some("a"));
+        assert!(!mine.admits(&end), "a tela que trocou não recebe o aviso");
+        assert!(mine.is_revoked(), "mas a conexão fecha");
+        mine.set_access(AreaAccess::new(Role::Admin, [].into()));
+        assert!(!mine.admits(&evento("monitor:result", json!({}))));
+        for other in [Some("b"), None] {
+            let mut other = plateia(&[]).of_session(other);
+            assert!(other.admits(&end));
+            assert!(other.is_revoked());
         }
     }
 }

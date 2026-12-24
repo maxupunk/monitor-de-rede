@@ -10,6 +10,7 @@ import 'package:netmonitor_app/features/core/presentation/widgets/snmp_credentia
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/models/diagnostics_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
+import 'package:netmonitor_app/features/network/widgets/interface_link_state.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -204,10 +205,7 @@ class _SnmpTestBodyState extends ConsumerState<_SnmpTestBody> {
               contentPadding: EdgeInsets.zero,
               title: Text(iface.displayName),
               subtitle: Text(formatLinkSpeed(iface.speed)),
-              trailing: StatusIndicator.fromStatus(
-                iface.operStatus ?? 'unknown',
-                compact: true,
-              ),
+              trailing: InterfaceLinkIndicator(state: iface.linkState),
             ),
         ],
       ],
@@ -394,7 +392,7 @@ class _SnmpScanBodyState extends ConsumerState<_SnmpScanBody> {
               contentPadding: EdgeInsets.zero,
               title: Text(iface.ifName),
               subtitle: Text(
-                '${iface.ifOperStatus ?? '—'} · ${formatLinkSpeed(iface.ifSpeed)}'
+                '${iface.linkState.label} · ${formatLinkSpeed(iface.ifSpeed)}'
                 '${iface.ifAlias != null && iface.ifAlias!.isNotEmpty ? ' · ${iface.ifAlias}' : ''}',
               ),
               value: _selectedIfIndexes.contains(iface.ifIndex),

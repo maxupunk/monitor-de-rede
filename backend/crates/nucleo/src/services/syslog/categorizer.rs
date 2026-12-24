@@ -53,6 +53,10 @@ const EXAMPLE_CHARS: usize = 500;
 /// fora do ar quando o padrão apareceu).
 const BACKFILL_EVERY: Duration = Duration::from_secs(60);
 const BACKFILL_BATCH: u64 = 50;
+/// A cada quantas dessas passadas a memória dos padrões vistos é refeita pelo
+/// banco. A retenção já faz esquecer o que apaga ([`TemplateCatalog::forget`]);
+/// isto cobre a que rodou em outro processo.
+const REFRESH_SEEN_EVERY: u32 = 60;
 /// Intervalo antes de tentar novamente um padrão que o classificador não soube
 /// categorizar (`None`), evitando tempestade de chamadas repetidas a cada 60 s.
 const RETRY_COOLDOWN_HOURS: i64 = 24;
@@ -169,9 +173,20 @@ impl TemplateCatalog {
         }
     }
 
-    fn remember(&self, hashes: impl IntoIterator<Item = i64>) {
+    /// Padrões que a retenção apagou: voltam a ser inéditos.
+    pub fn forget(&self, hashes: &[i64]) {
         if let Ok(mut seen) = self.seen.lock() {
-            seen.extend(hashes);
+            for hash in hashes {
+                seen.remove(hash);
+            }
+        }
+    }
+
+    /// Troca a memória pelo que está gravado. Padrão ainda na fila sai dela e
+    /// pode entrar de novo: a gravação não duplica.
+    fn replace_seen(&self, hashes: Vec<i64>) {
+        if let Ok(mut seen) = self.seen.lock() {
+            *seen = hashes.into_iter().collect();
         }
     }
 }
@@ -339,6 +354,23 @@ pub async fn backfill(
     classified
 }
 
+/// Refaz a memória dos padrões vistos com os mais recentes do banco: os já
+/// gravados não voltam para a fila, e os apagados pela retenção podem voltar.
+async fn refresh_seen(db: &DatabaseConnection, catalog: &TemplateCatalog) {
+    match log_templates::Entity::find()
+        .select_only()
+        .column(log_templates::Column::TemplateHash)
+        .order_by_desc(log_templates::Column::FirstSeenAt)
+        .limit(MAX_SEEN as u64)
+        .into_tuple::<i64>()
+        .all(db)
+        .await
+    {
+        Ok(known) => catalog.replace_seen(known),
+        Err(error) => tracing::warn!(%error, "log_templates: falha ao carregar padrões"),
+    }
+}
+
 /// O worker: grava e classifica cada padrão novo; a cada minuto, recupera os
 /// que ficaram para trás. Termina quando a fila fecha.
 pub async fn run_worker(
@@ -349,21 +381,11 @@ pub async fn run_worker(
     events: Option<EventBus>,
 ) {
     // Padrões já gravados não voltam para a fila depois de um restart.
-    match log_templates::Entity::find()
-        .select_only()
-        .column(log_templates::Column::TemplateHash)
-        .order_by_desc(log_templates::Column::FirstSeenAt)
-        .limit(MAX_SEEN as u64)
-        .into_tuple::<i64>()
-        .all(&db)
-        .await
-    {
-        Ok(known) => catalog.remember(known),
-        Err(error) => tracing::warn!(%error, "log_templates: falha ao pré-carregar padrões"),
-    }
+    refresh_seen(&db, &catalog).await;
 
     let mut tick = tokio::time::interval(BACKFILL_EVERY);
     tick.tick().await;
+    let mut ticks = 0_u32;
     loop {
         tokio::select! {
             job = jobs.recv() => match job {
@@ -372,6 +394,11 @@ pub async fn run_worker(
             },
             _ = tick.tick() => {
                 backfill(&db, classifier.as_ref(), events.as_ref(), BACKFILL_BATCH).await;
+                ticks += 1;
+                if ticks >= REFRESH_SEEN_EVERY {
+                    ticks = 0;
+                    refresh_seen(&db, &catalog).await;
+                }
             }
         }
     }

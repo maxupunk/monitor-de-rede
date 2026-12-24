@@ -200,3 +200,60 @@ Permissões do `AGENT_ALLOW`, para referência:
 | `throughput` | não | dirigir teste de vazão até equipamento do site (ADR 015) |
 | `migrate` | não | mover projeto entre servidores: entregar imagem local e gravar volume recebido (ADR 026) |
 
+## Adendo (2026-12-23) — entrega confirmada e protocolo 13
+
+O buffer offline dava por entregue o que tinha escrito no socket. Uma queda da
+conexão perdia o que ainda estava nas filas e no TCP — cerca de 130 eventos.
+
+**Decisão.** O agente só descarta o que a central confirma ter gravado:
+
+- `Body::Delivery { seq, event }` (agente → central) leva rollups e os
+  resultados de monitor e de varredura. Estes dois só vão por aí: o agente os põe
+  no buffer antes de responder, e o `Response` do pedido vira um aviso de fim
+  (`null`) — senão uma varredura de horas se perderia com o que está nas filas. O `id` do envelope é a identidade do evento: nasce com ele, vai ao
+  disco e é a mesma em todo reenvio. `seq` só ordena dentro da conexão.
+  `Body::Event` fica para os snapshots ao vivo, que o próximo substitui;
+- `Body::DeliveryAck { seq }` (central → agente) é cumulativo — tudo até `seq` —
+  e sai por lote (até 16 entregas, ou quando a fila esvazia), depois do commit;
+- no máximo 32 eventos ou 512 KiB em voo. É metade da fila de saída do agente:
+  esvaziar o buffer nunca ocupa a vaga das respostas nem segura uma ponte;
+- o buffer guarda até `AGENT_OUTBOX_MAX` eventos (10 000) e 64 MiB. Acima disso
+  saem os mais antigos, com aviso e total no log do agente. Um evento que não
+  cabe num quadro é recusado na entrada, senão prenderia a fila;
+- o arquivo é `deliveries.jsonl`, uma linha por evento: guardar acrescenta uma
+  linha, e ele é refeito quando as confirmações acumulam (até 4 MiB de sobra). A
+  gravação não copia a fila em memória. O arquivo refeito passa por `fsync` antes
+  da troca; a linha acrescentada, não: uma queda de energia pode perder os últimos
+  eventos, nunca o arquivo. O que não puder ser lido fica em `deliveries.ilegivel`.
+
+**Falha ao gravar.** A ordem é sagrada, porque a confirmação é cumulativa: o
+evento que falhou segura os seguintes. A central só desiste dele quando o banco
+recusa o **conteúdo** (SQLSTATE das classes 22 e 23 e os equivalentes do SQLite),
+depois de 3 tentativas; a varredura descartada assim termina como falha, com o
+motivo. Os NUL dos textos, que o PostgreSQL não guarda, saem antes. Qualquer outra falha — banco fora, disco cheio, só
+leitura — espera sem limite, com aviso no log. Alvo apagado ou de outro agente é
+recusa definitiva e confirma na hora. O que vem depois do commit de um resultado
+(status do dispositivo, alertas, tempo real) é melhor esforço: um erro ali não
+volta, senão a repetição acharia a linha pronta e pularia o resto.
+
+**Repetição.** São dois níveis, sem tabela nova:
+
+| Onde | Chave | Cobre |
+|---|---|---|
+| Memória do processo (`DeliveryLedger`, 2 048 por agente) | `id` da entrega | queda entre gravar e confirmar; conexão nova com a antiga ainda gravando |
+| `host_metrics_1m` / `container_metrics_1m` | `(host, [container,] minuto)`, upsert | reinício da central |
+| `monitor_results` | `(monitor, início, fim)`, conferida na transação | reinício da central; a repetição não reavalia alerta |
+| `discovery_runs` | a execução, por UPDATE condicional ao estado: falha não sobrescreve o que terminou, resultado atrasado substitui falha | reinício da central |
+
+**O que resta.** Uma duplicata exige duas coisas juntas, e só alcança os até 32
+eventos em voo: a central reiniciar entre gravar e confirmar e o relógio do agente
+estar adiantado (mais de 5 minutos nos rollups, mais de 2 segundos além da
+chegada nos resultados). Só então a central troca o horário pelo seu, e a chave
+muda no reenvio. Se a central cair entre gravar um resultado e avaliar os
+alertas dele, a repetição não os avalia: quem o faz é o próximo resultado.
+
+**Versão.** `PROTOCOL_VERSION` sobe para **13**. O agente no 12 é recusado com
+`Close` 4426 e se atualiza pela central ([ADR 031](031-autoatualizacao-do-agente.md));
+a versão nova traz os eventos do `outbox.json` dele para o arquivo dela e só
+apaga o antigo depois de 60 s de pé. Se ela não se firmar e o 12 voltar, ele
+encontra o arquivo como deixou, e o que a nova guardou espera no arquivo dela.

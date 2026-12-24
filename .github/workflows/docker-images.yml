@@ -6,12 +6,17 @@ name: Docker Images
 #   ghcr.io/<dono>/netmonitor-agent  agente  (`Dockerfile`, alvo `agent`, ADR 011)
 #
 # Tags: `1.2.3`, `1.2`, `1`, `sha-<commit>` e `latest` (fora de pré-release).
+# Reexecutar o run de uma versão antiga não volta nada para trás: a tag exata só
+# é republicada do mesmo commit, e `1.2`, `1` e `latest` só andam para a frente.
 # As duas imagens saem sempre com a mesma versão: o compose usa uma
 # `NETMONITOR_VERSION` só, e o handshake do agente é estrito.
 #
 # Quem dispara é o job de release do `android-apk.yml` (a release é criada com
 # o `GITHUB_TOKEN`, e uma tag criada assim não dispara `push` em outro
 # workflow), uma tag `vX.Y.Z` empurrada à mão, ou a aba Actions.
+#
+# Antes de tudo, o CI (`ci.yaml`) precisa ter passado no commit da tag
+# (`require-ci.yml`): vale para os três caminhos.
 #
 # Cada arquitetura compila no runner nativo — Rust sob QEMU levaria horas — e o
 # job `publish` junta as duas num manifesto multi-arquitetura. Por fim, o
@@ -41,7 +46,17 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  ci:
+    name: Require CI
+    uses: ./.github/workflows/require-ci.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
+
   build:
+    needs: ci
     name: Build ${{ matrix.image }} (${{ matrix.platform }})
     strategy:
       # O runner arm64 nem sempre está disponível para o repositório: a falha
@@ -80,7 +95,8 @@ jobs:
       - name: Checkout the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          # O commit que passou no CI, e não a tag: ela pode ter mudado no meio.
+          ref: ${{ needs.ci.outputs.sha }}
 
       # O nome do registry precisa ser minúsculo; o do dono do repositório
       # pode não ser.
@@ -115,7 +131,7 @@ jobs:
           tags: ${{ matrix.image }}:smoke
           build-args: |
             BUILD_VERSION=${{ env.RELEASE_TAG }}
-            BUILD_SHA=${{ github.sha }}
+            BUILD_SHA=${{ needs.ci.outputs.sha }}
           # O segundo é o cache do job `docker-build` do CI (central, amd64).
           cache-from: |
             type=gha,scope=${{ matrix.image }}-${{ steps.name.outputs.arch }}
@@ -165,13 +181,13 @@ jobs:
           outputs: type=image,name=${{ steps.name.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             BUILD_VERSION=${{ env.RELEASE_TAG }}
-            BUILD_SHA=${{ github.sha }}
+            BUILD_SHA=${{ needs.ci.outputs.sha }}
           cache-from: type=gha,scope=${{ matrix.image }}-${{ steps.name.outputs.arch }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.description=${{ matrix.description }}
             org.opencontainers.image.version=${{ env.RELEASE_TAG }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ needs.ci.outputs.sha }}
 
       - name: Export digest
         run: |
@@ -192,8 +208,13 @@ jobs:
 
   publish:
     name: Publish ${{ matrix.image }}
-    needs: build
+    needs: [ci, build]
     runs-on: ubuntu-24.04
+    # Uma versão por vez em cada imagem: duas lendo e movendo `latest` ao mesmo
+    # tempo poderiam deixá-lo na mais antiga.
+    concurrency:
+      group: docker-images-publish-${{ matrix.image }}
+      cancel-in-progress: false
     strategy:
       matrix:
         image: [netmonitor, netmonitor-agent]
@@ -217,7 +238,91 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # `latest` só fora de pré-release (`v1.2.3-rc.1` não vira `latest`).
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Quem diz a versão e o commit de uma imagem publicada são os labels dela.
+      - name: Decide which tags may move
+        id: move
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          IMAGE: ${{ steps.name.outputs.image }}
+          COMMIT: ${{ needs.ci.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          # Um label da imagem publicada em $1; vazio se a tag não existe.
+          published() {
+            local out
+            if out=$(docker buildx imagetools inspect "${IMAGE}:$1" --format '{{json .Image}}' 2> "${RUNNER_TEMP}/inspect.err"); then
+              out=$(jq -r --arg label "org.opencontainers.image.$2" \
+                '[.. | objects | .Labels? | objects | .[$label] // empty] | first // ""' <<< "${out}") || return 1
+              if [[ -z "${out}" ]]; then
+                echo "::error::${IMAGE}:$1 não diz qual é a sua $2: nada foi publicado. Confira a imagem antes de repetir." >&2
+                return 1
+              fi
+              echo "${out}"
+            elif ! grep -qiE "not found|name unknown|manifest unknown" "${RUNNER_TEMP}/inspect.err"; then
+              echo "::error::Não foi possível ler ${IMAGE}:$1: $(tail -n 1 "${RUNNER_TEMP}/inspect.err")" >&2
+              return 1
+            fi
+          }
+
+          tag_sha=$(gh api "repos/${GH_REPO}/commits/tags/${RELEASE_TAG}" --jq .sha)
+          if [[ "${tag_sha}" != "${COMMIT}" ]]; then
+            echo "::error::A tag ${RELEASE_TAG} agora é do commit ${tag_sha}, e este run compilou ${COMMIT}: nada foi publicado."
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          revision=$(published "${version}" revision)
+          if [[ -n "${revision}" && "${revision}" != "${COMMIT}" ]]; then
+            echo "::error::${IMAGE}:${version} já foi publicada do commit ${revision}, e este run compilou ${COMMIT}: nada foi publicado. Use uma versão nova."
+            exit 1
+          fi
+
+          # A tag móvel $1 pode receber esta versão? Só se a de hoje não é maior.
+          may_move() {
+            local current
+            # Dentro de `$(…)` o `set -e` não vale: sem o `return`, uma falha de
+            # leitura pareceria "a tag não existe" e a moveria.
+            current=$(published "$1" version) || return 1
+            current="${current#v}"
+            if [[ -z "${current}" ]]; then
+              echo true
+              return
+            fi
+            if [[ ! "${current}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::${IMAGE}:$1 está na versão inesperada ${current}: nada foi publicado." >&2
+              return 1
+            fi
+            # Só X.Y.Z dos dois lados: a ordem do `sort -V` é a do semver.
+            if [[ "$(printf '%s\n%s\n' "${current}" "${version}" | sort -V | tail -n 1)" == "${version}" ]]; then
+              echo true
+            else
+              echo "::notice::${IMAGE}:$1 continua na ${current}, mais nova que a ${version}." >&2
+              echo false
+            fi
+          }
+
+          minor=false major=false latest=false
+          # Pré-release (`v1.2.3-rc.1`) publica só a própria tag.
+          if [[ "${version}" != *-* ]]; then
+            minor=$(may_move "${version%.*}")
+            major=$(may_move "${version%%.*}")
+            latest=$(may_move latest)
+          fi
+          {
+            echo "minor=${minor}"
+            echo "major=${major}"
+            echo "latest=${latest}"
+            echo "short_sha=${COMMIT:0:7}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Image tags
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -225,18 +330,11 @@ jobs:
           images: ${{ steps.name.outputs.image }}
           tags: |
             type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }}
-            type=semver,pattern={{major}},value=${{ env.RELEASE_TAG }}
-            type=sha,format=short
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }},enable=${{ steps.move.outputs.minor }}
+            type=semver,pattern={{major}},value=${{ env.RELEASE_TAG }},enable=${{ steps.move.outputs.major }}
+            type=raw,value=sha-${{ steps.move.outputs.short_sha }}
           flavor: |
-            latest=${{ !contains(env.RELEASE_TAG, '-') }}
-
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+            latest=${{ steps.move.outputs.latest }}
 
       - name: Create multi-arch manifest
         working-directory: ${{ runner.temp }}/digests
@@ -257,7 +355,7 @@ jobs:
   # nunca encontra uma tag que ainda não existe.
   compose:
     name: Attach compose to release
-    needs: publish
+    needs: [ci, publish]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -265,7 +363,8 @@ jobs:
       - name: Checkout the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          # O commit que passou no CI, e não a tag: ela pode ter mudado no meio.
+          ref: ${{ needs.ci.outputs.sha }}
 
       - name: Validate compose
         run: |

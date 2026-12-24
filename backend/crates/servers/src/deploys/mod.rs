@@ -17,6 +17,7 @@
 //! |---|---|
 //! | [`credentials`] | o cofre dos tokens (Git e registry), cifrados |
 //! | [`applications`] | aplicações e alvos: cadastro e validação |
+//! | [`identifier`] | trocar o identificador: o nome no registry e os apelidos |
 //! | [`env_versions`] | as versões do `.env` de cada alvo, cifradas |
 //! | [`env`] | ler chaves e comparar versões — puro |
 //! | [`refs`] | qual alvo um ref do GitHub alimenta — puro |
@@ -54,6 +55,7 @@ pub mod events;
 pub mod executor;
 pub mod github;
 pub mod guide;
+pub mod identifier;
 pub mod images;
 pub mod live;
 pub mod next_revision;

@@ -255,6 +255,26 @@ class DockerTransfersNotifier extends Notifier<DockerTransfersState> {
   /// Cancelar uma migração agendada antes de começar.
   Future<void> cancel(int id) => _decide(id, 'cancel');
 
+  /// Cancelar uma migração em andamento: a cópia para e a origem volta.
+  Future<void> abort(int id) => _decide(id, 'abort');
+
+  /// Tentar agora o que a central tentaria daqui a pouco.
+  Future<void> retryPending(int id) => _decide(id, 'retry');
+
+  /// Parte da origem sumiu: ficar com o destino.
+  Future<void> keepTarget(int id) => _decide(id, 'keep-target');
+
+  /// Religar a origem sem a certeza de que o destino parou (termo aceito).
+  Future<void> forceSource(int id) =>
+      _decide(id, 'force-source', const <String, dynamic>{'acceptRisk': true});
+
+  /// Religar a origem com o destino fora do ar (termo aceito).
+  Future<void> reviveSource(int id) =>
+      _decide(id, 'revive-source', const <String, dynamic>{'acceptRisk': true});
+
+  /// Encerrar sem limpar um destino que não volta mais.
+  Future<void> dropCleanup(int id) => _decide(id, 'drop-cleanup');
+
   /// Manter as duas no ar e encerrar.
   Future<void> keepBoth(int id) => _decide(id, 'keep-both');
 

@@ -14,11 +14,14 @@ use axum::{
     routing::MethodRouter,
 };
 use loco_rs::prelude::*;
+use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use tokio::io::BufReader;
 
 use netmonitor_core::{
-    audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
+    audit::{
+        authenticated_user, AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType,
+    },
     shared::errors::{AppError, AppResult},
     telemetry::{
         store,
@@ -32,9 +35,9 @@ use crate::{
         engine::{self, ContainerAction, LogFilters},
         hosts::{self, DockerHost, HostKey},
         log_stream::LogStreams,
-        maintenance::ComposeRequest,
+        maintenance::{ComposeAction, ComposeRequest},
         operations::{self, Operation},
-        project_prune::service as project_prune,
+        project_prune::{jobs as prune_jobs, service as project_prune},
         transfers::repository::HeldContainers,
     },
     dtos::docker::{
@@ -268,6 +271,9 @@ async fn container_action(
     action: ContainerAction,
 ) -> AppResult<Response> {
     let id = docker::validate_identifier(id, "Container")?;
+    if matches!(action, ContainerAction::Start | ContainerAction::Restart) {
+        refuse_start(ctx, host, &id).await?;
+    }
     let response = engine::container_action(host.engine.as_ref(), &id, action).await?;
     audit(
         ctx,
@@ -309,18 +315,86 @@ async fn refuse_held(ctx: &AppContext, host: &DockerHost, id: &str) -> AppResult
     if held.is_empty() {
         return Ok(());
     }
-    let Ok(container) = host.engine.inspect_container_raw(id).await else {
+    let Some(identity) = ContainerIdentity::read(host, id).await else {
         return Ok(());
     };
-    let name = container
-        .get("Name")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(id);
-    let project = container
-        .pointer("/Config/Labels")
-        .and_then(|labels| labels.get(compose::PROJECT_LABEL))
-        .and_then(serde_json::Value::as_str);
-    held.refuse(host.key.probe_id(), name.trim_start_matches('/'), project)
+    held.refuse(
+        host.key.probe_id(),
+        &identity.name,
+        identity.project.as_deref(),
+    )
+}
+
+/// O nome, o projeto e o estado de um container.
+struct ContainerIdentity {
+    name: String,
+    project: Option<String>,
+    running: bool,
+}
+
+impl ContainerIdentity {
+    async fn read(host: &DockerHost, id: &str) -> Option<Self> {
+        let container = host.engine.inspect_container_raw(id).await.ok()?;
+        Some(Self {
+            name: container
+                .get("Name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(id)
+                .trim_start_matches('/')
+                .to_string(),
+            project: container
+                .pointer("/Config/Labels")
+                .and_then(|labels| labels.get(compose::PROJECT_LABEL))
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string),
+            running: container
+                .pointer("/State/Running")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+}
+
+/// Ligar um container que uma migração mantém parado poria duas cópias no ar.
+async fn refuse_start(ctx: &AppContext, host: &DockerHost, id: &str) -> AppResult<()> {
+    let held = HeldContainers::load(&ctx.db).await?;
+    if held.is_empty() {
+        return Ok(());
+    }
+    match ContainerIdentity::read(host, id).await {
+        Some(identity) if !identity.running => held.refuse_start(
+            host.key.probe_id(),
+            &identity.name,
+            identity.project.as_deref(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Um compose num projeto preso a uma migração recriaria, ligaria ou apagaria o
+/// que ela copia ou guarda. Baixar imagens não mexe em container.
+async fn refuse_held_project(
+    db: &DatabaseConnection,
+    host: HostKey,
+    request: &ComposeRequest,
+) -> AppResult<()> {
+    if request.action == ComposeAction::Pull {
+        return Ok(());
+    }
+    HeldContainers::load(db)
+        .await?
+        .transfer_of_project(host.probe_id(), &request.project)
+        .map_or(Ok(()), |transfer| {
+            Err(AppError::conflict(format!(
+                "A migração #{transfer} usa o projeto {}: conclua-a antes",
+                request.project
+            )))
+        })
+}
+
+/// A recusa da central como erro da operação já aceita.
+fn refused(error: AppError) -> docker::DockerError {
+    docker::DockerError::Validation(error.to_string())
 }
 
 /// `POST .../containers/{id}/update` — pull da tag e recriação com rollback.
@@ -333,6 +407,7 @@ async fn update_container(
     let id = docker::validate_identifier(&path.id, "Container")?;
     refuse_held(&ctx, &host, &id).await?;
     let audited = label(&host, &id);
+    let (held_ctx, held_host) = (ctx.clone(), host.clone());
     let db = ctx.db.clone();
     let docker_engine = host.engine.clone();
     let maintenance = host.maintenance.clone();
@@ -345,6 +420,10 @@ async fn update_container(
             target: id,
         },
         move |progress| async move {
+            // De novo, com a operação já registrada.
+            refuse_held(&held_ctx, &held_host, &target)
+                .await
+                .map_err(refused)?;
             let registry = match docker_engine.inspect_container_raw(&target).await {
                 Ok(inspected) => match inspected
                     .pointer("/Config/Image")
@@ -450,9 +529,11 @@ async fn compose_action(
         service: service.clone(),
     };
     compose::refuse_deploy_target(&ctx.db, host.key.probe_id(), &request).await?;
+    refuse_held_project(&ctx.db, host.key, &request).await?;
     let target = service.map_or_else(|| project.clone(), |service| format!("{project}/{service}"));
     let audited = label(&host, &target);
     let summary = format!("compose {} solicitado", request.action.label());
+    let (db, key) = (ctx.db.clone(), host.key);
     let maintenance = host.maintenance.clone();
     let accepted = operations::try_start(
         &ctx,
@@ -461,7 +542,14 @@ async fn compose_action(
             kind: "compose",
             target,
         },
-        move |progress| async move { maintenance.compose(&request, progress).await },
+        move |progress| async move {
+            // De novo, com a operação já registrada: uma migração que começou
+            // nesse meio a vê, ou é vista aqui.
+            refuse_held_project(&db, key, &request)
+                .await
+                .map_err(refused)?;
+            maintenance.compose(&request, progress).await
+        },
     )?;
     audit(
         &ctx,
@@ -855,7 +943,8 @@ async fn project_prune_plan(
     )?)
 }
 
-/// `POST .../compose/{project}/prune`: remove o resíduo da prévia aprovada.
+/// `POST .../compose/{project}/prune`: começa a remover o resíduo da prévia
+/// aprovada. Volta na hora; o andamento e o resultado vão pelo SSE.
 async fn project_prune(
     State(ctx): State<AppContext>,
     Target(host): Target,
@@ -863,21 +952,25 @@ async fn project_prune(
     Path(path): Path<ProjectPath>,
     Json(input): Json<DockerProjectPruneInput>,
 ) -> AppResult<Response> {
-    let outcome =
-        project_prune::prune(&ctx, &host, &path.project, &input.token, &input.confirm).await?;
-    audit(
+    let requester = prune_jobs::Requester {
+        actor: AuditActor::from_headers(&headers, &ctx.db)
+            .await
+            .unwrap_or_default(),
+        name: authenticated_user(&ctx, &headers)
+            .await
+            .ok()
+            .map(|user| user.name),
+    };
+    let run = prune_jobs::start(
         &ctx,
-        &headers,
-        AuditAction::Delete,
-        ResourceType::DockerContainer,
-        &label(&host, &path.project),
-        &format!(
-            "Resíduo do projeto removido: {} itens, {} bytes",
-            outcome.removed, outcome.freed_bytes
-        ),
+        host,
+        &path.project,
+        &input.token,
+        &input.confirm,
+        requester,
     )
-    .await;
-    Ok(format::json(outcome)?)
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(run)).into_response())
 }
 
 /// Rotas que existem por host, sob `/hosts/{host}`.

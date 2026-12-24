@@ -318,7 +318,9 @@ impl AiToolHandler for DeviceDetail {
 
 /// Porta habilitada que não subiu: cabo, SFP ou o outro lado.
 fn is_down_but_enabled(iface: &device_interfaces::Model) -> bool {
-    iface.admin_status.as_deref() == Some("up") && iface.oper_status.as_deref() != Some("up")
+    iface.admin_status.as_deref() == Some("up")
+        && !iface.is_disabled_on_device()
+        && iface.oper_status.as_deref() != Some("up")
 }
 
 /// Maior sentido do tráfego sobre a velocidade negociada, em %.
@@ -396,7 +398,9 @@ impl AiToolHandler for DeviceInterfaces {
                 "id": iface.id,
                 "name": iface.name,
                 "alias": iface.alias,
-                "admin": iface.admin_status,
+                // Sem a leitura do equipamento, a escolha de acompanhar a
+                // porta, que é o que este campo sempre mostrou.
+                "admin": iface.device_admin_status.as_ref().or(iface.admin_status.as_ref()),
                 "oper": iface.oper_status,
                 "speed_bps": iface.speed,
                 "in_bps": in_bps.map(round2),

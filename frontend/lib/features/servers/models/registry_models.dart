@@ -91,6 +91,81 @@ class RegistryScanSummary {
   }
 }
 
+/// Um container que usa uma imagem do registry pelo nome mostrado.
+@immutable
+class RegistryNamedContainer {
+  const RegistryNamedContainer({
+    required this.host,
+    required this.container,
+    required this.image,
+  });
+
+  final String host;
+  final String container;
+  final String image;
+
+  factory RegistryNamedContainer.fromJson(Map<String, dynamic> json) =>
+      RegistryNamedContainer(
+        host: (json['host'] as String?) ?? '',
+        container: (json['container'] as String?) ?? '',
+        image: (json['image'] as String?) ?? '',
+      );
+}
+
+/// Um token cujo escopo muda quando um nome antigo é liberado.
+@immutable
+class RegistryAliasToken {
+  const RegistryAliasToken({
+    required this.name,
+    required this.owner,
+    required this.from,
+    required this.to,
+  });
+
+  final String name;
+  final String owner;
+  final List<String> from;
+  final List<String> to;
+
+  factory RegistryAliasToken.fromJson(Map<String, dynamic> json) =>
+      RegistryAliasToken(
+        name: (json['name'] as String?) ?? '',
+        owner: (json['owner'] as String?) ?? '',
+        from: asStringList(json['from']),
+        to: asStringList(json['to']),
+      );
+}
+
+/// Um nome antigo que ainda serve para baixar (`loja/…` → `mercado/…`).
+@immutable
+class RegistryNamespaceAlias {
+  const RegistryNamespaceAlias({
+    required this.id,
+    required this.namespace,
+    required this.target,
+    this.containers = const <RegistryNamedContainer>[],
+    this.containersKnown = false,
+  });
+
+  final int id;
+  final String namespace;
+  final String target;
+  final List<RegistryNamedContainer> containers;
+  final bool containersKnown;
+
+  factory RegistryNamespaceAlias.fromJson(Map<String, dynamic> json) =>
+      RegistryNamespaceAlias(
+        id: parseIntOrNull(json['id']) ?? 0,
+        namespace: (json['namespace'] as String?) ?? '',
+        target: (json['target'] as String?) ?? '',
+        containers: asJsonList(
+          json['containers'],
+          RegistryNamedContainer.fromJson,
+        ),
+        containersKnown: json['containersKnown'] == true,
+      );
+}
+
 @immutable
 class RegistryRepositoryView {
   const RegistryRepositoryView({
@@ -290,6 +365,7 @@ class RegistryOverview {
     required this.quotaBytes,
     required this.repositories,
     required this.feeds,
+    this.aliases = const <RegistryNamespaceAlias>[],
   });
 
   final RegistrySettings settings;
@@ -297,6 +373,7 @@ class RegistryOverview {
   final int quotaBytes;
   final List<RegistryRepositoryView> repositories;
   final List<RegistryFeedView> feeds;
+  final List<RegistryNamespaceAlias> aliases;
 
   double get usedPercent => quotaBytes > 0 ? (usedBytes / quotaBytes) * 100 : 0;
 
@@ -312,6 +389,9 @@ class RegistryOverview {
       ),
       feeds: List<RegistryFeedView>.unmodifiable(
         asJsonList(json['feeds'], RegistryFeedView.fromJson),
+      ),
+      aliases: List<RegistryNamespaceAlias>.unmodifiable(
+        asJsonList(json['aliases'], RegistryNamespaceAlias.fromJson),
       ),
     );
   }

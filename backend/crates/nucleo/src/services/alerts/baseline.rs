@@ -239,7 +239,7 @@ fn is_fresh(entry: &CacheEntry, now: Instant) -> bool {
     now.saturating_duration_since(entry.fetched_at) < Duration::from_secs(CACHE_TTL_SECONDS)
 }
 
-fn window_days() -> i64 {
+pub(crate) fn window_days() -> i64 {
     std::env::var("BASELINE_WINDOW_DAYS")
         .ok()
         .and_then(|value| value.trim().parse::<i64>().ok())

@@ -1,9 +1,10 @@
-//! O que a central faz com os eventos espontâneos de um agente.
+//! O que a central faz com o que um agente manda por conta própria.
 //!
 //! Snapshots Docker viram eventos SSE com a chave do host (e ficam guardados
 //! para quem assinar depois). Rollups vão para o histórico. Resultados que
-//! ficaram presos no buffer offline do agente entram pelo mesmo `receiver` do
-//! protocolo HTTP — com a mesma checagem de que o monitor é deste probe.
+//! ficaram presos no buffer do agente entram pelo mesmo `receiver` do protocolo
+//! HTTP — com a mesma checagem de que o monitor é deste probe. A confirmação e
+//! a nova tentativa ficam em [`super::delivery`].
 
 use chrono::{DateTime, Duration, Utc};
 use loco_rs::app::AppContext;
@@ -16,10 +17,8 @@ use netmonitor_core::agents::{
 use crate::services::{
     events::EventBus,
     probes::receiver::{self, ProbeResultPayload},
-    telemetry::{
-        rollup::{bucket_of, MetricsRollup},
-        store,
-    },
+    shared::errors::AppResult,
+    telemetry::{rollup::bucket_of, store},
 };
 
 use super::protocol::AgentEvent;
@@ -38,7 +37,9 @@ pub fn sanitize_bucket(bucket: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Ut
     }
 }
 
-pub async fn handle(ctx: &AppContext, probe_id: i64, event: AgentEvent) {
+/// Publica um snapshot ao vivo do agente. Só memória (SSE): não grava nada e
+/// não tem confirmação.
+pub fn publish_live(ctx: &AppContext, probe_id: i64, event: AgentEvent) {
     let host_key = HostKey::agent(probe_id).to_string();
     match event {
         AgentEvent::DockerLive { mut snapshot } => {
@@ -54,8 +55,39 @@ pub async fn handle(ctx: &AppContext, probe_id: i64, event: AgentEvent) {
                 serde_json::to_value(snapshot),
             );
         }
+        AgentEvent::MetricsRollup { .. }
+        | AgentEvent::MonitorResult { .. }
+        | AgentEvent::DiscoveryResult { .. } => {
+            tracing::warn!(
+                probe_id,
+                "evento do agente fora da entrega confirmada; ignorado"
+            );
+        }
+    }
+}
+
+/// Grava um evento entregue pelo agente. Idempotente pela chave natural de cada
+/// tipo — `(host, minuto)`, `(monitor, início, fim)`, a execução da varredura —,
+/// que é o que segura a repetição depois de a central reiniciar.
+///
+/// `received_at` é o instante da chegada e precisa ser o mesmo em toda
+/// tentativa: o acerto de relógio, e com ele a chave, depende dele.
+///
+/// # Errors
+///
+/// Recusa definitiva (alvo apagado ou de outro agente) ou erro do banco; ver
+/// [`super::delivery`].
+pub async fn store(
+    ctx: &AppContext,
+    probe_id: i64,
+    event: &AgentEvent,
+    received_at: DateTime<Utc>,
+) -> AppResult<()> {
+    match event {
         AgentEvent::MetricsRollup { rollup } => {
-            save_rollup(ctx, &host_key, *rollup).await;
+            let mut rollup = rollup.as_ref().clone();
+            rollup.bucket_at = sanitize_bucket(rollup.bucket_at, received_at);
+            store::save(&ctx.db, &HostKey::agent(probe_id).to_string(), &rollup).await
         }
         AgentEvent::MonitorResult {
             monitor_id,
@@ -63,30 +95,23 @@ pub async fn handle(ctx: &AppContext, probe_id: i64, event: AgentEvent) {
             result,
         } => {
             let payload = ProbeResultPayload {
-                monitor_id,
-                task_id,
-                result: *result,
+                monitor_id: *monitor_id,
+                task_id: task_id.clone(),
+                result: result.as_ref().clone(),
             };
-            if let Err(error) = receiver::receive_batch_results(ctx, probe_id, &[payload]).await {
-                tracing::warn!(%error, probe_id, "falha ao processar resultado reenviado pelo agente");
-            }
+            receiver::receive_result(ctx, probe_id, &payload, received_at).await
         }
-        event @ AgentEvent::DiscoveryResult { .. } => {
+        AgentEvent::DiscoveryResult { .. } => {
             // A varredura é da Rede: vai ao despachante que a trata.
-            if let Err(error) = AgentCommandDispatchers::from_context(ctx)
-                .receive(ctx, probe_id, &event)
-                .await
-            {
-                tracing::warn!(%error, probe_id, "falha ao processar discovery reenviado pelo agente");
-            }
+            AgentCommandDispatchers::from_context(ctx)
+                .receive(ctx, probe_id, event)
+                .await?;
+            Ok(())
         }
-    }
-}
-
-async fn save_rollup(ctx: &AppContext, host_key: &str, mut rollup: MetricsRollup) {
-    rollup.bucket_at = sanitize_bucket(rollup.bucket_at, Utc::now());
-    if let Err(error) = store::save(&ctx.db, host_key, &rollup).await {
-        tracing::warn!(%error, host = host_key, "falha ao gravar rollup do agente");
+        AgentEvent::DockerLive { .. } | AgentEvent::DockerInventory { .. } => {
+            publish_live(ctx, probe_id, event.clone());
+            Ok(())
+        }
     }
 }
 

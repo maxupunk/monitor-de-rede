@@ -14,6 +14,7 @@ import 'package:netmonitor_app/features/vpn/pages/vpn_devices_page.dart';
 import 'package:netmonitor_app/features/vpn/pages/vpn_server_page.dart';
 import 'package:netmonitor_app/features/vpn/providers/vpn_provider.dart';
 import 'package:netmonitor_app/features/vpn/widgets/vpn_script_viewer.dart';
+import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 class _RoleAuth extends AuthNotifier {
@@ -300,7 +301,160 @@ void main() {
     });
   });
 
+  Map<String, dynamic> peerWith(Map<String, dynamic> changes) =>
+      <String, dynamic>{..._peerJson, 'needsFirewallHint': false, ...changes};
+
+  test('quadro sem os desativados não relê a lista a cada ciclo', () async {
+    final central = _FakeCentral()
+      ..ok('GET /vpn/peers', <dynamic>[
+        peerWith(const <String, dynamic>{}),
+        peerWith(<String, dynamic>{
+          'id': 11,
+          'deviceId': 6,
+          'enabled': false,
+          'access': 'disabled',
+        }),
+      ]);
+    final container = _container(central);
+    final notifier = container.read(vpnProvider.notifier);
+    await notifier.fetchPeers();
+    notifier.applyRealtimePeers(<String, dynamic>{
+      'vpnServerId': 1,
+      'peers': <dynamic>[
+        <String, dynamic>{
+          'id': 10,
+          'deviceId': 5,
+          'connectionStatus': 'unstable',
+        },
+      ],
+    });
+    await Future<void>.delayed(Duration.zero);
+
+    expect(central.count('GET /vpn/peers'), 1);
+    final peers = container.read(vpnProvider).peers;
+    expect(peers.first.connectionStatus, VpnConnectionStatus.unstable);
+    expect(peers.last.access, VpnPeerAccess.disabled);
+  });
+
   group('telas', () {
+    testWidgets('desativar avisa do agente e a volta vem pelo mesmo botão', (
+      tester,
+    ) async {
+      _phone(tester);
+      final central = _FakeCentral()
+        ..ok('GET /vpn/server', _serverJson())
+        ..ok('GET /vpn/peers', <dynamic>[
+          peerWith(<String, dynamic>{'agentName': 'srv-filial'}),
+        ])
+        ..ok(
+          'PATCH /vpn/peers/10/access',
+          peerWith(<String, dynamic>{
+            'enabled': false,
+            'access': 'disabled',
+            'connectionStatus': 'disconnected',
+            'suspendedAt': '2026-12-23T12:00:00Z',
+          }),
+        );
+      await tester.pumpWidget(_app(central, const VpnDevicesPage()));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('Desativar'));
+      await tester.tap(find.text('Desativar'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('agente "srv-filial"'), findsOneWidget);
+      expect(central.count('PATCH /vpn/peers/10/access'), 0);
+      await tester.tap(find.widgetWithText(FilledButton, 'Desativar'));
+      await tester.pumpAndSettle();
+
+      expect(central.lastBody('PATCH /vpn/peers/10/access'), <String, dynamic>{
+        'enabled': false,
+      });
+      expect(find.text('Desativado'), findsOneWidget);
+      // Desligado de propósito não aparece como queda.
+      expect(find.widgetWithText(SemanticChip, 'Desconectado'), findsNothing);
+      expect(find.textContaining('monitores que usam o túnel'), findsOneWidget);
+      expect(find.text('Reativar'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('reativar um vencido pede a nova validade', (tester) async {
+      _phone(tester);
+      final central = _FakeCentral()
+        ..ok('GET /vpn/server', _serverJson())
+        ..ok('GET /vpn/peers', <dynamic>[
+          peerWith(<String, dynamic>{
+            'access': 'expired',
+            'expiresAt': '2026-01-01T12:00:00Z',
+          }),
+        ])
+        ..ok(
+          'PATCH /vpn/peers/10/access',
+          peerWith(<String, dynamic>{'access': 'active'}),
+        );
+      await tester.pumpWidget(_app(central, const VpnDevicesPage()));
+      await tester.pumpAndSettle();
+      expect(find.text('Vencido'), findsOneWidget);
+      expect(find.text('Validade'), findsNothing);
+
+      await tester.ensureVisible(find.text('Reativar'));
+      await tester.tap(find.text('Reativar'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('7 dias'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Reativar'));
+      await tester.pumpAndSettle();
+
+      final body = central.lastBody('PATCH /vpn/peers/10/access');
+      expect(body['enabled'], isTrue);
+      final expiresAt = DateTime.parse(body['expiresAt'] as String);
+      expect(expiresAt.isUtc, isTrue);
+      expect(
+        expiresAt.difference(DateTime.now()).inHours,
+        inInclusiveRange(166, 168),
+      );
+      expect(find.text('Vencido'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('prazo aparece na lista e "sem prazo" o remove', (
+      tester,
+    ) async {
+      _phone(tester);
+      final central = _FakeCentral()
+        ..ok('GET /vpn/server', _serverJson())
+        ..ok('GET /vpn/peers', <dynamic>[
+          peerWith(<String, dynamic>{
+            'expiresAt': DateTime.now()
+                .add(const Duration(days: 3, hours: 1))
+                .toUtc()
+                .toIso8601String(),
+          }),
+        ])
+        ..ok(
+          'PATCH /vpn/peers/10/access',
+          peerWith(<String, dynamic>{'expiresAt': null}),
+        );
+      await tester.pumpWidget(_app(central, const VpnDevicesPage()));
+      await tester.pumpAndSettle();
+      expect(find.text('Vence em 3 dias'), findsOneWidget);
+      expect(find.text('Conectado'), findsWidgets);
+
+      await tester.ensureVisible(find.text('Validade'));
+      await tester.tap(find.text('Validade'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Sem prazo'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Salvar'));
+      await tester.pumpAndSettle();
+
+      final body = central.lastBody('PATCH /vpn/peers/10/access');
+      expect(body.containsKey('expiresAt'), isTrue);
+      expect(body['expiresAt'], isNull);
+      expect(body.containsKey('enabled'), isFalse);
+      expect(find.textContaining('Vence em'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('lista que não carregou mostra o erro, não "nenhum"', (
       tester,
     ) async {

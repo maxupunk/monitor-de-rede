@@ -1029,7 +1029,8 @@ void main() {
       );
       expect(
         byEnd['compose/portal/prune'],
-        greaterThan(const Duration(minutes: 35)),
+        dockerQueryTimeout,
+        reason: 'a limpeza roda em segundo plano',
       );
       for (final path in <String>[
         'images/prune',

@@ -14,6 +14,7 @@ import 'package:netmonitor_app/features/servers/models/database_models.dart';
 import 'package:netmonitor_app/features/servers/models/storage_models.dart';
 import 'package:netmonitor_app/features/servers/providers/databases_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/storages_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/database_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/database_restore_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/databases_backup_tab.dart';
 import 'package:netmonitor_app/features/servers/widgets/storages_backup_tab.dart';
@@ -109,7 +110,11 @@ Map<String, dynamic> _job({
   String startedAt = '2026-12-01T10:00:00Z',
   String? finishedAt,
   String? message,
+  String cancel = 'clean',
+  bool cancelling = false,
 }) => <String, dynamic>{
+  'cancel': cancel,
+  'cancelling': cancelling,
   'id': id,
   'kind': kind,
   'connectionId': connectionId,
@@ -343,6 +348,70 @@ void main() {
       expect(_enabled(tester, 'Backup agora'), isFalse);
     });
 
+    testWidgets('cancelar confirma, manda uma vez e o resto vem pelo SSE', (
+      tester,
+    ) async {
+      final api = _FakeApi(<String, _Reply>{
+        'GET /databases': (_) => <Object>[
+          _conn(status: 'failed', lastBackupAt: '2026-11-30T10:00:00Z'),
+        ],
+        'POST /databases/jobs/j1/cancel': (_) => _job(),
+      });
+      final container = _container(api);
+      final notifier = container.read(databasesProvider.notifier);
+      notifier.applyJob(_job());
+      await _pump(tester, container, const DatabasesBackupTab(), scroll: false);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 50));
+
+      await _tapText(tester, 'Cancelar');
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.textContaining('arquivo incompleto é apagado'), findsOne);
+      await tester.tap(find.text('Continuar o backup'));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(api.count('POST /databases/jobs/j1/cancel'), 0);
+
+      await _tapText(tester, 'Cancelar');
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('Cancelar backup'));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(api.count('POST /databases/jobs/j1/cancel'), 1);
+      expect(api.lastBody('POST')['window'], 'clean');
+
+      notifier.applyJob(_job(cancelling: true));
+      await tester.pump();
+      expect(find.text('Cancelando...'), findsOne);
+      expect(find.text('Cancelar'), findsNothing);
+
+      notifier.applyJob(
+        _job(
+          status: 'cancelled',
+          message: 'Cancelado por Ana',
+          finishedAt: '2026-12-01T10:01:00Z',
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Cancelado por Ana'), findsOne);
+      // Cancelar não conserta a falha de antes, nem conta como outra.
+      expect(find.text('Último falhou'), findsOne);
+      expect(_enabled(tester, 'Backup agora'), isTrue);
+    });
+
+    test('a confirmação da restauração diz o efeito do momento', () {
+      DatabaseJobSnapshot job(String cancel) => DatabaseJobSnapshot.tryFromJson(
+        _job(kind: 'restore', cancel: cancel),
+      )!;
+      expect(
+        describeDatabaseJobCancel(job('clean')).message,
+        contains('Nenhum banco que já existia foi alterado'),
+      );
+      expect(
+        describeDatabaseJobCancel(job('puts_back')).message,
+        allOf(contains('devolve o que ele tinha antes'), contains('erp')),
+      );
+      expect(job('closed').canCancel, isFalse);
+    });
+
     testWidgets('diz quando sai o próximo backup e o que falta sem destino', (
       tester,
     ) async {
@@ -558,6 +627,32 @@ void main() {
         expect(_enabled(tester, 'Restaurar agora'), isTrue);
       },
     );
+
+    testWidgets('cancelada com sobra no servidor não diz que está tudo certo', (
+      tester,
+    ) async {
+      final api = _FakeApi(<String, _Reply>{
+        'GET /databases': (_) => <Object>[_conn()],
+        'POST /databases/backups/8/restore': (_) => _job(kind: 'restore'),
+      });
+      final container = await open(tester, api);
+      await _tapText(tester, 'Restaurar agora');
+      await tester.pump(const Duration(milliseconds: 50));
+      container
+          .read(databasesProvider.notifier)
+          .applyJob(
+            _job(
+              kind: 'restore',
+              status: 'cancelled',
+              message: 'Cancelado por Ana. Apague-o à mão',
+              finishedAt: '2026-12-01T10:01:00Z',
+            ),
+          );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Apague-o à mão'), findsOneWidget);
+      expect(find.textContaining('nada ficou pela metade'), findsNothing);
+      expect(find.textContaining('diz como o servidor ficou'), findsOneWidget);
+    });
 
     testWidgets('falha explica o próximo passo e deixa tentar de novo', (
       tester,

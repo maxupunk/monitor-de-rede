@@ -14,10 +14,13 @@ name: Android APK
 #   release usando `release_tag` (se informada) ou o próximo patch automático;
 #   com `publish_release=false`, gera apenas o artefato (dry-run).
 #
-# Assinatura de release: configure os 4 secrets (`ANDROID_KEYSTORE_BASE64`,
-# `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`)
-# descritos em `docs/android-release.md`. Sem nenhum deles, o APK usa chave
-# de debug com aviso no log; configuração parcial ou inválida falha o build.
+# Duas travas antes de publicar:
+# - o CI (`ci.yaml`) precisa ter passado neste commit (`require-ci.yml`, que
+#   espera em paralelo com a compilação);
+# - o APK precisa estar assinado com a chave de release: os 4 secrets
+#   (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
+#   `ANDROID_KEY_PASSWORD`) descritos em `docs/android-release.md`. Só o dry-run
+#   (`publish_release=false`) compila sem eles, com a chave de debug.
 
 on:
   push:
@@ -37,6 +40,7 @@ on:
       - ".env.example"
       - ".github/workflows/android-apk.yml"
       - ".github/workflows/docker-images.yml"
+      - ".github/workflows/require-ci.yml"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -49,15 +53,28 @@ on:
         default: true
         type: boolean
 
-# Serializa execuções para evitar colisão de tag em pushes consecutivos na main.
+# Serializa os pushes na main, para dois não calcularem a mesma tag. Cada tag
+# tem a sua fila: o GitHub guarda um só run pendente por grupo, e um push na main
+# cancelaria a release de uma tag que ainda espera a vez.
 concurrency:
-  group: android-apk-release
+  group: android-apk-release-${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag || 'main' }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
+  # O dry-run não publica e não espera o CI.
+  ci:
+    name: Require CI
+    if: github.event_name == 'push' || inputs.publish_release
+    uses: ./.github/workflows/require-ci.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      ref: ${{ github.sha }}
+
   build:
     name: Build Android APK
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.NETMONITOR_RUNNER_LABELS && fromJSON(vars.NETMONITOR_RUNNER_LABELS) || 'ubuntu-latest' }}
@@ -70,6 +87,7 @@ jobs:
       should_publish: ${{ steps.meta.outputs.should_publish }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      signed: ${{ steps.signing.outputs.signed }}
     steps:
       - name: Checkout the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -229,6 +247,7 @@ jobs:
       - name: Prepare release keystore
         id: signing
         env:
+          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -281,11 +300,22 @@ jobs:
               exit 1
             fi
 
+            # Impressão digital do certificado (pública: vai em todo APK), para
+            # conferir que o APK final saiu com esta chave.
+            cert_sha256=$(NM_STORE_PASS="${store_pass}" "${keytool_bin}" -exportcert \
+              -keystore "${keystore_path}" \
+              -storepass:env NM_STORE_PASS \
+              -alias "${key_alias}" 2>/dev/null | sha256sum | cut -d' ' -f1)
+
+            echo "cert_sha256=${cert_sha256}" >> "${GITHUB_OUTPUT}"
             echo "keystore_path=${keystore_path}" >> "${GITHUB_OUTPUT}"
             echo "signed=true" >> "${GITHUB_OUTPUT}"
             echo "Keystore de release decodificada e validada com sucesso."
           elif (( configured_count > 0 )); then
-            echo "::error::Configuração parcial de assinatura Android release (${configured_count}/4 secrets preenchidos). Configure todos os 4 secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS e ANDROID_KEY_PASSWORD) ou remova todos para fallback de debug."
+            echo "::error::Configuração parcial de assinatura Android release (${configured_count}/4 secrets preenchidos). Configure todos os 4 secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS e ANDROID_KEY_PASSWORD), como em docs/android-release.md."
+            exit 1
+          elif [[ "${SHOULD_PUBLISH}" == "true" ]]; then
+            echo "::error::Nenhum secret de assinatura Android configurado: a release sairia assinada como debug e não é publicada. Cadastre ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS e ANDROID_KEY_PASSWORD (veja docs/android-release.md)."
             exit 1
           else
             echo "keystore_path=" >> "${GITHUB_OUTPUT}"
@@ -306,6 +336,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_REQUIRE_RELEASE_SIGNING: ${{ steps.signing.outputs.signed }}
           SIGNED: ${{ steps.signing.outputs.signed }}
+          CERT_SHA256: ${{ steps.signing.outputs.cert_sha256 }}
           BUILD_NAME: ${{ steps.meta.outputs.build_name }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: |
@@ -341,9 +372,15 @@ jobs:
           if [[ -n "${apksigner_bin}" ]]; then
             certs=$("${apksigner_bin}" verify --print-certs "${apk_out}")
             echo "${certs}"
-            if [[ "${SIGNED}" == "true" ]] && grep -qi "CN=Android Debug" <<< "${certs}"; then
-              echo "::error::APK final foi assinado com chave de debug apesar da assinatura de release estar ativa."
-              exit 1
+            if [[ "${SIGNED}" == "true" ]]; then
+              if grep -qi "CN=Android Debug" <<< "${certs}"; then
+                echo "::error::O APK saiu assinado com a chave de debug, apesar de a chave de release estar configurada."
+                exit 1
+              fi
+              if [[ -z "${CERT_SHA256}" ]] || ! grep -qi "certificate SHA-256 digest: ${CERT_SHA256}" <<< "${certs}"; then
+                echo "::error::O APK não está assinado com a chave de release configurada nos secrets."
+                exit 1
+              fi
             fi
           elif [[ "${SIGNED}" == "true" ]]; then
             echo "::error::apksigner não encontrado em ANDROID_HOME/ANDROID_SDK_ROOT/PATH para validar a assinatura do APK."
@@ -386,7 +423,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [ci, build]
     if: needs.build.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -394,23 +431,77 @@ jobs:
       contents: write
       actions: write
     steps:
+      # Repetir um run antigo reaproveita a tag e o APK de então. Sem isto, ele
+      # trocaria o APK de uma release publicada, ou publicaria código velho.
+      - name: Refuse to publish older code
+        id: guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          EXPLICIT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${RELEASE_TAG}" ]]; then
+            echo "::error::RELEASE_TAG vazio; abortando publicação da GitHub Release."
+            exit 1
+          fi
+
+          # `matching-refs` casa por prefixo e devolve lista vazia sem a tag: erro
+          # da API não se confunde com "não existe".
+          found=$(gh api "repos/${GH_REPO}/git/matching-refs/tags/${RELEASE_TAG}" --jq '.[].ref')
+          if grep -qxF "refs/tags/${RELEASE_TAG}" <<< "${found}"; then
+            tag_sha=$(gh api "repos/${GH_REPO}/commits/tags/${RELEASE_TAG}" --jq .sha)
+            if [[ "${tag_sha}" != "${GITHUB_SHA}" ]]; then
+              echo "::error::A tag ${RELEASE_TAG} já é do commit ${tag_sha}, e este run compilou ${GITHUB_SHA}: nada foi publicado. Não repita este run; para publicar outro código, use uma versão nova (Actions → Android APK → Run workflow, ou um novo push)."
+              exit 1
+            fi
+          fi
+
+          # Versão automática na main: só o código mais novo vira release.
+          if [[ "${GITHUB_REF}" == "refs/heads/main" && -z "${EXPLICIT_TAG}" ]]; then
+            relation=$(gh api "repos/${GH_REPO}/compare/${GITHUB_SHA}...main" --jq .status)
+            if [[ "${relation}" != "identical" && "${relation}" != "ahead" ]]; then
+              echo "::error::O commit ${GITHUB_SHA} não está mais na main: nada foi publicado."
+              exit 1
+            fi
+            # Um push só de documentação avança a main sem criar run deste
+            # workflow; aí este commit ainda é o código mais novo.
+            newest=$(gh api "repos/${GH_REPO}/actions/workflows/android-apk.yml/runs?event=push&branch=main&per_page=20" --jq '[.workflow_runs[].run_number] | max // 0')
+            if [[ "${relation}" == "ahead" ]] && (( newest > GITHUB_RUN_NUMBER )); then
+              message="A main já recebeu código mais novo que ${GITHUB_SHA} (run nº ${newest} deste workflow): a release sai dele, não deste commit."
+              if (( GITHUB_RUN_ATTEMPT > 1 )); then
+                echo "::error::${message} Repita aquele run, não este."
+                exit 1
+              fi
+              echo "::notice::${message}"
+              echo "publish=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+          echo "publish=true" >> "${GITHUB_OUTPUT}"
+
       - name: Download APK artifact
+        if: steps.guard.outputs.publish == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-apk
           path: ${{ runner.temp }}/apk-dist
 
       - name: Publish or update GitHub Release
+        if: steps.guard.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
           IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          SIGNED: ${{ needs.build.outputs.signed }}
         run: |
           set -euo pipefail
 
-          if [[ -z "${RELEASE_TAG}" ]]; then
-            echo "::error::RELEASE_TAG vazio; abortando publicação da GitHub Release."
+          if [[ "${SIGNED}" != "true" ]]; then
+            echo "::error::O APK não está assinado com a chave de release; abortando a publicação."
             exit 1
           fi
 
@@ -464,7 +555,8 @@ jobs:
               if (( ${#install_files[@]} > 0 )); then
                 gh release upload "${RELEASE_TAG}" "${install_files[@]}" --clobber
               fi
-              edit_cmd=(gh release edit "${RELEASE_TAG}" --draft=false)
+              # A tag de um rascunho nasce ao publicá-lo: neste commit.
+              edit_cmd=(gh release edit "${RELEASE_TAG}" --draft=false --target "${GITHUB_SHA}")
               if [[ "${IS_PRERELEASE}" == "true" ]]; then
                 edit_cmd+=(--prerelease)
               else
@@ -497,7 +589,7 @@ jobs:
       # workflow: as imagens Docker são pedidas aqui. Numa tag empurrada à mão
       # o `docker-images.yml` já roda sozinho.
       - name: Publish Docker images
-        if: github.ref_type != 'tag'
+        if: github.ref_type != 'tag' && steps.guard.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}

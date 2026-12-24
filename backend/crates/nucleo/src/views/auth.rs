@@ -21,6 +21,14 @@ impl LoginResponse {
     }
 }
 
+/// O bilhete de um stream e por quantos segundos ele vale.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTicketResponse {
+    pub ticket: String,
+    pub expires_in: i64,
+}
+
 /// Estado da instalação, consultado antes de decidir entre a tela de login e a
 /// de cadastro inicial.
 #[derive(Debug, Deserialize, Serialize)]

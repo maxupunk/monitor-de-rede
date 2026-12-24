@@ -21,7 +21,7 @@ const String defaultDeviceAuthRejectedMessage =
 /// Padrões de rotas onde um HTTP 401 indica falha de credencial no alvo remoto,
 /// chave externa ou tentativa de login/setup — e NUNCA expiração do JWT da sessão NetMonitor.
 final List<RegExp> _nonSession401Patterns = <RegExp>[
-  RegExp(r'^/auth/(login|setup|magic-link|verify|forgot|reset)(/|$)'),
+  RegExp(r'^/auth/(login|setup|magic-link|verify)(/|$)'),
   RegExp(r'^/devices/[^/]+/access(/|$)'),
   RegExp(r'^/devices/[^/]+/credentials(/|$)'),
   RegExp(r'^/devices/[^/]+/plugins(/|$)'),
@@ -153,6 +153,17 @@ final sessionEpochProvider = StateProvider<int>((ref) => 0);
 
 /// Contador incrementado quando a API responde 401 em rota protegida.
 final sessionExpiredSignalProvider = StateProvider<int>((ref) => 0);
+
+/// A pessoa está trocando a própria senha: entre a central gravar a nova e a
+/// resposta chegar, o token desta tela já não vale e o novo ainda não veio.
+final passwordChangingProvider = StateProvider<bool>((ref) => false);
+
+/// A central recusou a sessão desta tela (401). Quem a encerra é o
+/// `AuthNotifier`, que antes confere se outra aba não a renovou.
+void expireSession(Ref ref) {
+  if (ref.read(passwordChangingProvider)) return;
+  ref.read(sessionExpiredSignalProvider.notifier).state++;
+}
 
 @immutable
 class ApiFieldError {
@@ -296,6 +307,9 @@ class ClientFailure {
 /// Cabeçalho com o código que liga a resposta de erro à linha do log.
 const String incidentHeader = 'x-incident-id';
 
+/// Cabeçalho em que a central devolve o token renovado da sessão em uso.
+const String renewedTokenHeader = 'x-session-token';
+
 /// A mensagem com o código do incidente, quando o corpo ainda não o cita (o
 /// 500 já vem com ele; 502/503/504 trazem só o cabeçalho).
 String withIncidentCode(String message, String? incident) {
@@ -306,6 +320,16 @@ String withIncidentCode(String message, String? incident) {
 
 /// Rota em que a central recebe os avisos — que nunca se avisam a si mesmos.
 const String clientFailuresPath = '/me/client-failures';
+
+/// Onde se pede o bilhete que abre um stream no navegador.
+const String streamTicketPath = '/auth/stream-ticket';
+
+/// Rotas cuja falha de rede não vira aviso: a do próprio aviso, e a do bilhete,
+/// que se repete a cada tentativa de reconexão durante uma queda.
+const Set<String> _unreportedPaths = <String>{
+  clientFailuresPath,
+  streamTicketPath,
+};
 
 @immutable
 class DownloadResult {
@@ -358,6 +382,7 @@ class ApiClient {
     required this.tokenProvider,
     required this.onUnauthorized,
     this.onNetworkFailure,
+    this.onSessionRenewed,
     this.sessionEpoch,
     this.isWeb = kIsWeb,
     Dio? dio,
@@ -391,6 +416,9 @@ class ApiClient {
 
   /// Chamado quando uma requisição termina sem resposta (ver [ClientFailure]).
   final void Function(ClientFailure failure)? onNetworkFailure;
+
+  /// Chamado com o token renovado que a central mandou na resposta.
+  final void Function(String token)? onSessionRenewed;
 
   /// Qual sessão está aberta (ver [_ofThisSession]).
   final int Function()? sessionEpoch;
@@ -465,7 +493,7 @@ class ApiClient {
 
   bool _shouldExpireSessionOn401(String path, ApiErrorPayload? payload) {
     final isPublicAuthPath = RegExp(
-      r'^/auth/(login|setup|magic-link|verify|forgot|reset)(/|$)',
+      r'^/auth/(login|setup|magic-link|verify)(/|$)',
     ).hasMatch(path);
     if (isPublicAuthPath) {
       return false;
@@ -535,6 +563,11 @@ class ApiClient {
     String path,
     String? sentToken,
   ) {
+    final renewed = response.headers.value(renewedTokenHeader);
+    // Só a sessão que fez o pedido se renova: quem já saiu não volta.
+    if (renewed != null && renewed.isNotEmpty && sentToken == tokenProvider()) {
+      onSessionRenewed?.call(renewed);
+    }
     final statusCode = response.statusCode ?? 0;
     if (statusCode < 200 || statusCode >= 300) {
       throw _buildApiException(
@@ -649,7 +682,7 @@ class ApiClient {
       _ => false,
     };
     final apiPath = _normalizeApiPath(path);
-    if (apiPath != clientFailuresPath) {
+    if (!_unreportedPaths.contains(apiPath)) {
       onNetworkFailure?.call(
         ClientFailure(
           method: method,
@@ -1029,10 +1062,9 @@ final Provider<ApiClient> apiClientProvider = Provider<ApiClient>((ref) {
     baseUrlProvider: () => ref.read(serverConfigProvider).apiBaseUrl,
     tokenProvider: () => ref.read(sessionTokenProvider),
     sessionEpoch: () => ref.read(sessionEpochProvider),
-    onUnauthorized: () {
-      ref.read(sessionTokenProvider.notifier).state = null;
-      ref.read(sessionExpiredSignalProvider.notifier).state++;
-    },
+    onUnauthorized: () => expireSession(ref),
+    onSessionRenewed: (token) =>
+        ref.read(sessionTokenProvider.notifier).state = token,
     onNetworkFailure: (failure) =>
         ref.read(clientFailureReporterProvider).report(failure),
   );

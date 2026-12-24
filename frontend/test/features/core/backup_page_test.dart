@@ -255,6 +255,51 @@ void main() {
       },
     );
 
+    testWidgets('a cópia em andamento pode ser cancelada, até o agendado', (
+      tester,
+    ) async {
+      final api = _FakeApi(<String, _Reply>{
+        'GET /backup/system': (_) => _plan(status: 'success'),
+        'GET /storages': (_) => const <Object>[],
+      });
+      final container = _container(api);
+      Map<String, dynamic> run({bool running = true, bool stopping = false}) =>
+          <String, dynamic>{
+            'id': 'r1',
+            'running': running,
+            'cancellable': running,
+            'cancelling': stopping,
+          };
+      await _pump(
+        tester,
+        container,
+        const BackupPage(),
+        size: const Size(1200, 1600),
+        scroll: false,
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('Cancelar backup'), findsNothing);
+
+      final notifier = container.read(backupProvider.notifier);
+      notifier.applyRun(run());
+      await tester.pump();
+      await tester.tap(find.text('Cancelar backup'));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('Cancelar backup').last);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(api.count('POST /backup/system/run/r1/cancel'), 1);
+
+      notifier.applyRun(run(stopping: true));
+      await tester.pump();
+      expect(find.text('Cancelando...'), findsOneWidget);
+      expect(find.text('Cancelar backup'), findsNothing);
+
+      notifier.applyRun(run(running: false));
+      await tester.pump();
+      expect(_button(tester, 'Fazer backup agora').onPressed, isNotNull);
+    });
+
     testWidgets(
       'plano que não carregou mostra o erro uma vez e não deixa configurar',
       (tester) async {

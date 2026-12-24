@@ -35,19 +35,23 @@ pub async fn from_test_input(
                 .or_else(|| existing.opencode_base_url.clone())
                 .unwrap_or_else(|| settings::OPENCODE_DEFAULT_BASE_URL.to_string());
             let mut api_key = input.api_key;
+            let mut unreadable = false;
             if api_key.as_deref() == Some(settings::MASKED_KEY) {
                 if settings::opencode_url_matches(
                     Some(&base_url),
                     existing.opencode_base_url.as_deref(),
                 ) {
                     api_key.clone_from(&existing.opencode_api_key);
+                    unreadable = existing.opencode_api_key_unreadable;
                 } else {
                     api_key = None;
                 }
             }
-            let key = api_key
-                .filter(|k| !k.trim().is_empty())
-                .ok_or_else(|| AppError::validation("Informe a API Key do OpenCode Go / Zen"))?;
+            let key = settings::require_key(
+                api_key.as_deref(),
+                unreadable,
+                "Informe a API Key do OpenCode Go / Zen",
+            )?;
             let model = if input.model.trim().is_empty() {
                 settings::DEFAULT_OPENCODE_MODEL.to_string()
             } else {
@@ -64,12 +68,16 @@ pub async fn from_test_input(
         }
         "openrouter" => {
             let mut api_key = input.api_key;
+            let mut unreadable = false;
             if api_key.as_deref() == Some(settings::MASKED_KEY) {
+                unreadable = existing.openrouter_api_key_unreadable;
                 api_key.clone_from(&existing.openrouter_api_key);
             }
-            let key = api_key
-                .filter(|k| !k.trim().is_empty())
-                .ok_or_else(|| AppError::validation("Informe a API Key do OpenRouter"))?;
+            let key = settings::require_key(
+                api_key.as_deref(),
+                unreadable,
+                "Informe a API Key do OpenRouter",
+            )?;
             let model = if input.model.trim().is_empty()
                 || input.model == "meta-llama/llama-3.3-70b-instruct:free"
             {
@@ -160,6 +168,9 @@ pub async fn complete(
 pub fn create_driver(settings: &AiSettings) -> AppResult<Box<dyn AiDriver>> {
     match settings.active_driver.as_str() {
         "opencode" => {
+            if settings.opencode_api_key_unreadable {
+                return Err(AppError::validation(settings::KEY_UNREADABLE));
+            }
             let base_url = settings
                 .opencode_base_url
                 .clone()
@@ -190,11 +201,11 @@ pub fn create_driver(settings: &AiSettings) -> AppResult<Box<dyn AiDriver>> {
             ))
         }
         "openrouter" => {
-            let api_key = settings
-                .openrouter_api_key
-                .clone()
-                .filter(|k| !k.trim().is_empty())
-                .ok_or_else(|| AppError::validation("API Key do OpenRouter não configurada"))?;
+            let api_key = settings::require_key(
+                settings.openrouter_api_key.as_deref(),
+                settings.openrouter_api_key_unreadable,
+                "API Key do OpenRouter não configurada",
+            )?;
 
             let model = settings
                 .openrouter_model

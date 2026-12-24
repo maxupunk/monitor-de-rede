@@ -28,6 +28,25 @@ fn filtros_de_usuario() -> Vec<(&'static str, &'static str)> {
     filtros
 }
 
+/// Conta com o e-mail por confirmar, como a `task user:create` a deixa.
+async fn convidado(ctx: &loco_rs::app::AppContext, name: &str, email: &str) {
+    users::Model::create_with_password_and_role(
+        &ctx.db,
+        &users::RegisterParams {
+            name: name.into(),
+            email: email.into(),
+            password: "Senha1234".into(),
+        },
+        "operator",
+    )
+    .await
+    .unwrap()
+    .into_active_model()
+    .set_email_verification_sent(&ctx.db)
+    .await
+    .unwrap();
+}
+
 /// Payload do cadastro inicial com o token vigente da instalação.
 fn setup_payload(token: &str) -> serde_json::Value {
     serde_json::json!({
@@ -166,28 +185,6 @@ async fn setup_fecha_depois_do_primeiro_usuario() {
 
 #[tokio::test]
 #[serial]
-async fn register_exige_sessao() {
-    request::<App, _, _>(|request, _ctx| async move {
-        let response = request
-            .post("/api/auth/register")
-            .json(&serde_json::json!({
-                "name": "intruso",
-                "email": "intruso@loco.com",
-                "password": "Senha1234"
-            }))
-            .await;
-
-        assert_eq!(
-            response.status_code(),
-            401,
-            "cadastro aberto tornaria o token de instalação inútil"
-        );
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial]
 async fn login_recusa_usuario_desativado() {
     request::<App, _, _>(|request, ctx| async move {
         let user = prepare_data::create_user(&ctx, "desligado", "ex@loco.com", "Senha1234").await;
@@ -225,47 +222,6 @@ async fn login_ignora_caixa_do_email() {
             .await;
 
         assert_eq!(response.status_code(), 200, "{}", response.text());
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial]
-async fn can_register() {
-    configure_insta!();
-
-    request::<App, _, _>(|request, ctx| async move {
-        // O cadastro deixou de ser aberto: quem cria usuário é quem já entrou.
-        let operator = prepare_data::init_operator(&ctx).await;
-        let (auth_key, auth_value) = prepare_data::auth_header(&operator.token);
-
-        let email = "test@loco.com";
-        let payload = serde_json::json!({
-            "name": "loco",
-            "email": email,
-            "password": "Senha1234"
-        });
-
-        let response = request
-            .post("/api/auth/register")
-            .add_header(auth_key, auth_value)
-            .json(&payload)
-            .await;
-        assert_eq!(
-            response.status_code(),
-            200,
-            "Register request should succeed"
-        );
-        let saved_user = users::Model::find_by_email(&ctx.db, email).await;
-
-        with_settings!({
-            filters => filtros_de_usuario()
-        }, {
-            assert_debug_snapshot!(saved_user);
-        });
-
-        let deliveries = ctx.mailer.unwrap().deliveries();
-        assert_eq!(deliveries.count, 1, "Exactly one email should be sent");
     })
     .await;
 }
@@ -422,84 +378,6 @@ async fn invalid_verification_token() {
 
 #[tokio::test]
 #[serial]
-async fn can_reset_password() {
-    configure_insta!();
-
-    request::<App, _, _>(|request, ctx| async move {
-        let login_data = prepare_data::init_user_login(&request, &ctx).await;
-
-        let forgot_payload = serde_json::json!({
-            "email": login_data.user.email,
-        });
-        let forget_response = request.post("/api/auth/forgot").json(&forgot_payload).await;
-        assert_eq!(
-            forget_response.status_code(),
-            200,
-            "Forget request should succeed"
-        );
-
-        let user = users::Model::find_by_email(&ctx.db, &login_data.user.email)
-            .await
-            .expect("Failed to find user by email");
-
-        assert!(
-            user.reset_token.is_some(),
-            "Expected reset_token to be set, but it was None. User: {user:?}"
-        );
-        assert!(
-            user.reset_sent_at.is_some(),
-            "Expected reset_sent_at to be set, but it was None. User: {user:?}"
-        );
-
-        let new_password = "New-password-123";
-        let reset_payload = serde_json::json!({
-            "token": user.reset_token,
-            "password": new_password,
-        });
-
-        let reset_response = request.post("/api/auth/reset").json(&reset_payload).await;
-        assert_eq!(
-            reset_response.status_code(),
-            200,
-            "Reset password request should succeed"
-        );
-
-        let user = users::Model::find_by_email(&ctx.db, &user.email)
-            .await
-            .unwrap();
-
-        assert!(user.reset_token.is_none());
-        assert!(user.reset_sent_at.is_none());
-
-        assert_debug_snapshot!(reset_response.text());
-
-        let login_response = request
-            .post("/api/auth/login")
-            .json(&serde_json::json!({
-                "email": user.email,
-                "password": new_password
-            }))
-            .await;
-
-        assert_eq!(
-            login_response.status_code(),
-            200,
-            "Login request should succeed"
-        );
-
-        let deliveries = ctx.mailer.unwrap().deliveries();
-        assert_eq!(deliveries.count, 2, "Exactly one email should be sent");
-        // with_settings!({
-        //     filters => cleanup_email()
-        // }, {
-        //     assert_debug_snapshot!(deliveries.messages);
-        // });
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial]
 async fn can_get_current_user() {
     configure_insta!();
 
@@ -626,26 +504,8 @@ async fn can_resend_verification_email() {
     configure_insta!();
 
     request::<App, _, _>(|request, ctx| async move {
-        let operator = prepare_data::init_operator(&ctx).await;
-        let (auth_key, auth_value) = prepare_data::auth_header(&operator.token);
-
         let email = "test@loco.com";
-        let payload = serde_json::json!({
-            "name": "loco",
-            "email": email,
-            "password": "Senha1234"
-        });
-
-        let response = request
-            .post("/api/auth/register")
-            .add_header(auth_key, auth_value)
-            .json(&payload)
-            .await;
-        assert_eq!(
-            response.status_code(),
-            200,
-            "Register request should succeed"
-        );
+        convidado(&ctx, "loco", email).await;
 
         let resend_payload = serde_json::json!({ "email": email });
 
@@ -663,8 +523,8 @@ async fn can_resend_verification_email() {
         let deliveries = ctx.mailer.unwrap().deliveries();
 
         assert_eq!(
-            deliveries.count, 2,
-            "Two emails should have been sent: welcome and re-verification"
+            deliveries.count, 1,
+            "Only the re-verification email should have been sent"
         );
 
         let user = users::Model::find_by_email(&ctx.db, email)
@@ -686,21 +546,8 @@ async fn cannot_resend_email_if_already_verified() {
     configure_insta!();
 
     request::<App, _, _>(|request, ctx| async move {
-        let operator = prepare_data::init_operator(&ctx).await;
-        let (auth_key, auth_value) = prepare_data::auth_header(&operator.token);
-
         let email = "verified@loco.com";
-        let payload = serde_json::json!({
-            "name": "verified",
-            "email": email,
-            "password": "Senha1234"
-        });
-
-        request
-            .post("/api/auth/register")
-            .add_header(auth_key, auth_value)
-            .json(&payload)
-            .await;
+        convidado(&ctx, "verified", email).await;
 
         // Verify user
         let user = users::Model::find_by_email(&ctx.db, email).await.unwrap();
@@ -723,72 +570,7 @@ async fn cannot_resend_email_if_already_verified() {
         );
 
         let deliveries = ctx.mailer.unwrap().deliveries();
-        assert_eq!(
-            deliveries.count, 1,
-            "Only the original welcome email should be sent"
-        );
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial]
-async fn register_recusa_senha_curta_ou_sem_maiuscula() {
-    request::<App, _, _>(|request, ctx| async move {
-        let operator = prepare_data::init_operator(&ctx).await;
-        let (auth_key, auth_value) = prepare_data::auth_header(&operator.token);
-
-        // Senha curta (< 8 caracteres)
-        let curta_res = request
-            .post("/api/auth/register")
-            .add_header(auth_key.clone(), auth_value.clone())
-            .json(&serde_json::json!({
-                "name": "Operador 2",
-                "email": "op2@loco.com",
-                "password": "Short1"
-            }))
-            .await;
-        assert_eq!(curta_res.status_code(), 422);
-
-        // Senha sem maiúscula
-        let sem_mai_res = request
-            .post("/api/auth/register")
-            .add_header(auth_key, auth_value)
-            .json(&serde_json::json!({
-                "name": "Operador 3",
-                "email": "op3@loco.com",
-                "password": "senha-sem-maiuscula1"
-            }))
-            .await;
-        assert_eq!(sem_mai_res.status_code(), 422);
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial]
-async fn reset_recusa_senha_sem_maiuscula() {
-    request::<App, _, _>(|request, ctx| async move {
-        let user =
-            prepare_data::create_user(&ctx, "reset_user", "reset_test@loco.com", "SenhaForte1")
-                .await;
-        let user = user
-            .into_active_model()
-            .set_forgot_password_sent(&ctx.db)
-            .await
-            .unwrap();
-
-        let token = user.reset_token.unwrap();
-
-        let response = request
-            .post("/api/auth/reset")
-            .json(&serde_json::json!({
-                "token": token,
-                "password": "sem-maiuscula123"
-            }))
-            .await;
-
-        assert_eq!(response.status_code(), 422);
+        assert_eq!(deliveries.count, 0, "A verified account gets no new email");
     })
     .await;
 }

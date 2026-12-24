@@ -44,7 +44,15 @@ RUN flutter config --no-analytics --no-cli-animations \
 COPY frontend/ ./
 # `--no-web-resources-cdn` empacota CanvasKit/WASM localmente para funcionar
 # em LAN/VPN offline e respeitar a CSP restritiva de `backend/src/spa.rs`.
-RUN flutter build web --release --no-web-resources-cdn \
+# A versão entra no app para ele saber, ao reconectar, que a central mudou
+# (`core/update/web_update_provider.dart`). Mesmo formato do `build.rs` da
+# central: `v1.2.3 (abc1234)`. Sem ela (build local), vale a primeira que a
+# central informar.
+ARG BUILD_VERSION=
+ARG BUILD_SHA=
+RUN app_build="${BUILD_VERSION:+$BUILD_VERSION ($(printf '%.7s' "${BUILD_SHA:-dev}"))}" \
+    && flutter build web --release --no-web-resources-cdn \
+         --dart-define="APP_BUILD_VERSION=$app_build" \
     && mv build/web dist
 
 # `-k` mantém o original: o `ServeDir` só entrega o `.gz` a quem anunciar

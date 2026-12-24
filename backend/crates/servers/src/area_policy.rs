@@ -77,6 +77,7 @@ impl AreaPolicy for ServersPolicy {
             "image_update_checks",
             "image_update_runs",
             "registry_repositories",
+            "registry_namespace_aliases",
             "registry_blobs",
             "registry_repository_blobs",
             "registry_manifests",

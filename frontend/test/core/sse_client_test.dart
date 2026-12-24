@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -88,8 +89,7 @@ void main() {
       final sub2 = client.connectionStates.listen(states.add);
 
       client.connect(
-        urlBuilder: () =>
-            Uri.parse('http://127.0.0.1:3333/api/events/stream?token=abc'),
+        urlBuilder: () => Uri.parse('http://127.0.0.1:3333/api/events/stream'),
       );
 
       expect(transports.length, 1);
@@ -127,6 +127,66 @@ void main() {
       await sub2.cancel();
       client.dispose();
       expect(states, contains(SseConnectionState.connected));
+    });
+
+    test('cada tentativa usa um bilhete novo, com o mesmo backoff', () async {
+      final transports = <_FakeSseTransport>[];
+      final attempts = <int>[];
+      var tickets = 0;
+      var refuse = false;
+      final client = SseClient(
+        transportFactory: () {
+          final t = _FakeSseTransport();
+          transports.add(t);
+          return t;
+        },
+        backoffCalculator: (attempt) {
+          attempts.add(attempt);
+          return Duration.zero;
+        },
+      );
+      addTearDown(client.dispose);
+      Future<void> settle() =>
+          Future<void>.delayed(const Duration(milliseconds: 5));
+      client.connect(
+        urlBuilder: () async {
+          if (refuse) {
+            refuse = false;
+            throw Exception('sem rede');
+          }
+          return Uri.parse('http://x/stream?ticket=${++tickets}');
+        },
+      );
+      await settle();
+      expect(transports.single.lastUrl.toString(), endsWith('ticket=1'));
+
+      transports.last.simulateOpen();
+      refuse = true;
+      // A queda, e depois um bilhete que não veio: duas esperas.
+      transports.last.simulateError(Exception('queda'));
+      await settle();
+      expect(attempts, <int>[0, 1]);
+      expect(transports, hasLength(2));
+      expect(transports.last.lastUrl.toString(), endsWith('ticket=2'));
+    });
+
+    test('bilhete que chega depois de desligar não abre conexão', () async {
+      final transports = <_FakeSseTransport>[];
+      final url = Completer<Uri>();
+      final client = SseClient(
+        transportFactory: () {
+          final t = _FakeSseTransport();
+          transports.add(t);
+          return t;
+        },
+      );
+      addTearDown(client.dispose);
+      client.connect(urlBuilder: () => url.future);
+      client.disconnect();
+      url.complete(Uri.parse('http://x/stream'));
+      await Future<void>.delayed(Duration.zero);
+      expect(transports, isEmpty);
+      expect(client.state, SseConnectionState.disconnected);
     });
 
     test('queda longa confere a sessão de tempos em tempos', () async {

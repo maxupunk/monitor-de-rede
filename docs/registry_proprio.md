@@ -121,6 +121,9 @@ Pessoas (VPN) ── docker login 10.8.0.1:3333 com PAT ──► /v2 (push/pull
 
 - Namespace de aplicação de deploy: o slug da aplicação. O CI só envia para o
   namespace da aplicação cujo `repository` coincide com o do OIDC.
+- O identificador pode ser trocado depois (Deploys › Trocar identificador): as
+  imagens vão junto e o nome antigo continua servindo só para baixar
+  ([ADR 022, adendo](adr/022-registry-proprio.md)).
 - Namespace livre: criado na tela para o push manual.
 - O `image:` do compose usa o host público da central. Para quem faz pull pela
   VPN, a tela mostra o nome equivalente com o IP da VPN.

@@ -78,9 +78,121 @@ DockerTransferStatusMeta dockerTransferStatusMeta(String status) =>
 bool isReturningTransferSource(DockerTransferView transfer) =>
     transfer.status == 'running' && transfer.finishedAt != null;
 
+/// A origem voltou, mas o destino pode estar rodando também: a central ainda
+/// tenta limpá-lo.
+bool isTransferCleanupPending(DockerTransferView transfer) =>
+    transfer.status == 'running' && transfer.spec.pending == 'target_cleanup';
+
+/// Parte da origem sumiu e o destino pode ser a única cópia: falta escolher.
+bool isTransferSourceLost(DockerTransferView transfer) =>
+    transfer.status == 'running' && transfer.spec.pending == 'source_lost';
+
+/// Parou e ficou alguma dúvida: a central tenta sozinha, mas dá para agir.
+bool isTransferPending(DockerTransferView transfer) =>
+    transfer.status == 'running' && transfer.spec.pending != null;
+
+/// O "Desfazer" parou no meio: o destino pode já ter saído do ar, e a origem
+/// pode ser a única cópia.
+bool isTransferHalfUndone(DockerTransferView transfer) =>
+    const <String>{
+      'awaiting_decision',
+      'source_retired',
+    }.contains(transfer.status) &&
+    (transfer.spec.undoing || transfer.spec.targetGone);
+
+/// O que "Encerrar sem limpar o destino" deixa para trás, conforme o que falta.
+String dockerTransferDropEffect(DockerTransferView transfer) {
+  final target = '${transfer.targetProject} em ${transfer.targetHostName}';
+  final source = '${transfer.sourceRef} em ${transfer.sourceHostName}';
+  if (isTransferHalfUndone(transfer)) {
+    return 'A central para de tentar. O destino já saiu do ar, e os volumes '
+        'copiados ficam em ${transfer.targetHostName}. Confira antes se $source '
+        'está funcionando.';
+  }
+  return switch (transfer.spec.pending) {
+    'target_cleanup' =>
+      'A central para de tentar. A origem está no ar, e os containers de '
+          '$target podem continuar rodando ao lado dela. Os volumes copiados '
+          'ficam lá. Só faça isto se esse servidor não volta mais ou se você já '
+          'o conferiu.',
+    'source_lost' =>
+      'A central para de tentar. Parte de $source não existe mais, e o que '
+          'resta fica PARADO. Os containers de $target podem estar rodando e ser '
+          'a única cópia: nada é apagado. Para seguir com eles, prefira "Ficar '
+          'com o destino".',
+    _ =>
+      'A central para de tentar, e $source fica PARADO: religue-o à mão. Os '
+          'containers de $target podem estar rodando. Nada mais é apagado.',
+  };
+}
+
+/// O cancelamento foi pedido e a central ainda desfaz o que a migração fez.
+bool isCancellingTransfer(DockerTransferView transfer) =>
+    transfer.status == 'running' && transfer.stage == 'cancelling';
+
+/// Dá para cancelar agora: em andamento, sem ter falhado nem sido cancelada.
+bool canCancelTransfer(DockerTransferView transfer) =>
+    transfer.status == 'running' &&
+    !isCancellingTransfer(transfer) &&
+    !isReturningTransferSource(transfer);
+
+/// O que cancelar faz na etapa em que a migração está.
+String dockerTransferCancelEffect(DockerTransferView transfer) {
+  final source = transfer.sourceHostName;
+  // Com `rsync`, a cópia quente vem antes de a origem parar.
+  final sourceUp =
+      !transfer.isMove ||
+      transfer.stage == null ||
+      transfer.stage == 'prepare' ||
+      (transfer.stage == 'copy_volumes' && transfer.copyMethod == 'rsync');
+  final what = switch (transfer.stage) {
+    'start_target' || 'verify' =>
+      'O destino está subindo: a central espera ele responder, o que pode levar '
+          'alguns minutos, e o tira do ar.',
+    'stop_source' => 'A central para de derrubar a origem.',
+    'copy_volumes' || 'final_sync' => 'A cópia para onde estiver.',
+    _ => 'A preparação do destino para.',
+  };
+  final origin = sourceUp
+      ? 'A origem continua no ar em $source.'
+      : 'A origem volta a rodar em $source como estava.';
+  return '$what $origin Nenhum dado dela é apagado.\n\n'
+      'No destino sai só o que esta migração criou. O que ficar aparece aqui.';
+}
+
 /// O estado como a pessoa deve ler, com a devolução da origem à parte.
 DockerTransferStatusMeta dockerTransferMeta(DockerTransferView transfer) =>
-    isReturningTransferSource(transfer)
+    isTransferHalfUndone(transfer)
+    ? const DockerTransferStatusMeta(
+        label: 'Desfazer pela metade',
+        tone: SemanticTone.error,
+        icon: Icons.undo,
+        active: true,
+      )
+    : isTransferCleanupPending(transfer)
+    ? const DockerTransferStatusMeta(
+        label: 'Duas cópias podem estar no ar',
+        tone: SemanticTone.error,
+        icon: Icons.warning_amber_rounded,
+        active: true,
+      )
+    : isTransferSourceLost(transfer)
+    ? const DockerTransferStatusMeta(
+        label: 'Parte da origem sumiu',
+        tone: SemanticTone.error,
+        icon: Icons.help_outline,
+        active: true,
+      )
+    : isCancellingTransfer(transfer)
+    ? DockerTransferStatusMeta(
+        label: transfer.finishedAt == null
+            ? 'Cancelando'
+            : 'Cancelada: religando a origem',
+        tone: SemanticTone.warning,
+        icon: Icons.settings_backup_restore,
+        active: true,
+      )
+    : isReturningTransferSource(transfer)
     ? const DockerTransferStatusMeta(
         label: 'Falhou: religando a origem',
         tone: SemanticTone.error,

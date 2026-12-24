@@ -514,6 +514,7 @@ class _HistoryTile extends StatelessWidget {
     final (String statusLabel, SemanticTone statusTone) = switch (item.status) {
       'success' => ('Concluído', SemanticTone.success),
       'failed' => ('Falhou', SemanticTone.error),
+      'cancelled' => ('Cancelado', SemanticTone.warning),
       _ => ('Em andamento', SemanticTone.info),
     };
     // Excluir o destino mantém a linha do histórico, mas o arquivo só se
@@ -567,7 +568,9 @@ class _HistoryTile extends StatelessWidget {
             Text(
               item.error!,
               style: context.textTheme.bodySmall?.copyWith(
-                color: context.semanticColors.error,
+                color: item.status == 'cancelled'
+                    ? context.colorScheme.onSurface
+                    : context.semanticColors.error,
               ),
             ),
           ],

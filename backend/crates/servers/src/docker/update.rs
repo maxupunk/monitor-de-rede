@@ -18,6 +18,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use agent_protocol::docker::{
+    projects::ProjectOperation,
     stacks::RegistryAuth,
     updates::{
         registry_matches, validate_registry_auth, ContainerUpdateOutcome, ContainerUpdateRequest,
@@ -39,9 +40,12 @@ use serde_json::{Map, Value};
 use crate::views::docker::DockerActionResponse;
 
 use super::{
-    call, client, helper_call, image_defaults,
+    call, client,
+    compose::PROJECT_LABEL,
+    helper_call, image_defaults,
     lifecycle_guard::{refuse_auto_remove, ContainerTurn},
     maintenance::Progress,
+    project_turn::ProjectTurn,
     protection::{is_current_container, is_protected_inspect},
     source::{DockerEngine, LocalEngine},
     stability::{self, Verdict},
@@ -534,8 +538,25 @@ pub async fn update_container(
     request.validate()?;
     let id = request.id.trim();
     let client = client()?;
-    let inspect = serde_json::to_value(call(client.inspect_container(id, None)).await?)
-        .map_err(|_| DockerError::Engine)?;
+    let read = || async {
+        serde_json::to_value(call(client.inspect_container(id, None)).await?)
+            .map_err(|_| DockerError::Engine)
+    };
+    let mut inspect = read().await?;
+    // A vez do projeto vale até o fim da troca; a espera por ela pode ser longa,
+    // e a configuração é relida depois.
+    let project_turn = match inspect
+        .pointer("/Config/Labels")
+        .and_then(|labels| labels.get(PROJECT_LABEL))
+        .and_then(Value::as_str)
+    {
+        Some(project) => {
+            let turn = ProjectTurn::acquire(project, ProjectOperation::Update).await;
+            inspect = read().await?;
+            Some(turn)
+        }
+        None => None,
+    };
     let full_id = inspect
         .get("Id")
         .and_then(Value::as_str)
@@ -625,7 +646,7 @@ pub async fn update_container(
     let new_id = {
         let (full_id, plan, progress) = (full_id, plan.clone(), progress.clone());
         to_completion(async move {
-            let _turn = turn;
+            let _turns = (turn, project_turn);
             replace_or_restore(&client, &full_id, &plan, retag_rollback.as_ref(), &progress).await
         })
         .await?
@@ -661,6 +682,12 @@ async fn replace_or_restore(
     retag_rollback: Option<&(String, String)>,
     progress: &Progress,
 ) -> Result<String, DockerError> {
+    // O pull pode ter levado minutos: quem parou o container nesse meio (uma
+    // migração, o operador) não pode vê-lo voltar.
+    let current =
+        serde_json::to_value(helper_call(client.inspect_container(original_id, None)).await?)
+            .map_err(|_| DockerError::Engine)?;
+    let plan = &as_it_is_now(plan, &current);
     let (error, created) = match replace(client, original_id, plan, progress).await {
         Ok(new_id) => {
             let _ = progress.send("Removendo o container anterior…".into());
@@ -693,6 +720,25 @@ async fn replace_or_restore(
             "{error}. O container original não voltou: {reason}"
         )),
     })
+}
+
+/// O plano com o que pode ter mudado desde que foi montado: se roda e a política
+/// de reinício.
+fn as_it_is_now(plan: &RecreatePlan, current: &Value) -> RecreatePlan {
+    let mut plan = plan.clone();
+    plan.running = current
+        .pointer("/State/Running")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let (Some(policy), Some(host_config)) = (
+        current.pointer("/HostConfig/RestartPolicy"),
+        plan.create_body
+            .get_mut("HostConfig")
+            .and_then(Value::as_object_mut),
+    ) {
+        host_config.insert("RestartPolicy".into(), policy.clone());
+    }
+    plan
 }
 
 async fn replace(
@@ -972,6 +1018,19 @@ mod tests {
             plan.extra_networks[0].1["IPAMConfig"]["IPv4Address"],
             "10.9.0.5"
         );
+    }
+
+    #[test]
+    fn o_que_parou_durante_o_pull_nao_volta_ligado() {
+        let plan = recreate_plan(&inspect(), None).expect("plano");
+        assert!(plan.running);
+        let mut stopped = inspect();
+        stopped["State"]["Running"] = json!(false);
+        stopped["HostConfig"]["RestartPolicy"]["Name"] = json!("no");
+        let now = as_it_is_now(&plan, &stopped);
+        assert!(!now.running);
+        assert_eq!(now.create_body["HostConfig"]["RestartPolicy"]["Name"], "no");
+        assert_eq!(now.create_body["Env"], plan.create_body["Env"]);
     }
 
     #[test]

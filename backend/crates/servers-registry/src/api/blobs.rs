@@ -8,7 +8,7 @@ use axum::{
 use loco_rs::app::AppContext;
 use tokio::io::AsyncReadExt;
 
-use super::{existing, Code, OciError, OciResult};
+use super::{existing, existing_for_removal, Code, OciError, OciResult};
 use crate::{catalog, digest::Digest, storage};
 
 pub(super) fn parse_digest(raw: &str) -> OciResult<Digest> {
@@ -148,7 +148,7 @@ pub(super) async fn get(
 /// Tira o blob do repositório (o arquivo sai na coleta, se ninguém mais o usa).
 pub(super) async fn delete(ctx: &AppContext, name: &str, digest: &str) -> OciResult<Response> {
     let digest = parse_digest(digest)?;
-    let repo = existing(ctx, name).await?;
+    let repo = existing_for_removal(ctx, name).await?;
     if catalog::unlink_blob(&ctx.db, repo.id, &digest)
         .await
         .map_err(OciError::internal)?

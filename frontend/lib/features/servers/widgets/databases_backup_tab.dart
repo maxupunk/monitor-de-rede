@@ -687,6 +687,8 @@ class _DatabasesBackupTabState extends ConsumerState<DatabasesBackupTab> {
             label: 'Último backup',
             value: conn.lastBackupAt == null
                 ? 'Nunca executado'
+                : conn.lastBackupStatus == 'cancelled'
+                ? '${formatRelativeTime(conn.lastBackupAt)} (cancelado)'
                 : formatRelativeTime(conn.lastBackupAt),
           ),
           KeyValueRow(

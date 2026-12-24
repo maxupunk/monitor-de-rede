@@ -45,6 +45,7 @@ class BackupUploadProgress {
 class BackupState {
   const BackupState({
     this.plan,
+    this.run,
     this.storages = const <StorageOptionRef>[],
     this.loading = false,
     this.running = false,
@@ -66,6 +67,9 @@ class BackupState {
   });
 
   final SystemBackupPlan? plan;
+
+  /// A cópia em andamento segundo o SSE; nulo quando não há notícia dela.
+  final SystemBackupRun? run;
   final List<StorageOptionRef> storages;
   final bool loading;
   final bool running;
@@ -99,12 +103,15 @@ class BackupState {
   final String? fileError;
 
   /// Em andamento por esta tela ou pelo agendamento do servidor.
-  bool get backupRunning => running || (plan?.running ?? false);
+  bool get backupRunning =>
+      running || (run?.running ?? false) || (plan?.running ?? false);
 
   bool get isDownloadingFull => fullDownloadReceivedBytes != null;
 
   BackupState copyWith({
     SystemBackupPlan? plan,
+    SystemBackupRun? run,
+    bool clearRun = false,
     List<StorageOptionRef>? storages,
     bool? loading,
     bool? running,
@@ -133,6 +140,7 @@ class BackupState {
   }) {
     return BackupState(
       plan: plan ?? this.plan,
+      run: clearRun ? null : (run ?? this.run),
       storages: storages ?? this.storages,
       loading: loading ?? this.loading,
       running: running ?? this.running,
@@ -177,9 +185,14 @@ class BackupNotifier extends Notifier<BackupState> {
     // O aviso do fim de um backup pode ter saído enquanto a conexão estava
     // fora: ao reconectar, uma leitura só põe o plano em dia.
     ref.onDispose(
-      ref.read(sseServiceProvider.notifier).onEvent(<String>[
-        'stream:connected',
-      ], (_, _) => refreshPlanIfLoaded()),
+      ref.read(sseServiceProvider.notifier).onEvent(
+        <String>['stream:connected'],
+        (_, _) {
+          // O que estiver em andamento chega de novo logo depois deste aviso.
+          state = state.copyWith(clearRun: true);
+          refreshPlanIfLoaded();
+        },
+      ),
     );
     return const BackupState();
   }
@@ -257,6 +270,19 @@ class BackupNotifier extends Notifier<BackupState> {
       state = state.copyWith(running: false);
       fetchPlan();
     }
+  }
+
+  void applyRun(Map<String, dynamic> payload) {
+    final run = SystemBackupRun.tryFromJson(payload);
+    if (run != null) state = state.copyWith(run: run);
+  }
+
+  /// Pede o cancelamento da cópia em andamento; o "cancelando" e o fim chegam
+  /// pelo SSE.
+  Future<void> cancelRun(String id) async {
+    await ref
+        .read(apiClientProvider)
+        .post<Map<String, dynamic>>('/backup/system/run/$id/cancel');
   }
 
   Future<List<SystemBackupCopy>> listCopies({int? storageId}) async {

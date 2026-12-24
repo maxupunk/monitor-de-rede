@@ -1,41 +1,31 @@
 use crate::{
+    controllers::auth_guard::with_renewed_token,
     mailers::auth::AuthMailer,
     models::{
         _entities::users,
-        users::{hash_password_off_runtime, LoginParams, RegisterParams},
+        users::{hash_password_off_runtime, LoginParams},
     },
     services::{
         audit::{record_as, AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
         auth::{
+            password::{self, ChangePasswordParams, PasswordChange},
             refused_login::{self, RefusedLoginGate},
             session::{self, SessionEnd},
             setup::{map_model_error, SetupParams, SetupService},
+            stream_ticket::{self, TICKET_TTL_SECONDS},
         },
         shared::{
             errors::{AppError, AppResult},
             transaction::begin_write,
         },
     },
-    views::auth::{LoginResponse, SetupStatusResponse, UserResponse},
+    views::auth::{LoginResponse, SetupStatusResponse, StreamTicketResponse, UserResponse},
 };
 use axum::http::HeaderMap;
+use chrono::Utc;
 use loco_rs::prelude::*;
 use sea_orm::sea_query::Expr;
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct ForgotParams {
-    pub email: String,
-}
-
-#[derive(Debug, Deserialize, Serialize, Validate)]
-pub struct ResetParams {
-    #[validate(length(min = 1, message = "Informe o token de recuperação."))]
-    pub token: String,
-    #[validate(custom(function = "crate::models::users::validate_password"))]
-    pub password: String,
-}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct MagicLinkParams {
@@ -169,61 +159,8 @@ async fn setup(
     Ok(format::json(issue_session(&ctx, &user)?)?)
 }
 
-/// Cria um usuário adicional.
-///
-/// **Exige sessão válida.** Cadastro aberto transformaria o token de instalação
-/// em teatro: bastaria pular a tela de setup e chamar este endpoint para entrar
-/// num sistema que enxerga a rede inteira. O primeiro usuário nasce em
-/// `POST /auth/setup`; daí em diante quem já está dentro cria os demais.
-#[debug_handler]
-async fn register(
-    auth: auth::JWT,
-    State(ctx): State<AppContext>,
-    headers: HeaderMap,
-    Json(params): Json<RegisterParams>,
-) -> AppResult<Response> {
-    let actor = session::user_of(&ctx.db, &auth.claims).await?;
-    let role = crate::services::users::Role::from_str(&actor.role)?;
-    if !role.can_manage_users() {
-        return Err(AppError::forbidden(
-            "Apenas administradores podem criar usuários.",
-        ));
-    }
-
-    validator::Validate::validate(&params)?;
-    let user = users::Model::create_with_password_and_role(
-        &ctx.db,
-        &params,
-        crate::services::users::Role::OPERATOR,
-    )
-    .await
-    .map_err(map_model_error)?;
-    // Antes do e-mail: a conta já existe, mesmo que o envio falhe.
-    audit_account(
-        &ctx,
-        &headers,
-        &actor,
-        AuditAction::Create,
-        &user,
-        format!("Usuário {} criado", user.email),
-    )
-    .await;
-
-    let user = user
-        .into_active_model()
-        .set_email_verification_sent(&ctx.db)
-        .await
-        .map_err(map_model_error)?;
-
-    AuthMailer::send_welcome(&ctx, &user).await?;
-
-    tracing::info!(user_pid = %user.pid, "usuário criado por um operador autenticado");
-
-    Ok(format::json(UserResponse::new(&user))?)
-}
-
-/// Verify register user. if the user not verified his email, he can't login to
-/// the system.
+/// Confirma o e-mail pelo link que a `task user:create` manda. O login não o
+/// exige.
 #[debug_handler]
 async fn verify(
     headers: HeaderMap,
@@ -249,82 +186,6 @@ async fn verify(
             .map_err(map_model_error)?;
         tracing::info!(pid = user.pid.to_string(), "user verified");
     }
-
-    Ok(format::json(())?)
-}
-
-/// In case the user forgot his password  this endpoints generate a forgot token
-/// and send email to the user. In case the email not found in our DB, we are
-/// returning a valid request for for security reasons (not exposing users DB
-/// list).
-#[debug_handler]
-async fn forgot(
-    headers: HeaderMap,
-    State(ctx): State<AppContext>,
-    Json(params): Json<ForgotParams>,
-) -> AppResult<Response> {
-    enforce_auth_rate_limit(
-        &ctx,
-        "forgot",
-        &crate::services::shared::rate_limit::extract_client_ip(&headers),
-    )?;
-    let email = params.email.trim().to_lowercase();
-    let Ok(user) = users::Model::find_by_email(&ctx.db, &email).await else {
-        // we don't want to expose our users email. if the email is invalid we still
-        // returning success to the caller
-        return Ok(format::json(())?);
-    };
-
-    let user = user
-        .into_active_model()
-        .set_forgot_password_sent(&ctx.db)
-        .await
-        .map_err(map_model_error)?;
-
-    AuthMailer::forgot_password(&ctx, &user).await?;
-
-    Ok(format::json(())?)
-}
-
-/// reset user password by the given parameters
-#[debug_handler]
-async fn reset(
-    headers: HeaderMap,
-    State(ctx): State<AppContext>,
-    Json(params): Json<ResetParams>,
-) -> AppResult<Response> {
-    enforce_auth_rate_limit(
-        &ctx,
-        "reset",
-        &crate::services::shared::rate_limit::extract_client_ip(&headers),
-    )?;
-    validator::Validate::validate(&params)?;
-
-    let Ok(user) = users::Model::find_by_reset_token(&ctx.db, &params.token).await else {
-        // we don't want to expose our users email. if the email is invalid we still
-        // returning success to the caller
-        tracing::info!("reset token not found");
-
-        return Ok(format::json(())?);
-    };
-    let user = user
-        .into_active_model()
-        .reset_password(&ctx.db, &params.password)
-        .await
-        .map_err(map_model_error)?;
-    session::announce_end(&ctx, user.id, SessionEnd::PasswordChanged);
-    audit_account(
-        &ctx,
-        &headers,
-        &user,
-        AuditAction::Update,
-        &user,
-        format!(
-            "Senha de {} redefinida pelo link de recuperação",
-            user.email
-        ),
-    )
-    .await;
 
     Ok(format::json(())?)
 }
@@ -406,7 +267,74 @@ async fn login(
 #[debug_handler]
 async fn current(auth: auth::JWT, State(ctx): State<AppContext>) -> AppResult<Response> {
     let user = session::user_of(&ctx.db, &auth.claims).await?;
-    Ok(format::json(UserResponse::new(&user))?)
+    let renewed = session::renewed_token(&ctx, &user, &auth.claims, Utc::now());
+    let response = format::json(UserResponse::new(&user))?;
+    Ok(with_renewed_token(response, renewed))
+}
+
+/// `POST /api/auth/stream-ticket` — o bilhete que abre um stream (SSE) pelo
+/// navegador, que não manda cabeçalho no `EventSource`. Um por conexão.
+#[debug_handler]
+async fn stream_ticket(auth: auth::JWT, State(ctx): State<AppContext>) -> AppResult<Response> {
+    let user = session::user_of(&ctx.db, &auth.claims).await?;
+    let now = Utc::now();
+    let renewed = session::renewed_token(&ctx, &user, &auth.claims, now);
+    let response = format::json(StreamTicketResponse {
+        ticket: stream_ticket::issue(auth.claims, now)?,
+        expires_in: TICKET_TTL_SECONDS,
+    })?;
+    Ok(with_renewed_token(response, renewed))
+}
+
+/// `PUT /api/auth/password` — cada um troca a própria senha, com a atual.
+///
+/// As outras sessões do usuário caem; a que pediu continua, com o token que
+/// volta na resposta.
+#[debug_handler]
+async fn change_password(
+    auth: auth::JWT,
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Json(params): Json<ChangePasswordParams>,
+) -> AppResult<Response> {
+    let user = session::user_of(&ctx.db, &auth.claims).await?;
+    enforce_auth_rate_limit(&ctx, "change_password", &user.id.to_string())?;
+    let user = match password::change_own(&ctx.db, user.clone(), params).await? {
+        PasswordChange::Changed(user) => *user,
+        PasswordChange::WrongCurrent => {
+            audit_account(
+                &ctx,
+                &headers,
+                &user,
+                AuditAction::Update,
+                &user,
+                format!(
+                    "Troca da própria senha recusada para {}: a senha atual não confere",
+                    user.email
+                ),
+            )
+            .await;
+            return Err(password::wrong_current_password());
+        }
+    };
+    // Acabou de provar a senha: o prazo da renovação recomeça.
+    let token = session::continued_token(&ctx, &user, &auth.claims, Utc::now().timestamp())?;
+    session::announce_end_except(
+        &ctx,
+        user.id,
+        SessionEnd::PasswordChanged,
+        Some(&session::session_id(&auth.claims)),
+    );
+    audit_account(
+        &ctx,
+        &headers,
+        &user,
+        AuditAction::Update,
+        &user,
+        format!("{} trocou a própria senha", user.email),
+    )
+    .await;
+    Ok(format::json(LoginResponse::new(&user, &token))?)
 }
 
 /// JWT é stateless: o logout confirma a operação e o cliente descarta o token.
@@ -508,7 +436,7 @@ async fn magic_link_verify(
 
     if user
         .magic_link_expiration
-        .is_none_or(|expired_at| expired_at < chrono::Utc::now())
+        .is_none_or(|expired_at| expired_at < Utc::now())
     {
         return Err(AppError::unauthorized("Link inválido ou expirado."));
     }
@@ -602,11 +530,10 @@ pub fn routes() -> Routes {
         .prefix("/auth")
         // Instalação: a única rota que serve para algo antes de haver usuário.
         .add("/setup", get(setup_status).post(setup))
-        .add("/register", post(register))
         .add("/verify/{token}", get(verify))
         .add("/login", post(login))
-        .add("/forgot", post(forgot))
-        .add("/reset", post(reset))
+        .add("/password", put(change_password))
+        .add("/stream-ticket", post(stream_ticket))
         .add("/current", get(current))
         .add("/me", get(current))
         .add("/logout", post(logout))

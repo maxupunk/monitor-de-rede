@@ -18,8 +18,17 @@ impl ActiveModelBehavior for ActiveModel {
     }
 }
 
-// implement your read-oriented logic here
-impl Model {}
+impl Model {
+    /// O equipamento informou a porta como desligada de propósito
+    /// (`ifAdminStatus = down`). Desconhecido não é desligada.
+    ///
+    /// Não confundir com `admin_status`, que é a escolha de acompanhar ou não
+    /// a porta nesta central.
+    #[must_use]
+    pub fn is_disabled_on_device(&self) -> bool {
+        self.device_admin_status.as_deref() == Some("down")
+    }
+}
 
 // implement your write-oriented logic here
 impl ActiveModel {}

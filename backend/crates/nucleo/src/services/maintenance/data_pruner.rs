@@ -14,7 +14,8 @@
 //!
 //! As tabelas das áreas (o histórico dos testes de enlace, da Rede) têm a
 //! retenção delas, contribuída como [`netmonitor_core::routines::RetentionJob`]
-//! e chamada logo depois desta, no mesmo ciclo ([`prune_areas`]).
+//! e chamada logo depois desta, no mesmo ciclo ([`prune_areas`]). As do núcleo
+//! com prazo ajustável na tela ([`super::history_retention`]) entram por lá.
 
 use chrono::{Duration, Utc};
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
@@ -55,11 +56,11 @@ pub const DEFAULT_RETENTION_PLUGIN_RUNS_DAYS: i64 = 90;
 /// Execuções de tarefas agendadas: uma tarefa de minuto em minuto grava
 /// ~43 mil por mês, então o prazo é o das métricas, não o dos incidentes.
 pub const DEFAULT_RETENTION_SCHEDULED_TASK_RUNS_DAYS: i64 = 30;
-const DELETE_BATCH_SIZE: u64 = 2_000;
+pub(crate) const DELETE_BATCH_SIZE: u64 = 2_000;
 /// Folga entre lotes. No SQLite há um escritor só: sem ela, a purga de uma
 /// tabela grande segura o lock em sequência e a coleta, o syslog e as telas
 /// esperam até estourar o `busy_timeout`.
-const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+pub(crate) const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PruneStats {

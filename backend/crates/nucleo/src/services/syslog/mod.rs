@@ -42,6 +42,7 @@ pub mod snippets;
 pub mod sources;
 pub mod tail;
 pub mod template;
+pub mod template_retention;
 pub mod templates;
 pub mod writer;
 
@@ -71,6 +72,9 @@ pub struct SyslogService {
     pub bus: LogBus,
     /// Casamento de padrões de log contra as regras de alerta (Fase 6).
     pub matcher: Arc<PatternMatcher>,
+    /// Os padrões já vistos, para a retenção fazer esquecer os que apaga. Fraca:
+    /// o dono é o escritor, e a fila dele fecha quando ele sai.
+    pub templates: Weak<categorizer::TemplateCatalog>,
 }
 
 impl SyslogService {
@@ -160,6 +164,7 @@ pub fn build(ctx: &AppContext, config: &SyslogConfig) -> AppResult<SyslogService
         crate::services::events::EventBus::from_context(ctx).ok(),
     ));
 
+    let templates = Arc::downgrade(&catalog);
     tokio::spawn(writer::run(
         logs.connection().clone(),
         receiver,
@@ -173,6 +178,7 @@ pub fn build(ctx: &AppContext, config: &SyslogConfig) -> AppResult<SyslogService
         sources,
         bus,
         matcher,
+        templates,
     };
     ctx.shared_store.insert(servico.clone());
     Ok(servico)

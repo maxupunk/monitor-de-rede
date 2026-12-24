@@ -699,6 +699,7 @@ async fn o_ultimo_destino_fica_isolado_no_dispositivo_correto() {
             first_id,
             "netmonitor.exemplo",
             &NatDetector::none(),
+            true,
         )
         .await
         .expect("lembrar endereço");

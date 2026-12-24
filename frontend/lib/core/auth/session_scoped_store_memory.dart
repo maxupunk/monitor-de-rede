@@ -6,5 +6,6 @@ void platformSessionWrite(String key, String value) => _memory[key] = value;
 
 void platformSessionRemove(String key) => _memory.remove(key);
 
-void Function() platformOnPersistentSessionCleared(void Function() listener) =>
-    () {};
+void Function() platformOnPersistentSessionChanged(
+  void Function(String? token) listener,
+) => () {};

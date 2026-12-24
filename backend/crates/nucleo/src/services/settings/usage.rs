@@ -26,7 +26,10 @@ use super::database::DbType;
 use crate::{
     models::tables,
     services::{
-        maintenance::data_pruner,
+        maintenance::{
+            data_pruner,
+            history_retention::{self, HistoryRetention},
+        },
         shared::errors::{AppError, AppResult},
         syslog::retention::LOGS_RETENTION,
     },
@@ -127,9 +130,10 @@ pub async fn database_usage<C: ConnectionTrait, L: ConnectionTrait>(
         DatabaseBackend::Postgres => DbType::Postgres,
         _ => DbType::Sqlite,
     };
-    let mut databases = vec![section(db, DatabaseKind::Main, policies).await?];
+    let history = history_retention::read(db).await?;
+    let mut databases = vec![section(db, DatabaseKind::Main, policies, history).await?];
     if let Some(logs) = logs {
-        match section(logs, DatabaseKind::Logs, policies).await {
+        match section(logs, DatabaseKind::Logs, policies, history).await {
             Ok(logs_section) => databases.push(logs_section),
             Err(error) => tracing::warn!(%error, "não foi possível medir o banco de logs"),
         }
@@ -145,6 +149,7 @@ async fn section<C: ConnectionTrait>(
     db: &C,
     kind: DatabaseKind,
     policies: &AreaPolicies,
+    history: Option<HistoryRetention>,
 ) -> AppResult<DatabaseUsageSection> {
     let (name, size_bytes, raw, detail_available) = match db.get_database_backend() {
         DatabaseBackend::Postgres => {
@@ -168,7 +173,7 @@ async fn section<C: ConnectionTrait>(
 
     let mut tables: Vec<TableUsage> = raw
         .into_iter()
-        .map(|raw| describe(raw, kind, policies))
+        .map(|raw| describe(raw, kind, policies, history))
         .collect();
     sort_largest_first(&mut tables);
 
@@ -191,7 +196,12 @@ async fn section<C: ConnectionTrait>(
     })
 }
 
-fn describe(raw: RawTable, kind: DatabaseKind, policies: &AreaPolicies) -> TableUsage {
+fn describe(
+    raw: RawTable,
+    kind: DatabaseKind,
+    policies: &AreaPolicies,
+    history: Option<HistoryRetention>,
+) -> TableUsage {
     let area = policies.area_of_table(&raw.table);
     let total_bytes = match (raw.data_bytes, raw.index_bytes) {
         (Some(data), Some(index)) => Some(data + index),
@@ -207,15 +217,22 @@ fn describe(raw: RawTable, kind: DatabaseKind, policies: &AreaPolicies) -> Table
         index_bytes: raw.index_bytes,
         rows: raw.rows,
         rows_estimated: raw.rows_estimated,
-        retention_days: retention_days_of(&raw.table, kind),
+        retention_days: retention_days_of(&raw.table, kind, history),
         table: raw.table,
     }
 }
 
 /// A janela da purga automática, quando a tabela envelhece sozinha.
-fn retention_days_of(table: &str, kind: DatabaseKind) -> Option<i64> {
-    if table == "device_logs" {
-        return Some(LOGS_RETENTION.days());
+fn retention_days_of(
+    table: &str,
+    kind: DatabaseKind,
+    history: Option<HistoryRetention>,
+) -> Option<i64> {
+    match table {
+        "device_logs" => return Some(LOGS_RETENTION.days()),
+        "log_templates" => return history.map(|days| days.log_templates_days),
+        "monitor_results_hourly" => return history.map(|days| days.monitor_hourly_days),
+        _ => {}
     }
     match kind {
         DatabaseKind::Main => {
@@ -439,6 +456,7 @@ mod tests {
             },
             DatabaseKind::Main,
             &AreaPolicies::default(),
+            Some(HistoryRetention::default()),
         )
     }
 
@@ -461,14 +479,27 @@ mod tests {
 
     #[test]
     fn nome_legivel_area_e_retencao() {
+        let history = Some(HistoryRetention {
+            monitor_hourly_days: 90,
+            log_templates_days: 200,
+        });
         let metricas = raw("metrics", Some(1), 0);
         assert_eq!(metricas.label, "Métricas dos dispositivos");
         assert_eq!(metricas.area, Area::Core);
         assert_eq!(metricas.retention_days, Some(30));
         assert_eq!(raw("devices", Some(1), 0).retention_days, None);
         assert_eq!(
-            retention_days_of("device_logs", DatabaseKind::Logs),
+            retention_days_of("device_logs", DatabaseKind::Logs, history),
             Some(LOGS_RETENTION.days())
+        );
+        // Os prazos ajustáveis na tela, os mesmos que a purga usa.
+        assert_eq!(
+            retention_days_of("log_templates", DatabaseKind::Logs, history),
+            Some(200)
+        );
+        assert_eq!(
+            retention_days_of("monitor_results_hourly", DatabaseKind::Main, history),
+            Some(90)
         );
     }
 

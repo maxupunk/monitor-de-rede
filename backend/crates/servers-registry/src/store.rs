@@ -2,17 +2,21 @@
 
 use async_trait::async_trait;
 use loco_rs::app::AppContext;
+use sea_orm::DatabaseTransaction;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
 use agent_protocol::tunnel::TunnelStream;
-use netmonitor_core::shared::{
-    errors::{AppError, AppResult},
-    transaction::begin_write,
+use netmonitor_core::{
+    models::registry_namespace_aliases,
+    shared::{
+        errors::{AppError, AppResult},
+        transaction::begin_write,
+    },
 };
 use netmonitor_servers::deploys::images::{ImageOrigin, ImageStore, ScanStatus, ScanVerdict};
 
-use crate::{archive, catalog, digest::Digest, events, ingest, scan, settings, storage};
+use crate::{archive, catalog, digest::Digest, events, ingest, namespace, scan, settings, storage};
 
 pub struct Registry;
 
@@ -27,6 +31,9 @@ impl ImageStore for Registry {
         archive: TunnelStream,
         origin: &ImageOrigin,
     ) -> AppResult<String> {
+        // A compilação pode ter começado antes de o identificador mudar.
+        let current = registry_namespace_aliases::renamed_to(&ctx.db, repository).await?;
+        let repository = current.as_deref().unwrap_or(repository);
         let repo = catalog::ensure_repository(&ctx.db, repository, Some(application_id)).await?;
         let room = settings::room(&ctx.db).await?;
         let push = catalog::Push {
@@ -146,5 +153,21 @@ impl ImageStore for Registry {
         Ok(catalog::resolve(&ctx.db, repo.id, tag)
             .await?
             .and_then(|manifest| manifest.provenance))
+    }
+
+    async fn move_namespace(
+        &self,
+        txn: &DatabaseTransaction,
+        from: &str,
+        to: &str,
+    ) -> AppResult<()> {
+        namespace::rename(txn, from, to).await
+    }
+
+    async fn namespace_moved(&self, ctx: &AppContext, from: &str, to: &str) {
+        if let Err(error) = namespace::sweep(&ctx.db, from, to).await {
+            tracing::warn!(%error, from, to, "sobra do nome antigo não recolhida");
+        }
+        events::publish_changed(ctx);
     }
 }

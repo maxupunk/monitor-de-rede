@@ -53,6 +53,10 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(super::LIFECYCLE_TIMEOUT.as_secs() + 30);
 /// Pull, recreate e compose podem baixar imagens grandes.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(35 * 60);
+/// Deploy de uma stack: o que o agente se dá para baixar (30 min) e subir (o
+/// `--wait` mais 5 min), com folga para o Git, o log do que caiu e a espera
+/// por outra operação. A central desistir antes não pararia o agente.
+const STACK_BASE_TIMEOUT: Duration = Duration::from_secs((30 + 5 + 15) * 60);
 /// Teto de um follow de logs; a central encerra antes (ver `log_stream`).
 const FOLLOW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// O `/system/df` do agente mede todos os volumes (o agente corta em 90 s).
@@ -397,7 +401,7 @@ impl StackHost for AgentEngine {
                         request: request.clone(),
                     },
                 },
-                OPERATION_TIMEOUT,
+                STACK_BASE_TIMEOUT + Duration::from_secs(u64::from(request.wait_timeout_secs)),
                 &cancel,
                 |chunk| {
                     if let Ok(chunk) = serde_json::from_value::<StackChunk>(chunk) {
@@ -412,6 +416,16 @@ impl StackHost for AgentEngine {
 
     async fn stack_readiness(&self, project: &str) -> Result<StackReadiness, DockerError> {
         self.query(DockerCall::StackReadiness {
+            project: project.into(),
+        })
+        .await
+    }
+
+    async fn project_activity(
+        &self,
+        project: &str,
+    ) -> Result<agent_protocol::docker::projects::ProjectActivity, DockerError> {
+        self.query(DockerCall::ProjectActivity {
             project: project.into(),
         })
         .await

@@ -1,11 +1,13 @@
 import 'package:netmonitor_app/areas/area_contribution.dart';
 import 'package:netmonitor_app/features/core/presentation/settings/widgets/app_update_settings_card.dart';
 import 'package:netmonitor_app/features/core/presentation/settings/widgets/general_and_areas_cards.dart';
+import 'package:netmonitor_app/features/core/presentation/settings/widgets/history_retention_card.dart';
 import 'package:netmonitor_app/features/core/presentation/settings/widgets/notifications_and_catalogs_cards.dart';
 import 'package:netmonitor_app/features/core/presentation/settings/widgets/server_addresses_card.dart';
 
 export 'widgets/app_update_settings_card.dart';
 export 'widgets/general_and_areas_cards.dart';
+export 'widgets/history_retention_card.dart';
 export 'widgets/notifications_and_catalogs_cards.dart';
 export 'widgets/server_addresses_card.dart';
 
@@ -60,6 +62,13 @@ List<SettingsCardContribution> buildCoreSettingsCards() {
       mdCols: 12,
       lgCols: 12,
       builder: (_) => const BackupShortcutCard(),
+    ),
+    SettingsCardContribution(
+      tab: 'sistema',
+      order: 15,
+      mdCols: 12,
+      lgCols: 12,
+      builder: (_) => const HistoryRetentionCard(),
     ),
     SettingsCardContribution(
       tab: 'sistema',

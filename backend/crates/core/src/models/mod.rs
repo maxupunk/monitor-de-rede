@@ -60,6 +60,7 @@ pub mod registry_exceptions;
 pub mod registry_feeds;
 pub mod registry_findings;
 pub mod registry_manifests;
+pub mod registry_namespace_aliases;
 pub mod registry_repositories;
 pub mod registry_repository_blobs;
 pub mod registry_tags;

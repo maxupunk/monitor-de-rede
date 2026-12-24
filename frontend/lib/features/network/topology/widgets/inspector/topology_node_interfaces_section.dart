@@ -4,6 +4,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/network/models/device_models.dart';
 import 'package:netmonitor_app/features/network/models/topology_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
+import 'package:netmonitor_app/features/network/widgets/interface_link_state.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -286,10 +287,8 @@ class _TopologyInterfaceRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = context.colorScheme;
-    final statusTone = interfaceModel.isUp
-        ? SemanticTone.success
-        : SemanticTone.error;
-    final statusColors = context.semanticColors.resolve(statusTone, scheme);
+    final linkState = interfaceModel.linkState;
+    final statusColors = context.semanticColors.resolve(linkState.tone, scheme);
     final speedBps = interfaceModel.negotiatedSpeedBps;
     final speedText = speedBps > 0 ? formatLinkSpeed(speedBps) : null;
     final subtitle = interfaceModel.subtitleText;
@@ -361,7 +360,7 @@ class _TopologyInterfaceRow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.end,
             children: <Widget>[
               Text(
-                interfaceModel.isUp ? 'UP' : 'DOWN',
+                linkState.label,
                 style: context.textTheme.labelSmall?.copyWith(
                   fontWeight: FontWeight.w800,
                   color: statusColors.foreground,

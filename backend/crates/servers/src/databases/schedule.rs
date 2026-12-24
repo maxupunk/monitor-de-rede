@@ -11,9 +11,9 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
 use super::{
     backups::{self, Trigger, STATUS_FAILED},
-    jobs::{DatabaseJobKind, Job},
+    jobs::{self, DatabaseJobKind, Job},
     notify::{self, FailureKind},
-    safety, service,
+    safety, service, turn,
 };
 use netmonitor_core::{
     events::EventBus,
@@ -26,6 +26,9 @@ const TICK: Duration = Duration::from_secs(60);
 /// Depois do boot e do primeiro ciclo dos armazenamentos: não somar as duas
 /// rajadas.
 const FIRST_TICK_DELAY: Duration = Duration::from_secs(180);
+
+/// Quanto esperar, a cada chamada, a resposta de quem ainda roda uma operação.
+const ORPHAN_WAIT: Duration = Duration::from_secs(5);
 
 /// O que a agenda compartilhada precisa saber desta conexão.
 #[must_use]
@@ -43,24 +46,16 @@ pub fn policy(row: &database_connections::Model) -> BackupPolicy {
 /// a cada vez que este processo assume — é ele quem herda o que o líder
 /// anterior deixou em `running`.
 pub async fn run(ctx: AppContext) {
-    match backups::recover_stuck_running(&ctx.db).await {
-        Ok(0) => {}
-        Ok(count) => tracing::warn!(
-            count,
-            "backups de banco presos em 'running' marcados como falhos no boot"
-        ),
-        Err(error) => tracing::warn!(
-            %error,
-            "falha ao reconciliar backups de banco presos em 'running'"
-        ),
-    }
-    match safety::report_interrupted(&ctx).await {
-        Ok(0) => {}
-        Ok(count) => tracing::warn!(count, "substituições de banco interrompidas no meio"),
-        Err(error) => {
-            tracing::warn!(%error, "falha ao procurar substituições de banco interrompidas");
+    if let Ok(bus) = EventBus::from_context(&ctx) {
+        let count = jobs::settle_orphans(&bus, ORPHAN_WAIT).await;
+        if count > 0 {
+            tracing::warn!(
+                count,
+                "operações de banco interrompidas pela queda de outro processo"
+            );
         }
     }
+    recover_abandoned(&ctx).await;
     let removed = backups::sweep_temp_files(&std::env::temp_dir(), std::time::SystemTime::now());
     if removed > 0 {
         tracing::info!(
@@ -70,10 +65,35 @@ pub async fn run(ctx: AppContext) {
     }
     tokio::time::sleep(FIRST_TICK_DELAY).await;
     loop {
+        // A cada volta: a trava de um processo que morreu leva até meio minuto
+        // para cair, e na primeira passada ele ainda parecia vivo.
+        recover_abandoned(&ctx).await;
         if let Err(error) = run_due(&ctx, Utc::now()).await {
             tracing::warn!(%error, "ciclo de backup de bancos falhou");
         }
         tokio::time::sleep(TICK).await;
+    }
+}
+
+/// Encerra o que um processo morto deixou no meio.
+async fn recover_abandoned(ctx: &AppContext) {
+    match backups::recover_stuck_running(&ctx.db).await {
+        Ok(0) => {}
+        Ok(count) => tracing::warn!(
+            count,
+            "backups de banco presos em 'running' marcados como falhos"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "falha ao reconciliar backups de banco presos em 'running'"
+        ),
+    }
+    match safety::report_interrupted(ctx).await {
+        Ok(0) => {}
+        Ok(count) => tracing::warn!(count, "substituições de banco interrompidas no meio"),
+        Err(error) => {
+            tracing::warn!(%error, "falha ao procurar substituições de banco interrompidas");
+        }
     }
 }
 
@@ -139,7 +159,7 @@ pub async fn run_due(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> {
     let mut ran = 0;
     for row in rows.into_iter().filter(|row| policy(row).is_due(now)) {
         let id = row.id;
-        let Ok(_guard) = backups::acquire_exclusive(DatabaseJobKind::Backup, id) else {
+        let Ok(_guard) = turn::acquire(&ctx.db, DatabaseJobKind::Backup, id).await else {
             continue;
         };
         // Os backups anteriores desta volta podem ter levado horas: a conexão

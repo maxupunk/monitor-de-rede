@@ -12,6 +12,8 @@
 //!   (`netmonitor_network::throughput::agent`);
 //! * [`inbound`] / [`background`] — eventos recebidos, modo ao vivo e pump
 //!   de tarefas;
+//! * [`delivery`] — grava o que o agente entrega, confirma e reconhece
+//!   repetições;
 //! * [`updates`] — atualização sob demanda individual ou em lote sequencial
 //!   (ADR 033).
 //!
@@ -19,6 +21,7 @@
 
 pub mod background;
 pub mod connection;
+pub mod delivery;
 pub mod inbound;
 pub mod install;
 pub mod install_address;

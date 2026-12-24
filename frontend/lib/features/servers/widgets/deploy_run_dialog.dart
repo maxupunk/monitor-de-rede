@@ -316,7 +316,13 @@ class _DeployRunBodyState extends ConsumerState<_DeployRunBody> {
 
         if (run.error != null && run.error!.isNotEmpty) ...<Widget>[
           const SizedBox(height: 12),
-          NestedPanel(tone: SemanticTone.error, child: Text(run.error!)),
+          NestedPanel(
+            // Na fila: o motivo da espera, não uma falha.
+            tone: run.status == 'queued'
+                ? SemanticTone.warning
+                : SemanticTone.error,
+            child: Text(run.error!),
+          ),
         ],
 
         if (_backups.isNotEmpty) ...<Widget>[

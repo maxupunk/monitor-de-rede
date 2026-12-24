@@ -10,6 +10,7 @@ import 'package:netmonitor_app/features/servers/models/docker_models.dart';
 import 'package:netmonitor_app/features/servers/models/image_update_models.dart';
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
+import 'package:netmonitor_app/features/servers/providers/project_prune_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/docker_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
@@ -124,6 +125,7 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
   @override
   Widget build(BuildContext context) {
     final docker = ref.watch(dockerProvider);
+    final prunes = ref.watch(projectPrunesProvider);
     final updatesHost = ref.watch(
       imageUpdatesProvider.select((s) => s.hostFor(docker.selectedHostKey)),
     );
@@ -212,6 +214,13 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                   final projectActionableUpdates = actionableImageUpdates(
                     projectChecks,
                   ).length;
+                  final pruning =
+                      prunes[ProjectPrunesNotifier.keyOf(
+                            docker.selectedHostKey,
+                            project.name,
+                          )]
+                          ?.isRunning ??
+                      false;
                   final hostCanUpdate =
                       updatesHost?.canUpdate ?? docker.can('update');
                   return SectionCard(
@@ -227,6 +236,13 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                       spacing: 6,
                       runSpacing: 4,
                       children: <Widget>[
+                        if (pruning)
+                          const SemanticChip(
+                            label: 'Limpando resíduo',
+                            tone: SemanticTone.info,
+                            icon: Icons.cleaning_services_outlined,
+                            compact: true,
+                          ),
                         if (projectPendingUpdates > 0)
                           Tooltip(
                             message:
@@ -306,7 +322,11 @@ class _DockerComposePageState extends ConsumerState<DockerComposePage> {
                               Icons.cleaning_services_outlined,
                               size: 16,
                             ),
-                            label: const Text('Limpar resíduo do projeto'),
+                            label: Text(
+                              pruning
+                                  ? 'Acompanhar a limpeza'
+                                  : 'Limpar resíduo do projeto',
+                            ),
                           ),
                         if (canAct) ...<Widget>[
                           OutlinedButton.icon(

@@ -20,9 +20,10 @@ use netmonitor_core::agents::HostKey;
 use crate::{models::probes, services::events::EventBus};
 
 use super::{
+    delivery::{self, Delivery},
     hub::AgentHub,
     inbound,
-    protocol::{AgentEvent, Body, Envelope, ProtocolError, Welcome, WireFrame, PROTOCOL_VERSION},
+    protocol::{Body, Envelope, ProtocolError, Welcome, WireFrame, PROTOCOL_VERSION},
     service::{publish_status, AgentService},
     session::AgentSession,
     spawn_priority_writer,
@@ -34,11 +35,11 @@ const OUTBOUND_BUFFER: usize = 64;
 /// Quadros de ponte na fila de saída. Pequena de propósito: a janela de
 /// crédito já limita o que cada ponte manda, e o controle passa na frente.
 const TUNNEL_BUFFER: usize = 16;
-/// Fila de eventos com escrita em banco (`MetricsRollup`, `MonitorResult`,
-/// `DiscoveryResult`), processados fora do laço do WebSocket.
+/// Fila das entregas com escrita em banco, gravadas fora do laço do WebSocket.
+/// Bem acima da janela do agente: a leitura não para por causa dela.
 const INBOUND_WORKER_BUFFER: usize = 128;
-/// Prazo para gravar o que já está na fila quando a conexão fecha: o agente
-/// já tirou esses eventos do buffer dele, então descartá-los é perda.
+/// Prazo para gravar o que já está na fila quando a conexão fecha. O que
+/// sobrar não foi confirmado e volta na próxima conexão.
 const INBOUND_DRAIN_GRACE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +180,6 @@ pub async fn serve(
                 live_interval_ms: hub.live_interval_ms(),
             })))
             .await;
-        drop(envelopes);
         // Controle primeiro: um dump pela ponte não pode atrasar monitores e Docker.
         let writer = spawn_priority_writer(to_send, tunnel_frames, outgoing, loop_stop.clone());
         if let Some(previous) = hub.get(probe_id) {
@@ -206,19 +206,18 @@ pub async fn serve(
     };
     tracing::info!(probe_id = probe.id, name = %probe.name, "agente conectado");
 
-    // Eventos que gravam em banco saem do laço do WebSocket para nunca travar
-    // respostas de RPC nem `Ack`s binários das pontes. O worker não segue o
-    // `close_token` da sessão: takeover, revogação ou queda fecham o canal,
-    // mas o que já chegou é gravado até a fila esvaziar (ver o dreno abaixo).
-    let (inbound_tx, mut inbound_rx) = mpsc::channel::<AgentEvent>(INBOUND_WORKER_BUFFER);
-    let mut inbound_worker = {
-        let ctx = ctx.clone();
-        tokio::spawn(async move {
-            while let Some(event) = inbound_rx.recv().await {
-                inbound::handle(&ctx, probe_id, event).await;
-            }
-        })
-    };
+    // Entregas gravam em banco fora do laço do WebSocket para nunca travar
+    // respostas de RPC nem `Ack`s binários das pontes. O fim da conexão só
+    // interrompe a espera por nova tentativa: o que já chegou é gravado até a
+    // fila esvaziar (ver o dreno abaixo).
+    let (inbound_tx, inbound_rx) = mpsc::channel::<Delivery>(INBOUND_WORKER_BUFFER);
+    let mut inbound_worker = tokio::spawn(delivery::run(
+        ctx.clone(),
+        probe_id,
+        inbound_rx,
+        envelopes,
+        loop_stop.clone(),
+    ));
 
     loop {
         tokio::select! {
@@ -234,9 +233,15 @@ pub async fn serve(
                     None => break,
                 };
                 match Envelope::decode(&text) {
+                    Ok(Envelope { id, body: Body::Delivery { seq, event }, .. }) => {
+                        let delivery = Delivery { id, seq, event };
+                        if !enqueue_delivery(&inbound_tx, &loop_stop, delivery).await {
+                            break;
+                        }
+                    }
                     Ok(envelope) => {
                         if let Some(event) = session.handle(envelope) {
-                            dispatch_inbound(&ctx, probe_id, &inbound_tx, &loop_stop, event).await;
+                            inbound::publish_live(&ctx, probe_id, event);
                         }
                     }
                     Err(error) => {
@@ -257,7 +262,7 @@ pub async fn serve(
         inbound_worker.abort();
         tracing::warn!(
             probe_id,
-            "worker de eventos do agente excedeu o prazo de dreno; eventos restantes descartados"
+            "gravação das entregas do agente excedeu o prazo; o que faltou volta na próxima conexão"
         );
     }
 
@@ -280,34 +285,22 @@ pub async fn serve(
     Ok(outcome)
 }
 
-/// Snapshots Docker são só memória (SSE) e seguem na hora; eventos com banco
-/// vão para a fila do worker. Fila cheia segura a leitura (contrapressão)
-/// em vez de descartar: o agente já tirou o evento do buffer offline dele.
-async fn dispatch_inbound(
-    ctx: &AppContext,
-    probe_id: i64,
-    worker: &mpsc::Sender<AgentEvent>,
+/// Põe a entrega na fila do worker. Fila cheia segura a leitura em vez de
+/// pular uma: a confirmação é cumulativa, e a próxima confirmaria a pulada.
+/// `false` quando a conexão acabou.
+async fn enqueue_delivery(
+    worker: &mpsc::Sender<Delivery>,
     stop: &tokio_util::sync::CancellationToken,
-    event: AgentEvent,
-) {
-    match event {
-        AgentEvent::DockerLive { .. } | AgentEvent::DockerInventory { .. } => {
-            inbound::handle(ctx, probe_id, event).await;
-        }
-        other => {
-            let queued = match worker.try_send(other) {
-                Ok(()) => true,
-                Err(mpsc::error::TrySendError::Full(event)) => tokio::select! {
-                    biased;
-                    () = stop.cancelled() => false,
-                    sent = worker.send(event) => sent.is_ok(),
-                },
-                Err(mpsc::error::TrySendError::Closed(_)) => false,
-            };
-            if !queued {
-                tracing::warn!(probe_id, "conexão do agente encerrada; evento descartado");
-            }
-        }
+    delivery: Delivery,
+) -> bool {
+    match worker.try_send(delivery) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(delivery)) => tokio::select! {
+            biased;
+            () = stop.cancelled() => false,
+            sent = worker.send(delivery) => sent.is_ok(),
+        },
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
 }
 

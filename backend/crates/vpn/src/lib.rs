@@ -26,6 +26,7 @@ pub mod ip_allocator;
 pub mod key_generator;
 pub mod migrations;
 pub mod monitor_provisioner;
+pub mod peer_access;
 pub mod peer_hints;
 pub mod peer_name;
 pub mod peer_service;

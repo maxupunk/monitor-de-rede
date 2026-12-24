@@ -12,6 +12,8 @@ import 'package:netmonitor_app/features/network/providers/devices_provider.dart'
 import 'package:netmonitor_app/features/network/providers/sites_networks_provider.dart';
 import 'package:netmonitor_app/features/network/providers/wifi_provider.dart';
 import 'package:netmonitor_app/features/network/widgets/diagnostics_dialogs.dart';
+import 'package:netmonitor_app/features/network/widgets/device_detail/ignored_interfaces.dart';
+import 'package:netmonitor_app/features/network/widgets/interface_link_state.dart';
 import 'package:netmonitor_app/features/network/widgets/wifi_qr_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -334,71 +336,79 @@ class DeviceInterfacesTab extends ConsumerWidget {
       subtitle: 'Tráfego ao vivo via SSE (interface:traffic)',
       icon: Icons.settings_ethernet,
       child: Column(
-        children: detail.interfaces
-            .map((iface) {
-              final busy = detail.updatingInterfaceId == iface.id;
-              return Column(
-                children: <Widget>[
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: StatusIndicator.fromStatus(
-                      iface.operStatus ?? 'unknown',
-                      compact: true,
-                    ),
-                    title: Text(
-                      iface.displayName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                    subtitle: Text(
-                      [
-                        formatLinkSpeed(iface.speed),
-                        if (iface.inBps != null) 'RX ${formatBps(iface.inBps)}',
-                        if (iface.outBps != null)
-                          'TX ${formatBps(iface.outBps)}',
-                        if (iface.alias != null && iface.alias!.isNotEmpty)
-                          iface.alias!,
-                      ].join(' · '),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        IconButton(
-                          tooltip: 'Gráfico de tráfego',
-                          icon: const Icon(Icons.show_chart),
-                          onPressed: () => _openTrafficChart(context, iface),
-                        ),
-                        if (canWrite)
-                          busy
-                              ? const SizedBox(
-                                  width: 24,
-                                  height: 24,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : Switch(
-                                  value: iface.isMonitored,
-                                  onChanged: detail.updatingInterfaceId != null
-                                      ? null
-                                      : (v) => _setMonitoring(
-                                          context,
-                                          ref,
-                                          iface,
-                                          v,
-                                        ),
-                                ),
-                      ],
-                    ),
+        children: <Widget>[
+          IgnoredInterfacesNotice(
+            deviceId: device.id,
+            interfaces: detail.interfaces,
+            canWrite: canWrite,
+            busy: detail.updatingInterfaceId != null,
+          ),
+          ...detail.interfaces.map((iface) {
+            final busy = detail.updatingInterfaceId == iface.id;
+            return Column(
+              children: <Widget>[
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: InterfaceLinkIndicator(state: iface.linkState),
+                  title: Text(
+                    iface.displayName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
-                  const Divider(height: 1),
-                ],
-              );
-            })
-            .toList(growable: false),
+                  subtitle: Text(
+                    [
+                      formatLinkSpeed(iface.speed),
+                      if (iface.inBps != null) 'RX ${formatBps(iface.inBps)}',
+                      if (iface.outBps != null) 'TX ${formatBps(iface.outBps)}',
+                      if (iface.alias != null && iface.alias!.isNotEmpty)
+                        iface.alias!,
+                    ].join(' · '),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      IconButton(
+                        tooltip: 'Gráfico de tráfego',
+                        icon: const Icon(Icons.show_chart),
+                        onPressed: () => _openTrafficChart(context, iface),
+                      ),
+                      if (canWrite)
+                        busy
+                            ? const SizedBox(
+                                width: 24,
+                                height: 24,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : Switch(
+                                value: iface.isMonitored,
+                                onChanged: detail.updatingInterfaceId != null
+                                    ? null
+                                    : (v) => _setMonitoring(
+                                        context,
+                                        ref,
+                                        iface,
+                                        v,
+                                      ),
+                              ),
+                    ],
+                  ),
+                ),
+                if (iface.isIgnoredHere)
+                  IgnoredInterfaceHint(
+                    onMonitor: canWrite && detail.updatingInterfaceId == null
+                        ? () => _setMonitoring(context, ref, iface, true)
+                        : null,
+                  ),
+                const Divider(height: 1),
+              ],
+            );
+          }),
+        ],
       ),
     );
   }

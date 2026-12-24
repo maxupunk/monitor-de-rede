@@ -1,5 +1,8 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:netmonitor_app/core/auth/area_access.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/features/core/presentation/settings/core_settings_cards.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -34,6 +37,13 @@ Map<String, dynamic> _addresses() => <String, dynamic>{
 };
 
 const Size _phone = Size(360, 1600);
+
+void _asOperator(ProviderContainer container) {
+  container.read(authProvider.notifier).state = const AuthState(
+    token: 'jwt',
+    user: AuthUser(id: 2, email: 'op@local', role: UserRole.operator),
+  );
+}
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues(<String, Object>{}));
@@ -160,6 +170,159 @@ void main() {
       await tester.tap(find.byTooltip('Remover endereço'));
       await tester.pumpAndSettle();
       expect(find.text('Automático'), findsOneWidget);
+    });
+  });
+
+  testWidgets('operador vê os endereços e quem pode alterá-los', (
+    tester,
+  ) async {
+    final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+      'GET /server-addresses': (_) => _addresses(),
+    });
+    final container = coreContainer(api);
+    _asOperator(container);
+    await pumpCore(
+      tester,
+      container,
+      const SingleChildScrollView(child: ServerAddressesCard()),
+    );
+    expect(find.text('Editar'), findsNothing);
+    expect(
+      find.text('Só o administrador altera estes endereços.'),
+      findsOneWidget,
+    );
+  });
+
+  group('Prazos do histórico', () {
+    Map<String, dynamic> prazos(int hourly, int templates) => <String, dynamic>{
+      'monitorHourlyDays': hourly,
+      'logTemplatesDays': templates,
+      'defaultDays': 120,
+      'minMonitorHourlyDays': 31,
+      'minLogTemplatesDays': 30,
+      'maxDays': 3650,
+    };
+    Finder campo(String label) => find.widgetWithText(TextFormField, label);
+    const hourlyLabel = 'Histórico por hora dos monitores (dias)';
+    const card = SingleChildScrollView(child: HistoryRetentionCard());
+
+    testWidgets('encurtar pede confirmação e abaixo do mínimo não sai', (
+      tester,
+    ) async {
+      final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+        'GET /settings/history-retention': (_) => prazos(120, 120),
+        'PUT /settings/history-retention': (_) => prazos(90, 120),
+      });
+      await pumpCore(tester, coreContainer(api), card, size: _phone);
+      expect(find.textContaining('Mínimo de 31 dias'), findsOneWidget);
+
+      await tester.enterText(campo(hourlyLabel), '7');
+      await tester.ensureVisible(find.text('Salvar prazos'));
+      await tester.tap(find.text('Salvar prazos'));
+      await tester.pumpAndSettle();
+      expect(find.text('Use um número inteiro de 31 a 3650.'), findsOneWidget);
+      expect(api.to('PUT /settings/history-retention'), isEmpty);
+
+      await tester.enterText(campo(hourlyLabel), '90');
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Salvar prazos'));
+      await tester.tap(find.text('Salvar prazos'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('com mais de 90 dias'), findsOneWidget);
+      expect(find.textContaining('padrões de log que não'), findsNothing);
+      expect(api.to('PUT /settings/history-retention'), isEmpty);
+
+      await tester.tap(find.text('Salvar e apagar'));
+      await tester.pumpAndSettle();
+      expect(
+        api.to('PUT /settings/history-retention').single.body,
+        <String, dynamic>{'monitorHourlyDays': 90, 'logTemplatesDays': 120},
+      );
+      expect(find.text('Prazos salvos.'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('aumentar salva direto e a recusa aparece no cartão', (
+      tester,
+    ) async {
+      final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+        'GET /settings/history-retention': (_) => prazos(120, 120),
+        'PUT /settings/history-retention': (_) =>
+            const FakeFailure('Prazo recusado', status: 422),
+      });
+      await pumpCore(tester, coreContainer(api), card);
+      await tester.enterText(campo(hourlyLabel), '365');
+      await tester.tap(find.text('Salvar prazos'));
+      await tester.pumpAndSettle();
+      expect(find.text('Apagar histórico antigo?'), findsNothing);
+      expect(find.text('Prazo recusado'), findsOneWidget);
+      expect(find.text('365'), findsOneWidget, reason: 'a edição fica');
+    });
+
+    testWidgets('antes da primeira limpeza diz quando começa e quanto sai', (
+      tester,
+    ) async {
+      final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+        'GET /settings/history-retention': (_) => <String, dynamic>{
+          ...prazos(120, 120),
+          'cleanup': <String, dynamic>{
+            'startsAt': '2026-12-30T12:00:00Z',
+            'monitorHourlyRows': 48,
+            'logTemplates': 1,
+          },
+        },
+      });
+      await pumpCore(tester, coreContainer(api), card, size: _phone);
+      expect(find.textContaining('A primeira limpeza começa em'), findsOne);
+      expect(
+        find.textContaining(
+          '48 horas do histórico dos monitores e 1 padrão de log',
+        ),
+        findsOne,
+      );
+
+      await tester.enterText(campo(hourlyLabel), '90');
+      await tester.ensureVisible(find.text('Salvar prazos'));
+      await tester.tap(find.text('Salvar prazos'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('em até uma hora'), findsNothing);
+      expect(find.textContaining('A partir de'), findsOne);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('prazo ilegível avisa que a limpeza está parada', (
+      tester,
+    ) async {
+      final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+        'GET /settings/history-retention': (_) => <String, dynamic>{
+          ...prazos(120, 120),
+          'unreadable': true,
+        },
+      });
+      await pumpCore(tester, coreContainer(api), card);
+      expect(find.textContaining('nada é apagado até'), findsOne);
+      expect(find.text('Salvar prazos'), findsOne);
+    });
+
+    testWidgets('operador só lê; leitura que falha oferece tentar de novo', (
+      tester,
+    ) async {
+      var fail = true;
+      final api = FakeCoreApi(<String, Object? Function(FakeCall)>{
+        'GET /settings/history-retention': (_) =>
+            fail ? const FakeFailure('Banco fora do ar') : prazos(120, 120),
+      });
+      final container = coreContainer(api);
+      _asOperator(container);
+      await pumpCore(tester, container, card);
+      expect(find.text('Banco fora do ar'), findsOneWidget);
+
+      fail = false;
+      await tester.tap(find.text('Tentar novamente'));
+      await tester.pumpAndSettle();
+      expect(find.text('120'), findsNWidgets(2));
+      expect(find.text('Salvar prazos'), findsNothing);
+      expect(find.textContaining('Só o administrador muda'), findsOneWidget);
     });
   });
 

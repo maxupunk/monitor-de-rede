@@ -32,6 +32,7 @@ use netmonitor_core::{
     },
 };
 
+use crate::docker::transfers::repository::HeldContainers;
 use crate::docker::{
     self,
     engine::{self, ContainerAction},
@@ -851,6 +852,16 @@ async fn resolve_target(ctx: &AppContext, args: &ToolArgs) -> AppResult<Result<T
         Ok(container) => container,
         Err(message) => return Ok(Err(message)),
     };
+    if action != LifecycleAction::Stop && container.state != "running" {
+        let held = HeldContainers::load(&ctx.db).await?;
+        if let Err(error) = held.refuse_start(
+            host.key.probe_id(),
+            &container.display_name(),
+            container.project_name.as_deref(),
+        ) {
+            return Ok(Err(error.to_string()));
+        }
+    }
     Ok(Ok(Target {
         host,
         host_name,

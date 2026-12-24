@@ -448,6 +448,23 @@ class DeploysNotifier extends Notifier<DeploysState> {
     return raw;
   }
 
+  /// O que a troca do identificador faz, sem fazer nada.
+  Future<DeployIdentifierChange> previewIdentifier(int id, String slug) async {
+    final raw = await _api.get<Map<String, dynamic>>(
+      '/deploys/applications/$id/identifier',
+      queryParameters: <String, dynamic>{'slug': slug},
+    );
+    return DeployIdentifierChange.fromJson(raw);
+  }
+
+  Future<void> changeIdentifier(int id, String slug) async {
+    await _api.put<dynamic>(
+      '/deploys/applications/$id/identifier',
+      data: <String, dynamic>{'slug': slug},
+    );
+    await fetchOverview();
+  }
+
   Future<void> removeApplication(int id) async {
     await _api.delete<dynamic>('/deploys/applications/$id');
     await fetchOverview();

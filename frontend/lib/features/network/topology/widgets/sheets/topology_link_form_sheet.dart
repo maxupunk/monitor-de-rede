@@ -6,6 +6,7 @@ import 'package:netmonitor_app/features/network/models/topology_models.dart';
 import 'package:netmonitor_app/features/network/providers/devices_provider.dart';
 import 'package:netmonitor_app/features/network/topology/engine/topology_engine.dart';
 import 'package:netmonitor_app/features/network/topology/widgets/topology_helpers.dart';
+import 'package:netmonitor_app/features/network/widgets/interface_link_state.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -940,10 +941,7 @@ class _TopologyInterfacePickerField extends ConsumerWidget {
           return const SizedBox.shrink();
         }
         final statusColors = selected != null
-            ? context.semanticColors.resolve(
-                selected.isUp ? SemanticTone.success : SemanticTone.error,
-                scheme,
-              )
+            ? context.semanticColors.resolve(selected.linkState.tone, scheme)
             : null;
         final speedLabel = selected != null && selected.negotiatedSpeedBps > 0
             ? formatLinkSpeed(selected.negotiatedSpeedBps)
@@ -1138,7 +1136,7 @@ class _TopologyInterfacePickerBodyState
                     : '';
                 final hay =
                     '${iface.displayName} ${iface.subtitleText ?? ''} '
-                            '$speed ${iface.isUp ? 'up' : 'down'}'
+                            '$speed ${iface.linkState.label}'
                         .toLowerCase();
                 return hay.contains(query);
               })
@@ -1232,12 +1230,12 @@ class _InterfaceOptionCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = context.colorScheme;
     final statusColors = context.semanticColors.resolve(
-      iface.isUp ? SemanticTone.success : SemanticTone.error,
+      iface.linkState.tone,
       scheme,
     );
     final speedLabel = iface.negotiatedSpeedBps > 0
         ? formatLinkSpeed(iface.negotiatedSpeedBps)
-        : (iface.isUp ? '—' : 'Sem link');
+        : '—';
     final subtitle = iface.subtitleText;
 
     return Material(
@@ -1295,8 +1293,8 @@ class _InterfaceOptionCard extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               SemanticChip(
-                label: iface.isUp ? 'UP' : 'DOWN',
-                tone: iface.isUp ? SemanticTone.success : SemanticTone.error,
+                label: iface.linkState.label,
+                tone: iface.linkState.tone,
                 compact: true,
               ),
               const SizedBox(width: 6),

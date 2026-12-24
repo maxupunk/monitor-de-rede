@@ -285,3 +285,59 @@ class PushStatusModel {
     );
   }
 }
+
+/// Por quantos dias o histórico ajustável é guardado, com os limites que a
+/// central aceita (`/api/settings/history-retention`).
+@immutable
+class HistoryRetention {
+  const HistoryRetention({
+    this.monitorHourlyDays = 120,
+    this.logTemplatesDays = 120,
+    this.minMonitorHourlyDays = 31,
+    this.minLogTemplatesDays = 30,
+    this.maxDays = 3650,
+    this.unreadable = false,
+    this.cleanupStartsAt,
+    this.cleanupMonitorRows = 0,
+    this.cleanupLogTemplates = 0,
+  });
+
+  factory HistoryRetention.fromJson(Map<String, dynamic> json) {
+    const fallback = HistoryRetention();
+    int read(String key, int other) => parseIntOrNull(json[key]) ?? other;
+    final cleanup = json['cleanup'] is Map<String, dynamic>
+        ? json['cleanup'] as Map<String, dynamic>
+        : const <String, dynamic>{};
+    return HistoryRetention(
+      monitorHourlyDays: read('monitorHourlyDays', fallback.monitorHourlyDays),
+      logTemplatesDays: read('logTemplatesDays', fallback.logTemplatesDays),
+      minMonitorHourlyDays: read(
+        'minMonitorHourlyDays',
+        fallback.minMonitorHourlyDays,
+      ),
+      minLogTemplatesDays: read(
+        'minLogTemplatesDays',
+        fallback.minLogTemplatesDays,
+      ),
+      maxDays: read('maxDays', fallback.maxDays),
+      unreadable: json['unreadable'] == true,
+      cleanupStartsAt: cleanup['startsAt'] as String?,
+      cleanupMonitorRows: parseIntOrNull(cleanup['monitorHourlyRows']) ?? 0,
+      cleanupLogTemplates: parseIntOrNull(cleanup['logTemplates']) ?? 0,
+    );
+  }
+
+  final int monitorHourlyDays;
+  final int logTemplatesDays;
+  final int minMonitorHourlyDays;
+  final int minLogTemplatesDays;
+  final int maxDays;
+
+  /// O prazo gravado não pôde ser lido: a limpeza está parada até salvar.
+  final bool unreadable;
+
+  /// Quando a primeira limpeza começa; nulo depois que ela já pode rodar.
+  final String? cleanupStartsAt;
+  final int cleanupMonitorRows;
+  final int cleanupLogTemplates;
+}

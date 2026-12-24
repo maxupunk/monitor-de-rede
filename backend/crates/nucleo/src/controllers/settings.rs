@@ -5,17 +5,19 @@
 //! pontos de consumo consultam.
 
 use axum::http::HeaderMap;
+use chrono::Utc;
 use loco_rs::prelude::*;
 
 use netmonitor_core::memory::IdKeyedMemories;
 
 use crate::{
     controllers::{areas, auth_guard::require_admin},
-    dtos::areas::OnboardingIntentInput,
+    dtos::{areas::OnboardingIntentInput, history_retention::HistoryRetentionInput},
     services::{
         audit::{
             record_setting, AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType,
         },
+        maintenance::history_retention,
         onboarding,
         preferences::{self, Preferences},
         server_addresses,
@@ -52,6 +54,43 @@ async fn update(
     )
     .await;
     Ok(format::json(depois)?)
+}
+
+/// `GET /api/settings/history-retention` — por quanto tempo guardar o histórico
+/// ajustável na tela, com os limites de cada prazo.
+async fn show_history_retention(State(ctx): State<AppContext>) -> AppResult<Response> {
+    Ok(format::json(
+        history_retention::view(&ctx, Utc::now()).await?,
+    )?)
+}
+
+/// `PUT /api/settings/history-retention` — só o administrador: encurtar o prazo
+/// apaga histórico em definitivo na purga seguinte.
+async fn update_history_retention(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Json(input): Json<HistoryRetentionInput>,
+) -> AppResult<Response> {
+    require_admin(
+        &ctx,
+        &headers,
+        "Só o administrador muda por quanto tempo o histórico é guardado.",
+    )
+    .await?;
+    let before = history_retention::read(&ctx.db).await?;
+    let after = history_retention::save(&ctx.db, input.into()).await?;
+    record_setting(
+        &ctx.db,
+        &headers,
+        "Prazos do histórico",
+        "Prazos de guarda do histórico alterados",
+        &before,
+        &Some(after),
+    )
+    .await;
+    Ok(format::json(
+        history_retention::view(&ctx, Utc::now()).await?,
+    )?)
 }
 
 /// `GET /api/settings/onboarding` — status do assistente inicial e dados detectados.
@@ -210,6 +249,10 @@ pub fn routes() -> Routes {
     Routes::new()
         .prefix("/settings")
         .add("/", get(show).put(update))
+        .add(
+            "/history-retention",
+            get(show_history_retention).put(update_history_retention),
+        )
         .add("/onboarding", get(onboarding_status))
         .add("/onboarding/complete", post(complete_onboarding))
         .add("/onboarding/intent", post(onboarding_intent))

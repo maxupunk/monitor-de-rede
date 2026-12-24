@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use loco_rs::app::AppContext;
-use sea_orm::DatabaseTransaction;
+use sea_orm::{ConnectionTrait, DatabaseTransaction};
 use tokio::sync::Notify;
 
 use agent_protocol::{docker::stacks::validate_image_tag, policy::Permission};
@@ -51,7 +51,14 @@ use super::{
     window::Window,
     Rollout, RunStatus, RunTrigger,
 };
-use crate::dtos::deploys::{DeployInput, DeployWhen};
+use crate::{
+    docker::{
+        hosts::HostKey,
+        project_prune::jobs as prune_jobs,
+        transfers::{self, repository::HeldContainers, TransferStatus},
+    },
+    dtos::deploys::{DeployInput, DeployWhen},
+};
 
 /// Intervalo do laço quando ninguém o acorda.
 pub const TICK: Duration = Duration::from_secs(15);
@@ -640,6 +647,62 @@ async fn fail(ctx: &AppContext, run_id: i64, to: RunStatus, message: String) -> 
     close(ctx, run_id, RunStatus::Queued, to, message).await
 }
 
+/// Como uma migração prende o projeto de um alvo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Free,
+    Wait(i64),
+    /// É a origem guardada: publicá-la a religaria ao lado do destino.
+    Retired(i64),
+}
+
+async fn held_by_transfer<C: ConnectionTrait>(
+    db: &C,
+    target: &deploy_targets::Model,
+) -> AppResult<Hold> {
+    let Some(probe_id) = target.probe_id else {
+        return Ok(Hold::Free);
+    };
+    let held = HeldContainers::load(db).await?;
+    let Some(id) = held.transfer_of_project(probe_id, &target.project) else {
+        return Ok(Hold::Free);
+    };
+    let transfer = transfers::repository::find(db, id).await?;
+    let retired = transfers::repository::status_of(&transfer)? == TransferStatus::SourceRetired
+        && !transfers::repository::spec_of(&transfer)?.undoing;
+    Ok(if retired {
+        Hold::Retired(id)
+    } else {
+        Hold::Wait(id)
+    })
+}
+
+/// Diz, no próprio deploy, por que ele não sai da fila.
+async fn note_waiting(ctx: &AppContext, run: &deploy_runs::Model, transfer: i64) -> AppResult<()> {
+    let reason = format!(
+        "Esperando a migração #{transfer}, que usa este projeto: ele sobe quando ela for decidida \
+         na tela Migrações"
+    );
+    if run.error.as_deref() == Some(reason.as_str()) {
+        return Ok(());
+    }
+    let noted = runs::transition(
+        &ctx.db,
+        run.id,
+        &[RunStatus::Queued],
+        RunStatus::Queued,
+        Change {
+            error: Some(Some(reason)),
+            ..Change::default()
+        },
+    )
+    .await?;
+    if noted {
+        events::publish_run(ctx, run.id).await;
+    }
+    Ok(())
+}
+
 /// Devolve o deploy à espera da próxima abertura da janela.
 async fn reschedule(
     ctx: &AppContext,
@@ -765,6 +828,34 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
         if runs::running_on(&ctx.db, target.id).await? {
             continue;
         }
+        // A limpeza do resíduo mexe na pasta do projeto: o deploy espera.
+        if target
+            .probe_id
+            .is_some_and(|id| prune_jobs::running(ctx, HostKey::agent(id), &target.project))
+        {
+            continue;
+        }
+        match held_by_transfer(&ctx.db, &target).await? {
+            Hold::Free => {}
+            // Quem sabe quando ele pode subir é a migração.
+            Hold::Wait(transfer) => {
+                note_waiting(ctx, &run, transfer).await?;
+                continue;
+            }
+            Hold::Retired(transfer) => {
+                fail(
+                    ctx,
+                    run.id,
+                    RunStatus::Failed,
+                    format!(
+                        "A migração #{transfer} derrubou este projeto e o guardou: aponte o alvo \
+                         para o destino na tela Migrações e publique de novo"
+                    ),
+                )
+                .await?;
+                continue;
+            }
+        }
         if let Some(after) = run.after_run_id {
             match runs::find_without_log(&ctx.db, after).await {
                 Ok(upstream) => {
@@ -848,11 +939,28 @@ pub async fn dispatch(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> 
             RunStatus::Running,
             Change {
                 started: true,
+                // O motivo de uma espera que acabou.
+                error: Some(None),
                 ..Change::default()
             },
         )
         .await?
         {
+            // De novo, já como `running`: a migração que começou nesse meio vê
+            // este deploy, ou é vista aqui.
+            if !matches!(held_by_transfer(&ctx.db, &target).await, Ok(Hold::Free)) {
+                // O motivo é anotado na volta seguinte do despachante.
+                runs::transition(
+                    &ctx.db,
+                    run.id,
+                    &[RunStatus::Running],
+                    RunStatus::Queued,
+                    Change::default(),
+                )
+                .await?;
+                events::publish_run(ctx, run.id).await;
+                continue;
+            }
             events::publish_run(ctx, run.id).await;
             started += 1;
             let ctx = ctx.clone();

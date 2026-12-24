@@ -1316,3 +1316,48 @@ async fn completo_no_postgres_com_logs_a_parte() {
     assert_eq!(linhas, 1);
     assert!(novo > depois, "o id {depois} foi reaproveitado: {novo}");
 }
+
+/// Um backup de antes de o prazo existir não pode devolvê-lo ao padrão: a
+/// purga seguinte apagaria o histórico que acabou de voltar.
+#[tokio::test]
+#[serial]
+async fn completo_mantem_o_maior_prazo_do_historico_e_recomeca_a_carencia() {
+    use netmonitor_core::models::system_settings;
+    use netmonitor_nucleo::services::maintenance::history_retention;
+
+    request_with_config::<App, _, _>(RequestConfig::default(), |mut request, ctx| async move {
+        let session = prepare_data::init_user_login(&request, &ctx).await;
+        let (header, value) = prepare_data::auth_header(&session.token);
+        request.add_header(header, value);
+        let antigo = request.get("/api/backup/full").await.as_bytes().to_vec();
+
+        let salvo = request
+            .put("/api/settings/history-retention")
+            .json(&serde_json::json!({ "monitorHourlyDays": 365, "logTemplatesDays": 90 }))
+            .await;
+        assert_eq!(salvo.status_code(), 200, "{}", salvo.text());
+        let vencida = Utc::now() - chrono::Duration::days(30);
+        system_settings::Model::set(
+            &ctx.db,
+            history_retention::GRACE_KEY,
+            Some(serde_json::json!({ "since": vencida }).to_string()),
+        )
+        .await
+        .unwrap();
+        let agora: serde_json::Value = request.get("/api/settings/history-retention").await.json();
+        assert!(agora["cleanup"].is_null(), "a carência já tinha acabado");
+
+        let restaurado = request
+            .post("/api/backup/restore")
+            .bytes(antigo.into())
+            .await;
+        assert_eq!(restaurado.status_code(), 200, "{}", restaurado.text());
+        assert!(restaurado.text().contains("maiores prazos"));
+
+        let depois: serde_json::Value = request.get("/api/settings/history-retention").await.json();
+        assert_eq!(depois["monitorHourlyDays"], 365);
+        assert_eq!(depois["logTemplatesDays"], 120);
+        assert!(depois["cleanup"]["startsAt"].is_string(), "{depois}");
+    })
+    .await;
+}

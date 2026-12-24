@@ -12,8 +12,10 @@ abstract final class SessionScopedStore {
 
   static void remove(String key) => platformSessionRemove(key);
 
-  /// Avisa quando outra aba do navegador apaga a sessão gravada ("Sair").
-  /// Devolve quem desfaz a assinatura; no Android não há outra aba.
-  static void Function() onPersistentSessionCleared(void Function() listener) =>
-      platformOnPersistentSessionCleared(listener);
+  /// Avisa quando outra aba do navegador muda a sessão gravada: `null` quando
+  /// ela saiu, ou o token novo (renovado, ou de quem entrou). Devolve quem
+  /// desfaz a assinatura; no Android não há outra aba.
+  static void Function() onPersistentSessionChanged(
+    void Function(String? token) listener,
+  ) => platformOnPersistentSessionChanged(listener);
 }

@@ -126,6 +126,9 @@ pub struct VpnPeerListItem {
     /// O IP cadastrado no dispositivo está ausente ou fora da faixa da VPN: o
     /// túnel não funciona até ele ser corrigido lá.
     pub address_misplaced: bool,
+    /// O agente NetMonitor instalado no dispositivo, que perde a central junto
+    /// com o acesso à VPN.
+    pub agent_name: Option<String>,
     /// `null` quando o dispositivo do peer já foi removido — a linha continua
     /// aparecendo para que o operador consiga revogá-la.
     #[ts(as = "Option<VpnPeerDeviceView>")]
@@ -254,6 +257,10 @@ mod tests {
             last_connection_status: None,
             created_at: now.into(),
             updated_at: now.into(),
+            expires_at: None,
+            suspended_at: None,
+            paused_monitor_ids: None,
+            resumed_at: None,
         }
     }
 

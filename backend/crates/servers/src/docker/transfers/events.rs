@@ -96,6 +96,12 @@ pub enum Moment {
     /// O destino está no ar: falta decidir sobre a origem.
     TargetUp,
     Failed,
+    /// Cancelada, mas a origem ainda não voltou.
+    CancelIncomplete,
+    /// O "Desfazer" parou no meio.
+    UndoStuck,
+    /// A origem voltou, mas o destino pode estar rodando também.
+    BothMayRun,
     /// O prazo da origem guardada venceu.
     RetentionExpired,
 }
@@ -126,6 +132,36 @@ pub fn message(moment: Moment, transfer: &docker_transfers::Model) -> Notificati
             format!(
                 "{what}: {}",
                 transfer.error.as_deref().unwrap_or("erro desconhecido")
+            ),
+            Severity::Critical,
+        ),
+        Moment::CancelIncomplete => (
+            format!(
+                "Cancelada, mas a origem não voltou: {}",
+                transfer.source_ref
+            ),
+            format!(
+                "{what}: {}",
+                transfer.error.as_deref().unwrap_or("confira a origem")
+            ),
+            Severity::Critical,
+        ),
+        Moment::UndoStuck => (
+            format!("Desfazer pela metade: {}", transfer.target_project),
+            format!(
+                "{what}: {}",
+                transfer
+                    .error
+                    .as_deref()
+                    .unwrap_or("confira os dois servidores")
+            ),
+            Severity::Critical,
+        ),
+        Moment::BothMayRun => (
+            format!("Duas cópias podem estar no ar: {}", transfer.target_project),
+            format!(
+                "{what}: {}",
+                transfer.error.as_deref().unwrap_or("confira o destino")
             ),
             Severity::Critical,
         ),

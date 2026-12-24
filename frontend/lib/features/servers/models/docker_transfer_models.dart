@@ -100,8 +100,20 @@ class DockerTransferSpec {
     this.volumes = const <DockerTransferVolume>[],
     this.images = const <DockerTransferImage>[],
     this.networks = const <String>[],
+    this.pending,
+    this.undoing = false,
+    this.targetGone = false,
   });
 
+  /// Um "Desfazer" começou e não terminou.
+  final bool undoing;
+
+  /// O "Desfazer" já tirou o destino do ar.
+  final bool targetGone;
+
+  /// O que a central ainda tenta numa que falhou ou foi cancelada:
+  /// `source_return`, `target_cleanup` ou `source_lost`.
+  final String? pending;
   final List<String> services;
   final List<DockerTransferSourceContainer> containers;
   final List<DockerTransferVolume> volumes;
@@ -133,6 +145,9 @@ class DockerTransferSpec {
             .map((network) => (network['name'] as String?) ?? '')
             .where((name) => name.isNotEmpty)
             .toList(growable: false),
+        pending: json['pending'] as String?,
+        undoing: json['undoing'] == true,
+        targetGone: json['targetGone'] == true,
       );
 }
 

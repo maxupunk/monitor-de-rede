@@ -54,8 +54,8 @@ docker compose run --rm netmonitor-init show
 ```
 
 Guarde a `encryption_key` junto do backup do banco. Ela cifra as senhas de
-equipamentos, as chaves da VPN, os destinos de backup, a chave do GitHub App e
-o `.env` dos deploys: um banco restaurado sem ela fica com esses dados
+equipamentos, as chaves da VPN, os destinos de backup, a chave do GitHub App, as
+chaves de API da IA e o `.env` dos deploys: um banco restaurado sem ela fica com esses dados
 ilegíveis. `docker compose down -v` apaga **os volumes** — banco, segredos e
 stacks juntos; `docker compose down` sozinho não apaga nada.
 
@@ -190,7 +190,10 @@ Outras variáveis úteis da central: `RETENTION_MONITOR_RESULTS_DAYS` (14),
 chegar à central), `AGENT_IMAGE`, `TELEMETRY_ENABLED`, `OUI_AUTO_UPDATE`,
 `OUI_SOURCES`, `PORT_SCAN_MAX_CONCURRENCY` e `SNMP_DISCOVERY_TIMEOUT_MS`.
 Credenciais SNMP e canais de notificação não vêm do ambiente: são cadastrados
-na interface.
+na interface. Também é lá (**Configurações → Sistema**) que se ajusta por quanto
+tempo guardar o histórico por hora dos monitores e os padrões de log que
+pararam de aparecer (120 dias cada; o que passa do prazo é apagado em
+definitivo).
 
 Confira o resultado da mescla com `docker compose config`.
 

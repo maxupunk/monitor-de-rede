@@ -17,6 +17,7 @@ use netmonitor_core::cluster::{leadership::Leadership, Coordination};
 
 use netmonitor_nucleo::{
     services::agents::hub::AgentHub,
+    services::auth::stream_ticket::StreamTickets,
     services::events::{EventBus, Interests, Presence},
     services::monitoring::checkers::ping::PingClientCell,
 };
@@ -61,6 +62,8 @@ pub fn install(ctx: &AppContext) {
     // Quem está com o NetMonitor aberto (stream SSE): decide se um pedido de
     // aprovação da IA vira notificação no celular.
     Presence::install(ctx);
+    // Os bilhetes que já abriram um stream neste processo.
+    StreamTickets::install(ctx);
     // O que as abas estão olhando: decide se os agentes mandam o estado ao
     // vivo do Docker (ARQ-05).
     Interests::install(ctx);
@@ -89,7 +92,8 @@ pub fn install(ctx: &AppContext) {
         .insert(crate::registries::servers_central());
     // O que as áreas fazem no ciclo do scheduler e na purga (registro de
     // rotinas) e os monitores que elas executam em grupo (o SNMP).
-    ctx.shared_store.insert(crate::registries::area_routines());
+    ctx.shared_store
+        .insert(crate::registries::area_routines(&ctx.shared_store));
     ctx.shared_store.insert(crate::registries::image_stores());
     ctx.shared_store.insert(crate::registries::monitor_groups());
     // As políticas das áreas opcionais (o que desligar cada uma implica).

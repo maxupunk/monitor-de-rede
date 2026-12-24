@@ -4,20 +4,126 @@
 //! mudado desde a emissão: a conta existe, está ativa e a senha é a mesma. O
 //! guarda das rotas de negócio e os handlers de `/api/auth` passam por aqui.
 
-use std::sync::Arc;
+use std::{ops::Deref, str::FromStr, sync::Arc, time::Duration};
 
+use chrono::{DateTime, Utc};
 use loco_rs::{auth::jwt::UserClaims, model::ModelError};
 use netmonitor_core::{
-    events::{access_change_for, EncodedEvent, EventBus},
+    events::{access_change_for, EncodedEvent, EventBus, KEPT_SESSION_FIELD},
     roles::{ACCESS_UPDATED_EVENT, REVOKED_ROLE},
 };
 use sea_orm::ConnectionTrait;
 use tokio::sync::broadcast::{error::RecvError, Receiver};
 
 use crate::{
-    models::users,
-    services::shared::errors::{AppError, AppResult},
+    models::users::{self, session_id_of, session_needs_renewal, signed_in_at},
+    services::{
+        shared::{
+            crypto::sha256_hex,
+            errors::{AppError, AppResult},
+        },
+        users::Role,
+    },
 };
+
+/// Quanto dura uma conexão de stream, no máximo. O painel que fica aberto
+/// semanas não faz outra requisição: reconectar uma vez por dia é o que renova
+/// a sessão dele, sem temporizador na tela, e o que limita um stream aberto com
+/// um token que já venceu.
+pub const STREAM_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Cabeçalho da resposta com o token renovado da sessão em uso.
+pub const RENEWED_TOKEN_HEADER: &str = "x-session-token";
+
+/// A sessão que o guarda validou, para o handler que precisa dela depois (os
+/// streams). O guarda a põe na requisição, venha ela do token ou do bilhete.
+#[derive(Clone)]
+pub struct SessionClaims(Arc<UserClaims>);
+
+impl SessionClaims {
+    #[must_use]
+    pub fn new(claims: UserClaims) -> Self {
+        Self(Arc::new(claims))
+    }
+}
+
+impl Deref for SessionClaims {
+    type Target = UserClaims;
+
+    fn deref(&self) -> &UserClaims {
+        &self.0
+    }
+}
+
+/// A identidade da sessão dona do token.
+///
+/// O token de antes do `sid` ganha um derivado do próprio conteúdo, sempre o
+/// mesmo: a conexão aberta com ele, o token que o renovou e o de cada aba que o
+/// guardava são a mesma sessão, e a troca da própria senha poupa todos.
+#[must_use]
+pub fn session_id(claims: &UserClaims) -> String {
+    if let Some(id) = session_id_of(&claims.claims) {
+        return id.to_owned();
+    }
+    // `exp` é privado no Loco, e só sai serializado.
+    let expires_at = serde_json::to_value(claims)
+        .ok()
+        .and_then(|value| value.get("exp")?.as_u64())
+        .unwrap_or_default();
+    let mut id = sha256_hex(&format!("session:{}:{expires_at}", claims.pid));
+    id.truncate(32);
+    id
+}
+
+/// O token novo da sessão em uso, quando já é hora; `None` se ainda não é, ou
+/// se o papel do usuário deixou de valer. `user` é o de [`user_of`]: conta
+/// desativada ou senha trocada nem chega aqui.
+///
+/// Sem isto, quem usa o sistema todo dia era deslogado aos sete dias. A sessão
+/// parada continua vencendo no prazo do token (`auth.jwt.expiration`).
+#[must_use]
+pub fn renewed_token(
+    ctx: &loco_rs::app::AppContext,
+    user: &users::Model,
+    claims: &UserClaims,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let jwt = ctx.config.get_jwt_config().ok()?;
+    if !session_needs_renewal(&claims.claims, jwt.expiration, now)
+        || Role::from_str(&user.role).is_err()
+    {
+        return None;
+    }
+    match continued_token(ctx, user, claims, signed_in_at(&claims.claims, now)) {
+        Ok(token) => Some(token),
+        Err(error) => {
+            tracing::error!(%error, user_pid = %user.pid, "falha ao renovar a sessão");
+            None
+        }
+    }
+}
+
+/// Um token novo para a mesma sessão de `claims`; `signed_in_at` é quando a
+/// pessoa provou a senha pela última vez.
+///
+/// # Errors
+///
+/// Falta da configuração do JWT ou falha ao assinar.
+pub fn continued_token(
+    ctx: &loco_rs::app::AppContext,
+    user: &users::Model,
+    claims: &UserClaims,
+    signed_in_at: i64,
+) -> AppResult<String> {
+    let jwt = ctx.config.get_jwt_config().map_err(AppError::from)?;
+    user.generate_jwt_for_session(
+        &jwt.secret,
+        jwt.expiration,
+        &session_id(claims),
+        signed_in_at,
+    )
+    .map_err(super::setup::map_model_error)
+}
 
 /// O usuário do token.
 ///
@@ -51,10 +157,22 @@ pub async fn user_of<C: ConnectionTrait>(db: &C, claims: &UserClaims) -> AppResu
     Ok(user)
 }
 
-/// Espera a sessão acabar — para o stream que não passa pelo barramento de
-/// domínio (o live tail dos logs) fechar junto com ela. Quem se atrasou pode
-/// ter perdido o aviso e confere o token de novo.
+/// Espera a hora de fechar o stream que não passa pelo barramento de domínio (o
+/// live tail dos logs): o token dele deixou de valer, ou deu
+/// [`STREAM_LIFETIME`]. Quem se atrasou pode ter perdido o aviso e confere o
+/// token de novo.
 pub async fn until_end<C: ConnectionTrait>(
+    db: &C,
+    claims: &UserClaims,
+    user_id: i64,
+    events: Receiver<Arc<EncodedEvent>>,
+) {
+    let _ = tokio::time::timeout(STREAM_LIFETIME, until_revoked(db, claims, user_id, events)).await;
+}
+
+/// Vale também para o aviso que poupa esta sessão (`KEPT_SESSION_FIELD`): o
+/// token com que o stream abriu é o de antes da troca da senha.
+async fn until_revoked<C: ConnectionTrait>(
     db: &C,
     claims: &UserClaims,
     user_id: i64,
@@ -101,6 +219,17 @@ impl SessionEnd {
 /// e fecha, e a tela volta para o login. As requisições já são recusadas por
 /// [`user_of`].
 pub fn announce_end(ctx: &loco_rs::app::AppContext, user_id: i64, reason: SessionEnd) {
+    announce_end_except(ctx, user_id, reason, None);
+}
+
+/// [`announce_end`] que não avisa a sessão `kept` — a de quem trocou a própria
+/// senha: os streams dela fecham calados, e a tela reconecta com o token novo.
+pub fn announce_end_except(
+    ctx: &loco_rs::app::AppContext,
+    user_id: i64,
+    reason: SessionEnd,
+    kept: Option<&str>,
+) {
     if let Ok(bus) = EventBus::from_context(ctx) {
         bus.publish_ephemeral(
             ACCESS_UPDATED_EVENT,
@@ -109,6 +238,7 @@ pub fn announce_end(ctx: &loco_rs::app::AppContext, user_id: i64, reason: Sessio
                 "role": REVOKED_ROLE,
                 "areaRoles": {},
                 "reason": reason.id(),
+                KEPT_SESSION_FIELD: kept,
             }),
         );
     }
@@ -130,7 +260,6 @@ pub(crate) fn claims_for_tests(user: &users::Model) -> UserClaims {
 mod tests {
     use super::*;
     use sea_orm::{ActiveModelTrait, DatabaseConnection, IntoActiveModel, Set};
-    use std::time::Duration;
 
     async fn banco() -> DatabaseConnection {
         use crate::test_schema::{MigratorTrait, TestMigrator};
@@ -189,6 +318,25 @@ mod tests {
         acesso(&bus, user.id, REVOKED_ROLE);
         let fim = until_end(&db, &claims, user.id, events);
         assert!(tokio::time::timeout(espera, fim).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_troca_da_propria_senha_fecha_o_stream_da_mesma_sessao() {
+        let db = banco().await;
+        let (user, claims) = sessao(&db).await;
+        let bus = EventBus::create();
+        let events = bus.subscribe_encoded();
+        bus.publish_ephemeral(
+            ACCESS_UPDATED_EVENT,
+            serde_json::json!({
+                "userId": user.id, "role": REVOKED_ROLE, "areaRoles": {},
+                KEPT_SESSION_FIELD: session_id(&claims),
+            }),
+        );
+        let fim = until_end(&db, &claims, user.id, events);
+        assert!(tokio::time::timeout(Duration::from_millis(200), fim)
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

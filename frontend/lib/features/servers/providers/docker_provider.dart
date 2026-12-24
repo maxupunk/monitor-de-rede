@@ -26,11 +26,9 @@ const Duration dockerLifecycleTimeout = Duration(minutes: 4);
 /// 15 s padrão, a tela desistia antes da resposta (ou do motivo da falha).
 const Duration dockerQueryTimeout = Duration(seconds: 30);
 
-/// Limpeza do resíduo (ADR 032): a prévia mede a pasta inteira no servidor
-/// (a central espera 12 min) e a remoção pode apagar milhares de arquivos (35
-/// min). A primeira ainda entrega a imagem auxiliar ao host.
+/// A prévia da limpeza do resíduo (ADR 032) mede a pasta inteira no servidor (a
+/// central espera 12 min) e, na primeira vez, entrega a imagem auxiliar ao host.
 const Duration dockerPrunePlanTimeout = Duration(minutes: 15);
-const Duration dockerPruneTimeout = Duration(minutes: 40);
 
 /// O que a operação diz depois de uma queda do SSE: o fim dela pode ter
 /// passado nesse meio, e não é reenviado.
@@ -452,8 +450,9 @@ class DockerHostApi {
     return ProjectPrunePlan.fromJson(asJsonMap(raw));
   }
 
-  /// Remove o resíduo da prévia aprovada ([token]), com o nome digitado.
-  Future<ProjectPruneOutcome> projectPrune(
+  /// Começa a remover o resíduo da prévia aprovada ([token]), com o nome
+  /// digitado. O andamento e o resultado chegam pelo SSE.
+  Future<ProjectPruneRun> projectPrune(
     String project, {
     required String token,
     required String confirm,
@@ -461,9 +460,9 @@ class DockerHostApi {
     final raw = await _api.post<Map<String, dynamic>>(
       '$_base/compose/${Uri.encodeComponent(project)}/prune',
       data: <String, dynamic>{'token': token, 'confirm': confirm},
-      timeout: dockerPruneTimeout,
+      timeout: dockerQueryTimeout,
     );
-    return ProjectPruneOutcome.fromJson(asJsonMap(raw));
+    return ProjectPruneRun.fromJson(asJsonMap(raw));
   }
 
   Future<HostHistoryResponse> hostHistory(String range) async {
@@ -805,8 +804,8 @@ class DockerNotifier extends Notifier<DockerState> {
   Future<ProjectPrunePlan> fetchProjectPrunePlan(String project) =>
       apiFor().projectPrunePlan(project);
 
-  /// Remove o resíduo da prévia aprovada. Lança o erro da API.
-  Future<ProjectPruneOutcome> pruneProject(
+  /// Começa a limpeza da prévia aprovada. Lança o erro da API.
+  Future<ProjectPruneRun> pruneProject(
     String project, {
     required String token,
     required String confirm,

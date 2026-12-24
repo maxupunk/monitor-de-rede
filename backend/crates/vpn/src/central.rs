@@ -40,6 +40,15 @@ pub trait CentralServices: Send + Sync {
         reason: &str,
     ) -> AppResult<()>;
 
+    /// Fecha na hora os alertas abertos de um escopo que deixou de ser
+    /// observado (o túnel desligado de propósito e os monitores dele).
+    async fn close_alert_scope(
+        &self,
+        ctx: &AppContext,
+        scope_key: &str,
+        reason: &str,
+    ) -> AppResult<usize>;
+
     /// O dispositivo do peer como as telas da VPN o mostram — sem o próprio
     /// vínculo de VPN. `None` quando não serializa.
     async fn present_device(

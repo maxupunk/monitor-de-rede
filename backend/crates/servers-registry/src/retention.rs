@@ -30,7 +30,7 @@ use netmonitor_core::{
     },
 };
 
-use netmonitor_servers::deploys::usage::{images_in_use, ImagesInUse};
+use netmonitor_servers::deploys::usage::images_in_use;
 
 use crate::{catalog, digest::Digest, events, manifest, scan, settings, storage};
 
@@ -57,7 +57,6 @@ async fn collect_repository(
     db: &DatabaseConnection,
     repository_id: i64,
     keep_versions: usize,
-    usage: &ImagesInUse,
     grace: DateTime<Utc>,
 ) -> AppResult<()> {
     let txn = begin_write(db).await?;
@@ -65,6 +64,9 @@ async fn collect_repository(
         Err(AppError::NotFound(_)) => return Ok(()),
         locked => locked?,
     };
+    // Lido com o repositório travado: o uso é por nome, e o nome muda junto com
+    // o identificador da aplicação. Lido antes, a versão no ar pareceria solta.
+    let usage = images_in_use(&txn).await?;
     let tags = registry_tags::Entity::find()
         .filter(registry_tags::Column::RepositoryId.eq(repo.id))
         .all(&txn)
@@ -175,11 +177,10 @@ pub async fn collect(ctx: &AppContext) -> AppResult<u64> {
     )?;
     let db = &ctx.db;
     let keep_versions = settings::load(db).await?.keep_versions as usize;
-    let usage = images_in_use(db).await?;
     let grace = Utc::now() - Duration::hours(GRACE_HOURS);
 
     for repo in registry_repositories::Entity::find().all(db).await? {
-        collect_repository(db, repo.id, keep_versions, &usage, grace).await?;
+        collect_repository(db, repo.id, keep_versions, grace).await?;
     }
 
     // Envios abandonados.

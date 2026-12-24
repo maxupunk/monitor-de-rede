@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 use tokio::{sync::Semaphore, task::JoinHandle};
 
 use super::{
-    events,
+    events, failure_notice,
     model::{ScheduledTaskRun, ScheduledTaskStatus, ScheduledTaskTrigger},
     schedule::Schedule,
     service::Author,
@@ -85,19 +85,50 @@ static RUN_SLOTS: LazyLock<Arc<Semaphore>> =
 /// nenhuma tarefa roda duas vezes no mesmo horário; a reconciliação do começo
 /// roda a cada vez que este processo assume.
 pub async fn run(ctx: AppContext) {
-    if let Err(error) = recover_stale_runs(&ctx.db, true).await {
-        tracing::warn!(%error, "falha ao reconciliar execuções órfãs de tarefas agendadas");
+    match close_stale_runs(&ctx.db, true).await {
+        Ok(closed) => notify_interrupted(&ctx, &closed).await,
+        Err(error) => {
+            tracing::warn!(%error, "falha ao reconciliar execuções órfãs de tarefas agendadas");
+        }
     }
     tokio::time::sleep(FIRST_TICK_DELAY).await;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        if let Err(error) = recover_stale_runs(&ctx.db, false).await {
-            tracing::warn!(%error, "falha ao reconciliar execuções travadas de tarefas agendadas");
+        match close_stale_runs(&ctx.db, false).await {
+            Ok(closed) => notify_interrupted(&ctx, &closed).await,
+            Err(error) => {
+                tracing::warn!(%error, "falha ao reconciliar execuções travadas de tarefas agendadas");
+            }
         }
         if let Err(error) = run_due(&ctx, Utc::now()).await {
             tracing::warn!(%error, "ciclo das tarefas agendadas falhou");
+        }
+    }
+}
+
+/// Avisa das execuções interrompidas, como de qualquer outra falha.
+async fn notify_interrupted(ctx: &AppContext, closed: &[scheduled_task_runs::Model]) {
+    for run in closed {
+        match scheduled_tasks::Entity::find_by_id(run.task_id)
+            .one(&ctx.db)
+            .await
+        {
+            Ok(Some(task)) => {
+                failure_notice::notify(
+                    ctx,
+                    &task,
+                    run.id,
+                    ScheduledTaskTrigger::from_db(&run.trigger),
+                    Some("A execução foi interrompida antes de terminar."),
+                )
+                .await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, task_id = run.task_id, "falha ao ler a tarefa interrompida");
+            }
         }
     }
 }
@@ -116,10 +147,15 @@ pub async fn run(ctx: AppContext) {
 /// se o dono terminar antes, o `success` dele fica; se terminar depois, o
 /// `finish` regrava por cima do `failed` com o desfecho real.
 ///
+/// Devolve as execuções encerradas, como estavam antes.
+///
 /// # Errors
 ///
 /// Propaga erro do banco.
-pub async fn recover_stale_runs(db: &DatabaseConnection, on_startup: bool) -> AppResult<u64> {
+async fn close_stale_runs(
+    db: &DatabaseConnection,
+    on_startup: bool,
+) -> AppResult<Vec<scheduled_task_runs::Model>> {
     let running = ScheduledTaskStatus::Running.as_str();
     let failed = ScheduledTaskStatus::Failed.as_str();
     let now = Utc::now();
@@ -138,7 +174,7 @@ pub async fn recover_stale_runs(db: &DatabaseConnection, on_startup: bool) -> Ap
         query = query.filter(scheduled_task_runs::Column::StartedAt.lt(cutoff));
     }
     let stale = query.all(&txn).await?;
-    let mut recovered = 0;
+    let mut recovered = Vec::new();
     for run in stale {
         if RunGuard::is_running(SCOPE, run.task_id) {
             continue;
@@ -165,12 +201,12 @@ pub async fn recover_stale_runs(db: &DatabaseConnection, on_startup: bool) -> Ap
             .filter(scheduled_tasks::Column::LastStatus.eq(running))
             .exec(&txn)
             .await?;
-        recovered += 1;
+        recovered.push(run);
     }
     txn.commit().await?;
-    if recovered > 0 {
+    if !recovered.is_empty() {
         tracing::warn!(
-            recovered,
+            recovered = recovered.len(),
             on_startup,
             "execuções órfãs de tarefas agendadas encerradas"
         );
@@ -415,8 +451,7 @@ async fn start_inner(
     let run_id = run.id;
     let ctx = ctx.clone();
     let handle = tokio::spawn(async move {
-        let _guard = guard;
-        let _permit = Arc::clone(&RUN_SLOTS)
+        let permit = Arc::clone(&RUN_SLOTS)
             .acquire_owned()
             .await
             .map_err(|_| AppError::Internal(anyhow::anyhow!("semáforo de tarefas fechado")))?;
@@ -430,6 +465,14 @@ async fn start_inner(
                 run_id,
                 "falha ao gravar o desfecho da tarefa agendada"
             );
+        }
+        // O aviso sai depois de liberar a tarefa e a vaga: um serviço de push
+        // lento não segura a próxima execução.
+        drop((permit, guard));
+        if let Ok(run) = &result {
+            if run.status == ScheduledTaskStatus::Failed {
+                failure_notice::notify(&ctx, &task, run_id, trigger, run.message.as_deref()).await;
+            }
         }
         result
     });
@@ -641,7 +684,7 @@ mod tests {
         let presa = execucao(&db, tarefa.id, ScheduledTaskStatus::Running).await;
         let concluida = execucao(&db, tarefa.id, ScheduledTaskStatus::Success).await;
 
-        assert_eq!(recover_stale_runs(&db, false).await.unwrap(), 1);
+        assert_eq!(close_stale_runs(&db, false).await.unwrap().len(), 1);
 
         let reler = |id| scheduled_task_runs::Entity::find_by_id(id).one(&db);
         let presa = reler(presa.id).await.unwrap().unwrap();
@@ -660,7 +703,7 @@ mod tests {
         );
 
         // Segunda passada: nada mais a fechar.
-        assert_eq!(recover_stale_runs(&db, false).await.unwrap(), 0);
+        assert!(close_stale_runs(&db, false).await.unwrap().is_empty());
     }
 
     #[test]

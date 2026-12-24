@@ -10,8 +10,8 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    QueryOrder, Set,
+    sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set,
 };
 
 use netmonitor_core::{
@@ -24,7 +24,10 @@ use netmonitor_core::{
     },
 };
 
-use super::{CopyMethod, TransferKind, TransferMode, TransferSpec, TransferStage, TransferStatus};
+use super::{
+    CopyMethod, PendingReturn, TransferKind, TransferMode, TransferSpec, TransferStage,
+    TransferStatus,
+};
 
 /// Uma migração a registrar.
 pub struct NewTransfer {
@@ -57,6 +60,9 @@ pub struct Change {
     /// Marca o começo (`started_at`) — a agendada que começou.
     pub started: bool,
     pub finished: bool,
+    /// Só muda se ninguém pediu o cancelamento: o destino que acabou de subir
+    /// não vence quem cancelou um instante antes.
+    pub unless_cancelling: bool,
 }
 
 fn encode_spec(spec: &TransferSpec) -> AppResult<String> {
@@ -136,7 +142,77 @@ pub async fn with_status<C: ConnectionTrait>(
         .await?)
 }
 
-/// Uma migração ativa que já usa esta origem ou este projeto de destino.
+/// O que uma ponta de migração ocupa num host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    host_key: String,
+    project: Option<String>,
+    /// Só alguns containers do projeto (o container avulso que se move).
+    partial: bool,
+    containers: Vec<String>,
+}
+
+impl Place {
+    /// As duas pontas de uma migração: a origem e o destino.
+    #[must_use]
+    pub fn both(
+        kind: TransferKind,
+        source: (&str, &str),
+        target: (&str, &str),
+        spec: &TransferSpec,
+    ) -> [Self; 2] {
+        let partial = kind == TransferKind::Container;
+        [
+            Self {
+                host_key: source.0.to_string(),
+                project: if partial {
+                    spec.source_project.clone()
+                } else {
+                    Some(source.1.to_string())
+                },
+                partial,
+                containers: spec
+                    .containers
+                    .iter()
+                    .map(|container| container.name.clone())
+                    .chain(partial.then(|| source.1.to_string()))
+                    .collect(),
+            },
+            Self {
+                host_key: target.0.to_string(),
+                project: Some(target.1.to_string()),
+                partial: false,
+                containers: Vec::new(),
+            },
+        ]
+    }
+
+    fn of(transfer: &docker_transfers::Model) -> [Self; 2] {
+        Self::both(
+            TransferKind::parse(&transfer.kind).unwrap_or(TransferKind::Project),
+            (&transfer.source_host_key, &transfer.source_ref),
+            (&transfer.target_host_key, &transfer.target_project),
+            &spec_of(transfer).unwrap_or_default(),
+        )
+    }
+
+    /// As duas mexem na mesma coisa? Dois containers diferentes do mesmo
+    /// projeto podem ir em migrações separadas.
+    fn clashes(&self, other: &Self) -> bool {
+        self.host_key == other.host_key
+            && (self
+                .containers
+                .iter()
+                .any(|name| other.containers.contains(name))
+                || (self.project.is_some()
+                    && self.project == other.project
+                    && !(self.partial && other.partial)))
+    }
+}
+
+/// Uma migração ativa que ocupa, em qualquer das pontas, o que estas ocupam: a
+/// mesma origem, o mesmo destino ou a cadeia (o destino de uma é a origem da
+/// outra).
 ///
 /// # Errors
 ///
@@ -144,19 +220,16 @@ pub async fn with_status<C: ConnectionTrait>(
 pub async fn active_conflict<C: ConnectionTrait>(
     db: &C,
     except: Option<i64>,
-    source_host_key: &str,
-    source_ref: &str,
-    target_host_key: &str,
-    target_project: &str,
+    places: &[Place; 2],
 ) -> AppResult<Option<docker_transfers::Model>> {
     Ok(with_status(db, &TransferStatus::ACTIVE)
         .await?
         .into_iter()
         .filter(|transfer| Some(transfer.id) != except)
         .find(|transfer| {
-            (transfer.source_host_key == source_host_key && transfer.source_ref == source_ref)
-                || (transfer.target_host_key == target_host_key
-                    && transfer.target_project == target_project)
+            Place::of(transfer)
+                .iter()
+                .any(|theirs| places.iter().any(|ours| ours.clashes(theirs)))
         }))
 }
 
@@ -169,6 +242,10 @@ struct Held {
     host_key: String,
     names: Vec<String>,
     project: Option<String>,
+    /// O projeto de onde saiu um container avulso.
+    folder_of: Option<String>,
+    /// Ligar um container parado aqui não põe uma segunda cópia no ar.
+    may_start: bool,
 }
 
 impl HeldContainers {
@@ -188,11 +265,11 @@ impl HeldContainers {
             .all(db)
             .await?
         {
-            let names = spec_of(&transfer)
-                .unwrap_or_default()
+            let spec = spec_of(&transfer).unwrap_or_default();
+            let names = spec
                 .containers
-                .into_iter()
-                .map(|container| container.name)
+                .iter()
+                .map(|container| container.name.clone())
                 .collect();
             held.push(Held {
                 transfer: transfer.id,
@@ -200,13 +277,23 @@ impl HeldContainers {
                 names,
                 project: (transfer.kind == TransferKind::Project.as_str())
                     .then_some(transfer.source_ref),
+                folder_of: spec.source_project,
+                // No Clonar a origem segue atendendo até ser derrubada.
+                may_start: transfer.mode == TransferMode::Clone.as_str()
+                    && transfer.status != TransferStatus::SourceRetired.as_str(),
             });
-            if transfer.status != TransferStatus::SourceRetired.as_str() {
+            // Durante o "Desfazer" ele volta a contar.
+            if transfer.status != TransferStatus::SourceRetired.as_str() || spec.undoing {
                 held.push(Held {
                     transfer: transfer.id,
                     host_key: transfer.target_host_key,
                     names: Vec::new(),
                     project: Some(transfer.target_project),
+                    folder_of: None,
+                    // O destino está no ar, à espera da decisão.
+                    may_start: transfer.status == TransferStatus::AwaitingDecision.as_str()
+                        && !spec.undoing
+                        && !spec.target_gone,
                 });
             }
         }
@@ -226,15 +313,61 @@ impl HeldContainers {
         container: &str,
         project: Option<&str>,
     ) -> Option<i64> {
+        self.matching(probe_id, container, project)
+            .next()
+            .map(|held| held.transfer)
+    }
+
+    fn matching<'a>(
+        &'a self,
+        probe_id: i64,
+        container: &'a str,
+        project: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a Held> {
+        let host_key = HostKey::agent(probe_id).to_string();
+        self.0.iter().filter(move |held| {
+            held.host_key == host_key
+                && (held.names.iter().any(|name| name == container)
+                    || (project.is_some() && held.project.as_deref() == project))
+        })
+    }
+
+    /// A migração que mexe na pasta deste projeto — inclusive a que move só um
+    /// container dele.
+    #[must_use]
+    pub fn transfer_of_project(&self, probe_id: i64, project: &str) -> Option<i64> {
         let host_key = HostKey::agent(probe_id).to_string();
         self.0
             .iter()
             .filter(|held| held.host_key == host_key)
             .find(|held| {
-                held.names.iter().any(|name| name == container)
-                    || (project.is_some() && held.project.as_deref() == project)
+                held.project.as_deref() == Some(project)
+                    || held.folder_of.as_deref() == Some(project)
             })
             .map(|held| held.transfer)
+    }
+
+    /// Recusa ligar um container parado que uma migração usa: seria a segunda
+    /// cópia no ar.
+    ///
+    /// # Errors
+    ///
+    /// `409` com a migração.
+    pub fn refuse_start(
+        &self,
+        probe_id: i64,
+        container: &str,
+        project: Option<&str>,
+    ) -> AppResult<()> {
+        self.matching(probe_id, container, project)
+            .find(|held| !held.may_start)
+            .map_or(Ok(()), |held| {
+                let transfer = held.transfer;
+                Err(AppError::conflict(format!(
+                    "A migração #{transfer} mantém '{container}' parado: ligá-lo poria duas cópias \
+                     no ar. Decida pela tela Migrações"
+                )))
+            })
     }
 
     /// Recusa recriar um container que uma migração usa.
@@ -318,10 +451,72 @@ pub async fn transition<C: ConnectionTrait>(
     if change.finished {
         update = update.col_expr(docker_transfers::Column::FinishedAt, Expr::value(Some(now)));
     }
+    if change.unless_cancelling {
+        update = update.filter(not_cancelling());
+    }
     Ok(update.exec(db).await?.rows_affected == 1)
 }
 
-/// Grava a etapa em curso (sem mudar o estado).
+/// Ninguém pediu o cancelamento. A etapa vazia (`NULL`) também conta.
+fn not_cancelling() -> Condition {
+    Condition::any()
+        .add(docker_transfers::Column::Stage.is_null())
+        .add(docker_transfers::Column::Stage.ne(TransferStage::Cancelling.as_str()))
+}
+
+/// O cancelamento desta migração foi pedido?
+#[must_use]
+pub fn cancel_requested(transfer: &docker_transfers::Model) -> bool {
+    transfer.stage.as_deref() == Some(TransferStage::Cancelling.as_str())
+}
+
+/// Como [`cancel_requested`], lendo só a etapa.
+///
+/// # Errors
+///
+/// Banco.
+pub async fn is_cancelling<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<bool> {
+    let stage: Option<Option<String>> = docker_transfers::Entity::find_by_id(id)
+        .select_only()
+        .column(docker_transfers::Column::Stage)
+        .into_tuple()
+        .one(db)
+        .await?;
+    Ok(stage.flatten().as_deref() == Some(TransferStage::Cancelling.as_str()))
+}
+
+/// Grava o pedido de cancelar uma migração em andamento que ainda não falhou.
+/// Não mexe no sinal de vida: a que ficou sem quem a execute continua velha, e
+/// a rotina a devolve.
+///
+/// # Errors
+///
+/// Banco. `Ok(false)` quando o pedido já existia ou ela mudou de estado.
+pub async fn request_cancel<C: ConnectionTrait>(
+    db: &C,
+    id: i64,
+    user: Option<&str>,
+) -> AppResult<bool> {
+    let result = docker_transfers::Entity::update_many()
+        .col_expr(
+            docker_transfers::Column::Stage,
+            Expr::value(Some(TransferStage::Cancelling.as_str())),
+        )
+        .col_expr(
+            docker_transfers::Column::DecidedBy,
+            Expr::value(user.map(|name| name.chars().take(120).collect::<String>())),
+        )
+        .filter(docker_transfers::Column::Id.eq(id))
+        .filter(docker_transfers::Column::Status.eq(TransferStatus::Running.as_str()))
+        .filter(docker_transfers::Column::FinishedAt.is_null())
+        .filter(not_cancelling())
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected == 1)
+}
+
+/// Grava a etapa em curso (sem mudar o estado). O cancelamento pedido não é
+/// apagado por uma etapa que ainda ia começar.
 ///
 /// # Errors
 ///
@@ -334,6 +529,7 @@ pub async fn set_stage<C: ConnectionTrait>(db: &C, id: i64, stage: TransferStage
         )
         .col_expr(docker_transfers::Column::UpdatedAt, Expr::value(Utc::now()))
         .filter(docker_transfers::Column::Id.eq(id))
+        .filter(not_cancelling())
         .exec(db)
         .await?;
     Ok(())
@@ -403,6 +599,77 @@ pub async fn save_spec<C: ConnectionTrait>(db: &C, id: i64, spec: &TransferSpec)
     Ok(())
 }
 
+/// Anota que o `stop` de um container da origem vai ser pedido: sem a resposta
+/// dele, um container visto rodando ainda pode parar.
+///
+/// # Errors
+///
+/// Banco ou JSON corrompido.
+pub async fn note_stop<C: ConnectionTrait>(
+    db: &C,
+    id: i64,
+    container: &str,
+    at: DateTime<Utc>,
+) -> AppResult<()> {
+    edit_spec(db, id, |spec| {
+        spec.stops.insert(container.to_string(), at.to_rfc3339());
+    })
+    .await
+}
+
+/// Em que pé a migração está: `(estado, cancelamento pedido)`, sem ler o resto.
+///
+/// # Errors
+///
+/// `404`; banco; estado desconhecido.
+pub async fn standing<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<(TransferStatus, bool)> {
+    let (status, stage): (String, Option<String>) = docker_transfers::Entity::find_by_id(id)
+        .select_only()
+        .column(docker_transfers::Column::Status)
+        .column(docker_transfers::Column::Stage)
+        .into_tuple()
+        .one(db)
+        .await?
+        .ok_or_else(|| AppError::not_found("Migração não encontrada"))?;
+    Ok((
+        TransferStatus::parse(&status)?,
+        stage.as_deref() == Some(TransferStage::Cancelling.as_str()),
+    ))
+}
+
+/// Muda o que a migração faz, relendo-a antes.
+///
+/// # Errors
+///
+/// Banco ou JSON corrompido.
+pub async fn edit_spec<C: ConnectionTrait>(
+    db: &C,
+    id: i64,
+    change: impl FnOnce(&mut TransferSpec),
+) -> AppResult<()> {
+    let mut spec = spec_of(&find(db, id).await?)?;
+    change(&mut spec);
+    save_spec(db, id, &spec).await
+}
+
+/// Grava o que ainda falta para encerrar.
+///
+/// # Errors
+///
+/// Banco ou JSON corrompido.
+pub async fn set_pending<C: ConnectionTrait>(
+    db: &C,
+    id: i64,
+    pending: Option<PendingReturn>,
+) -> AppResult<()> {
+    let mut spec = spec_of(&find(db, id).await?)?;
+    if spec.pending == pending {
+        return Ok(());
+    }
+    spec.pending = pending;
+    save_spec(db, id, &spec).await
+}
+
 /// Grava o que copiar (a imagem que passou a ir pela central) e o compose
 /// (as imagens fixadas pelo nome).
 ///
@@ -435,12 +702,13 @@ pub async fn save_plan<C: ConnectionTrait>(
 /// # Errors
 ///
 /// Banco.
-pub async fn mark_reminded<C: ConnectionTrait>(db: &C, id: i64) -> AppResult<()> {
+pub async fn mark_reminded<C: ConnectionTrait>(
+    db: &C,
+    id: i64,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
     docker_transfers::Entity::update_many()
-        .col_expr(
-            docker_transfers::Column::RemindedAt,
-            Expr::value(Some(Utc::now())),
-        )
+        .col_expr(docker_transfers::Column::RemindedAt, Expr::value(Some(now)))
         .filter(docker_transfers::Column::Id.eq(id))
         .exec(db)
         .await?;

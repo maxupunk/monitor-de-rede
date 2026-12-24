@@ -862,6 +862,15 @@ Cada item carrega severidade, esforço, responsável sugerido e critério de ace
     - Agente e instalação: ponte que não fica presa, autoatualização sem laço, chave de cifra conferida no boot, encerramento limpo, temporários fora do tmpfs.
     - Revisão das vistorias: backup interrompido no meio, limpeza de resíduo que poupa `include`/`env_file`, deploy único por commit e dentro da janela, coleta do registry que poupa camada em uso, alerta encerrado com a regra, reenvio por canal.
     - App: voltar do Android, sessão nova sem dados da anterior, prazos na web, releitura única do tempo real (`core/realtime/stream_resync.dart`), rascunho da Topologia.
+- [x] **Decisões pós-vistoria** 🟢 Concluído (2026-12-24)
+  - **Implementado:**
+    - Segurança: chaves de API da IA cifradas, bilhete no lugar do token na URL dos streams, trocar a própria senha, sessão que se renova até 90 dias, syslog com credencial salva e endereços do servidor só para administrador.
+    - Dados: histórico por hora e padrões de log com prazo ajustável (120 dias) e 7 dias de carência; cancelar backup e restauração (testado em PostgreSQL 18, MySQL 8.4 e MariaDB 11.4).
+    - Docker: cancelar a migração entre servidores, nenhum volume apagado sem prova da outra cópia, limpeza de resíduo em segundo plano (migração testada com dois agentes reais).
+    - Agente: protocolo 13, com entrega confirmada pela central (atualização da v1.0.24 testada).
+    - VPN e rede: peer desativado ou com validade, porta desligada de propósito separada de porta sem link.
+    - Entrega: trocar o identificador no registry, release só com CI verde, aviso de versão nova na web, push de tarefa que falhou.
+  - **Medido e não criado:** índice `pg_trgm` nos logs. Dobra o espaço e o tempo de gravação, e no volume atual a busca sem ele já é rápida.
 
 ---
 

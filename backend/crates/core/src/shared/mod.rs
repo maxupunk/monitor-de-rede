@@ -2,6 +2,7 @@
 
 pub mod backup_schedule;
 pub mod body;
+pub mod cancellation;
 pub mod cidr;
 pub mod client_addr;
 pub mod crypto;

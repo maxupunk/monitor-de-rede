@@ -8,7 +8,8 @@
 
 use chrono::{Duration, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -85,6 +86,30 @@ impl Scope {
                         .strip_prefix(prefix)
                         .is_some_and(|rest| rest.starts_with('/'))
                 })
+        })
+    }
+
+    /// O escopo com o namespace `from` trocado por `to`; `None` quando ele não
+    /// cita `from`.
+    #[must_use]
+    pub fn moved(&self, from: &str, to: &str) -> Option<Self> {
+        let mut repositories: Vec<String> = Vec::with_capacity(self.repositories.len());
+        let mut changed = false;
+        for pattern in &self.repositories {
+            let next = match pattern.strip_prefix(from) {
+                Some(rest) if rest.starts_with('/') => {
+                    changed = true;
+                    format!("{to}{rest}")
+                }
+                _ => pattern.clone(),
+            };
+            if !repositories.contains(&next) {
+                repositories.push(next);
+            }
+        }
+        changed.then(|| Self {
+            repositories,
+            actions: self.actions.clone(),
         })
     }
 
@@ -173,6 +198,32 @@ pub async fn list(
     Ok(query.all(db).await?)
 }
 
+/// Troca `from/…` por `to/…` no escopo de todos os tokens. Sem isso, o token
+/// que cita um nome liberado passaria a valer nas imagens de quem o adotar.
+///
+/// # Errors
+///
+/// Erro do banco.
+pub async fn move_scopes<C: ConnectionTrait>(db: &C, from: &str, to: &str) -> AppResult<usize> {
+    let rows = registry_tokens::Entity::find()
+        .order_by_asc(registry_tokens::Column::Id)
+        .lock_exclusive()
+        .all(db)
+        .await?;
+    let mut moved = 0;
+    for row in rows {
+        let Some(scope) = scope_of(&row).moved(from, to) else {
+            continue;
+        };
+        let mut active: registry_tokens::ActiveModel = row.into();
+        active.scopes =
+            Set(serde_json::to_value(&scope).map_err(|error| AppError::Internal(error.into()))?);
+        active.update(db).await?;
+        moved += 1;
+    }
+    Ok(moved)
+}
+
 /// Revoga. Só o dono ou o administrador (`owner = None`).
 ///
 /// # Errors
@@ -225,6 +276,22 @@ pub async fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn o_escopo_acompanha_o_nome_sem_repetir_nem_tocar_nos_parecidos() {
+        let scope = |repositories: &[&str]| Scope {
+            repositories: repositories.iter().map(ToString::to_string).collect(),
+            actions: vec![Action::Pull],
+        };
+        assert_eq!(
+            scope(&["loja/*", "mercado/*", "loja/api", "lojas/*", "*"]).moved("loja", "mercado"),
+            Some(scope(&["mercado/*", "mercado/api", "lojas/*", "*"]))
+        );
+        assert_eq!(
+            scope(&["lojas/*", "loja", "*"]).moved("loja", "mercado"),
+            None
+        );
+    }
 
     #[test]
     fn padroes_de_repositorio() {

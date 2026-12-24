@@ -37,7 +37,7 @@ use crate::{
             catalog::BackupScope,
             copies::{self, RUN_SCOPE},
             plan::{self, PLAN_ID},
-            restore as file_restore, schedule, service,
+            restore as file_restore, running, schedule, service,
         },
         events::EventBus,
         shared::{
@@ -351,6 +351,30 @@ async fn run_now(State(ctx): State<AppContext>, headers: HeaderMap) -> AppResult
         .into_response())
 }
 
+/// "Cancelar" a cópia em andamento, a pedida na tela ou a automática. O
+/// "cancelando" e o fim chegam pelo SSE.
+async fn cancel_run(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> AppResult<Response> {
+    let user = audit::authenticated_user(&ctx, &headers).await?;
+    let bus = EventBus::from_context(&ctx)?;
+    let (state, sent) = running::request_cancel(&bus, &run_id, &user.name)?;
+    if sent {
+        audit::record(
+            &ctx.db,
+            &headers,
+            AuditAction::Execute,
+            ResourceType::Backup,
+            RESOURCE,
+            "Cancelamento do backup do NetMonitor pedido",
+        )
+        .await;
+    }
+    Ok((StatusCode::ACCEPTED, Json(state)).into_response())
+}
+
 /// O destino de onde ler: o pedido ou, sem ele, o do plano.
 async fn source_destination(
     ctx: &AppContext,
@@ -430,6 +454,7 @@ pub fn routes() -> Routes {
         .add("/restore", post(restore))
         .add("/system", get(show_plan).put(update_plan))
         .add("/system/run", post(run_now))
+        .add("/system/run/{run_id}/cancel", post(cancel_run))
         .add("/system/copies", get(list_copies))
         .add("/system/copies/preview", post(preview_copy))
         .add("/system/copies/restore", post(restore_copy))

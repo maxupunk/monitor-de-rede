@@ -22,6 +22,7 @@ use crate::{
 };
 use netmonitor_core::notifications::{NotificationMessage, Severity};
 use netmonitor_core::{
+    ai::sealed_keys,
     models::system_settings,
     shared::{
         errors::{AppError, AppResult},
@@ -212,6 +213,12 @@ pub async fn schedule_loop(ctx: AppContext, drivers: Arc<dyn DriverFactory>) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
+        // Um backup antigo restaurado traz as chaves de API em claro.
+        match sealed_keys::seal_stored(&ctx.db).await {
+            Ok(true) => tracing::info!("chaves de API da IA gravadas em claro foram cifradas"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "falha ao cifrar as chaves de API da IA"),
+        }
         if let Err(error) = run_if_due(&ctx, drivers.as_ref(), Local::now()).await {
             tracing::warn!(%error, "falha ao gerar o resumo periódico da IA");
         }

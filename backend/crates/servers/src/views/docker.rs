@@ -35,6 +35,50 @@ pub struct DockerOperationAccepted {
     pub target: String,
 }
 
+/// Como está uma limpeza de resíduo (ADR 032).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub enum PruneRunState {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// O que a limpeza está fazendo (ou fazia, quando parou).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub enum PruneRunStage {
+    /// Entregando a imagem auxiliar e conferindo os impedimentos.
+    Preparing,
+    /// O agente refaz a prévia e remove.
+    Removing,
+}
+
+/// A limpeza do resíduo de um projeto, publicada no SSE como
+/// `docker:project-prune`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct ProjectPruneRunView {
+    pub run_id: String,
+    pub host_key: String,
+    pub project: String,
+    pub state: PruneRunState,
+    pub stage: PruneRunStage,
+    #[ts(type = "number | null")]
+    pub removed: Option<u64>,
+    #[ts(type = "number | null")]
+    pub freed_bytes: Option<u64>,
+    pub error: Option<String>,
+    pub started_by: Option<String>,
+    pub started_at: String,
+    /// O último sinal de quem acompanha a limpeza.
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
 /// Progresso publicado no SSE como `docker:operation`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

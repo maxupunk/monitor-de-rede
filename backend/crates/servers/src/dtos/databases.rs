@@ -9,6 +9,7 @@ use crate::databases::{
     service::{ConnectionInput, ContainerLinkUpdate, ProbeInput},
     DatabaseEngine, RestoreMode, SslMode,
 };
+use netmonitor_core::shared::cancellation::CancelWindow;
 
 /// Desserializa o campo `container` distinguindo ausência (preservar vínculo
 /// existente) de `null` explícito (desvincular) e objeto (vincular/atualizar).
@@ -159,6 +160,16 @@ pub struct DatabaseRestoreInput {
     /// confirmação que a tela pede, conferida aqui também.
     #[ts(optional)]
     pub confirm_database: Option<String>,
+}
+
+/// Cancelar um backup ou uma restauração em andamento.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct DatabaseJobCancelInput {
+    /// O efeito que a tela mostrou na confirmação. Se ele mudou desde então, o
+    /// pedido é recusado e a tela pergunta de novo.
+    pub window: CancelWindow,
 }
 
 impl DatabaseRestoreInput {

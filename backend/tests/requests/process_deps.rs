@@ -106,6 +106,7 @@ async fn contexto_de_tarefa_tem_as_dependencias_de_processo() {
         vec![
             "motor de alertas",
             "aprendizado de MAC",
+            "entregas dos agentes",
             "cadência SNMP por dispositivo",
             "origens e janelas de syslog",
             "coleta FDB",

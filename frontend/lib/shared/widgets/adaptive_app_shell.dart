@@ -14,9 +14,13 @@ import 'package:netmonitor_app/core/notifications/notifications_service.dart';
 import 'package:netmonitor_app/core/pwa/pwa_install_service.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/core/update/app_update_provider.dart';
+import 'package:netmonitor_app/core/update/web_update_provider.dart';
 import 'package:netmonitor_app/shared/widgets/app_update_banner.dart';
+import 'package:netmonitor_app/shared/widgets/web_update_banner.dart';
+import 'package:netmonitor_app/shared/widgets/change_password_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/menu_customize_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/nested_panel.dart';
+import 'package:netmonitor_app/shared/widgets/push_restore_banner.dart';
 import 'package:netmonitor_app/shared/widgets/semantic_chip.dart';
 import 'package:netmonitor_app/shared/widgets/shell_navigation_bars.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -115,6 +119,8 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
     WidgetsBinding.instance.addObserver(this);
     _sseNotifier = ref.read(sseServiceProvider.notifier);
     _updateNotifier = ref.read(appUpdateProvider.notifier);
+    // Antes de conectar: a central informa a versão logo na abertura do stream.
+    ref.read(webUpdateProvider);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       // Garante rotas SSE das áreas registradas antes de conectar o stream.
@@ -313,6 +319,8 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
     final bodyContent = Column(
       children: <Widget>[
         if (!fullBleed) const AppUpdateBanner(),
+        if (!fullBleed) const WebUpdateBanner(),
+        if (!fullBleed) const PushRestoreBanner(),
         if (!auth.canWrite && !fullBleed)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
@@ -456,6 +464,7 @@ class _AdaptiveAppShellState extends ConsumerState<AdaptiveAppShell>
                 context.go('/settings?tab=geral');
               }
             },
+            onChangePassword: () => showChangePasswordSheet(context),
             onLogout: () async {
               await ref.read(authProvider.notifier).logout();
               if (context.mounted) {

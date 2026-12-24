@@ -461,6 +461,7 @@ mod tests {
             in_errors: None,
             out_errors: None,
             counters_at: None,
+            device_admin_status: None,
         }
     }
 

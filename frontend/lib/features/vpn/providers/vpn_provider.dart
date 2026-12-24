@@ -126,8 +126,11 @@ class VpnNotifier extends Notifier<VpnState> {
     if (updatesById.isEmpty) return;
 
     final existingIds = state.peers.map((p) => p.id).toSet();
+    // O quadro só traz quem tem acesso à VPN: os desativados e vencidos da
+    // lista faltam nele sem que nada tenha mudado.
+    final activeCount = state.peers.where((p) => p.isActive).length;
     final hasStructuralChange =
-        updatesById.length != existingIds.length ||
+        updatesById.length != activeCount ||
         updatesById.keys.any((id) => !existingIds.contains(id));
     if (hasStructuralChange) {
       Future<void>.microtask(fetchPeers);
@@ -142,7 +145,8 @@ class VpnNotifier extends Notifier<VpnState> {
         .map((peer) {
           final update = updatesById[peer.id];
           if (update == null) {
-            if (peer.connectionStatus == VpnConnectionStatus.connected) {
+            if (peer.isActive &&
+                peer.connectionStatus == VpnConnectionStatus.connected) {
               connectedCount++;
             }
             totalRx += peer.bytesRx;
@@ -405,6 +409,43 @@ class VpnNotifier extends Notifier<VpnState> {
         error: describeError(
           err,
           fallback: 'Erro ao renomear o dispositivo VPN.',
+        ),
+      );
+      return false;
+    }
+  }
+
+  /// Desativa, reativa ou muda o prazo do acesso, sem excluir o dispositivo.
+  Future<bool> setPeerAccess(
+    int peerId, {
+    bool? enabled,
+    VpnPeerExpiry? expiry,
+  }) async {
+    state = state.copyWith(saving: true, clearError: true);
+    try {
+      final updated = await _repo.setPeerAccess(
+        peerId,
+        enabled: enabled,
+        expiry: expiry,
+      );
+      final nextPeers = state.peers
+          .map(
+            (peer) => peer.id == peerId
+                ? peer.copyWith(
+                    accessFrom: updated,
+                    connectionStatus: updated.connectionStatus,
+                  )
+                : peer,
+          )
+          .toList(growable: false);
+      state = state.copyWith(peers: nextPeers, saving: false);
+      return true;
+    } catch (err) {
+      state = state.copyWith(
+        saving: false,
+        error: describeError(
+          err,
+          fallback: 'Erro ao alterar o acesso do dispositivo VPN.',
         ),
       );
       return false;

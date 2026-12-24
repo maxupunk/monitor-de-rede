@@ -1,8 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/vpn/models/vpn_models.dart';
 import 'package:netmonitor_app/features/vpn/providers/vpn_provider.dart';
 import 'package:netmonitor_app/features/vpn/widgets/vpn_firewall_hints_dialog.dart';
+import 'package:netmonitor_app/features/vpn/widgets/vpn_peer_access.dart';
 import 'package:netmonitor_app/features/vpn/widgets/vpn_script_viewer.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -72,6 +74,91 @@ mixin VpnPeerActions<T extends ConsumerStatefulWidget> on ConsumerState<T> {
       peer,
       await _run(peer, () => notifier.rotateKeys(peer.id)),
     );
+  }
+
+  Future<void> _changeAccess(
+    VpnPeer peer,
+    String done, {
+    bool? enabled,
+    VpnPeerExpiry? expiry,
+  }) async {
+    final notifier = ref.read(vpnProvider.notifier);
+    final ok = await _run(
+      peer,
+      () => notifier.setPeerAccess(peer.id, enabled: enabled, expiry: expiry),
+    );
+    if (ok != true || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(done)));
+  }
+
+  /// Tira o dispositivo da VPN sem excluí-lo, ou o devolve.
+  Future<void> togglePeerAccess(VpnPeer peer) =>
+      peer.isActive ? _disablePeer(peer) : _reactivatePeer(peer);
+
+  Future<void> _disablePeer(VpnPeer peer) async {
+    final warning = vpnAgentAccessWarning(peer);
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Desativar ${peer.displayName}?',
+      message:
+          'O dispositivo sai da VPN na hora, inclusive se for por ele que você '
+          'está conectado agora. O IP, as chaves e o histórico ficam '
+          'guardados. Os monitores que usam o túnel ficam pausados e não geram '
+          'alerta de queda.',
+      confirmLabel: 'Desativar',
+      tone: SemanticTone.warning,
+      icon: Icons.pause_circle_outline,
+      details: warning == null
+          ? null
+          : NestedPanel(tone: SemanticTone.warning, child: Text(warning)),
+    );
+    if (!confirmed || !mounted) return;
+    await _changeAccess(
+      peer,
+      '${peer.displayName} saiu da VPN.',
+      enabled: false,
+    );
+  }
+
+  Future<void> _reactivatePeer(VpnPeer peer) async {
+    final done = '${peer.displayName} pode entrar na VPN de novo.';
+    // Com o prazo já passado, reativar pede um novo.
+    final expiresAt = parseDateOrNull(peer.expiresAt);
+    if (expiresAt != null && !expiresAt.isAfter(DateTime.now())) {
+      final expiry = await showVpnPeerExpiryDialog(
+        context: context,
+        peer: peer,
+        title: 'Reativar ${peer.displayName}',
+        confirmLabel: 'Reativar',
+      );
+      if (expiry == null || !mounted) return;
+      await _changeAccess(peer, done, enabled: true, expiry: expiry);
+      return;
+    }
+    final confirmed = await showConfirmActionDialog(
+      context: context,
+      title: 'Reativar ${peer.displayName}?',
+      message:
+          'O dispositivo volta a entrar na VPN com o mesmo IP e a mesma '
+          'configuração. Os monitores pausados voltam a medir quando o túnel '
+          'reconectar, em até 3 minutos.',
+      confirmLabel: 'Reativar',
+      tone: SemanticTone.success,
+      icon: Icons.play_circle_outline,
+    );
+    if (!confirmed || !mounted) return;
+    await _changeAccess(peer, done, enabled: true);
+  }
+
+  Future<void> editPeerExpiry(VpnPeer peer) async {
+    final expiry = await showVpnPeerExpiryDialog(
+      context: context,
+      peer: peer,
+      title: 'Validade de ${peer.displayName}',
+      confirmLabel: 'Salvar',
+    );
+    if (expiry == null || !mounted) return;
+    await _changeAccess(peer, 'Validade atualizada.', expiry: expiry);
   }
 
   Future<bool> revokePeerAccess(VpnPeer peer) async {

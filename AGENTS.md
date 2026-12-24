@@ -80,13 +80,16 @@
      dispara `push` em outro workflow: quem chama o `docker-images.yml` é o
      `gh workflow run` do `android-apk.yml`. Não republique uma tag antiga com
      o workflow novo: o compose anexado sai do código daquela tag.
+     A publicação espera o CI do mesmo commit (`require-ci.yml`), recusa APK
+     sem a assinatura de release e não troca o APK nem o `latest` por código
+     mais antigo (`docs/android-release.md`).
    - **Alinhamento de Dependências (frontend)**: ao atualizar/adicionar
      dependências em `frontend/pubspec.yaml`, rode `flutter pub get` em
      `frontend/` para sincronizar o `pubspec.lock`.
 
 4. **Práticas de Teste (Rust)**:
    - **Isolamento de Banco**: testes de requisição usam
-     `request_with_config::<App, _, _>`; o `Hooks::truncate` limpa as 77 tabelas
+     `request_with_config::<App, _, _>`; o `Hooks::truncate` limpa as 78 tabelas
      entre eles.
    - **`#[serial]`** em tudo que toca estado global de processo: `ScanSessionService`,
      o cofre de chaves da VPN, o rate limiter e qualquer teste que mexa em

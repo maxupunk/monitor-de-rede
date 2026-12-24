@@ -7,6 +7,7 @@ use axum::http::HeaderMap;
 use loco_rs::prelude::*;
 
 use crate::{
+    controllers::auth_guard::require_admin,
     dtos::server_addresses::{
         SaveServerAddressesInput, ServerAddressEntry, ServerAddressesResponse,
     },
@@ -33,12 +34,19 @@ async fn index(State(ctx): State<AppContext>) -> AppResult<Response> {
     })?)
 }
 
-/// `PUT /api/server-addresses` — grava o documento do operador.
+/// `PUT /api/server-addresses` — grava o documento. Só o administrador: o
+/// endereço vai para os comandos que agentes, túneis e equipamentos obedecem.
 async fn save(
     State(ctx): State<AppContext>,
     headers: HeaderMap,
     Json(entrada): Json<SaveServerAddressesInput>,
 ) -> AppResult<Response> {
+    require_admin(
+        &ctx,
+        &headers,
+        "Só o administrador altera os endereços deste servidor.",
+    )
+    .await?;
     let antes = server_addresses::stored(&ctx.db).await?;
     server_addresses::save(
         &ctx.db,

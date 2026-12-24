@@ -271,6 +271,26 @@ double? _parseInterfaceSpeedBps(Map<String, dynamic> json) {
   return rawBps;
 }
 
+/// O estado de uma porta para quem opera: desligada no equipamento é escolha,
+/// sem link é problema (ou falta de cabo).
+enum InterfaceLinkState {
+  up,
+  noLink,
+  disabled,
+  unknown;
+
+  /// [adminOnDevice] é o `ifAdminStatus` informado pelo equipamento — não a
+  /// escolha de acompanhar a porta aqui. Sem ele, vale só o [oper].
+  static InterfaceLinkState of({String? adminOnDevice, String? oper}) {
+    if (adminOnDevice?.trim().toLowerCase() == 'down') return disabled;
+    return switch (oper?.trim().toLowerCase()) {
+      'up' => up,
+      'down' || 'notpresent' || 'lowerlayerdown' => noLink,
+      _ => unknown,
+    };
+  }
+}
+
 @immutable
 class DeviceInterfaceModel {
   const DeviceInterfaceModel({
@@ -284,6 +304,7 @@ class DeviceInterfaceModel {
     this.description,
     this.alias,
     this.adminStatus,
+    this.deviceAdminStatus,
     this.operStatus,
     this.speed,
     this.macAddress,
@@ -303,6 +324,10 @@ class DeviceInterfaceModel {
   final String? description;
   final String? alias;
   final String? adminStatus;
+
+  /// O estado administrativo informado pelo equipamento; `null` é
+  /// desconhecido.
+  final String? deviceAdminStatus;
   final String? operStatus;
   final double? speed;
   final String? macAddress;
@@ -321,6 +346,14 @@ class DeviceInterfaceModel {
 
   /// Indica se a interface está operacionalmente ativa (`up`).
   bool get isUp => operStatus?.trim().toLowerCase() == 'up';
+
+  InterfaceLinkState get linkState =>
+      InterfaceLinkState.of(adminOnDevice: deviceAdminStatus, oper: operStatus);
+
+  /// Ligada no equipamento, mas marcada aqui para não ser acompanhada: não
+  /// gera alerta nem histórico.
+  bool get isIgnoredHere =>
+      !isMonitored && deviceAdminStatus == 'up' && adminStatus == 'down';
 
   /// Velocidade negociada em bps (`0` quando ausente ou inválida).
   double get negotiatedSpeedBps {
@@ -399,6 +432,10 @@ class DeviceInterfaceModel {
             json['if_admin_status'] ??
             json['admin_status'],
       ),
+      // A varredura ao vivo traz o valor do equipamento em `ifAdminStatus`.
+      deviceAdminStatus: _normalizeInterfaceStatus(
+        json['deviceAdminStatus'] ?? json['ifAdminStatus'],
+      ),
       operStatus: _normalizeInterfaceStatus(
         json['ifOperStatus'] ??
             json['operStatus'] ??
@@ -415,6 +452,7 @@ class DeviceInterfaceModel {
   }
 
   DeviceInterfaceModel copyWith({
+    String? deviceAdminStatus,
     String? operStatus,
     double? speed,
     double? inBps,
@@ -432,6 +470,7 @@ class DeviceInterfaceModel {
       description: description,
       alias: alias,
       adminStatus: adminStatus,
+      deviceAdminStatus: deviceAdminStatus ?? this.deviceAdminStatus,
       operStatus: operStatus ?? this.operStatus,
       speed: speed ?? this.speed,
       macAddress: macAddress,
@@ -660,6 +699,9 @@ class SnmpScanInterfaceItem {
   final String? ifAdminStatus;
   final String? ifOperStatus;
   final bool isMonitored;
+
+  InterfaceLinkState get linkState =>
+      InterfaceLinkState.of(adminOnDevice: ifAdminStatus, oper: ifOperStatus);
 
   factory SnmpScanInterfaceItem.fromJson(Map<String, dynamic> json) {
     return SnmpScanInterfaceItem(

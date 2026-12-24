@@ -6,6 +6,8 @@ use ts_rs::TS;
 
 use netmonitor_core::models::{registry_exceptions, registry_findings, registry_tokens};
 
+use netmonitor_servers::deploys::identifier::NamespaceAliasView;
+
 use crate::{settings::Settings, tokens};
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -55,6 +57,20 @@ pub struct RegistryFeedView {
     pub error: Option<String>,
 }
 
+/// Um token cujo escopo muda quando um nome antigo é liberado.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../frontend/src/bindings/")]
+pub struct RegistryAliasTokenView {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub name: String,
+    pub owner: String,
+    /// O escopo antes e depois.
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../frontend/src/bindings/")]
@@ -66,6 +82,8 @@ pub struct RegistryOverview {
     pub quota_bytes: u64,
     pub repositories: Vec<RegistryRepositoryView>,
     pub feeds: Vec<RegistryFeedView>,
+    /// Nomes antigos que ainda servem para baixar.
+    pub aliases: Vec<NamespaceAliasView>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

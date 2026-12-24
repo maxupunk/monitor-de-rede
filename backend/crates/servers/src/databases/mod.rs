@@ -30,7 +30,8 @@
 //! | [`backups`] | uma execução: dump de cada banco, envio, histórico, retenção |
 //! | [`safety`] | a marca da substituição que parou no meio, no MySQL/MariaDB |
 //! | [`import`] | a cópia baixada antes que volta ao histórico para ser restaurada |
-//! | [`jobs`] | o andamento ao vivo, pelo SSE |
+//! | [`jobs`] | o andamento ao vivo, pelo SSE, e o pedido de cancelamento |
+//! | [`turn`] | a vez de uma operação por conexão, entre todos os processos |
 //! | [`schedule`] | o ciclo que dispara os backups automáticos |
 //! | [`discovery`] | os bancos em contêineres dos agentes e por qual endereço chegar |
 //! | [`follow`] | o endereço que acompanha o contêiner quando ele reinicia com outro IP |
@@ -50,6 +51,7 @@ pub mod safety;
 pub mod schedule;
 pub mod service;
 pub mod sql;
+pub mod turn;
 
 #[cfg(test)]
 mod roundtrip_tests;
@@ -62,6 +64,7 @@ use ts_rs::TS;
 
 use dump::{DumpStats, DumpWriter};
 use netmonitor_core::shared::{
+    cancellation::{CancelSwitch, CancelWindow, Cancelled, Halted},
     errors::{AppError, AppResult},
     runtime,
 };
@@ -70,6 +73,28 @@ use restore::{LineReader, RestoreStats};
 /// Teto para abrir a conexão. Um host que engole pacotes em vez de recusar
 /// não pode segurar a tela nem o agendador.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Teto de cada passo da faxina depois de uma restauração que não terminou. O
+/// servidor que congela com a conexão de pé nunca responde nem cai: sem teto, o
+/// job ficaria "cancelando" e a conexão travada até a central reiniciar.
+pub(crate) const CLEANUP_STEP: Duration = Duration::from_secs(30);
+
+/// Teto dos passos que podem demorar de verdade e que não se cancelam: criar ou
+/// apagar um banco e confirmar a transação.
+pub(crate) const LONG_STEP: Duration = Duration::from_secs(10 * 60);
+
+/// Executa `work` com teto; estourado, a conexão é dada por perdida.
+pub(crate) async fn within<T>(
+    limit: Duration,
+    work: impl std::future::Future<Output = Result<T, DatabaseError>>,
+) -> Result<T, DatabaseError> {
+    tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
+        Err(DatabaseError::Dropped(format!(
+            "o servidor não respondeu em {} s",
+            limit.as_secs()
+        )))
+    })
+}
 
 /// Os SGBDs suportados.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -243,6 +268,33 @@ pub trait Progress: Send + Sync {
     fn rows(&self, count: u64);
     /// Total de bytes (descompactados) processados até agora.
     fn bytes(&self, total: u64);
+
+    /// O interruptor de quem acompanha, quando a operação pode ser cancelada.
+    fn cancel_switch(&self) -> Option<&CancelSwitch> {
+        None
+    }
+
+    /// Daqui em diante, cancelar significa `window`.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Cancelled`] quando o cancelamento já foi pedido: o
+    /// passo seguinte não deve começar.
+    fn enter(&self, _window: CancelWindow) -> Result<(), DatabaseError> {
+        Ok(())
+    }
+}
+
+/// Executa `work` até o fim ou até o operador cancelar, que o descarta — e com
+/// ele a conexão que ele usa.
+pub(crate) async fn unless_cancelled<T>(
+    progress: &dyn Progress,
+    work: impl std::future::Future<Output = Result<T, DatabaseError>>,
+) -> Result<T, DatabaseError> {
+    match progress.cancel_switch() {
+        Some(switch) => switch.guard(work).await?,
+        None => work.await,
+    }
 }
 
 /// Andamento que ninguém acompanha.
@@ -311,12 +363,84 @@ pub enum DatabaseError {
     Io(String),
     #[error("O arquivo do backup está corrompido: a soma de verificação não confere")]
     Checksum,
+    /// O operador cancelou.
+    #[error("Cancelado")]
+    Cancelled,
+    /// Outra sessão segura o banco, e a espera pela trava esgotou.
+    #[error("{0}")]
+    Busy(String),
+    /// A restauração parou e o banco novo ficou no servidor.
+    #[error("O banco novo \"{database}\" ficou incompleto no servidor e não pôde ser apagado ({reason}). Apague-o à mão")]
+    Leftover {
+        database: String,
+        reason: String,
+        /// Parou porque o operador cancelou, e não por falha.
+        cancelled: bool,
+    },
     /// Falhou antes de o banco que seria substituído mudar.
     #[error("{0}")]
     Untouched(Box<DatabaseError>),
 }
 
+impl From<Cancelled> for DatabaseError {
+    fn from(_: Cancelled) -> Self {
+        Self::Cancelled
+    }
+}
+
+impl From<DatabaseError> for Halted {
+    fn from(error: DatabaseError) -> Self {
+        if error.is_cancelled() {
+            Self::Cancelled
+        } else {
+            Self::Failed(error.into())
+        }
+    }
+}
+
 impl DatabaseError {
+    /// Parou porque o operador cancelou — e não por uma falha que aconteceu
+    /// com o pedido pendente.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Cancelled
+            | Self::Leftover {
+                cancelled: true, ..
+            } => true,
+            Self::Untouched(cause) => cause.is_cancelled(),
+            _ => false,
+        }
+    }
+
+    /// Outra sessão segurava o banco: tentar de novo pode dar certo.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        match self {
+            Self::Busy(_) => true,
+            Self::Untouched(cause) => cause.is_busy(),
+            _ => false,
+        }
+    }
+
+    /// O fim de uma restauração em banco novo que não terminou: com a faxina
+    /// feita, a causa; sem ela, o aviso de que o banco ficou lá.
+    pub(crate) fn after_cleanup(self, database: &str, cleanup: Result<(), Self>) -> Self {
+        match cleanup {
+            Ok(()) => self,
+            Err(error) if self.is_cancelled() => Self::Leftover {
+                database: database.to_string(),
+                reason: error.to_string(),
+                cancelled: true,
+            },
+            Err(error) => Self::Leftover {
+                database: database.to_string(),
+                reason: format!("{self}; ao apagar: {error}"),
+                cancelled: false,
+            },
+        }
+    }
+
     pub(crate) fn query(error: &sqlx::Error) -> Self {
         match error {
             sqlx::Error::Io(_) => Self::Dropped(describe_sqlx(error)),
@@ -423,6 +547,30 @@ mod tests {
             assert_eq!(DatabaseEngine::parse(engine.as_str()).unwrap(), engine);
         }
         assert!(DatabaseEngine::parse("oracle").is_err());
+    }
+
+    #[tokio::test]
+    async fn servidor_congelado_estoura_o_passo_e_vira_sobra() {
+        let frozen = within::<()>(Duration::from_millis(20), std::future::pending()).await;
+        assert!(matches!(&frozen, Err(DatabaseError::Dropped(_))));
+        let left = DatabaseError::Cancelled.after_cleanup("novo", frozen);
+        assert!(left.is_cancelled());
+        assert!(left.to_string().contains("Apague-o à mão"), "{left}");
+    }
+
+    #[test]
+    fn a_falha_real_nao_passa_por_cancelamento() {
+        assert!(DatabaseError::Cancelled.untouched().is_cancelled());
+        assert!(!DatabaseError::Query("sintaxe".into()).is_cancelled());
+        let left = DatabaseError::Query("sintaxe".into())
+            .after_cleanup("novo", Err(DatabaseError::Dropped("fora".into())));
+        assert!(!left.is_cancelled());
+        assert!(left.to_string().contains("sintaxe"), "{left}");
+        assert!(matches!(
+            DatabaseError::Query("x".into()).after_cleanup("novo", Ok(())),
+            DatabaseError::Query(_)
+        ));
+        assert!(DatabaseError::Busy("trava".into()).untouched().is_busy());
     }
 
     #[test]
