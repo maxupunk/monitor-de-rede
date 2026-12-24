@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bollard::image::ImportImageOptions;
+use bollard::{image::ImportImageOptions, Docker};
 use futures::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
@@ -230,11 +230,19 @@ async fn build(
     Ok(ImageBuildOutcome { commit, artifacts })
 }
 
+/// O cliente do `docker load`. A Engine só responde depois de receber o tar
+/// inteiro, e o teto padrão do bollard (2 min por pedido, contando o envio)
+/// derrubava a entrega de imagem grande por um enlace lento. Vale só nesta
+/// cópia do cliente: os outros pedidos continuam com o teto curto.
+fn load_client(client: Docker) -> Docker {
+    client.with_timeout(IMPORT_TIMEOUT)
+}
+
 /// `docker load` alimentado pela ponte; ao fim, o relatório volta pela mesma
 /// ponte e ela fecha.
 fn import(request: ImageImportRequest) -> Result<TunnelStream, DockerError> {
     request.validate()?;
-    let client = client()?;
+    let client = load_client(client()?);
     let (agent_side, ours) = tokio::io::duplex(256 * 1024);
     let (mut reader, mut writer) = tokio::io::split(ours);
     tokio::spawn(async move {
@@ -390,4 +398,62 @@ pub async fn read_report<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<ImportReport, DockerError> {
     crate::docker::read_tail_json(reader, "O agente não confirmou o carregamento da imagem").await
+}
+
+#[cfg(test)]
+mod tests {
+    use bollard::API_DEFAULT_VERSION;
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+    };
+
+    use super::*;
+
+    /// Uma Engine que, como a real no `docker load`, só responde quando o
+    /// corpo termina.
+    async fn answer_after_body(mut socket: TcpStream) {
+        let mut received = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !received.ends_with(b"0\r\n\r\n") {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => received.extend_from_slice(&buffer[..read]),
+            }
+        }
+        let _ = socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+            )
+            .await;
+    }
+
+    /// Manda uma imagem que leva mais de um segundo para chegar.
+    async fn slow_load(client: &Docker) -> Result<(), bollard::errors::Error> {
+        let body = futures::stream::iter(0..4).then(|_| async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio_util::bytes::Bytes::from_static(b"tar")
+        });
+        let mut stream = client.import_image_stream(ImportImageOptions { quiet: true }, body, None);
+        while let Some(item) = stream.next().await {
+            item?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn envio_lento_da_imagem_nao_cai_no_teto_padrao_do_cliente() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(answer_after_body(socket));
+            }
+        });
+        let short = Docker::connect_with_http(&address, 1, API_DEFAULT_VERSION).unwrap();
+
+        assert!(slow_load(&short).await.is_err(), "o teto curto derruba");
+        slow_load(&load_client(short.clone())).await.unwrap();
+        assert!(slow_load(&short).await.is_err(), "o cliente comum não muda");
+    }
 }
