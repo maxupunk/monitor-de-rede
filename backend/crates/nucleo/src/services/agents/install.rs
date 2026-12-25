@@ -150,6 +150,12 @@ mod tests {
     }
 
     #[test]
+    fn unit_deixa_executar_o_binario_da_autoatualizacao() {
+        assert!(SYSTEMD_UNIT.contains("\nStateDirectory=netmonitor-agent\n"));
+        assert!(SYSTEMD_UNIT.contains("\nExecPaths=/var/lib/netmonitor-agent\n"));
+    }
+
+    #[test]
     fn codigo_novo_descarta_token_de_instalacao_anterior() {
         let generated = script();
         assert!(generated.contains(

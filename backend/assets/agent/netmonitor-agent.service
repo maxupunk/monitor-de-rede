@@ -24,6 +24,9 @@ PrivateTmp=true
 ReadWritePaths=-/srv/netmonitor/stacks
 StateDirectory=netmonitor-agent
 StateDirectoryMode=0700
+# O systemd monta o StateDirectory do DynamicUser com `noexec`, e é dele que a
+# autoatualização (ADR 031/033) executa o binário novo.
+ExecPaths=/var/lib/netmonitor-agent
 
 [Install]
 WantedBy=multi-user.target

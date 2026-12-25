@@ -283,9 +283,9 @@ impl AgentUpdater for HubAgentUpdater {
         } else {
             Err(format!(
                 "O agente voltou na versão {reported_version}. O log dele diz o motivo: \
-                 AGENT_AUTO_UPDATE=false, disco cheio ou download interrompido. Se o log não \
-                 fala da atualização, a instalação é anterior a ela: reinstale uma vez pelo \
-                 Código de instalação."
+                 AGENT_AUTO_UPDATE=false, disco cheio ou download interrompido. Se o log diz \
+                 \"Permission denied\" ou não fala da atualização, a instalação é antiga: \
+                 reinstale uma vez pelo Código de instalação."
             ))
         }
     }

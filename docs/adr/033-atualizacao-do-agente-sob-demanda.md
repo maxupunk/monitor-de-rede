@@ -45,3 +45,15 @@ O ADR 031 resolveu a atualização automática quando o protocolo muda (`Close` 
 
 - **Uma última reinstalação**: agentes instalados antes deste ADR não conhecem o código 4427; ao disparar a atualização neles, voltarão na versão antiga e a central exibirá a orientação clara para reinstalá-los uma única vez pelo **Código de instalação**. Depois disso, todas as atualizações passam a ser feitas pela interface (individual ou **Atualizar todos**).
 - **Segurança mantida**: nenhuma porta aberta no agente, nenhum serviço root no host, download exclusivo da central com conferência de tamanho e SHA-256, `AGENT_AUTO_UPDATE=false` respeitado e proibição estrita de rebaixamento.
+
+## Adendo (2026-12-25) — `noexec` no StateDirectory
+
+No systemd 257 (Debian 13), o `StateDirectory` de um serviço com `DynamicUser=yes` é montado com `noexec`: o binário era baixado e conferido, mas o `execve` devolvia `Permission denied` e o agente voltava na versão antiga. A unit passa a declarar `ExecPaths=/var/lib/netmonitor-agent`; o resto do sandbox não muda.
+
+O agente não altera a própria unit (não é root), então a instalação anterior precisa de uma reinstalação ou, sem reinstalar, de um drop-in como root:
+
+```bash
+mkdir -p /etc/systemd/system/netmonitor-agent.service.d
+printf '[Service]\nExecPaths=/var/lib/netmonitor-agent\n' > /etc/systemd/system/netmonitor-agent.service.d/exec.conf
+systemctl daemon-reload && systemctl restart netmonitor-agent
+```
