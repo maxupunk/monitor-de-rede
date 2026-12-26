@@ -16,9 +16,14 @@ use netmonitor_core::{
 };
 
 use super::{
-    builds::ImageHost, ci_runners::RunnerHost, maintenance::DockerMaintenance,
-    project_prune::ProjectPruneHost, remote_engine::AgentEngine, source::DockerEngine,
-    stacks::StackHost, transfers::TransferHost,
+    builds::ImageHost,
+    ci_runners::{NativeRunnerHost, RunnerHost},
+    maintenance::DockerMaintenance,
+    project_prune::ProjectPruneHost,
+    remote_engine::AgentEngine,
+    source::DockerEngine,
+    stacks::StackHost,
+    transfers::TransferHost,
 };
 use crate::views::docker::DockerHostView;
 
@@ -36,8 +41,10 @@ pub struct DockerHost {
     pub images: Arc<dyn ImageHost>,
     /// As pontes da migração entre servidores (ADR 026).
     pub transfers: Arc<dyn TransferHost>,
-    /// Os runners do GitHub Actions (ADR 029).
+    /// Os runners do GitHub Actions em container (ADR 029).
     pub runners: Arc<dyn RunnerHost>,
+    /// Os runners nativos Windows sem container (ADR 034).
+    pub native_runners: Arc<dyn NativeRunnerHost>,
     /// A limpeza do resíduo de um projeto (ADR 032).
     pub projects: Arc<dyn ProjectPruneHost>,
 }
@@ -63,6 +70,7 @@ pub fn resolve(ctx: &AppContext, key: HostKey) -> AppResult<DockerHost> {
         images: engine.clone(),
         transfers: engine.clone(),
         runners: engine.clone(),
+        native_runners: engine.clone(),
         projects: engine,
     })
 }

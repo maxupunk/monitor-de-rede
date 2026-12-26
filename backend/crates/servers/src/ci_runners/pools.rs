@@ -18,7 +18,7 @@ use agent_protocol::{
 };
 use netmonitor_core::{
     agents::{hub::AgentHub, identity},
-    models::{ci_runner_demand, ci_runner_pools, ci_runners, deploy_github_connections, probes},
+    models::{ci_runner_pools, ci_runners, deploy_github_connections, probes},
     shared::{
         errors::{AppError, AppResult},
         pagination::{normalize_limit, normalize_page},
@@ -26,7 +26,8 @@ use netmonitor_core::{
     },
 };
 
-use super::{github, hosts, readiness, store, PoolStatus, RunnerStatus, SCOPE_REPOSITORY};
+pub use super::demand::{SCALING_FIXED, SCALING_ON_DEMAND};
+use super::{demand, github, hosts, readiness, store, PoolStatus, RunnerStatus, SCOPE_REPOSITORY};
 use crate::{
     deploys::{access, connections, github::split_repository},
     dtos::ci_runners::{RunnerPoolInput, RunnerPoolPatch},
@@ -41,12 +42,6 @@ pub const BASE_LABELS: [&str; 2] = ["self-hosted", "netmonitor"];
 pub const WINDOWS_LABEL: &str = "windows";
 /// Valor gravado na coluna `image` para pools nativos Windows (sem container).
 pub const NATIVE_WINDOWS_IMAGE: &str = "native-windows";
-/// Modo de escala com N runners sempre conectados.
-pub const SCALING_FIXED: &str = "fixed";
-/// Modo de escala sob demanda disparado por webhook `workflow_job`.
-pub const SCALING_ON_DEMAND: &str = "on_demand";
-/// Status de demanda na fila aguardando execução.
-pub const DEMAND_STATUS_QUEUED: &str = "queued";
 /// Mensagem de recusa absoluta para repositório público no modo nativo.
 pub const NATIVE_PUBLIC_REPO_ERROR: &str =
     "Runners nativos no Windows aceitam apenas repositórios privados: sem isolamento de \
@@ -875,28 +870,6 @@ pub(crate) async fn agents(ctx: &AppContext) -> AppResult<HashMap<i64, PoolAgent
         .collect())
 }
 
-async fn queued_counts_by_pool<C: ConnectionTrait>(
-    db: &C,
-    pool_ids: &[i64],
-    now: chrono::DateTime<chrono::Utc>,
-) -> AppResult<HashMap<i64, u64>> {
-    if pool_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let now_tz: sea_orm::prelude::DateTimeWithTimeZone = now.into();
-    let rows = ci_runner_demand::Entity::find()
-        .filter(ci_runner_demand::Column::PoolId.is_in(pool_ids.iter().copied()))
-        .filter(ci_runner_demand::Column::Status.eq(DEMAND_STATUS_QUEUED))
-        .filter(ci_runner_demand::Column::ExpiresAt.gt(now_tz))
-        .all(db)
-        .await?;
-    let mut counts: HashMap<i64, u64> = HashMap::new();
-    for row in rows {
-        *counts.entry(row.pool_id).or_default() += 1;
-    }
-    Ok(counts)
-}
-
 async fn live_runners<C: ConnectionTrait>(
     db: &C,
     pool_ids: &[i64],
@@ -913,13 +886,16 @@ fn hydrate(
     pools: &[ci_runner_pools::Model],
     runners: &[ci_runners::Model],
     agents: &HashMap<i64, PoolAgent>,
-    queued: &HashMap<i64, u64>,
+    queued: &HashMap<i64, usize>,
 ) -> Vec<RunnerPoolView> {
     pools
         .iter()
         .map(|pool| {
             let agent = agents.get(&pool.probe_id).cloned().unwrap_or_default();
-            let queued_jobs = queued.get(&pool.id).copied().unwrap_or(0);
+            let queued_jobs = queued
+                .get(&pool.id)
+                .copied()
+                .map_or(0, |n| u64::try_from(n).unwrap_or(u64::MAX));
             RunnerPoolView::new(pool, runners, &agent, queued_jobs)
         })
         .collect()
@@ -937,7 +913,7 @@ pub async fn views(ctx: &AppContext) -> AppResult<Vec<RunnerPoolView>> {
         .await?;
     let ids: Vec<i64> = pools.iter().map(|pool| pool.id).collect();
     let runners = live_runners(&ctx.db, &ids).await?;
-    let queued = queued_counts_by_pool(&ctx.db, &ids, chrono::Utc::now()).await?;
+    let queued = demand::queued_counts_by_pool(&ctx.db, &ids, chrono::Utc::now()).await?;
     Ok(hydrate(&pools, &runners, &agents(ctx).await?, &queued))
 }
 
@@ -951,12 +927,14 @@ pub async fn view(ctx: &AppContext, id: i64) -> AppResult<Option<RunnerPoolView>
         return Ok(None);
     };
     let runners = live_runners(&ctx.db, &[id]).await?;
-    let queued = queued_counts_by_pool(&ctx.db, &[id], chrono::Utc::now()).await?;
+    let queued = demand::queued_counts_by_pool(&ctx.db, &[id], chrono::Utc::now()).await?;
     Ok(hydrate(&[pool], &runners, &agents(ctx).await?, &queued).pop())
 }
 
 #[cfg(test)]
 mod tests {
+    use netmonitor_core::models::ci_runner_demand;
+
     use super::*;
 
     fn input() -> RunnerPoolInput {

@@ -8,7 +8,11 @@
 //! Reduzir o limite não interrompe runners em execução: eles são efêmeros e o
 //! supervisor apenas deixa de abrir novos até a contagem caber no teto.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use loco_rs::app::AppContext;
 use sea_orm::{
@@ -16,8 +20,12 @@ use sea_orm::{
     TransactionSession, TransactionTrait,
 };
 
-use agent_protocol::docker::ci_runners::{parse_memory, RunnerLimits, MAX_RUNNERS_PER_HOST};
+use agent_protocol::{
+    docker::ci_runners::{parse_memory, RunnerLimits, RunnerToolStatus, MAX_RUNNERS_PER_HOST},
+    policy::Permission,
+};
 use netmonitor_core::{
+    agents::{hub::AgentHub, HostKey},
     build::compare_release,
     models::{ci_runner_hosts, ci_runner_pools, ci_runners},
     shared::{
@@ -27,7 +35,152 @@ use netmonitor_core::{
 };
 
 use super::{events, pools, supervisor::RunnerSupervisor, PoolStatus, RunnerStatus};
-use crate::{dtos::ci_runners::RunnerHostInput, views::ci_runners::RunnerHostView};
+use crate::{
+    docker::hosts as docker_hosts,
+    dtos::ci_runners::RunnerHostInput,
+    views::ci_runners::{PoolAgent, RunnerHostView},
+};
+
+/// TTL do cache em memória de ferramentas detectadas em agentes Windows nativos.
+const NATIVE_TOOLS_TTL: Duration = Duration::from_secs(60);
+/// Timeout por agente ao hidratar `RunnerHostView.tools` (maior que `TOOL_TIMEOUT = 5 s`
+/// da detecção paralela no agente + folga de rede, sem travar `GET /api/deploys/runners`).
+const NATIVE_TOOLS_TIMEOUT: Duration = Duration::from_secs(7);
+
+#[derive(Clone)]
+struct CachedNativeTools {
+    tools: Vec<RunnerToolStatus>,
+    fetched_at: Instant,
+}
+
+/// Cache leve por `AppContext` (`shared_store`, sem `static` de domínio — ADR 028)
+/// das ferramentas detectadas em agentes Windows conectados com `runner_native`.
+#[derive(Clone, Default)]
+struct NativeToolsCache {
+    entries: Arc<Mutex<HashMap<i64, CachedNativeTools>>>,
+}
+
+impl NativeToolsCache {
+    fn from_context(ctx: &AppContext) -> Self {
+        if let Some(existing) = ctx.shared_store.get::<Self>() {
+            return existing;
+        }
+        let fresh = Self::default();
+        ctx.shared_store.insert(fresh.clone());
+        fresh
+    }
+
+    fn get_fresh(&self, probe_id: i64, now: Instant) -> Option<Vec<RunnerToolStatus>> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&probe_id)
+            .filter(|entry| now.saturating_duration_since(entry.fetched_at) < NATIVE_TOOLS_TTL)
+            .map(|entry| entry.tools.clone())
+    }
+
+    fn get_stale(&self, probe_id: i64) -> Option<Vec<RunnerToolStatus>> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&probe_id).map(|entry| entry.tools.clone())
+    }
+
+    fn insert(&self, probe_id: i64, tools: Vec<RunnerToolStatus>, now: Instant) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            probe_id,
+            CachedNativeTools {
+                tools,
+                fetched_at: now,
+            },
+        );
+    }
+}
+
+/// Atualiza o cache de ferramentas nativas (usado por `readiness.rs` ao obter
+/// um `RunnerReadiness` fresco do agente Windows).
+pub(crate) fn cache_native_tools(ctx: &AppContext, probe_id: i64, tools: &[RunnerToolStatus]) {
+    NativeToolsCache::from_context(ctx).insert(probe_id, tools.to_vec(), Instant::now());
+}
+
+/// Hidrata `PoolAgent.tools` para agentes Windows online com `runner_native`,
+/// usando cache com TTL curto (`60 s`) e consultas paralelas com timeout curto
+/// (`3 s`) para nunca bloquear `GET /api/deploys/runners` nem agentes offline.
+async fn hydrate_native_tools(
+    ctx: &AppContext,
+    agents: &mut HashMap<i64, PoolAgent>,
+    only_probe: Option<i64>,
+) {
+    let Ok(hub) = AgentHub::from_context(ctx) else {
+        return;
+    };
+    let cache = NativeToolsCache::from_context(ctx);
+    let now = Instant::now();
+    let mut to_fetch = Vec::new();
+
+    for (&probe_id, agent) in agents.iter_mut() {
+        if only_probe.is_some_and(|target| target != probe_id) {
+            continue;
+        }
+        if !agent.online || !agent.supports_native {
+            continue;
+        }
+        let allows_native = hub
+            .get(probe_id)
+            .is_some_and(|session| session.allows(Permission::RunnerNative));
+        if !allows_native {
+            continue;
+        }
+        if let Some(fresh) = cache.get_fresh(probe_id, now) {
+            agent.tools = fresh;
+        } else {
+            to_fetch.push(probe_id);
+        }
+    }
+
+    if to_fetch.is_empty() {
+        return;
+    }
+
+    let results = futures::future::join_all(to_fetch.into_iter().map(|probe_id| {
+        let ctx = ctx.clone();
+        async move {
+            let Ok(host) = docker_hosts::resolve(&ctx, HostKey::agent(probe_id)) else {
+                return (probe_id, None);
+            };
+            let outcome = tokio::time::timeout(
+                NATIVE_TOOLS_TIMEOUT,
+                host.native_runners.native_runner_readiness(),
+            )
+            .await;
+            match outcome {
+                Ok(Ok(readiness)) => (probe_id, Some(readiness.tools)),
+                _ => (probe_id, None),
+            }
+        }
+    }))
+    .await;
+
+    let fetched_at = Instant::now();
+    for (probe_id, fetched) in results {
+        let Some(agent) = agents.get_mut(&probe_id) else {
+            continue;
+        };
+        if let Some(tools) = fetched {
+            cache.insert(probe_id, tools.clone(), fetched_at);
+            agent.tools = tools;
+        } else if let Some(stale) = cache.get_stale(probe_id) {
+            agent.tools = stale;
+        }
+    }
+}
 
 /// Padrão de runners simultâneos de um servidor sem configuração explícita.
 pub const DEFAULT_MAX_RUNNERS: i32 = 2;
@@ -281,7 +434,8 @@ async fn live_counts_by_probe<C: ConnectionTrait>(
 ///
 /// Banco.
 pub async fn views(ctx: &AppContext) -> AppResult<Vec<RunnerHostView>> {
-    let agents = pools::agents(ctx).await?;
+    let mut agents = pools::agents(ctx).await?;
+    hydrate_native_tools(ctx, &mut agents, None).await;
     let rows: HashMap<i64, ci_runner_hosts::Model> = ci_runner_hosts::Entity::find()
         .all(&ctx.db)
         .await?
@@ -323,7 +477,11 @@ pub async fn views(ctx: &AppContext) -> AppResult<Vec<RunnerHostView>> {
 ///
 /// Banco.
 pub async fn view(ctx: &AppContext, probe_id: i64) -> AppResult<Option<RunnerHostView>> {
-    let agents = pools::agents(ctx).await?;
+    let mut agents = pools::agents(ctx).await?;
+    if !agents.contains_key(&probe_id) {
+        return Ok(None);
+    }
+    hydrate_native_tools(ctx, &mut agents, Some(probe_id)).await;
     let Some(agent) = agents.get(&probe_id) else {
         return Ok(None);
     };
@@ -487,5 +645,28 @@ mod tests {
         assert!(!view.supports_docker);
         assert!(view.supports_native);
         assert!(view.tools.is_empty());
+    }
+
+    #[test]
+    fn cache_de_ferramentas_nativas_respeita_ttl_e_preserva_fallback_stale() {
+        let cache = NativeToolsCache::default();
+        let t0 = Instant::now();
+        let tools = vec![RunnerToolStatus {
+            name: "git".into(),
+            available: true,
+            version: Some("2.55.0".into()),
+            path: Some(r"C:\Program Files\Git\cmd\git.exe".into()),
+        }];
+        cache.insert(42, tools.clone(), t0);
+
+        assert_eq!(
+            cache.get_fresh(42, t0 + Duration::from_secs(30)),
+            Some(tools.clone())
+        );
+        assert_eq!(
+            cache.get_fresh(42, t0 + NATIVE_TOOLS_TTL + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(cache.get_stale(42), Some(tools));
     }
 }

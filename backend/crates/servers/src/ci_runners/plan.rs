@@ -696,7 +696,11 @@ pub fn pool_status_with_demand(
             .count();
         let max_cap = usize::try_from(pool.desired_runners.max(1)).unwrap_or(1);
         if pending_demand == 0 && starting == 0 {
-            return PoolStatus::Healthy;
+            return if pool.failures > 0 {
+                PoolStatus::Degraded
+            } else {
+                PoolStatus::Healthy
+            };
         }
         if ready >= max_cap {
             return PoolStatus::Healthy;
@@ -1339,6 +1343,27 @@ mod tests {
                 at(10)
             ),
             vec![Action::Retire { runner_id: 1 }]
+        );
+    }
+
+    #[test]
+    fn on_demand_preserva_degraded_quando_ha_falhas_sem_demanda_pendente() {
+        let mut p = pool();
+        p.scaling_mode = demand::SCALING_ON_DEMAND.into();
+        p.desired_runners = 1;
+        p.failures = 1;
+        p.last_error = Some("runner falhou ao iniciar".into());
+        let now = at(10);
+
+        assert_eq!(
+            pool_status_with_demand(&p, &[], true, 0, now),
+            PoolStatus::Degraded
+        );
+
+        p.failures = 0;
+        assert_eq!(
+            pool_status_with_demand(&p, &[], true, 0, now),
+            PoolStatus::Healthy
         );
     }
 }

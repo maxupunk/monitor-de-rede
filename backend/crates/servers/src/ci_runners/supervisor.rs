@@ -30,18 +30,16 @@ use tokio_util::sync::CancellationToken;
 use agent_protocol::{
     docker::{
         ci_runners::{
-            validate_runner_name, NativeRunnerCall, NativeRunnerStartRequest, RunnerChunk,
-            RunnerContainer, RunnerExit, RunnerLimits, RunnerRuntime, RunnerStartRequest,
-            RunnerStarted,
+            NativeRunnerStartRequest, RunnerChunk, RunnerContainer, RunnerExit, RunnerLimits,
+            RunnerRuntime, RunnerStartRequest, RunnerStarted,
         },
         stacks::Secret,
         DockerError,
     },
     policy::Permission,
-    Command,
 };
 use netmonitor_core::{
-    agents::{hub::AgentHub, session::AgentSession, HostKey, PROBE_DELETED_EVENT},
+    agents::{hub::AgentHub, HostKey, PROBE_DELETED_EVENT},
     audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
     events::{DomainEvent, EventBus},
     models::{ci_runner_pools, ci_runners},
@@ -71,58 +69,25 @@ pub const SAFETY_TICK: Duration = Duration::from_secs(30);
 /// Tópico publicado quando um agente conecta ou desconecta.
 const PROBE_STATUS_EVENT: &str = "probe:status";
 
-/// Timeouts do transporte de runners nativos (espelham `docker/remote_engine.rs`).
-const NATIVE_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
-const NATIVE_LIFECYCLE_TIMEOUT: Duration =
-    Duration::from_secs(crate::docker::LIFECYCLE_TIMEOUT.as_secs() + 30);
-const NATIVE_START_TIMEOUT: Duration = Duration::from_secs(35 * 60);
-const NATIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
-
-const NATIVE_PUBLIC_FORBIDDEN: &str =
-    "Runners nativos não são permitidos em repositórios públicos por segurança (sem isolamento \
-     de container). Torne o repositório privado ou use um pool Docker.";
-
-/// Adaptador interno (SOLID/OCP) que despacha operações de runner pelo
-/// runtime do pool: `Docker` → [`hosts::DockerHost`] (`RunnerHost`) e
-/// `Native` → [`AgentSession`] (`Command::NativeRunner`, ADR 034).
+/// Adaptador interno (SOLID/OCP/DIP) que despacha operações de runner pelo
+/// runtime do pool sobre [`hosts::DockerHost`]: `Docker` → `host.runners`
+/// (ADR 029) e `Native` → `host.native_runners` (ADR 034).
 #[derive(Clone)]
-enum RunnerTransport {
-    Docker(hosts::DockerHost),
-    Native(Arc<AgentSession>),
+struct RunnerTransport {
+    runtime: RunnerRuntime,
+    host: hosts::DockerHost,
 }
 
 impl RunnerTransport {
     fn resolve(ctx: &AppContext, probe_id: i64, runtime: RunnerRuntime) -> AppResult<Self> {
-        match runtime {
-            RunnerRuntime::Docker => {
-                Ok(Self::Docker(hosts::resolve(ctx, HostKey::agent(probe_id))?))
-            }
-            RunnerRuntime::Native => {
-                let session = AgentHub::from_context(ctx)?.get(probe_id).ok_or_else(|| {
-                    AppError::service_unavailable(
-                        "O agente deste servidor não está conectado à central",
-                    )
-                })?;
-                Ok(Self::Native(session))
-            }
-        }
+        let host = hosts::resolve(ctx, HostKey::agent(probe_id))?;
+        Ok(Self { runtime, host })
     }
 
     async fn list(&self) -> Result<Vec<RunnerContainer>, DockerError> {
-        match self {
-            Self::Docker(host) => host.runners.list_runners().await,
-            Self::Native(session) => {
-                let value = session
-                    .request(
-                        Command::NativeRunner {
-                            call: NativeRunnerCall::List,
-                        },
-                        NATIVE_QUERY_TIMEOUT,
-                    )
-                    .await
-                    .map_err(DockerError::from)?;
-                decode_native(value)
-            }
+        match self.runtime {
+            RunnerRuntime::Docker => self.host.runners.list_runners().await,
+            RunnerRuntime::Native => self.host.native_runners.list_native_runners().await,
         }
     }
 
@@ -136,8 +101,8 @@ impl RunnerTransport {
     ) -> Result<RunnerStarted, DockerError> {
         // Defesa em profundidade: cache de ferramentas sempre desligado em repo público.
         let tool_cache = pool.tool_cache && !pool.public_repository;
-        match self {
-            Self::Docker(host) => {
+        match self.runtime {
+            RunnerRuntime::Docker => {
                 let request = RunnerStartRequest {
                     pool_id: pool.id,
                     name,
@@ -146,9 +111,9 @@ impl RunnerTransport {
                     limits,
                     tool_cache,
                 };
-                host.runners.start_runner(&request, events).await
+                self.host.runners.start_runner(&request, events).await
             }
-            Self::Native(session) => {
+            RunnerRuntime::Native => {
                 let request = NativeRunnerStartRequest {
                     pool_id: pool.id,
                     name,
@@ -156,24 +121,10 @@ impl RunnerTransport {
                     limits,
                     tool_cache,
                 };
-                request.validate()?;
-                let cancel = CancellationToken::new();
-                let value = session
-                    .stream(
-                        Command::NativeRunner {
-                            call: NativeRunnerCall::Start { request },
-                        },
-                        NATIVE_START_TIMEOUT,
-                        &cancel,
-                        |chunk| {
-                            if let Ok(chunk) = serde_json::from_value::<RunnerChunk>(chunk) {
-                                let _ = events.send(chunk);
-                            }
-                        },
-                    )
+                self.host
+                    .native_runners
+                    .start_native_runner(&request, events)
                     .await
-                    .map_err(DockerError::from)?;
-                decode_native(value)
             }
         }
     }
@@ -184,66 +135,23 @@ impl RunnerTransport {
         events: mpsc::UnboundedSender<RunnerChunk>,
         cancel: CancellationToken,
     ) -> Result<RunnerExit, DockerError> {
-        match self {
-            Self::Docker(host) => host.runners.wait_runner(name, events, cancel).await,
-            Self::Native(session) => {
-                validate_runner_name(name)?;
-                match session
-                    .stream(
-                        Command::NativeRunner {
-                            call: NativeRunnerCall::Wait {
-                                name: name.to_string(),
-                            },
-                        },
-                        NATIVE_WAIT_TIMEOUT,
-                        &cancel,
-                        |chunk| {
-                            if let Ok(chunk) = serde_json::from_value::<RunnerChunk>(chunk) {
-                                let _ = events.send(chunk);
-                            }
-                        },
-                    )
+        match self.runtime {
+            RunnerRuntime::Docker => self.host.runners.wait_runner(name, events, cancel).await,
+            RunnerRuntime::Native => {
+                self.host
+                    .native_runners
+                    .wait_native_runner(name, events, cancel)
                     .await
-                {
-                    Ok(value) => decode_native(value),
-                    Err(_) if cancel.is_cancelled() => Err(DockerError::Validation(
-                        "Acompanhamento do runner cancelado".into(),
-                    )),
-                    Err(error) => Err(DockerError::from(error)),
-                }
             }
         }
     }
 
     async fn stop(&self, name: &str) -> Result<(), DockerError> {
-        match self {
-            Self::Docker(host) => host.runners.stop_runner(name).await,
-            Self::Native(session) => {
-                validate_runner_name(name)?;
-                session
-                    .request(
-                        Command::NativeRunner {
-                            call: NativeRunnerCall::Stop {
-                                name: name.to_string(),
-                            },
-                        },
-                        NATIVE_LIFECYCLE_TIMEOUT,
-                    )
-                    .await
-                    .map_err(DockerError::from)?;
-                Ok(())
-            }
+        match self.runtime {
+            RunnerRuntime::Docker => self.host.runners.stop_runner(name).await,
+            RunnerRuntime::Native => self.host.native_runners.stop_native_runner(name).await,
         }
     }
-}
-
-fn decode_native<T: serde::de::DeserializeOwned>(
-    value: serde_json::Value,
-) -> Result<T, DockerError> {
-    serde_json::from_value(value).map_err(|error| {
-        tracing::debug!(%error, "falha ao decodificar resposta de runner nativo do agente");
-        DockerError::Engine
-    })
 }
 
 struct ActiveWait {
@@ -1430,7 +1338,7 @@ const PUBLIC_WITHOUT_TERMS: &str =
 
 async fn recheck_public_fork_policy(ctx: &AppContext, pool: &ci_runner_pools::Model) -> ForkCheck {
     if demand::is_native_runtime(pool) {
-        return ForkCheck::Refused(NATIVE_PUBLIC_FORBIDDEN.into());
+        return ForkCheck::Refused(pools::NATIVE_PUBLIC_REPO_ERROR.into());
     }
     if pool.public_ack_by.is_none() {
         return ForkCheck::Refused(PUBLIC_WITHOUT_TERMS.into());
@@ -1725,8 +1633,8 @@ async fn start_runner_once(
     // a visibilidade e a política valem como estão agora no GitHub.
     if demand::is_native_runtime(pool) {
         if pool.public_repository || !github::visibility(&client, repository).await?.private {
-            store::block_pool(ctx, pool.id, NATIVE_PUBLIC_FORBIDDEN, true).await?;
-            return Err(AppError::validation(NATIVE_PUBLIC_FORBIDDEN));
+            store::block_pool(ctx, pool.id, pools::NATIVE_PUBLIC_REPO_ERROR, true).await?;
+            return Err(AppError::validation(pools::NATIVE_PUBLIC_REPO_ERROR));
         }
     } else {
         if !pool.public_repository && !github::visibility(&client, repository).await?.private {
@@ -2171,7 +2079,9 @@ async fn close_missing_runner(
 
 #[cfg(test)]
 mod tests {
-    use agent_protocol::{Body, Command, DockerCall, Envelope, Outcome};
+    use agent_protocol::{
+        docker::ci_runners::NativeRunnerCall, Body, Command, DockerCall, Envelope, Outcome,
+    };
     use netmonitor_core::{
         agents::session::{testing::hello, AgentSession},
         models::{audit_logs, deploy_github_connections, probes},
@@ -2399,7 +2309,10 @@ mod tests {
         let runner = insert_runner(&ctx, pool.id, "a", RunnerStatus::Starting, None).await;
         let stopped = connect_agent(&ctx, pool.probe_id, Vec::new());
         let host = hosts::resolve(&ctx, HostKey::agent(pool.probe_id)).expect("host");
-        let transport = RunnerTransport::Docker(host);
+        let transport = RunnerTransport {
+            runtime: RunnerRuntime::Docker,
+            host,
+        };
 
         abandon_start(&ctx, &pool, &runner, Some(9), Some(&transport)).await;
 
@@ -2867,7 +2780,7 @@ mod tests {
 
         assert!(matches!(
             recheck_public_fork_policy(&ctx, &pool).await,
-            ForkCheck::Refused(reason) if reason == NATIVE_PUBLIC_FORBIDDEN
+            ForkCheck::Refused(reason) if reason == pools::NATIVE_PUBLIC_REPO_ERROR
         ));
     }
 

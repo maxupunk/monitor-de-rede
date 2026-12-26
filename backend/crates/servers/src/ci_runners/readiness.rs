@@ -5,17 +5,14 @@
 //! e se dá para criar. A criação repete a mesma conferência
 //! ([`super::pools`]) — o que a tela mostrou é o que o servidor exige.
 
-use std::time::Duration;
-
 use loco_rs::app::AppContext;
 
 use agent_protocol::{
     docker::ci_runners::{
-        default_runner_image, parse_memory, NativeRunnerCall, RunnerLimits, RunnerReadiness,
-        RunnerRuntime, RunnerToolStatus,
+        default_runner_image, parse_memory, RunnerLimits, RunnerReadiness, RunnerRuntime,
+        RunnerToolStatus,
     },
     policy::Permission,
-    Command,
 };
 use netmonitor_core::{
     agents::{hub::AgentHub, identity},
@@ -49,7 +46,6 @@ use RunnerCheckStatus::{Error as Bad, Ok as Good, Warning as Warn};
 
 const MIN_NATIVE_MEMORY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MIN_NATIVE_DISK_BYTES: u64 = 20 * 1024 * 1024 * 1024;
-const NATIVE_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// O agente, como a central o vê agora.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,6 +443,23 @@ fn native_host_checks(facts: &Facts, wanted: &Wanted, out: &mut Vec<RunnerReadin
             return;
         }
     };
+
+    // Arquitetura compatível com o pacote actions-runner-win-x64.
+    out.push(if host.supported_arch {
+        check(
+            "arch",
+            Good,
+            format!("Arquitetura {}", host.arch),
+            "O pacote oficial actions-runner-win-x64 suporta esta arquitetura.",
+        )
+    } else {
+        check(
+            "arch",
+            Bad,
+            format!("Arquitetura {} não suportada", host.arch),
+            "Runners nativos Windows exigem arquitetura x86_64 (actions-runner-win-x64).",
+        )
+    });
 
     // Binário do GitHub Actions Runner.
     if host.runner_binary_ready {
@@ -998,21 +1011,14 @@ pub(crate) async fn native_host_facts(
     ctx: &AppContext,
     agent_id: i64,
 ) -> Result<RunnerReadiness, String> {
-    let hub = AgentHub::from_context(ctx).map_err(|error| error.to_string())?;
-    let session = hub
-        .get(agent_id)
-        .ok_or_else(|| "O agente não está conectado à central".to_string())?;
-    let value = session
-        .request(
-            Command::NativeRunner {
-                call: NativeRunnerCall::Readiness,
-            },
-            NATIVE_READINESS_TIMEOUT,
-        )
+    let host = hosts::resolve(ctx, HostKey::agent(agent_id)).map_err(|error| error.to_string())?;
+    let readiness = host
+        .native_runners
+        .native_runner_readiness()
         .await
-        .map_err(|error| error.message)?;
-    serde_json::from_value(value)
-        .map_err(|error| format!("Resposta inválida de prontidão nativa: {error}"))
+        .map_err(|error| error.to_string())?;
+    runner_hosts::cache_native_tools(ctx, agent_id, &readiness.tools);
+    Ok(readiness)
 }
 
 async fn host_facts(ctx: &AppContext, agent_id: i64) -> Result<RunnerReadiness, String> {
@@ -1620,5 +1626,22 @@ mod tests {
             status_of(&linux_view, "host_os"),
             vec![RunnerCheckStatus::Error]
         );
+
+        // Arquitetura não suportada (ex.: ARM64) bloqueia criação nativa.
+        let arm_native = Facts {
+            agent: Some(windows_agent()),
+            host: Some(Ok(RunnerReadiness {
+                arch: "aarch64".into(),
+                supported_arch: false,
+                ..windows_host()
+            })),
+            host_limits: HostLimits::default(),
+            connection: Some(connection()),
+            repository: Some(Ok(Visibility { private: true })),
+            fork: None,
+        };
+        let arm_view = assemble(&arm_native, &native_wanted());
+        assert!(!arm_view.can_create);
+        assert_eq!(status_of(&arm_view, "arch"), vec![RunnerCheckStatus::Error]);
     }
 }

@@ -8,10 +8,10 @@
 //! acompanhamento sem encerrar o processo).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
@@ -24,8 +24,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use agent_protocol::docker::ci_runners::{
-    parse_memory, validate_runner_name, NativeRunnerStartRequest, RunnerChunk, RunnerContainer,
-    RunnerExit, RunnerReadiness, RunnerRuntime, RunnerStarted,
+    validate_runner_name, NativeRunnerStartRequest, RunnerChunk, RunnerContainer, RunnerExit,
+    RunnerReadiness, RunnerRuntime, RunnerStarted,
 };
 
 use super::{
@@ -52,10 +52,6 @@ const EXIT_RETENTION: Duration = Duration::from_secs(5 * 60);
 const LOG_DRAIN: Duration = Duration::from_secs(5);
 /// Teto de eventos `RunnerChunk` guardados por runner para replay idempotente.
 const MAX_STORED_CHUNKS: usize = 256;
-/// Abaixo disto de memória efetiva, a prontidão emite aviso.
-const LOW_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Abaixo disto de espaço livre no volume do agente, a prontidão emite aviso.
-const LOW_DISK_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Resolve o diretório de estado do agente a partir de `AGENT_STATE_DIR` ou do
 /// padrão da plataforma.
@@ -215,12 +211,32 @@ struct ManagedRunner {
     updates: watch::Sender<u64>,
 }
 
+/// Guarda RAII que reserva um slot de inicialização em [`NativeRunnerManager::starting`]
+/// até o runner ser inserido em `runners` ou a inicialização falhar/ser cancelada.
+struct StartingSlotGuard {
+    name: String,
+    starting: Arc<StdMutex<HashSet<String>>>,
+}
+
+impl Drop for StartingSlotGuard {
+    fn drop(&mut self) {
+        let mut starting = self
+            .starting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        starting.remove(&self.name);
+    }
+}
+
 /// Gerenciador de runners nativos Windows no host do agente.
 pub struct NativeRunnerManager {
     state_dir: PathBuf,
     runners: Arc<RwLock<HashMap<String, Arc<ManagedRunner>>>>,
+    starting: Arc<StdMutex<HashSet<String>>>,
     download_lock: Arc<Mutex<()>>,
     launcher: Arc<dyn RunnerLauncher>,
+    #[cfg(test)]
+    max_runners_override: Option<u32>,
 }
 
 impl NativeRunnerManager {
@@ -241,20 +257,95 @@ impl NativeRunnerManager {
         Self {
             state_dir,
             runners: Arc::new(RwLock::new(HashMap::new())),
+            starting: Arc::new(StdMutex::new(HashSet::new())),
             download_lock: Arc::new(Mutex::new(())),
             launcher,
+            #[cfg(test)]
+            max_runners_override: None,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_launcher_and_max(
+        state_dir: PathBuf,
+        launcher: Arc<dyn RunnerLauncher>,
+        max_runners: u32,
+    ) -> Self {
+        let mut manager = Self::with_launcher(state_dir, launcher);
+        manager.max_runners_override = Some(max_runners);
+        manager
+    }
+
+    fn effective_max_runners(&self, policy: &RunnerPolicy) -> u32 {
+        #[cfg(test)]
+        if let Some(limit) = self.max_runners_override {
+            return limit;
+        }
+        policy.max_runners
     }
 
     async fn running_count(&self) -> u32 {
         let runners = self.runners.read().await;
-        let mut count = 0_u32;
-        for runner in runners.values() {
+        let mut running_names = HashSet::new();
+        for (name, runner) in runners.iter() {
             if runner.state.lock().await.running {
-                count = count.saturating_add(1);
+                running_names.insert(name.as_str());
             }
         }
-        count
+        let starting = self
+            .starting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let starting_only = starting
+            .iter()
+            .filter(|name| !running_names.contains(name.as_str()))
+            .count();
+        let total = running_names.len().saturating_add(starting_only);
+        u32::try_from(total).unwrap_or(u32::MAX)
+    }
+
+    /// Reserva atomicamente o nome e um slot contra `max_runners` antes de
+    /// iniciar operações assíncronas demoradas (`prepare_binary`/`workspace`).
+    async fn reserve_start_slot(
+        &self,
+        name: &str,
+        max_runners: u32,
+    ) -> Result<StartingSlotGuard, DockerError> {
+        let runners = self.runners.read().await;
+        let mut running_names = HashSet::new();
+        for (existing_name, runner) in runners.iter() {
+            if runner.state.lock().await.running {
+                if existing_name == name {
+                    return Err(DockerError::Conflict);
+                }
+                running_names.insert(existing_name.as_str());
+            }
+        }
+        let mut starting = self
+            .starting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if starting.contains(name) {
+            return Err(DockerError::Conflict);
+        }
+        let starting_only = starting
+            .iter()
+            .filter(|pending| !running_names.contains(pending.as_str()))
+            .count();
+        let in_use =
+            u32::try_from(running_names.len().saturating_add(starting_only)).unwrap_or(u32::MAX);
+        if in_use >= max_runners {
+            return Err(DockerError::Validation(format!(
+                "Este host já roda {in_use} runner(s), o teto local deste agente ({})",
+                readiness::MAX_ENV
+            )));
+        }
+        starting.insert(name.to_string());
+        Ok(StartingSlotGuard {
+            name: name.to_string(),
+            starting: Arc::clone(&self.starting),
+        })
     }
 
     /// Conferência de prontidão do host Windows para runners nativos.
@@ -334,22 +425,8 @@ impl NativeRunnerManager {
 
         let host_cpus = tools::host_cpus();
         let policy = RunnerPolicy::from_env(host_cpus);
-
-        {
-            let runners = self.runners.read().await;
-            if let Some(existing) = runners.get(&request.name) {
-                if existing.state.lock().await.running {
-                    return Err(DockerError::Conflict);
-                }
-            }
-        }
-        let alive = self.running_count().await;
-        if alive >= policy.max_runners {
-            return Err(DockerError::Validation(format!(
-                "Este host já roda {alive} runner(s), o teto local deste agente ({})",
-                readiness::MAX_ENV
-            )));
-        }
+        let max_runners = self.effective_max_runners(&policy);
+        let _slot_guard = self.reserve_start_slot(&request.name, max_runners).await?;
 
         let effective_limits = request.limits.capped_by(&policy.limits);
         let resolved = self
@@ -625,6 +702,11 @@ async fn record_line(managed: &ManagedRunner, line: &str) {
 }
 
 /// Avisos de prontidão específicos do runtime nativo Windows (sem `DOCKER-USER`).
+///
+/// Mantém apenas avisos que **não** possuem campo/check estruturado próprio na
+/// central (elevação, binário pendente, RAM e disco são avaliados pelos campos
+/// tipados de [`RunnerReadiness`] em `readiness.rs`, evitando cartões
+/// duplicados no Passo 4 do wizard).
 #[must_use]
 pub fn native_warnings(readiness: &RunnerReadiness) -> Vec<String> {
     let mut out = Vec::new();
@@ -633,12 +715,6 @@ pub fn native_warnings(readiness: &RunnerReadiness) -> Vec<String> {
             "Runners nativos exigem Windows (este agente roda em {})",
             readiness.os
         ));
-    }
-    if readiness.is_elevated == Some(true) {
-        out.push(
-            "O agente está rodando elevado como Administrador: recomenda-se executar o serviço com uma conta sem privilégios administrativos"
-                .to_string(),
-        );
     }
     if readiness.max_runners == 0 {
         out.push(format!(
@@ -651,27 +727,6 @@ pub fn native_warnings(readiness: &RunnerReadiness) -> Vec<String> {
             readiness::MAX_ENV,
             readiness.max_runners
         ));
-    }
-    let memory = readiness
-        .limits
-        .memory
-        .as_deref()
-        .and_then(parse_memory)
-        .or(readiness.host_memory_bytes);
-    if memory.is_some_and(|bytes| bytes < LOW_MEMORY_BYTES) {
-        out.push("Menos de 2 GB de memória por runner: compilações grandes podem falhar".into());
-    }
-    if readiness
-        .disk_free_bytes
-        .is_some_and(|bytes| bytes < LOW_DISK_BYTES)
-    {
-        out.push("Menos de 10 GB livres no volume do diretório de estado do agente".into());
-    }
-    if !readiness.runner_binary_ready {
-        out.push(
-            "Pacote actions-runner-win-x64 ainda não baixado: será obtido e validado por SHA-256 no primeiro job"
-                .into(),
-        );
     }
     out
 }
@@ -826,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn avisos_nativos_nao_citam_docker_user_e_alertam_elevacao() {
+    fn avisos_nativos_nao_citam_docker_user_nem_duplicam_campos_estruturados() {
         let readiness = RunnerReadiness {
             os: "windows".into(),
             runtime: RunnerRuntime::Native,
@@ -839,11 +894,132 @@ mod tests {
             ..Default::default()
         };
         let list = native_warnings(&readiness);
-        assert!(list.iter().all(|w| !w.contains("DOCKER-USER")), "{list:?}");
-        assert!(list.iter().any(|w| w.contains("Administrador")), "{list:?}");
-        assert!(list.iter().any(|w| w.contains("2 GB")), "{list:?}");
-        assert!(list.iter().any(|w| w.contains("10 GB")), "{list:?}");
-        assert!(list.iter().any(|w| w.contains("SHA-256")), "{list:?}");
+        assert!(
+            list.is_empty(),
+            "campos estruturados não devem gerar aviso duplicado: {list:?}"
+        );
+
+        let saturated = RunnerReadiness {
+            os: "linux".into(),
+            runtime: RunnerRuntime::Native,
+            max_runners: 1,
+            running: 1,
+            ..Default::default()
+        };
+        let sat_list = native_warnings(&saturated);
+        assert!(
+            sat_list.iter().all(|w| !w.contains("DOCKER-USER")),
+            "{sat_list:?}"
+        );
+        assert!(
+            sat_list.iter().any(|w| w.contains("exigem Windows")),
+            "{sat_list:?}"
+        );
+        assert!(
+            sat_list.iter().any(|w| w.contains("teto local")),
+            "{sat_list:?}"
+        );
+    }
+
+    struct SlowPrepareLauncher {
+        bin_dir: PathBuf,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl RunnerLauncher for SlowPrepareLauncher {
+        fn check_supported(&self) -> Result<(), DockerError> {
+            Ok(())
+        }
+
+        async fn prepare_binary(
+            &self,
+            _state_dir: &Path,
+            _download_lock: &Mutex<()>,
+            _events: &RunnerEvents,
+        ) -> Result<ResolvedBinary, DockerError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(ResolvedBinary {
+                dir: self.bin_dir.clone(),
+                version: "2.323.0-test".to_string(),
+            })
+        }
+
+        fn spawn(
+            &self,
+            request: &NativeRunnerStartRequest,
+            workspace: &RunnerWorkspace,
+            job: &JobObject,
+        ) -> Result<Child, DockerError> {
+            MockLauncher {
+                bin_dir: self.bin_dir.clone(),
+                mode: MockMode::Sleep,
+            }
+            .spawn(request, workspace, job)
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_concorrentes_respeitam_teto_max_runners_e_nome_unico() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = fake_bin_dir(tmp.path());
+        let state_dir = tmp.path().join("state");
+        let manager = Arc::new(NativeRunnerManager::with_launcher_and_max(
+            state_dir,
+            Arc::new(SlowPrepareLauncher {
+                bin_dir: bin_dir.clone(),
+                delay: Duration::from_millis(120),
+            }),
+            1,
+        ));
+
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let req1 = sample_request("netmonitor-win-race-1");
+        let req2 = sample_request("netmonitor-win-race-2");
+
+        let (r1, r2) = tokio::join!(manager.start(&req1, tx1), manager.start(&req2, tx2));
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(
+            ok_count, 1,
+            "apenas 1 runner pode passar com max_runners=1: r1={r1:?}, r2={r2:?}"
+        );
+        let err = r1.err().or_else(|| r2.err()).unwrap();
+        assert!(
+            matches!(err, DockerError::Validation(_)),
+            "segundo start concorrente deve ser barrado por teto local: {err:?}"
+        );
+        assert_eq!(manager.list().await.unwrap().len(), 1);
+
+        // Limpa o runner que passou.
+        let _ = manager.stop(&req1.name).await;
+        let _ = manager.stop(&req2.name).await;
+        assert!(manager.list().await.unwrap().is_empty());
+
+        // Agora testa dois starts concorrentes com o MESMO nome e max_runners=2.
+        let manager2 = Arc::new(NativeRunnerManager::with_launcher_and_max(
+            tmp.path().join("state-dup"),
+            Arc::new(SlowPrepareLauncher {
+                bin_dir,
+                delay: Duration::from_millis(120),
+            }),
+            2,
+        ));
+        let (tx3, _rx3) = mpsc::unbounded_channel();
+        let (tx4, _rx4) = mpsc::unbounded_channel();
+        let dup = sample_request("netmonitor-win-dup-1");
+        let (d1, d2) = tokio::join!(manager2.start(&dup, tx3), manager2.start(&dup, tx4));
+        assert_eq!(
+            usize::from(d1.is_ok()) + usize::from(d2.is_ok()),
+            1,
+            "apenas 1 start com o mesmo nome pode vencer: d1={d1:?}, d2={d2:?}"
+        );
+        let dup_err = d1.err().or_else(|| d2.err()).unwrap();
+        assert!(
+            matches!(dup_err, DockerError::Conflict),
+            "segundo start com mesmo nome deve retornar Conflict: {dup_err:?}"
+        );
+        let _ = manager2.stop(&dup.name).await;
     }
 
     #[tokio::test]

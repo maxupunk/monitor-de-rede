@@ -248,6 +248,29 @@ async fn netmonitor_agent_windows_ao_vivo_faz_enrollment_handshake_readiness_e_l
             "nenhum runner deve estar ativo no teste ao vivo: {runners:?}"
         );
 
+        // Confirma também que `GET /api/deploys/runners` hidrata `hosts[].tools`
+        // ao vivo para o agente Windows conectado (sem retornar lista vazia).
+        let runners_api = request.get("/api/deploys/runners").await;
+        assert_eq!(runners_api.status_code(), 200, "{}", runners_api.text());
+        let runners_body = json_of(&runners_api.text());
+        let host_entry = runners_body["hosts"]
+            .as_array()
+            .expect("hosts em /api/deploys/runners")
+            .iter()
+            .find(|h| h["agentId"].as_i64() == Some(agent_id))
+            .expect("host Windows presente em /api/deploys/runners");
+        let host_tools = host_entry["tools"].as_array().expect("hosts[].tools array");
+        assert_eq!(
+            host_tools.len(),
+            5,
+            "hosts[].tools deve vir hidratado com as 5 ferramentas reais: {host_entry}"
+        );
+        assert!(
+            readiness.warnings.is_empty(),
+            "readiness.warnings não deve duplicar avisos de campos estruturados: {:?}",
+            readiness.warnings
+        );
+
         println!("=== RELATÓRIO AO VIVO netmonitor-agent.exe (Windows) ===");
         println!("central_url: {server_url}");
         println!(

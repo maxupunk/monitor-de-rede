@@ -34,21 +34,26 @@ async fn read_host_file(relative: &str) -> Option<String> {
         .ok()
 }
 
-async fn hostname() -> String {
-    read_host_file("etc/hostname")
-        .await
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::var("HOSTNAME")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
+/// Hostname derivado do ambiente (`HOSTNAME` em POSIX, `COMPUTERNAME` no Windows).
+#[must_use]
+pub(crate) fn env_hostname() -> Option<String> {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
         .or_else(|| {
             std::env::var("COMPUTERNAME")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
         })
+        .map(|v| v.trim().to_string())
+}
+
+async fn hostname() -> String {
+    read_host_file("etc/hostname")
+        .await
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(env_hostname)
         .unwrap_or_else(|| "desconhecido".into())
 }
 

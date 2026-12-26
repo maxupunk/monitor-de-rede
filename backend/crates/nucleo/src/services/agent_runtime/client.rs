@@ -162,17 +162,9 @@ pub async fn obtain_token(config: &AgentConfig) -> Result<String, String> {
 /// disco. Senão a central trocaria o token e ninguém ficaria com ele.
 async fn enroll(config: &AgentConfig, code: &str) -> Result<String, String> {
     ensure_writable(config.token_path()).await?;
-    let host_name = std::env::var("HOSTNAME")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("COMPUTERNAME")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        });
     let response = http_client()?
         .post(format!("{}/api/agents/enroll", config.server_url))
-        .json(&serde_json::json!({ "code": code, "hostname": host_name }))
+        .json(&serde_json::json!({ "code": code, "hostname": identity::env_hostname() }))
         .send()
         .await
         .map_err(|error| format!("central inacessível: {error}"))?;
