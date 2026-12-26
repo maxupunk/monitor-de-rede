@@ -29,13 +29,19 @@ use tokio_util::sync::CancellationToken;
 
 use agent_protocol::{
     docker::{
-        ci_runners::{RunnerChunk, RunnerContainer, RunnerExit, RunnerLimits, RunnerStartRequest},
+        ci_runners::{
+            validate_runner_name, NativeRunnerCall, NativeRunnerStartRequest, RunnerChunk,
+            RunnerContainer, RunnerExit, RunnerLimits, RunnerRuntime, RunnerStartRequest,
+            RunnerStarted,
+        },
+        stacks::Secret,
         DockerError,
     },
     policy::Permission,
+    Command,
 };
 use netmonitor_core::{
-    agents::{hub::AgentHub, HostKey, PROBE_DELETED_EVENT},
+    agents::{hub::AgentHub, session::AgentSession, HostKey, PROBE_DELETED_EVENT},
     audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
     events::{DomainEvent, EventBus},
     models::{ci_runner_pools, ci_runners},
@@ -46,7 +52,7 @@ use netmonitor_core::{
 };
 
 use super::{
-    events,
+    demand, events,
     github::{self, Removal},
     hosts::{self as runner_hosts, HostLimits},
     plan::{self, Action},
@@ -64,6 +70,181 @@ pub const SAFETY_TICK: Duration = Duration::from_secs(30);
 
 /// Tópico publicado quando um agente conecta ou desconecta.
 const PROBE_STATUS_EVENT: &str = "probe:status";
+
+/// Timeouts do transporte de runners nativos (espelham `docker/remote_engine.rs`).
+const NATIVE_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
+const NATIVE_LIFECYCLE_TIMEOUT: Duration =
+    Duration::from_secs(crate::docker::LIFECYCLE_TIMEOUT.as_secs() + 30);
+const NATIVE_START_TIMEOUT: Duration = Duration::from_secs(35 * 60);
+const NATIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+const NATIVE_PUBLIC_FORBIDDEN: &str =
+    "Runners nativos não são permitidos em repositórios públicos por segurança (sem isolamento \
+     de container). Torne o repositório privado ou use um pool Docker.";
+
+/// Adaptador interno (SOLID/OCP) que despacha operações de runner pelo
+/// runtime do pool: `Docker` → [`hosts::DockerHost`] (`RunnerHost`) e
+/// `Native` → [`AgentSession`] (`Command::NativeRunner`, ADR 034).
+#[derive(Clone)]
+enum RunnerTransport {
+    Docker(hosts::DockerHost),
+    Native(Arc<AgentSession>),
+}
+
+impl RunnerTransport {
+    fn resolve(ctx: &AppContext, probe_id: i64, runtime: RunnerRuntime) -> AppResult<Self> {
+        match runtime {
+            RunnerRuntime::Docker => {
+                Ok(Self::Docker(hosts::resolve(ctx, HostKey::agent(probe_id))?))
+            }
+            RunnerRuntime::Native => {
+                let session = AgentHub::from_context(ctx)?.get(probe_id).ok_or_else(|| {
+                    AppError::service_unavailable(
+                        "O agente deste servidor não está conectado à central",
+                    )
+                })?;
+                Ok(Self::Native(session))
+            }
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<RunnerContainer>, DockerError> {
+        match self {
+            Self::Docker(host) => host.runners.list_runners().await,
+            Self::Native(session) => {
+                let value = session
+                    .request(
+                        Command::NativeRunner {
+                            call: NativeRunnerCall::List,
+                        },
+                        NATIVE_QUERY_TIMEOUT,
+                    )
+                    .await
+                    .map_err(DockerError::from)?;
+                decode_native(value)
+            }
+        }
+    }
+
+    async fn start(
+        &self,
+        pool: &ci_runner_pools::Model,
+        name: String,
+        jit_config: Secret,
+        limits: RunnerLimits,
+        events: mpsc::UnboundedSender<RunnerChunk>,
+    ) -> Result<RunnerStarted, DockerError> {
+        // Defesa em profundidade: cache de ferramentas sempre desligado em repo público.
+        let tool_cache = pool.tool_cache && !pool.public_repository;
+        match self {
+            Self::Docker(host) => {
+                let request = RunnerStartRequest {
+                    pool_id: pool.id,
+                    name,
+                    image: pool.image.clone(),
+                    jit_config,
+                    limits,
+                    tool_cache,
+                };
+                host.runners.start_runner(&request, events).await
+            }
+            Self::Native(session) => {
+                let request = NativeRunnerStartRequest {
+                    pool_id: pool.id,
+                    name,
+                    jit_config,
+                    limits,
+                    tool_cache,
+                };
+                request.validate()?;
+                let cancel = CancellationToken::new();
+                let value = session
+                    .stream(
+                        Command::NativeRunner {
+                            call: NativeRunnerCall::Start { request },
+                        },
+                        NATIVE_START_TIMEOUT,
+                        &cancel,
+                        |chunk| {
+                            if let Ok(chunk) = serde_json::from_value::<RunnerChunk>(chunk) {
+                                let _ = events.send(chunk);
+                            }
+                        },
+                    )
+                    .await
+                    .map_err(DockerError::from)?;
+                decode_native(value)
+            }
+        }
+    }
+
+    async fn wait(
+        &self,
+        name: &str,
+        events: mpsc::UnboundedSender<RunnerChunk>,
+        cancel: CancellationToken,
+    ) -> Result<RunnerExit, DockerError> {
+        match self {
+            Self::Docker(host) => host.runners.wait_runner(name, events, cancel).await,
+            Self::Native(session) => {
+                validate_runner_name(name)?;
+                match session
+                    .stream(
+                        Command::NativeRunner {
+                            call: NativeRunnerCall::Wait {
+                                name: name.to_string(),
+                            },
+                        },
+                        NATIVE_WAIT_TIMEOUT,
+                        &cancel,
+                        |chunk| {
+                            if let Ok(chunk) = serde_json::from_value::<RunnerChunk>(chunk) {
+                                let _ = events.send(chunk);
+                            }
+                        },
+                    )
+                    .await
+                {
+                    Ok(value) => decode_native(value),
+                    Err(_) if cancel.is_cancelled() => Err(DockerError::Validation(
+                        "Acompanhamento do runner cancelado".into(),
+                    )),
+                    Err(error) => Err(DockerError::from(error)),
+                }
+            }
+        }
+    }
+
+    async fn stop(&self, name: &str) -> Result<(), DockerError> {
+        match self {
+            Self::Docker(host) => host.runners.stop_runner(name).await,
+            Self::Native(session) => {
+                validate_runner_name(name)?;
+                session
+                    .request(
+                        Command::NativeRunner {
+                            call: NativeRunnerCall::Stop {
+                                name: name.to_string(),
+                            },
+                        },
+                        NATIVE_LIFECYCLE_TIMEOUT,
+                    )
+                    .await
+                    .map_err(DockerError::from)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn decode_native<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+) -> Result<T, DockerError> {
+    serde_json::from_value(value).map_err(|error| {
+        tracing::debug!(%error, "falha ao decodificar resposta de runner nativo do agente");
+        DockerError::Engine
+    })
+}
 
 struct ActiveWait {
     pool_id: i64,
@@ -337,6 +518,10 @@ async fn wait_for_trigger(
                         supervisor.nudge_all();
                         return None;
                     }
+                    ProbeWake::NudgePool(pool_id) => {
+                        supervisor.nudge(pool_id);
+                        return None;
+                    }
                     ProbeWake::Agent(change) => {
                         supervisor.nudge_all();
                         return Some(change);
@@ -358,12 +543,20 @@ struct AgentChange {
 enum ProbeWake {
     Ignore,
     ReconcileAll,
+    NudgePool(i64),
     Agent(AgentChange),
 }
 
 fn classify_probe_event(event: &DomainEvent) -> ProbeWake {
     if event.event_type == PROBE_DELETED_EVENT {
         return ProbeWake::ReconcileAll;
+    }
+    if event.event_type == events::DEMAND_EVENT {
+        return event
+            .payload
+            .get("poolId")
+            .and_then(serde_json::Value::as_i64)
+            .map_or(ProbeWake::ReconcileAll, ProbeWake::NudgePool);
     }
     if event.event_type != PROBE_STATUS_EVENT {
         return ProbeWake::Ignore;
@@ -447,10 +640,26 @@ async fn load_pools(
     let rows = match scope {
         ReconcileScope::All => query.all(&ctx.db).await?,
         ReconcileScope::Pools(ids) => {
-            query
+            // Expande para todos os pools dos mesmos servidores (`probe_id`)
+            // para garantir justiça FIFO entre repositórios da mesma máquina.
+            let target = ci_runner_pools::Entity::find()
                 .filter(ci_runner_pools::Column::Id.is_in(ids))
                 .all(&ctx.db)
-                .await?
+                .await?;
+            let probe_ids: Vec<i64> = target
+                .iter()
+                .map(|pool| pool.probe_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            if probe_ids.is_empty() {
+                Vec::new()
+            } else {
+                query
+                    .filter(ci_runner_pools::Column::ProbeId.is_in(probe_ids))
+                    .all(&ctx.db)
+                    .await?
+            }
         }
     };
     Ok(rows)
@@ -464,25 +673,29 @@ enum AgentProbeState {
     },
 }
 
-async fn probe_agent(ctx: &AppContext, probe_id: i64) -> AgentProbeState {
+async fn probe_agent(ctx: &AppContext, probe_id: i64, runtime: RunnerRuntime) -> AgentProbeState {
     let Ok(hub) = AgentHub::from_context(ctx) else {
         return AgentProbeState::Offline;
     };
     let Some(session) = hub.get(probe_id) else {
         return AgentProbeState::Offline;
     };
-    if !session.allows(Permission::Runner) {
+    let required = match runtime {
+        RunnerRuntime::Docker => Permission::Runner,
+        RunnerRuntime::Native => Permission::RunnerNative,
+    };
+    if !session.allows(required) {
         return AgentProbeState::MissingPermission;
     }
-    let Ok(host) = hosts::resolve(ctx, HostKey::agent(probe_id)) else {
+    let Ok(transport) = RunnerTransport::resolve(ctx, probe_id, runtime) else {
         return AgentProbeState::Offline;
     };
-    match host.runners.list_runners().await {
+    match transport.list().await {
         Ok(containers) => AgentProbeState::Ready {
             listed: Some(containers),
         },
         Err(error) => {
-            tracing::warn!(probe_id, %error, "falha ao listar containers de runner no agente");
+            tracing::warn!(probe_id, %runtime, %error, "falha ao listar runners no agente");
             AgentProbeState::Ready { listed: None }
         }
     }
@@ -519,6 +732,63 @@ async fn live_counts_for_probes(
     Ok(counts)
 }
 
+/// Quantas vagas adicionais um pool `on_demand` pode consumir neste ciclo
+/// antes da alocação FIFO (evita que um pool pausado, em erro ou em backoff
+/// roube vaga de outro repositório no mesmo servidor).
+fn eligible_on_demand_cap(
+    pool: &ci_runner_pools::Model,
+    runners: &[ci_runners::Model],
+    agent_ready: bool,
+    now: DateTime<Utc>,
+) -> usize {
+    if !agent_ready || !pool.enabled {
+        return 0;
+    }
+    let status = PoolStatus::parse(&pool.status).unwrap_or(PoolStatus::Error);
+    if matches!(status, PoolStatus::Removing | PoolStatus::Disabled) {
+        return 0;
+    }
+    if demand::is_native_runtime(pool) && pool.public_repository {
+        return 0;
+    }
+    if pool.public_repository && pool.public_ack_by.is_none() {
+        return 0;
+    }
+    let crash_loop_retry = status == PoolStatus::Error && plan::error_retry_due(pool, runners, now);
+    if (status == PoolStatus::Error && !crash_loop_retry)
+        || (!crash_loop_retry && plan::is_crash_looping(pool, runners, now))
+    {
+        return 0;
+    }
+
+    let live: Vec<&ci_runners::Model> = runners
+        .iter()
+        .filter(|runner| runner.pool_id == pool.id)
+        .filter(|runner| {
+            RunnerStatus::parse(&runner.status).is_ok_and(RunnerStatus::is_live)
+                && !runner.stop_requested
+        })
+        .collect();
+    let max_cap = usize::try_from(pool.desired_runners.max(1)).unwrap_or(1);
+    let free_slots = max_cap.saturating_sub(live.len());
+    if free_slots == 0 {
+        return 0;
+    }
+    let probing = live
+        .iter()
+        .any(|runner| runner.status == RunnerStatus::Starting.as_str());
+    if crash_loop_retry {
+        return usize::from(!probing);
+    }
+    if pool.failures > 0 {
+        return match pool.backoff_until {
+            Some(until) if until.with_timezone(&Utc) <= now => usize::from(!probing),
+            _ => 0,
+        };
+    }
+    free_slots
+}
+
 /// Executa uma rodada de reconciliação para o escopo pedido.
 async fn reconcile(
     ctx: &AppContext,
@@ -527,6 +797,18 @@ async fn reconcile(
     now: DateTime<Utc>,
     run_cancel: &CancellationToken,
 ) -> AppResult<()> {
+    // Expira demandas vencidas (TTL de 60 min) antes de planejar.
+    match demand::expire_stale(&ctx.db, now).await {
+        Ok(expired_pools) => {
+            for pool_id in expired_pools {
+                events::publish_pool(ctx, pool_id).await;
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "falha ao expirar demandas antigas de runners");
+        }
+    }
+
     if scope == ReconcileScope::All {
         if let Err(error) = events::forget_missing(ctx).await {
             tracing::warn!(%error, "falha ao descartar snapshots de pools excluídos");
@@ -545,17 +827,22 @@ async fn reconcile(
         runners_by_pool.insert(pool.id, load_pool_runners(ctx, pool.id).await?);
     }
 
-    // Consulta cada agente uma vez por ciclo (mesmo com vários pools no mesmo host).
-    let mut probe_states: HashMap<i64, AgentProbeState> = HashMap::new();
+    // Consulta cada par (agente, runtime) uma vez por ciclo.
+    let mut probe_states: HashMap<(i64, RunnerRuntime), AgentProbeState> = HashMap::new();
     for pool in &pools {
-        if let std::collections::hash_map::Entry::Vacant(entry) = probe_states.entry(pool.probe_id)
-        {
-            let state = probe_agent(ctx, pool.probe_id).await;
+        let key = (pool.probe_id, demand::pool_runtime(pool));
+        if let std::collections::hash_map::Entry::Vacant(entry) = probe_states.entry(key) {
+            let state = probe_agent(ctx, key.0, key.1).await;
             entry.insert(state);
         }
     }
 
-    let probe_ids: Vec<i64> = probe_states.keys().copied().collect();
+    let probe_ids: Vec<i64> = pools
+        .iter()
+        .map(|pool| pool.probe_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     let host_limits_map = runner_hosts::all(&ctx.db).await?;
     let live_by_probe = live_counts_for_probes(ctx, &probe_ids).await?;
     let mut budgets: HashMap<i64, usize> = probe_ids
@@ -569,13 +856,17 @@ async fn reconcile(
         })
         .collect();
 
-    // Pools são percorridos por id crescente (`load_pools`): em disputa de
-    // vagas no mesmo servidor, o pool mais antigo tem prioridade.
+    let (fixed_pools, mut on_demand_pools): (Vec<_>, Vec<_>) = pools
+        .into_iter()
+        .partition(|pool| !demand::is_on_demand(pool));
+
+    // 1. Pools `fixed` mantêm o comportamento atual (id crescente).
     let default_host_limits = HostLimits::default();
-    for pool in pools {
+    for pool in fixed_pools {
         let probe_id = pool.probe_id;
+        let runtime = demand::pool_runtime(&pool);
         let state = probe_states
-            .get(&probe_id)
+            .get(&(probe_id, runtime))
             .unwrap_or(&AgentProbeState::Offline);
         let host_limit = host_limits_map
             .get(&probe_id)
@@ -591,12 +882,120 @@ async fn reconcile(
             state,
             host_limit,
             host_budget,
+            0,
             now,
             run_cancel,
         )
         .await
         {
             tracing::warn!(%error, "falha ao reconciliar pool de runners");
+        }
+    }
+
+    // 2. Pools `on_demand`: distribuem o orçamento restante de cada `probe_id`
+    //    em ordem estrita FIFO pelo `received_at` mais antigo.
+    if on_demand_pools.is_empty() {
+        return Ok(());
+    }
+    let on_demand_ids: Vec<i64> = on_demand_pools.iter().map(|pool| pool.id).collect();
+    let queued_slots = demand::list_queued_slots(&ctx.db, &on_demand_ids, now).await?;
+    let mut queued_counts: HashMap<i64, usize> = HashMap::new();
+    let mut oldest_queued: HashMap<i64, DateTime<Utc>> = HashMap::new();
+    for slot in &queued_slots {
+        *queued_counts.entry(slot.pool_id).or_default() += 1;
+        oldest_queued
+            .entry(slot.pool_id)
+            .and_modify(|ts| {
+                if slot.received_at < *ts {
+                    *ts = slot.received_at;
+                }
+            })
+            .or_insert(slot.received_at);
+    }
+
+    // Calcula a alocação FIFO por `probe_id`.
+    let mut pool_probe_map: HashMap<i64, i64> = HashMap::new();
+    let mut caps_by_probe: HashMap<i64, HashMap<i64, usize>> = HashMap::new();
+    for pool in &on_demand_pools {
+        pool_probe_map.insert(pool.id, pool.probe_id);
+        let runtime = demand::pool_runtime(pool);
+        let agent_ready = matches!(
+            probe_states.get(&(pool.probe_id, runtime)),
+            Some(AgentProbeState::Ready { .. })
+        );
+        let runners = runners_by_pool
+            .get(&pool.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let cap = eligible_on_demand_cap(pool, runners, agent_ready, now);
+        caps_by_probe
+            .entry(pool.probe_id)
+            .or_default()
+            .insert(pool.id, cap);
+    }
+
+    let mut fifo_budgets: HashMap<i64, usize> = HashMap::new();
+    for (probe_id, pool_caps) in &caps_by_probe {
+        let probe_budget = budgets.get(probe_id).copied().unwrap_or(0);
+        let probe_slots: Vec<demand::QueuedDemandSlot> = queued_slots
+            .iter()
+            .copied()
+            .filter(|slot| pool_probe_map.get(&slot.pool_id) == Some(probe_id))
+            .collect();
+        for (pool_id, grant) in demand::allocate_fifo_slots(&probe_slots, pool_caps, probe_budget) {
+            fifo_budgets.insert(pool_id, grant);
+        }
+    }
+
+    // Ordena os pools `on_demand` pela demanda mais antiga (desempate por id).
+    on_demand_pools.sort_by_key(|pool| {
+        (
+            oldest_queued
+                .get(&pool.id)
+                .copied()
+                .unwrap_or(DateTime::<Utc>::MAX_UTC),
+            pool.id,
+        )
+    });
+
+    for pool in on_demand_pools {
+        let probe_id = pool.probe_id;
+        let runtime = demand::pool_runtime(&pool);
+        let state = probe_states
+            .get(&(probe_id, runtime))
+            .unwrap_or(&AgentProbeState::Offline);
+        let host_limit = host_limits_map
+            .get(&probe_id)
+            .unwrap_or(&default_host_limits);
+        let pending_demand = queued_counts.get(&pool.id).copied().unwrap_or(0);
+        let probe_remaining = budgets.get(&probe_id).copied().unwrap_or(0);
+        let grant = fifo_budgets
+            .get(&pool.id)
+            .copied()
+            .unwrap_or(0)
+            .min(probe_remaining);
+        let mut pool_budget = grant;
+        let runners = runners_by_pool.remove(&pool.id).unwrap_or_default();
+        if let Err(error) = reconcile_pool(
+            ctx,
+            supervisor,
+            pool,
+            runners,
+            &starting,
+            state,
+            host_limit,
+            &mut pool_budget,
+            pending_demand,
+            now,
+            run_cancel,
+        )
+        .await
+        {
+            tracing::warn!(%error, "falha ao reconciliar pool sob demanda de runners");
+        }
+        let consumed = grant.saturating_sub(pool_budget);
+        if let Some(total) = budgets.get_mut(&probe_id) {
+            *total = total.saturating_sub(consumed);
         }
     }
     Ok(())
@@ -612,10 +1011,12 @@ async fn reconcile_pool(
     agent_state: &AgentProbeState,
     host_limit: &HostLimits,
     host_budget: &mut usize,
+    pending_demand: usize,
     now: DateTime<Utc>,
     run_cancel: &CancellationToken,
 ) -> AppResult<()> {
     let pool_id = pool.id;
+    let runtime = demand::pool_runtime(&pool);
     let (agent_online, listed, permission_missing) = match agent_state {
         AgentProbeState::Offline => (false, None, false),
         AgentProbeState::MissingPermission => (true, None, true),
@@ -627,12 +1028,19 @@ async fn reconcile_pool(
     if permission_missing
         && pool.enabled
         && pool.status != PoolStatus::Removing.as_str()
-        && pool.desired_runners > 0
+        && (pool.desired_runners > 0 || demand::is_on_demand(&pool))
     {
-        let message =
-            "A política do agente não libera runners: acrescente `runner` ao AGENT_ALLOW \
-                       do servidor"
-                .to_string();
+        let message = match runtime {
+            RunnerRuntime::Docker => {
+                "A política do agente não libera runners: acrescente `runner` ao AGENT_ALLOW \
+                 do servidor"
+            }
+            RunnerRuntime::Native => {
+                "A política do agente não libera runners nativos: acrescente `runner_native` \
+                 ao AGENT_ALLOW do servidor"
+            }
+        }
+        .to_string();
         if pool.last_error.as_deref() != Some(message.as_str())
             || pool.status != PoolStatus::Error.as_str()
         {
@@ -706,12 +1114,13 @@ async fn reconcile_pool(
     let accounted = listed
         .map(|listed| supervisor.accounted_absences(&runners, listed, starting, now))
         .unwrap_or_default();
-    let actions = plan::plan(
+    let actions = plan::plan_with_demand(
         &pool,
         &runners,
         listed,
         &accounted,
         agent_online && !permission_missing,
+        pending_demand,
         now,
     );
 
@@ -726,6 +1135,7 @@ async fn reconcile_pool(
 
     let mut failed_now = false;
     let mut github_failed = false;
+    let mut claimed_count: usize = 0;
     for action in actions {
         match action {
             Action::MarkLost { runner_id } => {
@@ -756,6 +1166,7 @@ async fn reconcile_pool(
                     supervisor,
                     pool_id,
                     pool.probe_id,
+                    runtime,
                     adopted.id,
                     adopted.name,
                     run_cancel,
@@ -811,6 +1222,16 @@ async fn reconcile_pool(
                     );
                     continue;
                 }
+                let claimed_demand_id = if demand::is_on_demand(&pool) {
+                    let Some(claimed) = demand::claim_oldest_queued(&ctx.db, pool_id, now).await?
+                    else {
+                        continue;
+                    };
+                    claimed_count += 1;
+                    Some(claimed.id)
+                } else {
+                    None
+                };
                 *host_budget -= 1;
                 let created = store::insert_starting_runner(ctx, &pool).await?;
                 spawn_start_runner(
@@ -819,6 +1240,7 @@ async fn reconcile_pool(
                     pool.clone(),
                     created,
                     host_limit.limits.clone(),
+                    claimed_demand_id,
                     run_cancel.clone(),
                 );
                 changed = true;
@@ -867,6 +1289,7 @@ async fn reconcile_pool(
                     supervisor,
                     pool_id,
                     pool.probe_id,
+                    runtime,
                     runner.id,
                     runner.name.clone(),
                     run_cancel,
@@ -886,6 +1309,7 @@ async fn reconcile_pool(
     // Se o pool já atingiu toda a capacidade desejada com runners saudáveis
     // (ex.: o operador reduziu a quantidade ou os runners subiram) e nenhuma
     // política bloqueia, sai de `error` e limpa o erro antigo automaticamente.
+    let remaining_demand = pending_demand.saturating_sub(claimed_count);
     let desired = usize::try_from(current_pool.desired_runners.max(0)).unwrap_or(0);
     let ready_count = fresh_runners
         .iter()
@@ -897,20 +1321,31 @@ async fn reconcile_pool(
             )
         })
         .count();
+    let recovered_by_capacity = if demand::is_on_demand(&current_pool) {
+        ready_count > 0
+    } else {
+        ready_count >= desired
+    };
     let mut effective_pool = current_pool.clone();
     if agent_online
         && !permission_missing
         && fork_verified
         && current_pool.enabled
         && current_pool.status == PoolStatus::Error.as_str()
-        && ready_count >= desired
+        && recovered_by_capacity
     {
         effective_pool.status = PoolStatus::Healthy.as_str().to_string();
         effective_pool.failures = 0;
         effective_pool.backoff_until = None;
     }
 
-    let next_status = plan::pool_status(&effective_pool, &fresh_runners, agent_online, now);
+    let next_status = plan::pool_status_with_demand(
+        &effective_pool,
+        &fresh_runners,
+        agent_online,
+        remaining_demand,
+        now,
+    );
     let crash_looping = next_status == PoolStatus::Error
         && plan::is_crash_looping(&current_pool, &fresh_runners, now);
     let change = if next_status == PoolStatus::Healthy {
@@ -994,6 +1429,9 @@ const PUBLIC_WITHOUT_TERMS: &str =
      o termo de repositório público.";
 
 async fn recheck_public_fork_policy(ctx: &AppContext, pool: &ci_runner_pools::Model) -> ForkCheck {
+    if demand::is_native_runtime(pool) {
+        return ForkCheck::Refused(NATIVE_PUBLIC_FORBIDDEN.into());
+    }
     if pool.public_ack_by.is_none() {
         return ForkCheck::Refused(PUBLIC_WITHOUT_TERMS.into());
     }
@@ -1182,7 +1620,8 @@ async fn stop_runner_container(
     only_without_job: bool,
     now: DateTime<Utc>,
 ) -> bool {
-    let Ok(host) = hosts::resolve(ctx, HostKey::agent(pool.probe_id)) else {
+    let Ok(transport) = RunnerTransport::resolve(ctx, pool.probe_id, demand::pool_runtime(pool))
+    else {
         return false;
     };
     match store::mark_stopping(ctx, runner.id, only_without_job).await {
@@ -1193,12 +1632,12 @@ async fn stop_runner_container(
             return false;
         }
     }
-    if let Err(error) = host.runners.stop_runner(&runner.name).await {
+    if let Err(error) = transport.stop(&runner.name).await {
         tracing::warn!(
             pool_id = pool.id,
             runner = %runner.name,
             %error,
-            "falha ao parar container de runner no agente"
+            "falha ao parar runner no agente"
         );
         return false;
     }
@@ -1219,6 +1658,7 @@ fn spawn_start_runner(
     pool: ci_runner_pools::Model,
     runner: ci_runners::Model,
     host_limits: RunnerLimits,
+    claimed_demand_id: Option<i64>,
     run_cancel: CancellationToken,
 ) {
     let guard = supervisor.track_start(runner.id);
@@ -1234,7 +1674,28 @@ fn spawn_start_runner(
                 %error,
                 "não foi possível subir o runner"
             );
-            fail_starting_runner(&ctx, runner.id, &message, Utc::now()).await;
+            let now = Utc::now();
+            if let Some(demand_id) = claimed_demand_id {
+                let pool_blocked = ci_runner_pools::Entity::find_by_id(pool.id)
+                    .one(&ctx.db)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none_or(|row| !row.enabled || row.status == PoolStatus::Error.as_str());
+                if !pool_blocked {
+                    if let Err(requeue_err) =
+                        demand::release_dispatched_demand(&ctx.db, demand_id, now).await
+                    {
+                        tracing::warn!(
+                            pool_id = pool.id,
+                            demand_id,
+                            %requeue_err,
+                            "falha ao devolver demanda para a fila após erro de subida"
+                        );
+                    }
+                }
+            }
+            fail_starting_runner(&ctx, runner.id, &message, now).await;
             supervisor.nudge(pool.id);
         }
     });
@@ -1260,17 +1721,24 @@ async fn start_runner_once(
     }
     let client = access::runners_client(&connection, repository).await?;
 
-    // Última defesa antes de pedir o JIT: a visibilidade e a política valem
-    // como estão agora no GitHub, não como na criação do pool.
-    if !pool.public_repository && !github::visibility(&client, repository).await?.private {
-        store::block_pool(ctx, pool.id, PUBLIC_WITHOUT_TERMS, true).await?;
-        return Err(AppError::validation(PUBLIC_WITHOUT_TERMS));
-    }
-    if pool.public_repository {
-        let approval = github::fork_approval(&client, repository).await?;
-        if let Err(reason) = plan::evaluate_fork_policy(true, Some(&approval.approval_policy)) {
-            store::block_pool(ctx, pool.id, &reason, false).await?;
-            return Err(AppError::validation(reason));
+    // Última defesa antes de pedir o JIT (ADR 029 §2.8 / ADR 034 §4):
+    // a visibilidade e a política valem como estão agora no GitHub.
+    if demand::is_native_runtime(pool) {
+        if pool.public_repository || !github::visibility(&client, repository).await?.private {
+            store::block_pool(ctx, pool.id, NATIVE_PUBLIC_FORBIDDEN, true).await?;
+            return Err(AppError::validation(NATIVE_PUBLIC_FORBIDDEN));
+        }
+    } else {
+        if !pool.public_repository && !github::visibility(&client, repository).await?.private {
+            store::block_pool(ctx, pool.id, PUBLIC_WITHOUT_TERMS, true).await?;
+            return Err(AppError::validation(PUBLIC_WITHOUT_TERMS));
+        }
+        if pool.public_repository {
+            let approval = github::fork_approval(&client, repository).await?;
+            if let Err(reason) = plan::evaluate_fork_policy(true, Some(&approval.approval_policy)) {
+                store::block_pool(ctx, pool.id, &reason, false).await?;
+                return Err(AppError::validation(reason));
+            }
         }
     }
 
@@ -1278,7 +1746,7 @@ async fn start_runner_once(
         abandon_start(ctx, pool, runner, None, None).await;
         return Ok(());
     }
-    let labels = pools::full_labels(&pools::stored_labels(pool));
+    let labels = demand::effective_labels(&pool.runtime, &pools::stored_labels(pool));
     let jit = github::generate_jit(&client, repository, &runner.name, &labels).await?;
 
     // Salva o `github_runner_id` antes do `RunnerStart` (nunca grava `jit.config`).
@@ -1292,20 +1760,14 @@ async fn start_runner_once(
         return Ok(());
     }
 
-    let request = RunnerStartRequest {
-        pool_id: pool.id,
-        name: runner.name.clone(),
-        image: pool.image.clone(),
-        jit_config: jit.config,
-        limits: pools::stored_limits(pool).capped_by(host_limits),
-        // Defesa em profundidade: cache de ferramentas sempre desligado em repo público.
-        tool_cache: pool.tool_cache && !pool.public_repository,
-    };
-
-    let host = hosts::resolve(ctx, HostKey::agent(pool.probe_id))?;
+    let runtime = demand::pool_runtime(pool);
+    let transport = RunnerTransport::resolve(ctx, pool.probe_id, runtime)?;
+    let limits = pools::stored_limits(pool).capped_by(host_limits);
     let (pull_tx, mut pull_rx) = mpsc::unbounded_channel::<RunnerChunk>();
     let drain = tokio::spawn(async move { while pull_rx.recv().await.is_some() {} });
-    let started = host.runners.start_runner(&request, pull_tx).await;
+    let started = transport
+        .start(pool, runner.name.clone(), jit.config, limits, pull_tx)
+        .await;
     let _ = drain.await;
     let started = started?;
 
@@ -1316,7 +1778,7 @@ async fn start_runner_once(
     })
     .await?;
     if !saved {
-        abandon_start(ctx, pool, runner, Some(github_id), Some(&host)).await;
+        abandon_start(ctx, pool, runner, Some(github_id), Some(&transport)).await;
         return Ok(());
     }
 
@@ -1326,6 +1788,7 @@ async fn start_runner_once(
         supervisor,
         pool.id,
         pool.probe_id,
+        runtime,
         runner.id,
         runner.name.clone(),
         run_cancel,
@@ -1334,21 +1797,21 @@ async fn start_runner_once(
 }
 
 /// Desfaz uma subida que deixou de valer no meio (pool pausado ou removido,
-/// parada pedida). `started_on` é o host onde o container já subiu.
+/// parada pedida). `started_on` é o transporte onde o runner já subiu.
 async fn abandon_start(
     ctx: &AppContext,
     pool: &ci_runner_pools::Model,
     runner: &ci_runners::Model,
     github_id: Option<i64>,
-    started_on: Option<&hosts::DockerHost>,
+    started_on: Option<&RunnerTransport>,
 ) {
-    if let Some(host) = started_on {
-        if let Err(error) = host.runners.stop_runner(&runner.name).await {
+    if let Some(transport) = started_on {
+        if let Err(error) = transport.stop(&runner.name).await {
             tracing::warn!(
                 pool_id = pool.id,
                 runner = %runner.name,
                 %error,
-                "falha ao parar o container de uma subida cancelada"
+                "falha ao parar o runner de uma subida cancelada"
             );
         }
     }
@@ -1405,11 +1868,16 @@ fn agent_connected(ctx: &AppContext, probe_id: i64) -> bool {
 
 async fn record_pool_failure(ctx: &AppContext, pool_id: i64, message: &str, now: DateTime<Utc>) {
     let runners = load_pool_runners(ctx, pool_id).await.unwrap_or_default();
+    let pending = demand::queued_counts_by_pool(&ctx.db, &[pool_id], now)
+        .await
+        .ok()
+        .and_then(|counts| counts.get(&pool_id).copied())
+        .unwrap_or(0);
     let recorded = store::modify_pool(ctx, pool_id, |current, active| {
         let mut preview = current.clone();
         preview.failures = current.failures.saturating_add(1);
         let online = agent_connected(ctx, current.probe_id);
-        let status = plan::pool_status(&preview, &runners, online, now);
+        let status = plan::pool_status_with_demand(&preview, &runners, online, pending, now);
         let retry_at = if status == PoolStatus::Error {
             plan::next_error_retry_at(now)
         } else {
@@ -1432,6 +1900,11 @@ async fn record_pool_failure(ctx: &AppContext, pool_id: i64, message: &str, now:
 
 async fn reset_pool_health(ctx: &AppContext, pool_id: i64, now: DateTime<Utc>) {
     let runners = load_pool_runners(ctx, pool_id).await.unwrap_or_default();
+    let pending = demand::queued_counts_by_pool(&ctx.db, &[pool_id], now)
+        .await
+        .ok()
+        .and_then(|counts| counts.get(&pool_id).copied())
+        .unwrap_or(0);
     let reset = store::modify_pool(ctx, pool_id, |current, active| {
         if !current.enabled || current.status == PoolStatus::Disabled.as_str() {
             return false;
@@ -1443,7 +1916,7 @@ async fn reset_pool_health(ctx: &AppContext, pool_id: i64, now: DateTime<Utc>) {
         preview.failures = 0;
         preview.backoff_until = None;
         let online = agent_connected(ctx, current.probe_id);
-        let status = plan::pool_status(&preview, &runners, online, now);
+        let status = plan::pool_status_with_demand(&preview, &runners, online, pending, now);
         if current.failures == 0
             && current.backoff_until.is_none()
             && current.last_error.is_none()
@@ -1466,11 +1939,13 @@ async fn reset_pool_health(ctx: &AppContext, pool_id: i64, now: DateTime<Utc>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_wait(
     ctx: &AppContext,
     supervisor: &RunnerSupervisor,
     pool_id: i64,
     probe_id: i64,
+    runtime: RunnerRuntime,
     runner_id: i64,
     runner_name: String,
     run_cancel: &CancellationToken,
@@ -1490,6 +1965,7 @@ fn ensure_wait(
             supervisor,
             pool_id,
             probe_id,
+            runtime,
             runner_id,
             runner_name,
             cancel,
@@ -1498,16 +1974,18 @@ fn ensure_wait(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wait_runner_loop(
     ctx: AppContext,
     supervisor: RunnerSupervisor,
     pool_id: i64,
     probe_id: i64,
+    runtime: RunnerRuntime,
     runner_id: i64,
     runner_name: String,
     cancel: CancellationToken,
 ) {
-    let Ok(host) = hosts::resolve(&ctx, HostKey::agent(probe_id)) else {
+    let Ok(transport) = RunnerTransport::resolve(&ctx, probe_id, runtime) else {
         return;
     };
     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<RunnerChunk>();
@@ -1518,10 +1996,7 @@ async fn wait_runner_loop(
         }
     });
 
-    let wait_result = host
-        .runners
-        .wait_runner(&runner_name, chunk_tx, cancel.clone())
-        .await;
+    let wait_result = transport.wait(&runner_name, chunk_tx, cancel.clone()).await;
     let _ = consumer.await;
 
     if cancel.is_cancelled() {
@@ -1924,8 +2399,9 @@ mod tests {
         let runner = insert_runner(&ctx, pool.id, "a", RunnerStatus::Starting, None).await;
         let stopped = connect_agent(&ctx, pool.probe_id, Vec::new());
         let host = hosts::resolve(&ctx, HostKey::agent(pool.probe_id)).expect("host");
+        let transport = RunnerTransport::Docker(host);
 
-        abandon_start(&ctx, &pool, &runner, Some(9), Some(&host)).await;
+        abandon_start(&ctx, &pool, &runner, Some(9), Some(&transport)).await;
 
         assert_eq!(*stopped.lock().expect("lista"), vec![runner.name.clone()]);
         let stored = stored_runner(&ctx, runner.id).await;
@@ -2219,5 +2695,325 @@ mod tests {
         assert_eq!(classify_probe_event(&deleted), ProbeWake::ReconcileAll);
         let other = make("alerts:updated", serde_json::json!({}));
         assert!(matches!(classify_probe_event(&other), ProbeWake::Ignore));
+
+        let demand_pool = make(events::DEMAND_EVENT, serde_json::json!({ "poolId": 12 }));
+        assert_eq!(classify_probe_event(&demand_pool), ProbeWake::NudgePool(12));
+        let demand_all = make(events::DEMAND_EVENT, serde_json::json!({ "probeId": 7 }));
+        assert_eq!(classify_probe_event(&demand_all), ProbeWake::ReconcileAll);
+    }
+
+    fn connect_native_agent(
+        ctx: &AppContext,
+        probe_id: i64,
+        policy: Vec<Permission>,
+        listed: Vec<RunnerContainer>,
+    ) -> Arc<Mutex<Vec<String>>> {
+        let (tx, mut requests) = mpsc::channel::<Envelope>(32);
+        let session = Arc::new(AgentSession::new(probe_id, "win-srv", hello(policy), tx));
+        AgentHub::from_context(ctx)
+            .expect("hub")
+            .register(session.clone());
+        let stopped: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = stopped.clone();
+        tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                let Body::Request {
+                    command: Command::NativeRunner { call },
+                    ..
+                } = request.body
+                else {
+                    continue;
+                };
+                match call {
+                    NativeRunnerCall::List => {
+                        session.handle(Envelope::reply(
+                            request.id,
+                            Body::Response {
+                                outcome: Outcome::Ok {
+                                    value: json!(listed),
+                                },
+                            },
+                        ));
+                    }
+                    NativeRunnerCall::Start { request: req } => {
+                        session.handle(Envelope::reply(
+                            request.id,
+                            Body::Response {
+                                outcome: Outcome::Ok {
+                                    value: json!(RunnerStarted {
+                                        name: req.name,
+                                        container: "pid-4242".into(),
+                                        image_digest: None,
+                                    }),
+                                },
+                            },
+                        ));
+                    }
+                    NativeRunnerCall::Wait { name: _ } => {
+                        session.handle(Envelope::reply(
+                            request.id,
+                            Body::Chunk {
+                                data: json!(RunnerChunk::Listening),
+                            },
+                        ));
+                        session.handle(Envelope::reply(
+                            request.id,
+                            Body::Response {
+                                outcome: Outcome::Ok {
+                                    value: json!(RunnerExit {
+                                        exit_code: Some(0),
+                                        job: Some("build-win".into()),
+                                        result: Some("Succeeded".into()),
+                                    }),
+                                },
+                            },
+                        ));
+                    }
+                    NativeRunnerCall::Stop { name } => {
+                        log.lock().expect("lista").push(name);
+                        session.handle(Envelope::reply(
+                            request.id,
+                            Body::Response {
+                                outcome: Outcome::Ok { value: json!(null) },
+                            },
+                        ));
+                    }
+                    NativeRunnerCall::Readiness => {}
+                }
+            }
+        });
+        stopped
+    }
+
+    #[tokio::test]
+    async fn transporte_nativo_usa_permissao_runner_native_e_comandos_nativos() {
+        let ctx = test_ctx().await;
+        let mut pool = insert_pool(&ctx).await;
+        let mut active: ci_runner_pools::ActiveModel = pool.clone().into();
+        active.runtime = Set("native".into());
+        active.scaling_mode = Set(demand::SCALING_ON_DEMAND.into());
+        pool = active.update(&ctx.db).await.expect("update");
+
+        // Agente só com `runner` (sem `runner_native`): pool nativo entra em erro.
+        connect_native_agent(&ctx, pool.probe_id, vec![Permission::Runner], Vec::new());
+        let supervisor = RunnerSupervisor::default();
+        let cancel = CancellationToken::new();
+        reconcile(&ctx, &supervisor, ReconcileScope::All, Utc::now(), &cancel)
+            .await
+            .expect("reconcile");
+        let errored = stored_pool(&ctx, pool.id).await.expect("pool");
+        assert_eq!(errored.status, PoolStatus::Error.as_str());
+        assert!(errored
+            .last_error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("runner_native")));
+
+        // Agente com `runner_native` (e sem `runner` nem Docker): pool recupera para Healthy.
+        let stopped = connect_native_agent(
+            &ctx,
+            pool.probe_id,
+            vec![Permission::RunnerNative],
+            Vec::new(),
+        );
+        reconcile(&ctx, &supervisor, ReconcileScope::All, Utc::now(), &cancel)
+            .await
+            .expect("reconcile");
+        let healthy = stored_pool(&ctx, pool.id).await.expect("pool");
+        assert_eq!(healthy.status, PoolStatus::Healthy.as_str());
+
+        // Testa transporte nativo: start, wait (chunk + exit) e stop.
+        let transport = RunnerTransport::resolve(&ctx, pool.probe_id, RunnerRuntime::Native)
+            .expect("transport");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let started = transport
+            .start(
+                &healthy,
+                "netmonitor-win-1-abc123".into(),
+                Secret::new("jit-token-seguro"),
+                RunnerLimits::default(),
+                tx,
+            )
+            .await
+            .expect("start");
+        assert_eq!(started.container, "pid-4242");
+
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let exit = transport
+            .wait("netmonitor-win-1-abc123", wait_tx, CancellationToken::new())
+            .await
+            .expect("wait");
+        assert_eq!(wait_rx.try_recv().ok(), Some(RunnerChunk::Listening));
+        assert_eq!(exit.result.as_deref(), Some("Succeeded"));
+
+        transport
+            .stop("netmonitor-win-1-abc123")
+            .await
+            .expect("stop");
+        assert_eq!(
+            *stopped.lock().expect("lista"),
+            vec!["netmonitor-win-1-abc123".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_nativo_recusa_repositorio_publico_mesmo_com_termo() {
+        let ctx = test_ctx().await;
+        let pool = insert_pool(&ctx).await;
+        let mut active: ci_runner_pools::ActiveModel = pool.into();
+        active.runtime = Set("native".into());
+        active.public_repository = Set(true);
+        active.public_ack_by = Set(Some("admin".into()));
+        let pool = active.update(&ctx.db).await.expect("update");
+
+        assert!(matches!(
+            recheck_public_fork_policy(&ctx, &pool).await,
+            ForkCheck::Refused(reason) if reason == NATIVE_PUBLIC_FORBIDDEN
+        ));
+    }
+
+    #[tokio::test]
+    async fn fila_fifo_atende_repositorios_na_ordem_de_chegada_sob_max_runners_1() {
+        use netmonitor_core::models::{ci_runner_demand, ci_runner_hosts};
+
+        let ctx = test_ctx().await;
+        let base_pool = insert_pool(&ctx).await;
+        let probe_id = base_pool.probe_id;
+        let conn_id = base_pool.github_connection_id;
+
+        // Configura o host para no máximo 1 runner simultâneo.
+        ci_runner_hosts::ActiveModel {
+            probe_id: Set(probe_id),
+            max_runners: Set(1),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("host limits");
+
+        // Converte pool A (id mais baixo) para on_demand nativo e cria pools B e C no mesmo host.
+        let mut a_active: ci_runner_pools::ActiveModel = base_pool.into();
+        a_active.name = Set("repo-a".into());
+        a_active.repository = Set(Some("dono/repo-a".into()));
+        a_active.runtime = Set("native".into());
+        a_active.scaling_mode = Set(demand::SCALING_ON_DEMAND.into());
+        a_active.status = Set(PoolStatus::Healthy.as_str().into());
+        let pool_a = a_active.update(&ctx.db).await.expect("pool_a");
+
+        let make_pool = |name: &str, repo: &str| ci_runner_pools::ActiveModel {
+            name: Set(name.into()),
+            probe_id: Set(probe_id),
+            github_connection_id: Set(conn_id),
+            scope: Set("repository".into()),
+            repository: Set(Some(repo.into())),
+            labels: Set("[]".into()),
+            desired_runners: Set(1),
+            image: Set("ghcr.io/actions/actions-runner:2.338.2".into()),
+            tool_cache: Set(false),
+            public_repository: Set(false),
+            enabled: Set(true),
+            status: Set(PoolStatus::Healthy.as_str().into()),
+            failures: Set(0),
+            runtime: Set("native".into()),
+            scaling_mode: Set(demand::SCALING_ON_DEMAND.into()),
+            ..Default::default()
+        };
+        let pool_b = make_pool("repo-b", "dono/repo-b")
+            .insert(&ctx.db)
+            .await
+            .expect("pool_b");
+        let pool_c = make_pool("repo-c", "dono/repo-c")
+            .insert(&ctx.db)
+            .await
+            .expect("pool_c");
+
+        connect_native_agent(&ctx, probe_id, vec![Permission::RunnerNative], Vec::new());
+
+        // Chegam demandas na ordem: C (t=10), B (t=20), A (t=30).
+        let now = Utc::now();
+        let insert_demand = |pool_id: i64, job_id: i64, offset_secs: i64| {
+            let received = now - chrono::Duration::seconds(100 - offset_secs);
+            ci_runner_demand::ActiveModel {
+                pool_id: Set(pool_id),
+                github_job_id: Set(job_id),
+                job_name: Set(Some(format!("job-{job_id}"))),
+                labels: Set("[\"self-hosted\",\"netmonitor\",\"windows\"]".into()),
+                status: Set(demand::DEMAND_QUEUED.into()),
+                received_at: Set(received.into()),
+                expires_at: Set((now + chrono::Duration::seconds(3600)).into()),
+                created_at: Set(received.into()),
+                updated_at: Set(received.into()),
+                ..Default::default()
+            }
+        };
+        let d_c = insert_demand(pool_c.id, 3001, 10)
+            .insert(&ctx.db)
+            .await
+            .expect("d_c");
+        let d_b = insert_demand(pool_b.id, 2001, 20)
+            .insert(&ctx.db)
+            .await
+            .expect("d_b");
+        let d_a = insert_demand(pool_a.id, 1001, 30)
+            .insert(&ctx.db)
+            .await
+            .expect("d_a");
+
+        // Mesmo acordando só o pool A (menor id!), a fila FIFO da máquina dá a
+        // única vaga ao pool C (chegou primeiro em t=10).
+        let supervisor = RunnerSupervisor::default();
+        let cancel = CancellationToken::new();
+        reconcile(
+            &ctx,
+            &supervisor,
+            ReconcileScope::Pools(vec![pool_a.id]),
+            now,
+            &cancel,
+        )
+        .await
+        .expect("reconcile");
+
+        let c_runners = ci_runners::Entity::find()
+            .filter(ci_runners::Column::PoolId.eq(pool_c.id))
+            .all(&ctx.db)
+            .await
+            .expect("runners c");
+        let b_runners = ci_runners::Entity::find()
+            .filter(ci_runners::Column::PoolId.eq(pool_b.id))
+            .all(&ctx.db)
+            .await
+            .expect("runners b");
+        let a_runners = ci_runners::Entity::find()
+            .filter(ci_runners::Column::PoolId.eq(pool_a.id))
+            .all(&ctx.db)
+            .await
+            .expect("runners a");
+
+        assert_eq!(c_runners.len(), 1, "pool C chegou primeiro e ganha a vaga");
+        assert!(b_runners.is_empty(), "pool B aguarda sua vez na fila FIFO");
+        assert!(a_runners.is_empty(), "pool A aguarda sua vez na fila FIFO");
+
+        // A demanda de B e A seguem `queued` (a de C foi consumida para `dispatched`).
+        let d_b_row = ci_runner_demand::Entity::find_by_id(d_b.id)
+            .one(&ctx.db)
+            .await
+            .expect("d_b")
+            .expect("existe");
+        let d_a_row = ci_runner_demand::Entity::find_by_id(d_a.id)
+            .one(&ctx.db)
+            .await
+            .expect("d_a")
+            .expect("existe");
+        let d_c_row = ci_runner_demand::Entity::find_by_id(d_c.id)
+            .one(&ctx.db)
+            .await
+            .expect("d_c")
+            .expect("existe");
+        assert_eq!(d_b_row.status, demand::DEMAND_QUEUED);
+        assert_eq!(d_a_row.status, demand::DEMAND_QUEUED);
+        // A tarefa assíncrona de start de C pode ainda estar rodando ou ter
+        // falhado na chave ilegível; de qualquer forma C foi o único escolhido.
+        assert!(
+            d_c_row.status == demand::DEMAND_DISPATCHED || d_c_row.status == demand::DEMAND_QUEUED
+        );
     }
 }

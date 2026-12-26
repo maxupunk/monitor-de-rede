@@ -11,7 +11,7 @@ use chrono::{DateTime, Duration, Utc};
 use agent_protocol::docker::ci_runners::{RunnerContainer, RunnerExit, RUNNER_NAME_PREFIX};
 use netmonitor_core::models::{ci_runner_pools, ci_runners};
 
-use super::{github::REQUIRED_FORK_APPROVAL, PoolStatus, RunnerStatus};
+use super::{demand, github::REQUIRED_FORK_APPROVAL, PoolStatus, RunnerStatus};
 
 /// Primeiro passo do backoff exponencial após uma falha.
 pub const INITIAL_BACKOFF_SECS: i64 = 10;
@@ -357,12 +357,7 @@ fn starting_grace_expired(runner: &ci_runners::Model, now: DateTime<Utc>) -> boo
 
 /// Decide as ações de reconciliação para `pool` no instante `now`.
 ///
-/// `runners` traz os runners vivos e recentes do pool; `listed` traz os
-/// containers devolvidos por `RunnerList` quando o agente está online (`None`
-/// quando offline ou quando a listagem não pôde ser obtida). `runners` tem de
-/// ser lido **antes** de `listed`: ao contrário, um runner que subiu no meio
-/// pareceria perdido. `accounted` são os runners cuja ausência na lista já tem
-/// explicação (subida em curso ou saída a caminho): não viram perdidos.
+/// Compatível com pools fixos (chama [`plan_with_demand`] com `pending_demand = 0`).
 #[must_use]
 pub fn plan(
     pool: &ci_runner_pools::Model,
@@ -370,6 +365,29 @@ pub fn plan(
     listed: Option<&[RunnerContainer]>,
     accounted: &HashSet<i64>,
     agent_online: bool,
+    now: DateTime<Utc>,
+) -> Vec<Action> {
+    plan_with_demand(pool, runners, listed, accounted, agent_online, 0, now)
+}
+
+/// Decide as ações de reconciliação para `pool` no instante `now`, levando em
+/// conta `pending_demand` (quantidade de demandas `"queued"` ainda não
+/// atendidas para pools `on_demand`, ADR 034).
+///
+/// `runners` traz os runners vivos e recentes do pool; `listed` traz os
+/// containers devolvidos por `RunnerList` quando o agente está online (`None`
+/// quando offline ou quando a listagem não pôde ser obtida). `runners` tem de
+/// ser lido **antes** de `listed`: ao contrário, um runner que subiu no meio
+/// pareceria perdido. `accounted` são os runners cuja ausência na lista já tem
+/// explicação (subida em curso ou saída a caminho): não viram perdidos.
+#[must_use]
+pub fn plan_with_demand(
+    pool: &ci_runner_pools::Model,
+    runners: &[ci_runners::Model],
+    listed: Option<&[RunnerContainer]>,
+    accounted: &HashSet<i64>,
+    agent_online: bool,
+    pending_demand: usize,
     now: DateTime<Utc>,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
@@ -519,7 +537,6 @@ pub fn plan(
     }
 
     // 7. Compara capacidade ativa com o desejado.
-    let desired = usize::try_from(pool.desired_runners.max(0)).unwrap_or(0);
     let active_unstopped: Vec<&ci_runners::Model> = remaining_live
         .iter()
         .copied()
@@ -527,28 +544,58 @@ pub fn plan(
         .collect();
     let effective_live = active_unstopped.len() + adopted_count;
 
-    if effective_live > desired {
-        let mut excess = effective_live - desired;
-        // Para primeiro `starting`, depois `idle`; nunca interrompe `busy`.
-        for target_status in [RunnerStatus::Starting, RunnerStatus::Idle] {
-            for runner in &active_unstopped {
-                if excess == 0 {
-                    break;
-                }
-                if RunnerStatus::parse(&runner.status).ok() == Some(target_status)
-                    && stopping_ids.insert(runner.id)
-                {
-                    actions.push(Action::Retire {
-                        runner_id: runner.id,
-                    });
-                    excess -= 1;
+    let missing = if demand::is_on_demand(pool) {
+        let max_cap = usize::try_from(pool.desired_runners.max(1)).unwrap_or(1);
+        if effective_live > max_cap {
+            let mut excess = effective_live - max_cap;
+            for target_status in [RunnerStatus::Starting, RunnerStatus::Idle] {
+                for runner in &active_unstopped {
+                    if excess == 0 {
+                        break;
+                    }
+                    if RunnerStatus::parse(&runner.status).ok() == Some(target_status)
+                        && stopping_ids.insert(runner.id)
+                    {
+                        actions.push(Action::Retire {
+                            runner_id: runner.id,
+                        });
+                        excess -= 1;
+                    }
                 }
             }
+            return actions;
         }
-        return actions;
-    }
+        // Em `on_demand`, runners já vivos (inclusive `idle` recém-criados para
+        // demanda `dispatched`) não são aposentados prematuramente — o JIT
+        // efêmero encerra sozinho após o job ou timeout. Cada demanda `queued`
+        // ainda não possui runner associado.
+        let free_slots = max_cap.saturating_sub(effective_live);
+        pending_demand.min(free_slots)
+    } else {
+        let desired = usize::try_from(pool.desired_runners.max(0)).unwrap_or(0);
+        if effective_live > desired {
+            let mut excess = effective_live - desired;
+            // Para primeiro `starting`, depois `idle`; nunca interrompe `busy`.
+            for target_status in [RunnerStatus::Starting, RunnerStatus::Idle] {
+                for runner in &active_unstopped {
+                    if excess == 0 {
+                        break;
+                    }
+                    if RunnerStatus::parse(&runner.status).ok() == Some(target_status)
+                        && stopping_ids.insert(runner.id)
+                    {
+                        actions.push(Action::Retire {
+                            runner_id: runner.id,
+                        });
+                        excess -= 1;
+                    }
+                }
+            }
+            return actions;
+        }
+        desired.saturating_sub(effective_live)
+    };
 
-    let missing = desired.saturating_sub(effective_live);
     if missing == 0 {
         return actions;
     }
@@ -600,6 +647,19 @@ pub fn pool_status(
     agent_online: bool,
     now: DateTime<Utc>,
 ) -> PoolStatus {
+    pool_status_with_demand(pool, runners, agent_online, 0, now)
+}
+
+/// Calcula o estado de apresentação do pool levando em conta `pending_demand`
+/// para pools `on_demand` (ADR 034).
+#[must_use]
+pub fn pool_status_with_demand(
+    pool: &ci_runner_pools::Model,
+    runners: &[ci_runners::Model],
+    agent_online: bool,
+    pending_demand: usize,
+    now: DateTime<Utc>,
+) -> PoolStatus {
     let stored = PoolStatus::parse(&pool.status).unwrap_or(PoolStatus::Error);
     if stored == PoolStatus::Removing {
         return PoolStatus::Removing;
@@ -612,6 +672,43 @@ pub fn pool_status(
     }
     if !agent_online {
         return PoolStatus::Offline;
+    }
+    if demand::is_on_demand(pool) {
+        let ready = runners
+            .iter()
+            .filter(|runner| runner.pool_id == pool.id)
+            .filter(|runner| {
+                matches!(
+                    RunnerStatus::parse(&runner.status),
+                    Ok(RunnerStatus::Idle | RunnerStatus::Busy)
+                )
+            })
+            .count();
+        let starting = runners
+            .iter()
+            .filter(|runner| runner.pool_id == pool.id)
+            .filter(|runner| {
+                matches!(
+                    RunnerStatus::parse(&runner.status),
+                    Ok(RunnerStatus::Starting)
+                )
+            })
+            .count();
+        let max_cap = usize::try_from(pool.desired_runners.max(1)).unwrap_or(1);
+        if pending_demand == 0 && starting == 0 {
+            return PoolStatus::Healthy;
+        }
+        if ready >= max_cap {
+            return PoolStatus::Healthy;
+        }
+        if ready == 0 && pool.failures == 0 {
+            return PoolStatus::Starting;
+        }
+        return if pool.failures > 0 {
+            PoolStatus::Degraded
+        } else {
+            PoolStatus::Healthy
+        };
     }
     let desired = usize::try_from(pool.desired_runners.max(0)).unwrap_or(0);
     if desired == 0 {
@@ -1147,5 +1244,101 @@ mod tests {
             assert!(name.len() <= 64, "longo demais: {name}");
             validate_runner_name(&name).unwrap_or_else(|e| panic!("inválido {name}: {e}"));
         }
+    }
+
+    #[test]
+    fn on_demand_sem_demanda_fica_healthy_e_nao_abre_nem_aposenta_runner_despachado() {
+        let mut p = pool();
+        p.scaling_mode = demand::SCALING_ON_DEMAND.into();
+        p.desired_runners = 2;
+        let now = at(10);
+
+        // Sem demanda e sem runners: ocioso saudável, nenhuma ação.
+        assert!(plan_with_demand(&p, &[], Some(&[]), &HashSet::new(), true, 0, now).is_empty());
+        assert_eq!(
+            pool_status_with_demand(&p, &[], true, 0, now),
+            PoolStatus::Healthy
+        );
+
+        // Com 1 demanda enfileirada: abre 1 runner e status fica Starting.
+        assert_eq!(
+            plan_with_demand(&p, &[], Some(&[]), &HashSet::new(), true, 1, now),
+            vec![Action::Start]
+        );
+        assert_eq!(
+            pool_status_with_demand(&p, &[], true, 1, now),
+            PoolStatus::Starting
+        );
+
+        // Com 5 demandas e teto 2: abre no máximo 2 runners.
+        assert_eq!(
+            plan_with_demand(&p, &[], Some(&[]), &HashSet::new(), true, 5, now),
+            vec![Action::Start, Action::Start]
+        );
+
+        // Runner recém-criado (`Idle`, sem job ainda) após demanda ter virado
+        // `dispatched` (`pending_demand = 0`): NÃO aposenta prematuramente!
+        let idle = runner(1, RunnerStatus::Idle, at(5));
+        let listed = [container(&idle.name, "running")];
+        assert!(plan_with_demand(
+            &p,
+            std::slice::from_ref(&idle),
+            Some(&listed),
+            &HashSet::new(),
+            true,
+            0,
+            now
+        )
+        .is_empty());
+        assert_eq!(
+            pool_status_with_demand(&p, std::slice::from_ref(&idle), true, 0, now),
+            PoolStatus::Healthy
+        );
+
+        // Chegou um 2º job enfileirado enquanto o 1º runner está vivo e teto é 2: abre o 2º.
+        assert_eq!(
+            plan_with_demand(
+                &p,
+                std::slice::from_ref(&idle),
+                Some(&listed),
+                &HashSet::new(),
+                true,
+                1,
+                now
+            ),
+            vec![Action::Start]
+        );
+
+        // Ao pausar o pool `on_demand`, o runner ocioso é aposentado normalmente.
+        p.enabled = false;
+        assert_eq!(
+            plan_with_demand(&p, &[idle], Some(&listed), &HashSet::new(), true, 0, now),
+            vec![Action::Retire { runner_id: 1 }]
+        );
+    }
+
+    #[test]
+    fn on_demand_aposenta_apenas_quando_vivos_excedem_desired_runners() {
+        let mut p = pool();
+        p.scaling_mode = demand::SCALING_ON_DEMAND.into();
+        p.desired_runners = 1;
+        let idle = runner(1, RunnerStatus::Idle, at(0));
+        let busy = runner(2, RunnerStatus::Busy, at(0));
+        let listed = [
+            container(&idle.name, "running"),
+            container(&busy.name, "running"),
+        ];
+        assert_eq!(
+            plan_with_demand(
+                &p,
+                &[idle, busy],
+                Some(&listed),
+                &HashSet::new(),
+                true,
+                0,
+                at(10)
+            ),
+            vec![Action::Retire { runner_id: 1 }]
+        );
     }
 }

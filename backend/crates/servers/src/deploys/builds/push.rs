@@ -120,6 +120,10 @@ pub async fn handle(
     match event {
         "ping" => return Ok(ignored("pong")),
         "push" => {}
+        "workflow_job" => {
+            return crate::ci_runners::demand::handle_webhook(ctx, &connection, delivery, body)
+                .await;
+        }
         other => return Ok(ignored(format!("Evento {other} ignorado"))),
     }
     let payload: Payload = serde_json::from_slice(body)
@@ -198,7 +202,41 @@ pub async fn handle(
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::{ActiveModelTrait, ConnectOptions, Database, EntityTrait, Set};
+    use serde_json::json;
+
+    use netmonitor_core::{
+        agents::hub::AgentHub,
+        events::EventBus,
+        models::{ci_runner_demand, ci_runner_pools, deploy_github_connections, probes},
+        shared::crypto,
+    };
+
     use super::*;
+    use crate::{
+        ci_runners::{demand, PoolStatus},
+        migrations::{MigratorTrait, TestMigrator},
+    };
+
+    fn sign(secret: &str, body: &[u8]) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac");
+        mac.update(body);
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    async fn test_ctx() -> AppContext {
+        let options = ConnectOptions::new("sqlite::memory:")
+            .max_connections(1)
+            .min_connections(1)
+            .to_owned();
+        let db = Database::connect(options).await.expect("sqlite");
+        TestMigrator::up(&db, None).await.expect("migrations");
+        let mut ctx = loco_rs::tests_cfg::app::get_app_context().await;
+        ctx.db = db;
+        ctx.shared_store.insert(EventBus::create());
+        AgentHub::install(&ctx);
+        ctx
+    }
 
     #[test]
     fn assinatura_do_github() {
@@ -210,5 +248,112 @@ mod tests {
         assert!(!signed_by("outro", body, signature));
         assert!(!signed_by(secret, b"Hello, World?", signature));
         assert!(!signed_by(secret, body, "sha1=abc"));
+    }
+
+    #[tokio::test]
+    async fn workflow_job_exige_hmac_antes_de_ler_o_corpo_e_roteia_para_demanda() {
+        let ctx = test_ctx().await;
+        let secret = "segredo-do-app";
+        let encrypted_secret = crypto::encrypt(secret).expect("cifra");
+
+        let agent = probes::ActiveModel {
+            name: Set("win-host".into()),
+            token_hash: Set("hash".into()),
+            status: Set("online".into()),
+            configuration: Set(Some(json!({ "role": "agent" }))),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("agente");
+
+        let conn = deploy_github_connections::ActiveModel {
+            account_login: Set("dono".into()),
+            account_type: Set("User".into()),
+            app_id: Set(42),
+            app_slug: Set("netmonitor-test".into()),
+            client_id: Set("Iv1.test".into()),
+            private_key_encrypted: Set("ilegivel".into()),
+            webhook_secret_encrypted: Set(Some(encrypted_secret)),
+            installation_id: Set(Some(9)),
+            can_write: Set(false),
+            can_manage_runners: Set(true),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("conexão");
+
+        ci_runner_pools::ActiveModel {
+            name: Set("win-on-demand".into()),
+            probe_id: Set(agent.id),
+            github_connection_id: Set(conn.id),
+            scope: Set("repository".into()),
+            repository: Set(Some("dono/repo-win".into())),
+            labels: Set("[\"flutter\"]".into()),
+            desired_runners: Set(1),
+            image: Set("ghcr.io/actions/actions-runner:2.338.2".into()),
+            tool_cache: Set(false),
+            public_repository: Set(false),
+            enabled: Set(true),
+            status: Set(PoolStatus::Healthy.as_str().into()),
+            failures: Set(0),
+            runtime: Set("native".into()),
+            scaling_mode: Set(demand::SCALING_ON_DEMAND.into()),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("pool");
+
+        // Assinatura inválida com JSON malformado -> Unauthorized (nunca Validation!).
+        let err = handle(
+            &ctx,
+            "workflow_job",
+            Some("d0"),
+            "sha256=deadbeef",
+            b"{malformado",
+        )
+        .await
+        .expect_err("assinatura inválida deve falhar antes do parse");
+        assert_eq!(err.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+        // Ping segue intacto.
+        let ping_body = b"{}";
+        let ping_sig = sign(secret, ping_body);
+        let pong = handle(&ctx, "ping", Some("d-ping"), &ping_sig, ping_body)
+            .await
+            .expect("ping");
+        assert_eq!(pong.message, "pong");
+        assert!(pong.builds.is_empty());
+
+        // workflow_job assinado cria demanda e devolve PushResponse sem builds.
+        let body = serde_json::to_vec(&json!({
+            "action": "queued",
+            "workflow_job": {
+                "id": 55501,
+                "name": "build-win",
+                "labels": ["self-hosted", "netmonitor", "windows", "flutter"]
+            },
+            "repository": {
+                "full_name": "dono/repo-win",
+                "private": true
+            }
+        }))
+        .expect("json");
+        let sig = sign(secret, &body);
+        let resp = handle(&ctx, "workflow_job", Some("d1"), &sig, &body)
+            .await
+            .expect("workflow_job");
+        assert!(resp.builds.is_empty());
+        assert!(resp.message.contains("55501"));
+
+        let stored = ci_runner_demand::Entity::find()
+            .all(&ctx.db)
+            .await
+            .expect("demands");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].github_job_id, 55501);
+        assert_eq!(stored[0].status, demand::DEMAND_QUEUED);
     }
 }

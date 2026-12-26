@@ -27,6 +27,10 @@ pub const POOL_EVENT: &str = "deploys:runner-pool";
 /// Tópico SSE dos limites e ocupação de runners por servidor.
 pub const HOST_EVENT: &str = "deploys:runner-host";
 
+/// Aviso efêmero de demanda (`workflow_job`) para acordar o supervisor líder
+/// mesmo quando o webhook chega em outro processo (ADR 024/034).
+pub const DEMAND_EVENT: &str = "deploys:runner-demand";
+
 /// Chave do snapshot no barramento para um pool.
 #[must_use]
 pub fn snapshot_key(pool_id: i64) -> String {
@@ -156,6 +160,18 @@ pub async fn forget_missing(ctx: &AppContext) -> AppResult<()> {
 pub async fn notify_pool_change(ctx: &AppContext, pool_id: i64) {
     publish_pool(ctx, pool_id).await;
     super::supervisor::RunnerSupervisor::from_context(ctx).nudge(pool_id);
+}
+
+/// Publica um aviso efêmero de demanda no barramento (atravessa processos via
+/// `LISTEN`/`NOTIFY`) para acordar o supervisor líder imediatamente.
+pub fn publish_demand_wake(ctx: &AppContext, pool_id: Option<i64>, probe_id: Option<i64>) {
+    let Ok(bus) = EventBus::from_context(ctx) else {
+        return;
+    };
+    bus.publish_ephemeral(
+        DEMAND_EVENT,
+        json!({ "poolId": pool_id, "probeId": probe_id }),
+    );
 }
 
 /// Esquece o snapshot do pool e publica `{ "id": pool_id, "deleted": true }`.

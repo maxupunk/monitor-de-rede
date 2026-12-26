@@ -18,6 +18,7 @@
 //!   reconciliação no líder, as gravações dela e o tempo real pelo SSE.
 
 pub mod ai_tools;
+pub mod demand;
 pub mod diagnosis;
 pub mod diagnostics;
 pub mod events;

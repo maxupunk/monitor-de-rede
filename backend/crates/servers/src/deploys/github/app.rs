@@ -121,6 +121,11 @@ pub fn permissions(allow_write: bool, allow_runners: bool) -> Map<String, Value>
 #[must_use]
 pub fn manifest(origin: &str, name: &str, allow_write: bool, allow_runners: bool) -> Value {
     let callback = format!("{origin}{CALLBACK_PATH}");
+    let default_events: &[&str] = if allow_runners {
+        &["push", "workflow_job"]
+    } else {
+        &["push"]
+    };
     json!({
         "name": name,
         "url": origin,
@@ -132,7 +137,7 @@ pub fn manifest(origin: &str, name: &str, allow_write: bool, allow_runners: bool
         "setup_on_update": true,
         "public": false,
         "default_permissions": permissions(allow_write, allow_runners),
-        "default_events": ["push"],
+        "default_events": default_events,
     })
 }
 
@@ -500,7 +505,7 @@ mod tests {
         );
         assert_eq!(value["setup_url"], value["redirect_url"]);
         assert_eq!(value["hook_attributes"]["active"], true);
-        assert_eq!(value["default_events"][0], "push");
+        assert_eq!(value["default_events"], json!(["push"]));
         assert_eq!(value["public"], false);
         let permissions = &value["default_permissions"];
         assert_eq!(permissions["contents"], "read");
@@ -525,6 +530,7 @@ mod tests {
         assert_eq!(permissions["administration"], "write");
         assert_eq!(permissions["contents"], "read");
         assert!(permissions.get("workflows").is_none());
+        assert_eq!(value["default_events"], json!(["push", "workflow_job"]));
     }
 
     #[test]
