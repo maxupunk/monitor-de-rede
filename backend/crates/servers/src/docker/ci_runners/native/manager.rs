@@ -144,6 +144,7 @@ impl RunnerLauncher for WindowsRunnerLauncher {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = command.spawn().map_err(|error| {
             tracing::error!(
                 %error,
