@@ -161,7 +161,9 @@ class DeployRepositoryPicker extends StatelessWidget {
     }
 
     final selected = _findSelected();
-    if (!expanded && selected != null) {
+    if (!expanded &&
+        selected != null &&
+        !(blockPublicRepositories && !selected.isPrivate)) {
       return NestedPanel(
         tone: SemanticTone.success,
         child: Row(

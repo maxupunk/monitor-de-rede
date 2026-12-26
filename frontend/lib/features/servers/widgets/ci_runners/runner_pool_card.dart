@@ -39,10 +39,11 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
     final hostMax =
         ref.read(ciRunnersProvider).hostFor(widget.pool.agentId)?.maxRunners ??
         kMaxRunnersPerHost;
+    final minDesired = widget.pool.isOnDemand ? 1 : 0;
     final upper = delta < 0
         ? math.max(widget.pool.desiredRunners, hostMax)
         : hostMax;
-    final next = (widget.pool.desiredRunners + delta).clamp(0, upper);
+    final next = (widget.pool.desiredRunners + delta).clamp(minDesired, upper);
     if (next == widget.pool.desiredRunners || _busy) return;
     setState(() => _busy = true);
     try {
@@ -407,7 +408,9 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
                         tooltip: 'Diminuir quantidade',
                         visualDensity: VisualDensity.compact,
                         onPressed:
-                            _busy || isRemoving || pool.desiredRunners <= 0
+                            _busy ||
+                                isRemoving ||
+                                pool.desiredRunners <= (pool.isOnDemand ? 1 : 0)
                             ? null
                             : () => _changeDesired(-1),
                         icon: const Icon(Icons.remove, size: 18),

@@ -454,7 +454,8 @@ RunnerHostView effectiveRunnerHostLimits(
       agentOnline: agent?.connected,
       os: existing.os ?? agent?.host.os,
       supportsDocker:
-          existing.supportsDocker || (agent?.host.docker.available ?? false),
+          existing.supportsDocker ||
+          (agent?.host.supportsDockerRunners ?? false),
       supportsNative:
           existing.supportsNative ||
           (agent?.host.supportsNativeRunners ?? false),
@@ -477,7 +478,7 @@ RunnerHostView effectiveRunnerHostLimits(
       (agent?.host.supportsNativeRunners ?? false) ||
       agentPools.any((p) => p.isNative);
   final resolvedDocker = agent != null
-      ? agent.host.docker.available
+      ? agent.host.supportsDockerRunners
       : !resolvedNative;
 
   return RunnerHostView(

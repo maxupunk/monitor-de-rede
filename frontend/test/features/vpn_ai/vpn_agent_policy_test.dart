@@ -26,6 +26,7 @@ const Set<String> _backendPermissions = <String>{
   'build',
   'migrate',
   'runner',
+  'runner_native',
   'cleanup',
 };
 

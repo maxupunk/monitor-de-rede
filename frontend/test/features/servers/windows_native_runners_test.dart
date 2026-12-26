@@ -22,6 +22,7 @@ import 'package:netmonitor_app/features/servers/widgets/agent_enrollment_dialog.
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_wizard_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_readiness_panel.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_workflow_snippet.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -482,7 +483,26 @@ void main() {
         tester.view.devicePixelRatio = 1;
         addTearDown(tester.view.reset);
 
-        final runnersNotifier = _FakeCiRunnersNotifier();
+        final runnersNotifier = _FakeCiRunnersNotifier(
+          initialHosts: const <RunnerHostView>[
+            RunnerHostView(
+              agentId: 20,
+              agentName: 'win-builder-01',
+              agentOnline: true,
+              os: 'windows',
+              supportsDocker: false,
+              supportsNative: true,
+              tools: <RunnerToolStatus>[
+                RunnerToolStatus(
+                  name: 'flutter',
+                  available: true,
+                  version: '3.29.0',
+                ),
+                RunnerToolStatus(name: 'cmake', available: false),
+              ],
+            ),
+          ],
+        );
         final deploysNotifier = _FakeDeploysNotifier(
           connections: <DeployGithubConnectionView>[_ghConn()],
           repositories: const <DeployRepositoryView>[
@@ -532,9 +552,11 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Passo 1: servidor Windows nativo elegível + Windows sem permissão visível
+        // Passo 1: servidor Windows nativo elegível + chips de ferramentas + Windows sem permissão visível
         expect(find.text('win-builder-01'), findsOneWidget);
         expect(find.text('Windows · Nativo'), findsWidgets);
+        expect(find.text('Flutter 3.29.0'), findsOneWidget);
+        expect(find.text('CMake · ausente'), findsOneWidget);
         expect(find.text('win-sem-permissao'), findsOneWidget);
         expect(find.text('Sem permissão runner_native'), findsOneWidget);
 
@@ -741,6 +763,11 @@ void main() {
         expect(find.text('Sob demanda'), findsOneWidget);
         expect(find.text('3 na fila'), findsWidgets);
         expect(find.text('Máx. simultâneos:'), findsOneWidget);
+        // Em modo sob demanda, o mínimo é 1 (botão de diminuir fica desabilitado em 1)
+        final minusBtn = tester.widget<IconButton>(
+          find.widgetWithIcon(IconButton, Icons.remove),
+        );
+        expect(minusBtn.onPressed, isNull);
 
         // Abre menu -> Editar -> alterna para Fixo e salva
         await tester.tap(find.byTooltip('Ações do pool'));
@@ -924,6 +951,73 @@ void main() {
 
         expect(find.text('Windows'), findsOneWidget);
         expect(find.text('Runners Windows (sem Docker)'), findsOneWidget);
+      },
+    );
+
+    test(
+      'effectiveRunnerHostLimits não marca supportsDocker em Windows sem permissão runner',
+      () {
+        const winWithDockerDesktop = AgentView(
+          id: 25,
+          name: 'win-desktop',
+          hostKey: 'agent-25',
+          status: 'online',
+          connected: true,
+          host: AgentHostInfo(
+            os: 'windows',
+            policy: <String>['read', 'runner_native'],
+            docker: AgentCapabilityView(available: true, version: '27.3'),
+          ),
+        );
+        const backendHost = RunnerHostView(
+          agentId: 25,
+          agentName: 'win-desktop',
+          agentOnline: true,
+          os: 'windows',
+          supportsDocker: false,
+          supportsNative: true,
+        );
+        final resolved = effectiveRunnerHostLimits(
+          25,
+          hosts: const <RunnerHostView>[backendHost],
+          agents: const <AgentView>[winWithDockerDesktop],
+        );
+        expect(resolved.supportsDocker, isFalse);
+        expect(resolved.supportsNative, isTrue);
+      },
+    );
+
+    testWidgets(
+      'RunnerReadinessPanel omite aviso de webhook on_demand quando showWebhookHint é false (modo fixo)',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: const Scaffold(
+              body: RunnerReadinessPanel(
+                showWebhookHint: false,
+                readiness: RunnerReadinessView(
+                  canCreate: true,
+                  repositoryPublic: false,
+                  runtime: 'docker',
+                  webhookActive: false,
+                  webhookSettingsUrl: 'https://github.com/settings/apps/ci',
+                  checks: <RunnerReadinessCheck>[
+                    RunnerReadinessCheck(
+                      key: 'agent_online',
+                      status: 'ok',
+                      title: 'Servidor conectado',
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Configurar webhook no GitHub App'), findsNothing);
+        expect(find.text('Servidor conectado'), findsOneWidget);
       },
     );
   });

@@ -834,36 +834,74 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
                 hostOs: agent.host.os,
               );
               final hostView = runnersState.hostFor(agent.id);
-              final availableTools = hostView?.tools
-                  .where((t) => t.available)
-                  .map((t) => runnerToolDisplayName(t.name))
-                  .toList(growable: false);
+              final hostTools = hostView?.tools ?? const <RunnerToolStatus>[];
               final subtitleParts = <String>[
                 agent.host.arch ?? 'x86_64',
                 if (isNative)
                   'Execução nativa (sem Docker) · Permissão runner_native ativa'
                 else
                   'Docker ${agent.host.docker.version ?? 'disponível'} · Permissão runner ativa',
-                if (availableTools != null && availableTools.isNotEmpty)
-                  'Ferramentas: ${availableTools.join(', ')}',
               ];
-              return ChoiceCard(
-                title: agent.name,
-                subtitle: subtitleParts.join(' · '),
-                icon: runtimeMeta.icon,
-                tone: runtimeMeta.tone,
-                badge: runtimeMeta.label,
-                badgeTone: runtimeMeta.tone,
-                selected: _agentId == agent.id,
-                onTap: () => setState(() {
-                  if (_agentId != agent.id) _forgetDecision();
-                  _agentId = agent.id;
-                  _archLabelSeeded = false;
-                  _resourcesEditedManually = false;
-                  _customLabels.clear();
-                  _seedDefaultsForAgent(agent, runnersState);
-                  _syncSuggestedName(ref.read(agentsProvider).agents);
-                }),
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  ChoiceCard(
+                    title: agent.name,
+                    subtitle: subtitleParts.join(' · '),
+                    icon: runtimeMeta.icon,
+                    tone: runtimeMeta.tone,
+                    badge: runtimeMeta.label,
+                    badgeTone: runtimeMeta.tone,
+                    selected: _agentId == agent.id,
+                    onTap: () => setState(() {
+                      if (_agentId != agent.id) _forgetDecision();
+                      _agentId = agent.id;
+                      _archLabelSeeded = false;
+                      _resourcesEditedManually = false;
+                      _customLabels.clear();
+                      _seedDefaultsForAgent(agent, runnersState);
+                      _syncSuggestedName(ref.read(agentsProvider).agents);
+                    }),
+                  ),
+                  if (hostTools.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 6),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 4),
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: hostTools
+                            .map((tool) {
+                              final displayName = runnerToolDisplayName(
+                                tool.name,
+                              );
+                              final isRequiredMissing =
+                                  !tool.available &&
+                                  tool.name.trim().toLowerCase() == 'git';
+                              return SemanticChip(
+                                compact: true,
+                                tone: tool.available
+                                    ? SemanticTone.success
+                                    : (isRequiredMissing
+                                          ? SemanticTone.error
+                                          : SemanticTone.warning),
+                                icon: tool.available
+                                    ? runnerToolIcon(tool.name)
+                                    : (isRequiredMissing
+                                          ? Icons.error_outline
+                                          : Icons.warning_amber_outlined),
+                                label: tool.available
+                                    ? (tool.version != null
+                                          ? '$displayName ${tool.version}'
+                                          : displayName)
+                                    : '$displayName · ausente',
+                              );
+                            })
+                            .toList(growable: false),
+                      ),
+                    ),
+                  ],
+                ],
               );
             },
           ),
@@ -1356,6 +1394,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
           readiness: _readiness,
           loading: _checkingReadiness,
           busyActionKey: _busyActionKey,
+          showWebhookHint: _scalingMode == 'on_demand',
           onRefresh: _runReadiness,
           onEnableForkApproval: _enableForkApproval,
           onRefreshConnection: _refreshConnection,

@@ -16,6 +16,7 @@ class RunnerReadinessPanel extends StatelessWidget {
     required this.readiness,
     this.loading = false,
     this.busyActionKey,
+    this.showWebhookHint = false,
     this.onRefresh,
     this.onEnableForkApproval,
     this.onRefreshConnection,
@@ -24,6 +25,7 @@ class RunnerReadinessPanel extends StatelessWidget {
   final RunnerReadinessView? readiness;
   final bool loading;
   final String? busyActionKey;
+  final bool showWebhookHint;
   final VoidCallback? onRefresh;
   final Future<void> Function()? onEnableForkApproval;
   final Future<void> Function()? onRefreshConnection;
@@ -160,7 +162,7 @@ class RunnerReadinessPanel extends StatelessWidget {
                             ? 'Pronto com avisos'
                             : 'Tudo pronto para criar'),
                 ),
-                if (data.webhookActive)
+                if (showWebhookHint && data.webhookActive)
                   const SemanticChip(
                     tone: SemanticTone.success,
                     compact: true,
@@ -220,7 +222,8 @@ class RunnerReadinessPanel extends StatelessWidget {
             ),
           ),
         ],
-        if (!data.webhookActive &&
+        if (showWebhookHint &&
+            !data.webhookActive &&
             data.webhookSettingsUrl != null &&
             !hasWebhookActionCheck) ...<Widget>[
           const SizedBox(height: 10),
