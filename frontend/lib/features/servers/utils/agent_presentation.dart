@@ -60,9 +60,41 @@ String? agentOfflineMessage(AgentView agent) {
     return '$effect Confira se o container netmonitor-agent desta central '
         'está de pé (docker compose ps) e o log dele.';
   }
+  if (agent.host.isWindows) {
+    return '$effect Ele se reconecta sozinho. Se não voltar, confira o serviço '
+        'NetMonitorAgent no Windows (Get-Service NetMonitorAgent) ou o log de '
+        'eventos.';
+  }
   return '$effect Ele se reconecta sozinho. Se não voltar, veja o log no '
       'servidor: journalctl -u netmonitor-agent ou docker logs '
       'netmonitor-agent.';
+}
+
+/// Visual semântico para o sistema operacional reportado pelo agente.
+StatusVisual? agentOsVisual(String? os) {
+  final normalized = (os ?? '').trim().toLowerCase();
+  if (normalized == 'windows') {
+    return const StatusVisual(
+      label: 'Windows',
+      tone: SemanticTone.info,
+      icon: Icons.window_outlined,
+    );
+  }
+  if (normalized == 'linux') {
+    return const StatusVisual(
+      label: 'Linux',
+      tone: SemanticTone.primary,
+      icon: Icons.terminal_outlined,
+    );
+  }
+  if (normalized == 'macos' || normalized == 'darwin') {
+    return const StatusVisual(
+      label: 'macOS',
+      tone: SemanticTone.secondary,
+      icon: Icons.laptop_mac_outlined,
+    );
+  }
+  return null;
 }
 
 SemanticTone permissionTone(String key) =>

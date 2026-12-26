@@ -107,6 +107,14 @@ const List<AgentPermissionMeta> agentPermissionsCatalog = <AgentPermissionMeta>[
     sensitive: true,
   ),
   AgentPermissionMeta(
+    key: 'runner_native',
+    label: 'Runners nativos (Windows)',
+    description:
+        'Executa jobs do GitHub Actions de repositórios privados direto no '
+        'Windows com Job Object e pasta efêmera — sem precisar de Docker.',
+    sensitive: true,
+  ),
+  AgentPermissionMeta(
     key: 'cleanup',
     label: 'Limpar resíduo de projetos',
     description:

@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
 import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.dart';
+import 'package:netmonitor_app/features/servers/utils/agent_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_sheet.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -73,7 +74,9 @@ class _RunnerHostLimitsCardState extends ConsumerState<RunnerHostLimitsCard> {
               icon: Icons.tune,
               title: 'Nenhum servidor liberado para runners',
               description:
-                  'Libere a permissão runner em AGENT_ALLOW no servidor para configurar os limites de execução.',
+                  'Libere a permissão runner (Linux/Docker) ou runner_native '
+                  '(Windows nativo) em AGENT_ALLOW no servidor para configurar '
+                  'os limites de execução.',
             )
           : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -107,6 +110,16 @@ class _RunnerHostRow extends StatelessWidget {
     final displayName = host.agentName.isNotEmpty
         ? host.agentName
         : 'Servidor #${host.agentId}';
+    final osVisual = agentOsVisual(host.os);
+    final modeLabel = host.supportsNative && host.supportsDocker
+        ? 'Nativo + Docker'
+        : (host.supportsNative ? 'Modo nativo' : 'Docker');
+    final modeTone = host.supportsNative
+        ? SemanticTone.info
+        : SemanticTone.primary;
+    final modeIcon = host.supportsNative
+        ? Icons.window_outlined
+        : Icons.view_in_ar_outlined;
 
     return NestedPanel(
       padding: const EdgeInsets.all(12),
@@ -121,7 +134,7 @@ class _RunnerHostRow extends StatelessWidget {
             children: <Widget>[
               Wrap(
                 crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 10,
+                spacing: 8,
                 runSpacing: 6,
                 children: <Widget>[
                   Text(
@@ -133,6 +146,19 @@ class _RunnerHostRow extends StatelessWidget {
                   StatusIndicator.fromStatus(
                     host.agentOnline ? 'online' : 'offline',
                     compact: true,
+                  ),
+                  if (osVisual != null)
+                    SemanticChip(
+                      compact: true,
+                      label: osVisual.label,
+                      tone: osVisual.tone,
+                      icon: osVisual.icon,
+                    ),
+                  SemanticChip(
+                    compact: true,
+                    label: modeLabel,
+                    tone: modeTone,
+                    icon: modeIcon,
                   ),
                   SemanticChip(
                     compact: true,
@@ -157,6 +183,32 @@ class _RunnerHostRow extends StatelessWidget {
               color: scheme.onSurfaceVariant,
             ),
           ),
+          if (host.tools.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: host.tools
+                  .map((tool) {
+                    final label = runnerToolDisplayName(tool.name);
+                    return SemanticChip(
+                      compact: true,
+                      tone: tool.available
+                          ? SemanticTone.success
+                          : SemanticTone.warning,
+                      icon: tool.available
+                          ? runnerToolIcon(tool.name)
+                          : Icons.warning_amber_outlined,
+                      label: tool.available
+                          ? (tool.version != null
+                                ? '$label ${tool.version}'
+                                : label)
+                          : '$label · ausente',
+                    );
+                  })
+                  .toList(growable: false),
+            ),
+          ],
           if (exceedsLimit) ...<Widget>[
             const SizedBox(height: 8),
             NestedPanel(

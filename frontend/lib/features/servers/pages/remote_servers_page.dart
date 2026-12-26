@@ -457,7 +457,7 @@ class _RemoteServersPageState extends ConsumerState<RemoteServersPage> {
                   ? 'Nenhum servidor remoto cadastrado'
                   : 'Nenhum servidor encontrado',
               description: agentsState.agents.isEmpty
-                  ? 'Conecte servidores Linux ou hosts Docker para monitorar containers, métricas e bancos.'
+                  ? 'Conecte servidores Linux, Windows ou hosts Docker para monitorar containers, métricas, bancos e runners.'
                   : 'Ajuste o termo da busca para ver outros servidores.',
               icon: Icons.dns_outlined,
               action: isAdmin && agentsState.agents.isEmpty
@@ -864,6 +864,9 @@ class _AgentCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final statusVisual = agentStatusVisual(agent);
+    final osVisual = agentOsVisual(agent.host.os);
+    final readyForWindowsRunners =
+        agent.host.isWindows && agent.host.policy.contains('runner_native');
     final isInBatchProgress = batchItem != null && batchItem!.isActive;
     final showUpdateAvailable =
         agent.connected && agent.updateAvailable && !isInBatchProgress;
@@ -1039,6 +1042,8 @@ class _AgentCard extends StatelessWidget {
             const SizedBox(height: 10),
           ],
           if (agent.local ||
+              osVisual != null ||
+              readyForWindowsRunners ||
               pendingImageUpdates > 0 ||
               showUpdateAvailable ||
               batchVisual != null) ...<Widget>[
@@ -1046,6 +1051,24 @@ class _AgentCard extends StatelessWidget {
               spacing: 8,
               runSpacing: 6,
               children: <Widget>[
+                if (osVisual != null)
+                  SemanticChip(
+                    label: osVisual.label,
+                    tone: osVisual.tone,
+                    icon: osVisual.icon,
+                    compact: true,
+                  ),
+                if (readyForWindowsRunners)
+                  const Tooltip(
+                    message:
+                        'Permissão runner_native ativa: executa runners nativos do GitHub Actions no Windows sem precisar de Docker.',
+                    child: SemanticChip(
+                      label: 'Runners Windows (sem Docker)',
+                      tone: SemanticTone.success,
+                      icon: Icons.directions_run_outlined,
+                      compact: true,
+                    ),
+                  ),
                 if (agent.local)
                   const Tooltip(
                     message:
@@ -1106,14 +1129,17 @@ class _AgentCard extends StatelessWidget {
             label: 'Docker Engine',
             value: agent.host.docker.available
                 ? 'Disponível${agent.host.docker.version != null ? ' (v${agent.host.docker.version})' : ''}'
-                : (agent.host.docker.reason ?? 'Indisponível'),
+                : (readyForWindowsRunners
+                      ? 'Não necessário (runners nativos Windows)'
+                      : (agent.host.docker.reason ?? 'Indisponível')),
           ),
-          KeyValueRow(
-            label: 'Docker Compose',
-            value: agent.host.compose.available
-                ? 'Disponível${agent.host.compose.version != null ? ' (${agent.host.compose.version})' : ''}'
-                : (agent.host.compose.reason ?? 'Indisponível'),
-          ),
+          if (!readyForWindowsRunners || agent.host.compose.available)
+            KeyValueRow(
+              label: 'Docker Compose',
+              value: agent.host.compose.available
+                  ? 'Disponível${agent.host.compose.version != null ? ' (${agent.host.compose.version})' : ''}'
+                  : (agent.host.compose.reason ?? 'Indisponível'),
+            ),
           if (!agent.local && agent.deviceName != null)
             KeyValueRow(
               label: 'Dispositivo VPN',

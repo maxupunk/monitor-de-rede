@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/clipboard_utils.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
+import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/readiness_check_tile.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -124,30 +125,51 @@ class RunnerReadinessPanel extends StatelessWidget {
         : (data.checks.any((c) => c.isWarning)
               ? SemanticTone.warning
               : SemanticTone.success);
+    final hasElevationCheck = data.checks.any(
+      (c) => c.key.toLowerCase().contains('elevat'),
+    );
+    final hasWebhookActionCheck = data.checks.any(
+      (c) => c.key.toLowerCase().contains('webhook') && c.action != null,
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        Row(
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 8,
           children: <Widget>[
-            Expanded(
-              child: SemanticChip(
-                tone: summaryTone,
-                compact: true,
-                icon: data.hasErrors
-                    ? Icons.error_outline
-                    : (summaryTone == SemanticTone.warning
-                          ? Icons.warning_amber_outlined
-                          : Icons.check_circle_outline),
-                label: data.hasErrors
-                    ? 'Há pendências obrigatórias antes de criar'
-                    : (summaryTone == SemanticTone.warning
-                          ? 'Pronto com avisos'
-                          : 'Tudo pronto para criar'),
-              ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                SemanticChip(
+                  tone: summaryTone,
+                  compact: true,
+                  icon: data.hasErrors
+                      ? Icons.error_outline
+                      : (summaryTone == SemanticTone.warning
+                            ? Icons.warning_amber_outlined
+                            : Icons.check_circle_outline),
+                  label: data.hasErrors
+                      ? 'Há pendências obrigatórias antes de criar'
+                      : (summaryTone == SemanticTone.warning
+                            ? 'Pronto com avisos'
+                            : 'Tudo pronto para criar'),
+                ),
+                if (data.webhookActive)
+                  const SemanticChip(
+                    tone: SemanticTone.success,
+                    compact: true,
+                    icon: Icons.bolt_outlined,
+                    label: 'Webhook workflow_job ativo',
+                  ),
+              ],
             ),
-            if (onRefresh != null) ...<Widget>[
-              const SizedBox(width: 8),
+            if (onRefresh != null)
               TextButton.icon(
                 onPressed: loading ? null : onRefresh,
                 icon: loading
@@ -159,9 +181,81 @@ class RunnerReadinessPanel extends StatelessWidget {
                     : const Icon(Icons.refresh, size: 16),
                 label: const Text('Conferir novamente'),
               ),
-            ],
           ],
         ),
+        if (data.tools.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 10),
+          _DetectedToolsSection(
+            tools: data.tools,
+            isWindows:
+                data.isNative ||
+                (data.hostOs ?? '').trim().toLowerCase() == 'windows',
+          ),
+        ],
+        if (data.isElevated == true && !hasElevationCheck) ...<Widget>[
+          const SizedBox(height: 10),
+          NestedPanel(
+            tone: SemanticTone.warning,
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Icon(
+                  Icons.admin_panel_settings_outlined,
+                  size: 18,
+                  color: context.semanticColors
+                      .resolve(SemanticTone.warning, context.colorScheme)
+                      .foreground,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'O agente Windows está rodando com privilégios elevados '
+                    '(Administrador). Em produção, prefira uma conta local '
+                    'dedicada sem privilégios administrativos.',
+                    style: context.textTheme.bodySmall,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (!data.webhookActive &&
+            data.webhookSettingsUrl != null &&
+            !hasWebhookActionCheck) ...<Widget>[
+          const SizedBox(height: 10),
+          NestedPanel(
+            tone: SemanticTone.info,
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  'Webhook workflow_job ainda não recebido pela central',
+                  style: context.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Para escala sob demanda, confira se o evento "Workflow job" '
+                  'está marcado nas configurações do GitHub App.',
+                  style: context.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FilledButton.tonalIcon(
+                    onPressed: () =>
+                        _openUrl(context, data.webhookSettingsUrl!),
+                    icon: const Icon(Icons.open_in_new, size: 16),
+                    label: const Text('Configurar webhook no GitHub App'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 10),
         for (final check in data.checks) ...<Widget>[
           ReadinessCheckTile(
@@ -190,6 +284,89 @@ class RunnerReadinessPanel extends StatelessWidget {
             )
           : Icon(_actionIcon(action.kind), size: 16),
       label: Text(action.label),
+    );
+  }
+}
+
+class _DetectedToolsSection extends StatelessWidget {
+  const _DetectedToolsSection({required this.tools, required this.isWindows});
+
+  final List<RunnerToolStatus> tools;
+  final bool isWindows;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = context.colorScheme;
+    return NestedPanel(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                isWindows ? Icons.window_outlined : Icons.build_outlined,
+                size: 18,
+                color: scheme.primary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  isWindows
+                      ? 'Ferramentas detectadas no Windows'
+                      : 'Ferramentas detectadas no servidor',
+                  style: context.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: tools
+                .map((tool) {
+                  final displayName = runnerToolDisplayName(tool.name);
+                  final isRequiredMissing =
+                      !tool.available &&
+                      tool.name.trim().toLowerCase() == 'git';
+                  final tone = tool.available
+                      ? SemanticTone.success
+                      : (isRequiredMissing
+                            ? SemanticTone.error
+                            : SemanticTone.warning);
+                  final label = tool.available
+                      ? (tool.version != null
+                            ? '$displayName ${tool.version}'
+                            : displayName)
+                      : '$displayName · ausente';
+                  final tooltipMsg = tool.available
+                      ? (tool.path != null
+                            ? '$displayName disponível em ${tool.path}'
+                            : '$displayName disponível no servidor')
+                      : (isRequiredMissing
+                            ? '$displayName não encontrado no PATH (obrigatório para o runner)'
+                            : '$displayName não detectado no PATH do servidor');
+                  return Tooltip(
+                    message: tooltipMsg,
+                    child: SemanticChip(
+                      compact: true,
+                      tone: tone,
+                      icon: tool.available
+                          ? runnerToolIcon(tool.name)
+                          : (isRequiredMissing
+                                ? Icons.error_outline
+                                : Icons.warning_amber_outlined),
+                      label: label,
+                    ),
+                  );
+                })
+                .toList(growable: false),
+          ),
+        ],
+      ),
     );
   }
 }

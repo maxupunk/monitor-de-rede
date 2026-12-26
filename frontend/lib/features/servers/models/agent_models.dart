@@ -44,6 +44,13 @@ class AgentHostInfo {
   final AgentCapabilityView docker;
   final AgentCapabilityView compose;
 
+  bool get isWindows => (os ?? '').trim().toLowerCase() == 'windows';
+  bool get isLinux => (os ?? '').trim().toLowerCase() == 'linux';
+  bool get supportsNativeRunners =>
+      isWindows && policy.contains('runner_native');
+  bool get supportsDockerRunners =>
+      docker.available && policy.contains('runner');
+
   factory AgentHostInfo.fromJson(Map<String, dynamic> json) {
     return AgentHostInfo(
       hostname: json['hostname'] as String?,
@@ -323,7 +330,7 @@ class InstallPolicyView {
   }
 }
 
-/// Comandos de instalação gerados pelo servidor (systemd e Docker).
+/// Comandos de instalação gerados pelo servidor (systemd, Docker e PowerShell).
 @immutable
 class AgentInstallCommands {
   const AgentInstallCommands({
@@ -331,6 +338,7 @@ class AgentInstallCommands {
     required this.serverUrl,
     required this.dockerCommand,
     required this.systemdCommand,
+    this.powershell = '',
     required this.policy,
   });
 
@@ -338,14 +346,19 @@ class AgentInstallCommands {
   final String serverUrl;
   final String dockerCommand;
   final String systemdCommand;
+  final String powershell;
   final InstallPolicyView policy;
 
   factory AgentInstallCommands.fromJson(Map<String, dynamic> json) {
     return AgentInstallCommands(
       addressId: json['addressId'] as String?,
       serverUrl: (json['serverUrl'] as String?) ?? '',
-      dockerCommand: (json['dockerCommand'] as String?) ?? '',
-      systemdCommand: (json['systemdCommand'] as String?) ?? '',
+      dockerCommand:
+          ((json['dockerCommand'] ?? json['docker']) as String?) ?? '',
+      systemdCommand:
+          ((json['systemdCommand'] ?? json['systemd']) as String?) ?? '',
+      powershell:
+          ((json['powershell'] ?? json['powershellCommand']) as String?) ?? '',
       policy: json['policy'] is Map
           ? InstallPolicyView.fromJson(asJsonMap(json['policy']))
           : const InstallPolicyView(

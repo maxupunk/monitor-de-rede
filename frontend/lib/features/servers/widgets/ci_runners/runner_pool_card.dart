@@ -166,6 +166,8 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
         kMaxRunnersPerHost;
     final scheme = context.colorScheme;
     final poolStatus = runnerPoolStatusMeta(pool.status);
+    final runtimeMeta = runnerRuntimeMeta(pool.runtime, hostOs: pool.hostOs);
+    final scalingMeta = runnerScalingModeMeta(pool.scalingMode);
     final warningColors = context.semanticColors.resolve(
       SemanticTone.warning,
       scheme,
@@ -174,8 +176,14 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
 
     return SectionCard(
       title: pool.name,
-      subtitle: formatRunnerCountsSummary(pool.counts),
-      icon: Icons.directions_run_outlined,
+      subtitle: formatRunnerCountsSummary(
+        pool.counts,
+        queuedJobs: pool.queuedJobs,
+        isOnDemand: pool.isOnDemand,
+      ),
+      icon: pool.isNative
+          ? Icons.window_outlined
+          : Icons.directions_run_outlined,
       trailing: widget.canAdmin
           ? PopupMenuButton<String>(
               tooltip: 'Ações do pool',
@@ -245,6 +253,25 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
                 icon: poolStatus.icon,
                 compact: true,
               ),
+              SemanticChip(
+                label: runtimeMeta.label,
+                tone: runtimeMeta.tone,
+                icon: runtimeMeta.icon,
+                compact: true,
+              ),
+              SemanticChip(
+                label: scalingMeta.label,
+                tone: scalingMeta.tone,
+                icon: scalingMeta.icon,
+                compact: true,
+              ),
+              if (pool.queuedJobs > 0)
+                SemanticChip(
+                  label: '${pool.queuedJobs} na fila',
+                  tone: SemanticTone.warning,
+                  icon: Icons.queue_outlined,
+                  compact: true,
+                ),
               SemanticChip(
                 label: pool.targetLabel,
                 tone: SemanticTone.primary,
@@ -370,7 +397,7 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
                       Text(
-                        'Quantidade:',
+                        pool.isOnDemand ? 'Máx. simultâneos:' : 'Quantidade:',
                         style: context.textTheme.labelMedium?.copyWith(
                           color: scheme.onSurfaceVariant,
                           fontWeight: FontWeight.w700,
@@ -445,9 +472,13 @@ class _RunnerPoolCardState extends ConsumerState<RunnerPoolCard> {
             NestedPanel(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               child: Text(
-                pool.enabled
-                    ? 'Nenhum runner registrado neste momento.'
-                    : 'Pool pausado — nenhum novo runner será iniciado.',
+                !pool.enabled
+                    ? 'Pool pausado — nenhum novo runner será iniciado.'
+                    : (pool.isOnDemand
+                          ? (pool.queuedJobs > 0
+                                ? '${countNoun(pool.queuedJobs, 'job')} na fila aguardando vaga no servidor.'
+                                : 'Modo sob demanda — nenhum runner ocioso; sobe automaticamente ao chegar um job via webhook.')
+                          : 'Nenhum runner registrado neste momento.'),
                 style: context.textTheme.bodySmall?.copyWith(
                   color: scheme.onSurfaceVariant,
                 ),
@@ -593,6 +624,7 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
   late final TextEditingController _memoryCtrl;
   final TextEditingController _labelCtrl = TextEditingController();
   late List<String> _labels;
+  late String _scalingMode;
   late int _desired;
   bool _saving = false;
   String? _error;
@@ -608,6 +640,7 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
     );
     _memoryCtrl = TextEditingController(text: widget.pool.memory ?? '');
     _labels = List<String>.from(widget.pool.customLabels);
+    _scalingMode = widget.pool.scalingMode;
     _desired = widget.pool.desiredRunners;
   }
 
@@ -622,7 +655,7 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
 
   void _addLabel() {
     final label = _labelCtrl.text.trim();
-    if (!isValidRunnerLabel(label)) {
+    if (!isValidRunnerLabel(label, native: widget.pool.isNative)) {
       setState(
         () => _error =
             'Use apenas letras, números, ".", "_" ou "-" (até 50 caracteres).',
@@ -633,7 +666,7 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
       setState(() => _error = 'Limite máximo de 10 rótulos customizados.');
       return;
     }
-    if (_labels.contains(label)) {
+    if (_labels.any((l) => l.toLowerCase() == label.toLowerCase())) {
       _labelCtrl.clear();
       return;
     }
@@ -668,6 +701,7 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
               desiredRunners: _desired,
               cpus: cpus,
               memory: _memoryCtrl.text.trim(),
+              scalingMode: _scalingMode,
             ),
           );
       if (mounted) Navigator.of(context).pop();
@@ -698,14 +732,43 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
             decoration: const InputDecoration(labelText: 'Nome do pool'),
           ),
           const SizedBox(height: 12),
+          Text(
+            'Modo de escala',
+            style: context.textTheme.labelLarge?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 6),
+          ChoiceCard(
+            title: 'Sob demanda',
+            subtitle:
+                'Sobe runners a partir de 0 ao receber webhook workflow_job.',
+            icon: Icons.bolt_outlined,
+            tone: SemanticTone.success,
+            selected: _scalingMode == 'on_demand',
+            onTap: () => setState(() {
+              _scalingMode = 'on_demand';
+              if (_desired < 1 && maxDesired > 0) _desired = 1;
+            }),
+          ),
+          const SizedBox(height: 8),
+          ChoiceCard(
+            title: 'Fixo (Sempre pronto)',
+            subtitle: 'Mantém a quantidade desejada sempre conectada.',
+            icon: Icons.layers_outlined,
+            tone: SemanticTone.primary,
+            selected: _scalingMode == 'fixed',
+            onTap: () => setState(() => _scalingMode = 'fixed'),
+          ),
+          const SizedBox(height: 12),
           Row(
             children: <Widget>[
               Expanded(
                 child: TextField(
                   controller: _labelCtrl,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     labelText: 'Adicionar rótulo',
-                    hintText: 'linux-x64',
+                    hintText: widget.pool.isNative ? 'flutter' : 'linux-x64',
                   ),
                   onSubmitted: (_) => _addLabel(),
                 ),
@@ -732,6 +795,13 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
                 tone: SemanticTone.secondary,
                 compact: true,
               ),
+              if (widget.pool.isNative)
+                const SemanticChip(
+                  label: 'windows',
+                  tone: SemanticTone.info,
+                  icon: Icons.window_outlined,
+                  compact: true,
+                ),
               for (final label in _labels)
                 InputChip(
                   label: Text(label),
@@ -742,10 +812,16 @@ class _EditRunnerPoolBodyState extends ConsumerState<_EditRunnerPoolBody> {
           const SizedBox(height: 12),
           Row(
             children: <Widget>[
-              const Flexible(child: Text('Quantidade desejada:')),
+              Flexible(
+                child: Text(
+                  _scalingMode == 'on_demand'
+                      ? 'Máximo de builds simultâneos:'
+                      : 'Quantidade desejada:',
+                ),
+              ),
               const SizedBox(width: 8),
               IconButton(
-                onPressed: _desired > 0
+                onPressed: _desired > (_scalingMode == 'on_demand' ? 1 : 0)
                     ? () => setState(() => _desired--)
                     : null,
                 icon: const Icon(Icons.remove_circle_outline),

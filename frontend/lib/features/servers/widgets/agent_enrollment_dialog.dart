@@ -285,19 +285,39 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
                   ],
                 ),
                 const SizedBox(height: 6),
-                const Text(
-                  'O agente já se registrou na central e está pronto para Docker, métricas e deploys.',
+                Text(
+                  liveAgent.host.isWindows && !liveAgent.host.docker.available
+                      ? 'O agente Windows já se registrou na central e está pronto para métricas e runners nativos.'
+                      : 'O agente já se registrou na central e está pronto para Docker, métricas e deploys.',
                 ),
                 const SizedBox(height: 12),
-                FilledButton.icon(
-                  onPressed: () {
-                    Navigator.of(context).pop();
-                    context.go(
-                      '/docker?host=${Uri.encodeQueryComponent(liveAgent.hostKey)}',
-                    );
-                  },
-                  icon: const Icon(Icons.view_in_ar_outlined),
-                  label: const Text('Abrir Docker'),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    if (liveAgent.host.docker.available ||
+                        !liveAgent.host.isWindows)
+                      FilledButton.icon(
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          context.go(
+                            '/docker?host=${Uri.encodeQueryComponent(liveAgent.hostKey)}',
+                          );
+                        },
+                        icon: const Icon(Icons.view_in_ar_outlined),
+                        label: const Text('Abrir Docker'),
+                      ),
+                    if (liveAgent.host.isWindows ||
+                        liveAgent.host.policy.contains('runner_native'))
+                      FilledButton.icon(
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          context.go('/deploys/runners');
+                        },
+                        icon: const Icon(Icons.directions_run_outlined),
+                        label: const Text('Abrir Runners do GitHub'),
+                      ),
+                  ],
                 ),
               ],
             ),
@@ -520,7 +540,7 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
             ButtonSegment<int>(
               value: 0,
               label: Text(
-                'Serviço systemd',
+                'systemd (Linux)',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -529,11 +549,20 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
             ButtonSegment<int>(
               value: 1,
               label: Text(
-                'Container Docker',
+                'Docker',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
               icon: Icon(Icons.view_in_ar_outlined, size: 17),
+            ),
+            ButtonSegment<int>(
+              value: 2,
+              label: Text(
+                'Windows (PowerShell)',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              icon: Icon(Icons.window_outlined, size: 17),
             ),
           ],
           selected: <int>{_selectedCommandTab},
@@ -557,23 +586,67 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
             child: Opacity(
               opacity: _commandsStale || _expired ? 0.5 : 1,
               child: CodeViewer(
-                title: _selectedCommandTab == 0
-                    ? 'Instalar como serviço systemd (recomendado)'
-                    : 'Executar como container Docker',
-                code: _selectedCommandTab == 0
-                    ? _commands.systemdCommand
-                    : _commands.dockerCommand,
+                title: switch (_selectedCommandTab) {
+                  0 => 'Instalar como serviço systemd (recomendado no Linux)',
+                  1 => 'Executar como container Docker',
+                  _ => 'Instalar no Windows (PowerShell)',
+                },
+                code: switch (_selectedCommandTab) {
+                  0 => _commands.systemdCommand,
+                  1 => _commands.dockerCommand,
+                  _ => _commands.powershell,
+                },
                 maxHeight: 260,
               ),
             ),
           ),
           const SizedBox(height: 8),
-          Text(
-            _selectedCommandTab == 0
-                ? 'Rode no servidor, com sudo. Numa reinstalação, as variáveis acrescentadas à mão no agent.env são mantidas.'
-                : 'Rode no servidor. Um container netmonitor-agent já existente é substituído: repita no comando as variáveis que você tenha acrescentado à mão.',
-            style: context.textTheme.bodySmall,
-          ),
+          if (_selectedCommandTab == 2)
+            NestedPanel(
+              tone: SemanticTone.info,
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Icon(
+                        Icons.window_outlined,
+                        size: 18,
+                        color: context.semanticColors
+                            .resolve(SemanticTone.info, context.colorScheme)
+                            .foreground,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Instalação nativa como Windows Service (sem Docker)',
+                          style: context.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'O script instala o netmonitor-agent.exe como Windows Service '
+                    '(NetMonitorAgent) com reinício automático e autoatualização segura. '
+                    'Para testes rápidos no terminal sem criar serviço, defina '
+                    r'$env:AGENT_MODE="console" antes de executar o comando. '
+                    'Assim que o agente Windows conectar, esta janela atualiza automaticamente.',
+                    style: context.textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            )
+          else
+            Text(
+              _selectedCommandTab == 0
+                  ? 'Rode no servidor, com sudo. Numa reinstalação, as variáveis acrescentadas à mão no agent.env são mantidas.'
+                  : 'Rode no servidor. Um container netmonitor-agent já existente é substituído: repita no comando as variáveis que você tenha acrescentado à mão.',
+              style: context.textTheme.bodySmall,
+            ),
         ],
       ],
     );

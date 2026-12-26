@@ -305,34 +305,36 @@ class _CiRunnersPageState extends ConsumerState<CiRunnersPage> {
     return SectionCard(
       title: 'Crie seu primeiro pool de runners',
       subtitle:
-          'Cada runner roda em container efêmero (um job por execução), '
-          'isolado em rede própria e sem acesso ao docker.sock.',
+          'Execute workflows Linux em containers efêmeros isolados ou builds '
+          'Windows nativos sob demanda (sem Docker) com limpeza automática.',
       icon: Icons.directions_run_outlined,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           const _OnboardingStepTile(
             step: '1',
-            title: 'Escolha um servidor com permissão runner',
+            title: 'Escolha um servidor Linux (Docker) ou Windows (nativo)',
             description:
-                'A permissão runner fica fora do padrão em AGENT_ALLOW para manter '
-                'o controle explícito de quais servidores executam workflows.',
+                'As permissões runner (Docker) e runner_native (Windows) ficam '
+                'fora do padrão em AGENT_ALLOW para manter controle explícito '
+                'de quais servidores executam workflows.',
           ),
           const SizedBox(height: 8),
           const _OnboardingStepTile(
             step: '2',
-            title: 'Selecione o repositório e confira a segurança',
+            title: 'Selecione o repositório e o modo de escala',
             description:
-                'Repositórios públicos exigem aprovação de PR de fork e termo '
-                'explícito registrado em auditoria.',
+                'No modo nativo Windows apenas repositórios privados são '
+                'permitidos, e a escala sob demanda compartilha 1 VM entre '
+                'vários projetos sem runners ociosos.',
           ),
           const SizedBox(height: 8),
           const _OnboardingStepTile(
             step: '3',
             title: 'Aponte o workflow para o pool',
             description:
-                'Copie o snippet runs-on (direto ou com fallback para ubuntu-latest) '
-                'e acompanhe os jobs ao vivo aqui.',
+                'Copie o snippet runs-on pronto (Linux ou Windows) e acompanhe '
+                'fila e jobs em tempo real aqui.',
           ),
           if (canAdmin) ...<Widget>[
             const SizedBox(height: 14),

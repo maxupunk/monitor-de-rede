@@ -7,7 +7,36 @@ const int kMaxRunnersPerHost = 32;
 /// Teto padrão de runners simultâneos por servidor quando ainda não configurado.
 const int kDefaultHostMaxRunners = 2;
 
-/// Limite de runners simultâneos e recursos por runner de um servidor (ADR 029).
+/// Estado de uma ferramenta detectada no host para runners nativos (ADR 034).
+@immutable
+class RunnerToolStatus {
+  const RunnerToolStatus({
+    required this.name,
+    required this.available,
+    this.version,
+    this.path,
+  });
+
+  final String name;
+  final bool available;
+  final String? version;
+  final String? path;
+
+  factory RunnerToolStatus.fromJson(Map<String, dynamic> json) {
+    final rawVersion = (json['version'] as String?)?.trim();
+    final rawPath = (json['path'] as String?)?.trim();
+    return RunnerToolStatus(
+      name: (json['name'] as String?) ?? '',
+      available: parseBool(json['available']),
+      version: (rawVersion != null && rawVersion.isNotEmpty)
+          ? rawVersion
+          : null,
+      path: (rawPath != null && rawPath.isNotEmpty) ? rawPath : null,
+    );
+  }
+}
+
+/// Limite de runners simultâneos e recursos por runner de um servidor (ADR 029 / ADR 034).
 /// Também é o payload do evento SSE `deploys:runner-host`.
 @immutable
 class RunnerHostView {
@@ -20,6 +49,10 @@ class RunnerHostView {
     this.memory,
     this.liveRunners = 0,
     this.desiredRunners = 0,
+    this.os,
+    this.supportsDocker = true,
+    this.supportsNative = false,
+    this.tools = const <RunnerToolStatus>[],
     this.updatedBy,
     this.updatedAt,
   });
@@ -32,8 +65,14 @@ class RunnerHostView {
   final String? memory;
   final int liveRunners;
   final int desiredRunners;
+  final String? os;
+  final bool supportsDocker;
+  final bool supportsNative;
+  final List<RunnerToolStatus> tools;
   final String? updatedBy;
   final String? updatedAt;
+
+  bool get isWindows => (os ?? '').trim().toLowerCase() == 'windows';
 
   RunnerHostView copyWith({
     String? agentName,
@@ -45,6 +84,10 @@ class RunnerHostView {
     bool clearMemory = false,
     int? liveRunners,
     int? desiredRunners,
+    String? os,
+    bool? supportsDocker,
+    bool? supportsNative,
+    List<RunnerToolStatus>? tools,
     String? updatedBy,
     String? updatedAt,
   }) {
@@ -57,6 +100,10 @@ class RunnerHostView {
       memory: clearMemory ? null : (memory ?? this.memory),
       liveRunners: liveRunners ?? this.liveRunners,
       desiredRunners: desiredRunners ?? this.desiredRunners,
+      os: os ?? this.os,
+      supportsDocker: supportsDocker ?? this.supportsDocker,
+      supportsNative: supportsNative ?? this.supportsNative,
+      tools: tools ?? this.tools,
       updatedBy: updatedBy ?? this.updatedBy,
       updatedAt: updatedAt ?? this.updatedAt,
     );
@@ -71,6 +118,7 @@ class RunnerHostView {
   factory RunnerHostView.fromJson(Map<String, dynamic> json) {
     final rawMemory = json['memory'] as String?;
     final trimmedMemory = rawMemory?.trim();
+    final rawOs = (json['os'] as String?)?.trim();
     return RunnerHostView(
       agentId: parseIntOrNull(json['agentId']) ?? 0,
       agentName: (json['agentName'] as String?) ?? '',
@@ -83,6 +131,14 @@ class RunnerHostView {
           : null,
       liveRunners: parseIntOrNull(json['liveRunners']) ?? 0,
       desiredRunners: parseIntOrNull(json['desiredRunners']) ?? 0,
+      os: (rawOs != null && rawOs.isNotEmpty) ? rawOs : null,
+      supportsDocker: json.containsKey('supportsDocker')
+          ? parseBool(json['supportsDocker'], fallback: true)
+          : true,
+      supportsNative: parseBool(json['supportsNative']),
+      tools: List<RunnerToolStatus>.unmodifiable(
+        asJsonList(json['tools'], RunnerToolStatus.fromJson),
+      ),
       updatedBy: json['updatedBy'] as String?,
       updatedAt: json['updatedAt'] as String?,
     );
@@ -177,7 +233,7 @@ class RunnerView {
   }
 }
 
-/// Pool de self-hosted runners do GitHub provisionado por um agente (ADR 029).
+/// Pool de self-hosted runners do GitHub provisionado por um agente (ADR 029 / ADR 034).
 /// Também é o payload do evento SSE `deploys:runner-pool`.
 @immutable
 class RunnerPoolView {
@@ -192,11 +248,16 @@ class RunnerPoolView {
     this.repository,
     this.organization,
     required this.labels,
+    this.fullLabels = const <String>[],
     required this.runsOn,
     required this.workflowSnippet,
     required this.fallbackSnippet,
     required this.desiredRunners,
     required this.enabled,
+    this.runtime = 'docker',
+    this.scalingMode = 'fixed',
+    this.queuedJobs = 0,
+    this.hostOs,
     this.cpus,
     this.memory,
     this.toolCache = false,
@@ -222,11 +283,16 @@ class RunnerPoolView {
   final String? repository;
   final String? organization;
   final List<String> labels;
+  final List<String> fullLabels;
   final String runsOn;
   final String workflowSnippet;
   final String fallbackSnippet;
   final int desiredRunners;
   final bool enabled;
+  final String runtime;
+  final String scalingMode;
+  final int queuedJobs;
+  final String? hostOs;
   final double? cpus;
   final String? memory;
   final bool toolCache;
@@ -241,9 +307,24 @@ class RunnerPoolView {
   final String createdAt;
   final String updatedAt;
 
-  /// Rótulos configuráveis pelo operador (sem os obrigatórios `self-hosted` e `netmonitor`).
-  List<String> get customLabels => labels
-      .where((l) => l != 'self-hosted' && l != 'netmonitor')
+  bool get isNative => runtime == 'native';
+  bool get isOnDemand => scalingMode == 'on_demand';
+  bool get isWindows =>
+      isNative || (hostOs ?? '').trim().toLowerCase() == 'windows';
+
+  /// Lista completa de rótulos efetivos do pool (priorizando `fullLabels`).
+  List<String> get effectiveLabels =>
+      fullLabels.isNotEmpty ? fullLabels : labels;
+
+  /// Rótulos configuráveis pelo operador (sem os obrigatórios `self-hosted`,
+  /// `netmonitor` e, no modo nativo Windows, `windows`).
+  List<String> get customLabels => effectiveLabels
+      .where((l) {
+        final lower = l.toLowerCase();
+        if (lower == 'self-hosted' || lower == 'netmonitor') return false;
+        if (isNative && lower == 'windows') return false;
+        return true;
+      })
       .toList(growable: false);
 
   String get targetLabel => repository ?? organization ?? name;
@@ -252,6 +333,8 @@ class RunnerPoolView {
     String? status,
     bool? enabled,
     int? desiredRunners,
+    String? scalingMode,
+    int? queuedJobs,
   }) {
     return RunnerPoolView(
       id: id,
@@ -264,11 +347,16 @@ class RunnerPoolView {
       repository: repository,
       organization: organization,
       labels: labels,
+      fullLabels: fullLabels,
       runsOn: runsOn,
       workflowSnippet: workflowSnippet,
       fallbackSnippet: fallbackSnippet,
       desiredRunners: desiredRunners ?? this.desiredRunners,
       enabled: enabled ?? this.enabled,
+      runtime: runtime,
+      scalingMode: scalingMode ?? this.scalingMode,
+      queuedJobs: queuedJobs ?? this.queuedJobs,
+      hostOs: hostOs,
       cpus: cpus,
       memory: memory,
       toolCache: toolCache,
@@ -296,7 +384,18 @@ class RunnerPoolView {
 
   factory RunnerPoolView.fromJson(Map<String, dynamic> json) {
     final labels = List<String>.unmodifiable(asStringList(json['labels']));
-    final fallbackRunsOn = '[${labels.join(', ')}]';
+    final parsedFullLabels = List<String>.unmodifiable(
+      asStringList(json['fullLabels']),
+    );
+    final effectiveFull = parsedFullLabels.isNotEmpty
+        ? parsedFullLabels
+        : labels;
+    final rawRuntime = (json['runtime'] as String?)?.trim().toLowerCase();
+    final runtime = rawRuntime == 'native' ? 'native' : 'docker';
+    final rawScaling = (json['scalingMode'] as String?)?.trim().toLowerCase();
+    final scalingMode = rawScaling == 'on_demand' ? 'on_demand' : 'fixed';
+    final rawHostOs = (json['hostOs'] as String?)?.trim();
+    final fallbackRunsOn = '[${effectiveFull.join(', ')}]';
     final runsOn = (json['runsOn'] as String?) ?? fallbackRunsOn;
     return RunnerPoolView(
       id: parseIntOrNull(json['id']) ?? 0,
@@ -309,12 +408,17 @@ class RunnerPoolView {
       repository: json['repository'] as String?,
       organization: json['organization'] as String?,
       labels: labels,
+      fullLabels: effectiveFull,
       runsOn: runsOn,
       workflowSnippet:
           (json['workflowSnippet'] as String?) ?? 'runs-on: $runsOn',
       fallbackSnippet: (json['fallbackSnippet'] as String?) ?? '',
       desiredRunners: parseIntOrNull(json['desiredRunners']) ?? 1,
       enabled: json.containsKey('enabled') ? parseBool(json['enabled']) : true,
+      runtime: runtime,
+      scalingMode: scalingMode,
+      queuedJobs: parseIntOrNull(json['queuedJobs']) ?? 0,
+      hostOs: (rawHostOs != null && rawHostOs.isNotEmpty) ? rawHostOs : null,
       cpus: parseDoubleOrNull(json['cpus']),
       memory: json['memory'] as String?,
       toolCache: parseBool(json['toolCache']),
@@ -402,21 +506,49 @@ class RunnerReadinessView {
     required this.canCreate,
     required this.repositoryPublic,
     required this.checks,
+    this.runtime = 'docker',
+    this.hostOs,
+    this.tools = const <RunnerToolStatus>[],
+    this.isElevated,
+    this.webhookActive = false,
+    this.webhookSettingsUrl,
   });
 
   final bool canCreate;
   final bool repositoryPublic;
   final List<RunnerReadinessCheck> checks;
+  final String runtime;
+  final String? hostOs;
+  final List<RunnerToolStatus> tools;
+  final bool? isElevated;
+  final bool webhookActive;
+  final String? webhookSettingsUrl;
 
   bool get hasErrors => checks.any((c) => c.isError);
+  bool get isNative => runtime == 'native';
 
   factory RunnerReadinessView.fromJson(Map<String, dynamic> json) {
+    final rawRuntime = (json['runtime'] as String?)?.trim().toLowerCase();
+    final rawHostOs = (json['hostOs'] as String?)?.trim();
+    final rawWebhookUrl = (json['webhookSettingsUrl'] as String?)?.trim();
     return RunnerReadinessView(
       canCreate: parseBool(json['canCreate']),
       repositoryPublic: parseBool(json['repositoryPublic']),
       checks: List<RunnerReadinessCheck>.unmodifiable(
         asJsonList(json['checks'], RunnerReadinessCheck.fromJson),
       ),
+      runtime: rawRuntime == 'native' ? 'native' : 'docker',
+      hostOs: (rawHostOs != null && rawHostOs.isNotEmpty) ? rawHostOs : null,
+      tools: List<RunnerToolStatus>.unmodifiable(
+        asJsonList(json['tools'], RunnerToolStatus.fromJson),
+      ),
+      isElevated: json['isElevated'] is bool
+          ? json['isElevated'] as bool
+          : null,
+      webhookActive: parseBool(json['webhookActive']),
+      webhookSettingsUrl: (rawWebhookUrl != null && rawWebhookUrl.isNotEmpty)
+          ? rawWebhookUrl
+          : null,
     );
   }
 }
@@ -439,7 +571,7 @@ class RunnerHistoryPage {
   }
 }
 
-/// DTO de criação/conferência de pool (`RunnerPoolInput` — §2.7).
+/// DTO de criação/conferência de pool (`RunnerPoolInput` — ADR 029 / ADR 034).
 @immutable
 class RunnerPoolInput {
   const RunnerPoolInput({
@@ -454,6 +586,8 @@ class RunnerPoolInput {
     this.memory,
     this.toolCache = false,
     this.acknowledgePublic = false,
+    this.runtime = 'docker',
+    this.scalingMode = 'fixed',
   });
 
   final String name;
@@ -467,6 +601,8 @@ class RunnerPoolInput {
   final String? memory;
   final bool toolCache;
   final bool acknowledgePublic;
+  final String runtime;
+  final String scalingMode;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     'name': name,
@@ -480,10 +616,12 @@ class RunnerPoolInput {
     if (memory != null && memory!.trim().isNotEmpty) 'memory': memory!.trim(),
     'toolCache': toolCache,
     'acknowledgePublic': acknowledgePublic,
+    'runtime': runtime,
+    'scalingMode': scalingMode,
   };
 }
 
-/// DTO de atualização parcial de pool (`RunnerPoolPatch` — §2.7).
+/// DTO de atualização parcial de pool (`RunnerPoolPatch` — ADR 029 / ADR 034).
 @immutable
 class RunnerPoolPatch {
   const RunnerPoolPatch({
@@ -493,6 +631,7 @@ class RunnerPoolPatch {
     this.enabled,
     this.cpus,
     this.memory,
+    this.scalingMode,
   });
 
   final String? name;
@@ -501,6 +640,7 @@ class RunnerPoolPatch {
   final bool? enabled;
   final double? cpus;
   final String? memory;
+  final String? scalingMode;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     if (name != null && name!.trim().isNotEmpty) 'name': name!.trim(),
@@ -509,6 +649,7 @@ class RunnerPoolPatch {
     'enabled': ?enabled,
     'cpus': ?cpus,
     if (memory != null && memory!.trim().isNotEmpty) 'memory': memory!.trim(),
+    'scalingMode': ?scalingMode,
   };
 }
 

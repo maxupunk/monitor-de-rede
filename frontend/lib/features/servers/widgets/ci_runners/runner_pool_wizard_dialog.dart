@@ -91,6 +91,8 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   bool _archLabelSeeded = false;
 
   final List<String> _customLabels = <String>[];
+  String _runtime = 'docker';
+  String _scalingMode = 'fixed';
   int _desiredRunners = 1;
   bool _toolCache = false;
   bool _acknowledgePublic = false;
@@ -103,12 +105,23 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   RunnerPoolView? _createdPool;
   String? _error;
 
-  bool _isAgentEligible(AgentView agent, CiRunnersState runnersState) {
-    if (!agent.connected ||
-        !agent.host.docker.available ||
-        !agent.host.policy.contains('runner')) {
-      return false;
+  String _runtimeForAgent(AgentView agent) {
+    if (agent.host.isWindows && agent.host.policy.contains('runner_native')) {
+      return 'native';
     }
+    if (agent.host.isWindows && !agent.host.docker.available) {
+      return 'native';
+    }
+    return 'docker';
+  }
+
+  bool _isAgentEligible(AgentView agent, CiRunnersState runnersState) {
+    if (!agent.connected) return false;
+    final canDocker =
+        agent.host.docker.available && agent.host.policy.contains('runner');
+    final canNative =
+        agent.host.isWindows && agent.host.policy.contains('runner_native');
+    if (!canDocker && !canNative) return false;
     final hostLimits = runnersState.hostFor(agent.id);
     if (hostLimits != null && hostLimits.maxRunners <= 0) {
       return false;
@@ -241,11 +254,21 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
 
   void _seedDefaultsForAgent(AgentView? agent, CiRunnersState runnersState) {
     if (agent == null) return;
+    final nextRuntime = _runtimeForAgent(agent);
     if (!_archLabelSeeded) {
       _archLabelSeeded = true;
-      final archLabel = suggestRunnerArchLabel(agent.host.arch);
-      if (!_customLabels.contains(archLabel)) {
-        _customLabels.add(archLabel);
+      _runtime = nextRuntime;
+      if (nextRuntime == 'native') {
+        _scalingMode = 'on_demand';
+        _desiredRunners = 1;
+        _toolCache = true;
+      } else {
+        _scalingMode = 'fixed';
+        _toolCache = false;
+        final archLabel = suggestRunnerArchLabel(agent.host.arch);
+        if (!_customLabels.contains(archLabel)) {
+          _customLabels.add(archLabel);
+        }
       }
     }
     _applyResourceDefaultsForHost(agent.id, runnersState);
@@ -372,7 +395,11 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
       cpus: cpus,
       memory: _memoryCtrl.text.trim(),
       toolCache: isPublic ? false : _toolCache,
-      acknowledgePublic: isPublic ? _acknowledgePublic : false,
+      acknowledgePublic: (_runtime == 'native' || !isPublic)
+          ? false
+          : _acknowledgePublic,
+      runtime: _runtime,
+      scalingMode: _scalingMode,
     );
   }
 
@@ -489,10 +516,12 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
 
   void _addLabel() {
     final label = _labelCtrl.text.trim();
-    if (!isValidRunnerLabel(label)) {
+    final isNative = _runtime == 'native';
+    if (!isValidRunnerLabel(label, native: isNative)) {
       setState(
-        () => _error =
-            'Rótulo inválido: use letras, números, ".", "_" ou "-" (até 50 caracteres, sem self-hosted/netmonitor).',
+        () => _error = isNative
+            ? 'Rótulo inválido: use letras, números, ".", "_" ou "-" (até 50 caracteres; self-hosted, netmonitor e windows já são aplicados automaticamente).'
+            : 'Rótulo inválido: use letras, números, ".", "_" ou "-" (até 50 caracteres, sem self-hosted/netmonitor).',
       );
       return;
     }
@@ -500,7 +529,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
       setState(() => _error = 'Máximo de 10 rótulos customizados por pool.');
       return;
     }
-    if (_customLabels.contains(label)) {
+    if (_customLabels.any((l) => l.toLowerCase() == label.toLowerCase())) {
       _labelCtrl.clear();
       return;
     }
@@ -508,6 +537,20 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
       _customLabels.add(label);
       _labelCtrl.clear();
       _error = null;
+    });
+  }
+
+  void _toggleQuickLabel(String label) {
+    setState(() {
+      _error = null;
+      final idx = _customLabels.indexWhere(
+        (l) => l.toLowerCase() == label.toLowerCase(),
+      );
+      if (idx >= 0) {
+        _customLabels.removeAt(idx);
+      } else if (_customLabels.length < 10) {
+        _customLabels.add(label);
+      }
     });
   }
 
@@ -539,6 +582,9 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
       return selected != null && _isAgentEligible(selected, runnersState);
     }
     if (step == 1) {
+      if (_runtime == 'native' && _selectedRepoIsPublic) {
+        return false;
+      }
       return _connectionId != null &&
           normalizeGithubRepository(_repository).contains('/');
     }
@@ -561,6 +607,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     final readiness = _readiness;
     if (_checkingReadiness || _creating || readiness == null) return false;
     if (!readiness.canCreate || readiness.hasErrors) return false;
+    if (_runtime == 'native' && _isPublicRepo) return false;
     if (_isPublicRepo && !_acknowledgePublic) return false;
     return _buildInput() != null;
   }
@@ -583,13 +630,18 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     final agentsState = ref.watch(agentsProvider);
     final deploys = ref.watch(deploysProvider);
     final runnersState = ref.watch(ciRunnersProvider);
-    final dockerAgents = agentsState.agents
-        .where((a) => a.host.docker.available)
+    final candidateAgents = agentsState.agents
+        .where(
+          (a) =>
+              a.host.docker.available ||
+              a.host.isWindows ||
+              a.host.policy.contains('runner_native'),
+        )
         .toList(growable: false);
-    final eligibleAgents = dockerAgents
+    final eligibleAgents = candidateAgents
         .where((a) => _isAgentEligible(a, runnersState))
         .toList(growable: false);
-    final ineligibleAgents = dockerAgents
+    final ineligibleAgents = candidateAgents
         .where((a) => !_isAgentEligible(a, runnersState))
         .toList(growable: false);
     final selectedAgent = _selectedAgent(agentsState.agents);
@@ -614,8 +666,9 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
                   child: Text(
                     'Pool "${createdPool.name}" criado! Use '
                     '${createdPool.workflowSnippet} nos seus workflows '
-                    'Linux e confira o diagnóstico abaixo (ou conclua para '
-                    'acompanhar depois pelo card do pool).',
+                    '${createdPool.isNative ? 'Windows' : 'Linux'} e confira '
+                    'o diagnóstico abaixo (ou conclua para acompanhar depois '
+                    'pelo card do pool).',
                     style: context.textTheme.bodySmall?.copyWith(
                       fontWeight: FontWeight.w600,
                     ),
@@ -663,7 +716,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
         if (_step == 0)
           _buildStepServer(
             context,
-            loading: agentsState.loading && dockerAgents.isEmpty,
+            loading: agentsState.loading && candidateAgents.isEmpty,
             loadError: agentsState.error,
             eligible: eligibleAgents,
             ineligible: ineligibleAgents,
@@ -743,7 +796,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     required CiRunnersState runnersState,
   }) {
     if (loading) {
-      return const LoadingStateView(message: 'Carregando servidores Docker...');
+      return const LoadingStateView(message: 'Carregando servidores...');
     }
     if (eligible.isEmpty && ineligible.isEmpty && loadError != null) {
       return InlineErrorPanel(
@@ -755,8 +808,8 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
       return const NestedPanel(
         tone: SemanticTone.warning,
         child: Text(
-          'Nenhum servidor com Docker disponível foi encontrado. '
-          'Cadastre ou conecte um agente com Docker em Servidores remotos.',
+          'Nenhum servidor Linux com Docker ou Windows nativo foi encontrado. '
+          'Cadastre ou conecte um agente em Servidores remotos.',
         ),
       );
     }
@@ -765,30 +818,54 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         Text(
-          'Escolha em qual servidor os containers efêmeros vão rodar',
+          'Escolha em qual servidor os runners vão executar',
           style: context.textTheme.titleSmall?.copyWith(
             fontWeight: FontWeight.w700,
           ),
         ),
         const SizedBox(height: 10),
         for (final agent in eligible) ...<Widget>[
-          ChoiceCard(
-            title: agent.name,
-            subtitle:
-                '${agent.host.arch ?? 'x86_64'} · Docker ${agent.host.docker.version ?? 'disponível'} · Permissão runner ativa',
-            icon: Icons.dns_outlined,
-            badge: 'Pronto',
-            badgeTone: SemanticTone.success,
-            selected: _agentId == agent.id,
-            onTap: () => setState(() {
-              if (_agentId != agent.id) _forgetDecision();
-              _agentId = agent.id;
-              _archLabelSeeded = false;
-              _resourcesEditedManually = false;
-              _customLabels.clear();
-              _seedDefaultsForAgent(agent, runnersState);
-              _syncSuggestedName(ref.read(agentsProvider).agents);
-            }),
+          Builder(
+            builder: (context) {
+              final runtime = _runtimeForAgent(agent);
+              final isNative = runtime == 'native';
+              final runtimeMeta = runnerRuntimeMeta(
+                runtime,
+                hostOs: agent.host.os,
+              );
+              final hostView = runnersState.hostFor(agent.id);
+              final availableTools = hostView?.tools
+                  .where((t) => t.available)
+                  .map((t) => runnerToolDisplayName(t.name))
+                  .toList(growable: false);
+              final subtitleParts = <String>[
+                agent.host.arch ?? 'x86_64',
+                if (isNative)
+                  'Execução nativa (sem Docker) · Permissão runner_native ativa'
+                else
+                  'Docker ${agent.host.docker.version ?? 'disponível'} · Permissão runner ativa',
+                if (availableTools != null && availableTools.isNotEmpty)
+                  'Ferramentas: ${availableTools.join(', ')}',
+              ];
+              return ChoiceCard(
+                title: agent.name,
+                subtitle: subtitleParts.join(' · '),
+                icon: runtimeMeta.icon,
+                tone: runtimeMeta.tone,
+                badge: runtimeMeta.label,
+                badgeTone: runtimeMeta.tone,
+                selected: _agentId == agent.id,
+                onTap: () => setState(() {
+                  if (_agentId != agent.id) _forgetDecision();
+                  _agentId = agent.id;
+                  _archLabelSeeded = false;
+                  _resourcesEditedManually = false;
+                  _customLabels.clear();
+                  _seedDefaultsForAgent(agent, runnersState);
+                  _syncSuggestedName(ref.read(agentsProvider).agents);
+                }),
+              );
+            },
           ),
           const SizedBox(height: 8),
         ],
@@ -828,9 +905,45 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
         ? _connectionId
         : null;
 
+    final isNative = _runtime == 'native';
+    final warningColors = context.semanticColors.resolve(
+      SemanticTone.warning,
+      context.colorScheme,
+    );
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        if (isNative) ...<Widget>[
+          NestedPanel(
+            tone: SemanticTone.warning,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Icon(
+                  Icons.lock_outline,
+                  size: 18,
+                  color: warningColors.foreground,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Runners nativos no Windows aceitam apenas repositórios '
+                    'privados. Como os jobs rodam direto no sistema operacional '
+                    'sem isolamento de container, repositórios públicos ficam '
+                    'bloqueados.',
+                    style: context.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: warningColors.onContainer,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         if (connections.isEmpty)
           const NestedPanel(
             tone: SemanticTone.warning,
@@ -899,6 +1012,26 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             });
           },
         ),
+        if (isNative && _selectedRepoIsPublic) ...<Widget>[
+          const SizedBox(height: 10),
+          const NestedPanel(
+            tone: SemanticTone.error,
+            padding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Icon(Icons.block, size: 18),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Repositório público bloqueado no modo nativo. Selecione um '
+                    'repositório privado para continuar.',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         if (selectedConnection != null) ...<Widget>[
           const SizedBox(height: 10),
           DeployRepositoryPicker(
@@ -910,6 +1043,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             expanded: _showRepoPicker,
             accountLabel: selectedConnection.account,
             connectionInstalled: selectedConnection.installed,
+            blockPublicRepositories: isNative,
             onRefresh: () => _loadRepositories(selectedConnection),
             onToggleExpanded: () =>
                 setState(() => _showRepoPicker = !_showRepoPicker),
@@ -932,6 +1066,8 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     required CiRunnersState runnersState,
   }) {
     final isPublic = _isPublicRepo;
+    final isNative = _runtime == 'native';
+    final isOnDemand = _scalingMode == 'on_demand';
     final hostMax = host.maxRunners > 0 ? host.maxRunners : 1;
     final desired = _desiredRunners.clamp(1, hostMax);
 
@@ -981,6 +1117,38 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
           ),
         ),
         const SizedBox(height: 12),
+        Text(
+          'Modo de escala',
+          style: context.textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 8),
+        ChoiceCard(
+          title: 'Sob demanda',
+          subtitle:
+              'Escala a partir de 0 via webhook workflow_job. Uma única VM '
+              'Windows atende vários repositórios privados em fila justa sem '
+              'runners ociosos.',
+          icon: Icons.bolt_outlined,
+          tone: SemanticTone.success,
+          badge: isNative ? 'Recomendado para Windows' : 'Sob demanda',
+          badgeTone: SemanticTone.success,
+          selected: isOnDemand,
+          onTap: () => setState(() => _scalingMode = 'on_demand'),
+        ),
+        const SizedBox(height: 8),
+        ChoiceCard(
+          title: 'Fixo (Sempre pronto)',
+          subtitle:
+              'Mantém N runners conectados esperando jobs. Ideal se a central '
+              'não recebe webhook público do GitHub.',
+          icon: Icons.layers_outlined,
+          tone: SemanticTone.primary,
+          selected: !isOnDemand,
+          onTap: () => setState(() => _scalingMode = 'fixed'),
+        ),
+        const SizedBox(height: 12),
         TextField(
           controller: _nameCtrl,
           decoration: const InputDecoration(
@@ -995,9 +1163,11 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             Expanded(
               child: TextField(
                 controller: _labelCtrl,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Rótulos customizados',
-                  hintText: 'Ex.: linux-x64, rust',
+                  hintText: isNative
+                      ? 'Ex.: flutter, x64, msvc'
+                      : 'Ex.: linux-x64, rust',
                 ),
                 onSubmitted: (_) => _addLabel(),
               ),
@@ -1024,6 +1194,13 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
               tone: SemanticTone.secondary,
               compact: true,
             ),
+            if (isNative)
+              const SemanticChip(
+                label: 'windows',
+                tone: SemanticTone.info,
+                icon: Icons.window_outlined,
+                compact: true,
+              ),
             for (final label in _customLabels)
               InputChip(
                 label: Text(label),
@@ -1031,13 +1208,43 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
               ),
           ],
         ),
+        if (isNative) ...<Widget>[
+          const SizedBox(height: 8),
+          Text(
+            'Os rótulos self-hosted, netmonitor e windows já são aplicados automaticamente. Sugestões rápidas:',
+            style: context.textTheme.bodySmall?.copyWith(
+              color: context.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: kWindowsQuickRunnerLabels
+                .map((quickLabel) {
+                  final selected = _customLabels.any(
+                    (l) => l.toLowerCase() == quickLabel.toLowerCase(),
+                  );
+                  return FilterChip(
+                    selected: selected,
+                    label: Text(quickLabel),
+                    onSelected: (_) => _toggleQuickLabel(quickLabel),
+                  );
+                })
+                .toList(growable: false),
+          ),
+        ],
         const SizedBox(height: 12),
         Row(
           children: <Widget>[
-            Text(
-              'Runners prontos:',
-              style: context.textTheme.labelLarge?.copyWith(
-                fontWeight: FontWeight.w700,
+            Flexible(
+              child: Text(
+                isOnDemand
+                    ? 'Máximo de builds simultâneos:'
+                    : 'Runners sempre prontos:',
+                style: context.textTheme.labelLarge?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
             const SizedBox(width: 8),
@@ -1063,6 +1270,16 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             ),
           ],
         ),
+        if (isOnDemand) ...<Widget>[
+          const SizedBox(height: 2),
+          Text(
+            'Mantém 0 runners ociosos quando não há jobs na fila e limita até '
+            '${countNoun(desired, 'build simultâneo', 'builds simultâneos')} deste pool.',
+            style: context.textTheme.bodySmall?.copyWith(
+              color: context.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
         const SizedBox(height: 10),
         ResponsiveFieldRow(
           breakpoint: 440,
@@ -1105,7 +1322,9 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
           subtitle: Text(
             isPublic
                 ? 'Bloqueado em repositórios públicos para impedir vazamento entre execuções.'
-                : 'Volume dedicado (/opt/hostedtoolcache) sem acesso ao disco do host.',
+                : (isNative
+                      ? 'Preserva PUB_CACHE e RUNNER_TOOL_CACHE entre builds para acelerar Flutter/SDKs; a pasta de trabalho (_work) continua limpa a cada job.'
+                      : 'Volume dedicado (/opt/hostedtoolcache) sem acesso ao disco do host.'),
           ),
           onChanged: isPublic
               ? null
@@ -1120,8 +1339,13 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     required AgentView? selectedAgent,
   }) {
     final agentName = selectedAgent?.name ?? 'servidor selecionado';
+    final isNative = _runtime == 'native';
     final warningColors = context.semanticColors.resolve(
       SemanticTone.warning,
+      context.colorScheme,
+    );
+    final errorColors = context.semanticColors.resolve(
+      SemanticTone.error,
       context.colorScheme,
     );
 
@@ -1136,7 +1360,32 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
           onEnableForkApproval: _enableForkApproval,
           onRefreshConnection: _refreshConnection,
         ),
-        if (_isPublicRepo) ...<Widget>[
+        if (_isPublicRepo && isNative) ...<Widget>[
+          const SizedBox(height: 10),
+          NestedPanel(
+            tone: SemanticTone.error,
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Icon(Icons.block, size: 20, color: errorColors.foreground),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Repositório público bloqueado no modo nativo: runners '
+                    'nativos no Windows aceitam exclusivamente repositórios '
+                    'privados (não há termo de aceite para código não '
+                    'confiável sem isolamento de container).',
+                    style: context.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: errorColors.onContainer,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ] else if (_isPublicRepo) ...<Widget>[
           const SizedBox(height: 10),
           NestedPanel(
             tone: SemanticTone.warning,
@@ -1176,8 +1425,12 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
         const SizedBox(height: 12),
         RunnerWorkflowSnippet(
           title: 'Prévia · Como usar no workflow',
-          recommendedRunsOn: recommendedRunnerRunsOn(_customLabels),
-          labels: effectiveRunnerLabels(_customLabels),
+          runtime: _runtime,
+          recommendedRunsOn: recommendedRunnerRunsOn(
+            _customLabels,
+            native: isNative,
+          ),
+          labels: effectiveRunnerLabels(_customLabels, native: isNative),
         ),
       ],
     );
@@ -1192,30 +1445,43 @@ class _IneligibleAgentCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final missingPermission = !agent.host.policy.contains('runner');
+    final isWindows = agent.host.isWindows;
+    final requiredPerm = isWindows ? 'runner_native' : 'runner';
+    final runtimeMeta = runnerRuntimeMeta(
+      isWindows ? 'native' : 'docker',
+      hostOs: agent.host.os,
+    );
+    final missingPermission = !agent.host.policy.contains(requiredPerm);
     final zeroLimit = agent.connected && !missingPermission && maxRunners <= 0;
     final reason = !agent.connected
         ? 'Agente offline no momento.'
         : missingPermission
-        ? (agent.local
-              ? 'A permissão "runner" não está liberada para o agente local da '
-                    'central. Acrescente-a ao LOCAL_AGENT_ALLOW no .env da central '
-                    '(a linha abaixo) e recrie o agente: '
-                    'docker compose up -d netmonitor-agent. A política é local '
-                    'ao servidor — a central não a amplia sozinha.'
-              : 'A permissão "runner" não está liberada em AGENT_ALLOW neste '
-                    'servidor. Acrescente a linha abaixo à configuração do agente e '
-                    'reinicie-o.')
+        ? (isWindows
+              ? 'A permissão "runner_native" não está liberada em AGENT_ALLOW '
+                    'neste servidor Windows. Acrescente a linha abaixo em '
+                    r'C:\ProgramData\NetMonitorAgent\agent.env (ou gere um novo '
+                    'código de instalação com Runners nativos marcado) e '
+                    'reinicie o serviço NetMonitorAgent.'
+              : (agent.local
+                    ? 'A permissão "runner" não está liberada para o agente local da '
+                          'central. Acrescente-a ao LOCAL_AGENT_ALLOW no .env da central '
+                          '(a linha abaixo) e recrie o agente: '
+                          'docker compose up -d netmonitor-agent. A política é local '
+                          'ao servidor — a central não a amplia sozinha.'
+                    : 'A permissão "runner" não está liberada em AGENT_ALLOW neste '
+                          'servidor. Acrescente a linha abaixo à configuração do agente e '
+                          'reinicie-o.'))
         : zeroLimit
         ? 'Limite de runners zerado neste servidor (0). Ajuste em Limites por servidor.'
         : 'Servidor indisponível para runners.';
-    final envLine = buildAgentAllowRunnerLine(
-      agent.host.policy,
-      local: agent.local,
-    );
+    final envLine = isWindows
+        ? buildAgentAllowRunnerNativeLine(agent.host.policy, local: agent.local)
+        : buildAgentAllowRunnerLine(agent.host.policy, local: agent.local);
     final badgeLabel = !agent.connected
         ? 'Offline'
-        : (missingPermission ? 'Sem permissão runner' : 'Limite zerado (0)');
+        : (missingPermission
+              ? 'Sem permissão $requiredPerm'
+              : 'Limite zerado (0)');
 
     return NestedPanel(
       tone: SemanticTone.warning,
@@ -1223,28 +1489,49 @@ class _IneligibleAgentCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Row(
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 6,
             children: <Widget>[
-              const Icon(Icons.dns_outlined, size: 18),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  agent.name,
-                  style: context.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(runtimeMeta.icon, size: 18),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      agent.name,
+                      style: context.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
                   ),
-                ),
+                ],
               ),
-              SemanticChip(
-                compact: true,
-                tone: !agent.connected
-                    ? SemanticTone.error
-                    : SemanticTone.warning,
-                label: badgeLabel,
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: <Widget>[
+                  SemanticChip(
+                    compact: true,
+                    tone: runtimeMeta.tone,
+                    icon: runtimeMeta.icon,
+                    label: runtimeMeta.label,
+                  ),
+                  SemanticChip(
+                    compact: true,
+                    tone: !agent.connected
+                        ? SemanticTone.error
+                        : SemanticTone.warning,
+                    label: badgeLabel,
+                  ),
+                ],
               ),
             ],
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
           Text(reason, style: context.textTheme.bodySmall),
           if (missingPermission) ...<Widget>[
             const SizedBox(height: 8),

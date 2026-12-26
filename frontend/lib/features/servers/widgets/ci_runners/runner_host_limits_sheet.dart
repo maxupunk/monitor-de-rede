@@ -17,7 +17,15 @@ Future<RunnerHostView?> showRunnerHostLimitsSheet(
   return showAdaptiveFormSheet<RunnerHostView>(
     context: context,
     title: 'Limites de runners · ${host.agentName}',
-    subtitle: host.agentOnline ? 'Servidor online' : 'Servidor offline',
+    subtitle: <String>[
+      host.agentOnline ? 'Servidor online' : 'Servidor offline',
+      if (host.supportsNative && !host.supportsDocker)
+        'Windows · Modo nativo (Job Object)'
+      else if (host.supportsNative && host.supportsDocker)
+        'Windows · Nativo + Docker'
+      else if (host.os != null && host.os!.isNotEmpty)
+        '${host.os!} · Docker',
+    ].join(' · '),
     maxWidth: 520,
     builder: (_) => RunnerHostLimitsBody(host: host),
   );

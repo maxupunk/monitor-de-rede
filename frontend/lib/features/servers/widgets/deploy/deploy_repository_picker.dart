@@ -83,6 +83,8 @@ class DeployRepositoryPicker extends StatelessWidget {
     required this.onRefresh,
     required this.onToggleExpanded,
     this.error,
+    this.blockPublicRepositories = false,
+    this.publicBlockedLabel = 'Público · bloqueado no modo nativo',
   });
 
   final List<DeployRepositoryView> repositories;
@@ -96,6 +98,8 @@ class DeployRepositoryPicker extends StatelessWidget {
   final ValueChanged<DeployRepositoryView> onSelect;
   final VoidCallback onRefresh;
   final VoidCallback onToggleExpanded;
+  final bool blockPublicRepositories;
+  final String publicBlockedLabel;
 
   DeployRepositoryView? _findSelected() {
     final normalized = selectedRepository.trim().toLowerCase();
@@ -264,85 +268,104 @@ class DeployRepositoryPicker extends StatelessWidget {
                     Divider(height: 1, color: scheme.outlineVariant),
                 itemBuilder: (context, index) {
                   final repo = filtered[index];
+                  final isBlockedPublic =
+                      blockPublicRepositories && !repo.isPrivate;
                   final isSelected =
+                      !isBlockedPublic &&
                       repo.fullName.toLowerCase() ==
-                      selectedRepository.trim().toLowerCase();
+                          selectedRepository.trim().toLowerCase();
                   final metaParts = <String>[
                     'branch ${repo.defaultBranch}',
                     if (repo.pushedAt != null && repo.pushedAt!.isNotEmpty)
                       'push ${formatRelativeTime(repo.pushedAt)}',
                   ];
                   return InkWell(
-                    onTap: () => onSelect(repo),
-                    child: Container(
-                      color: isSelected
-                          ? scheme.primaryContainer.withValues(alpha: 0.35)
-                          : null,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      child: Row(
-                        children: <Widget>[
-                          Icon(
-                            repo.isPrivate ? Icons.lock_outline : Icons.public,
-                            size: 16,
-                            color: isSelected
-                                ? scheme.primary
-                                : scheme.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Text(
-                                  repo.fullName,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: context.textTheme.bodyMedium?.copyWith(
-                                    fontWeight: isSelected
-                                        ? FontWeight.w700
-                                        : FontWeight.w600,
-                                  ),
-                                ),
-                                if (repo.description != null &&
-                                    repo.description!.isNotEmpty)
+                    onTap: isBlockedPublic ? null : () => onSelect(repo),
+                    child: Opacity(
+                      opacity: isBlockedPublic ? 0.65 : 1,
+                      child: Container(
+                        color: isSelected
+                            ? scheme.primaryContainer.withValues(alpha: 0.35)
+                            : null,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(
+                              isBlockedPublic
+                                  ? Icons.block
+                                  : (repo.isPrivate
+                                        ? Icons.lock_outline
+                                        : Icons.public),
+                              size: 16,
+                              color: isBlockedPublic
+                                  ? scheme.error
+                                  : (isSelected
+                                        ? scheme.primary
+                                        : scheme.onSurfaceVariant),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
                                   Text(
-                                    repo.description!,
+                                    repo.fullName,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: context.textTheme.bodySmall,
+                                    style: context.textTheme.bodyMedium
+                                        ?.copyWith(
+                                          fontWeight: isSelected
+                                              ? FontWeight.w700
+                                              : FontWeight.w600,
+                                        ),
                                   ),
-                                Text(
-                                  metaParts.join(' · '),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: context.textTheme.labelSmall?.copyWith(
-                                    color: scheme.onSurfaceVariant,
+                                  if (repo.description != null &&
+                                      repo.description!.isNotEmpty)
+                                    Text(
+                                      repo.description!,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: context.textTheme.bodySmall,
+                                    ),
+                                  Text(
+                                    metaParts.join(' · '),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: context.textTheme.labelSmall
+                                        ?.copyWith(
+                                          color: scheme.onSurfaceVariant,
+                                        ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          SemanticChip(
-                            label: repo.isPrivate ? 'Privado' : 'Público',
-                            tone: repo.isPrivate
-                                ? SemanticTone.warning
-                                : SemanticTone.info,
-                            compact: true,
-                          ),
-                          if (isSelected) ...<Widget>[
-                            const SizedBox(width: 6),
-                            Icon(
-                              Icons.check_circle,
-                              size: 16,
-                              color: scheme.primary,
+                            const SizedBox(width: 8),
+                            SemanticChip(
+                              label: isBlockedPublic
+                                  ? publicBlockedLabel
+                                  : (repo.isPrivate ? 'Privado' : 'Público'),
+                              tone: isBlockedPublic
+                                  ? SemanticTone.error
+                                  : (repo.isPrivate
+                                        ? SemanticTone.warning
+                                        : SemanticTone.info),
+                              icon: isBlockedPublic ? Icons.block : null,
+                              compact: true,
                             ),
+                            if (isSelected) ...<Widget>[
+                              const SizedBox(width: 6),
+                              Icon(
+                                Icons.check_circle,
+                                size: 16,
+                                color: scheme.primary,
+                              ),
+                            ],
                           ],
-                        ],
+                        ),
                       ),
                     ),
                   );

@@ -84,6 +84,8 @@ class _RunnerDiagnosticsPanelState
   Widget build(BuildContext context) {
     final pool = widget.pool;
     final diagnostics = _diagnostics;
+    final runtimeMeta = runnerRuntimeMeta(pool.runtime, hostOs: pool.hostOs);
+    final scalingMeta = runnerScalingModeMeta(pool.scalingMode);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -94,13 +96,32 @@ class _RunnerDiagnosticsPanelState
           spacing: 8,
           runSpacing: 6,
           children: <Widget>[
-            SemanticChip(
-              compact: true,
-              tone: SemanticTone.primary,
-              icon: Icons.code_outlined,
-              label: diagnostics?.repository.isNotEmpty == true
-                  ? diagnostics!.repository
-                  : pool.targetLabel,
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                SemanticChip(
+                  compact: true,
+                  tone: SemanticTone.primary,
+                  icon: Icons.code_outlined,
+                  label: diagnostics?.repository.isNotEmpty == true
+                      ? diagnostics!.repository
+                      : pool.targetLabel,
+                ),
+                SemanticChip(
+                  compact: true,
+                  tone: runtimeMeta.tone,
+                  icon: runtimeMeta.icon,
+                  label: runtimeMeta.label,
+                ),
+                SemanticChip(
+                  compact: true,
+                  tone: scalingMeta.tone,
+                  icon: scalingMeta.icon,
+                  label: scalingMeta.label,
+                ),
+              ],
             ),
             TextButton.icon(
               onPressed: _loading ? null : _loadDiagnostics,
@@ -118,7 +139,8 @@ class _RunnerDiagnosticsPanelState
         const SizedBox(height: 12),
         if (_loading && diagnostics == null) ...<Widget>[
           RunnerWorkflowSnippet(
-            labels: pool.labels,
+            runtime: pool.runtime,
+            labels: pool.effectiveLabels,
             recommendedRunsOn: pool.workflowSnippet,
           ),
           const SizedBox(height: 12),
@@ -147,7 +169,8 @@ class _RunnerDiagnosticsPanelState
           ),
           const SizedBox(height: 12),
           RunnerWorkflowSnippet(
-            labels: pool.labels,
+            runtime: pool.runtime,
+            labels: pool.effectiveLabels,
             recommendedRunsOn: pool.workflowSnippet,
           ),
         ] else if (diagnostics != null) ...<Widget>[
@@ -158,9 +181,10 @@ class _RunnerDiagnosticsPanelState
           _DiagnosisBanner(diagnostics: diagnostics),
           const SizedBox(height: 14),
           RunnerWorkflowSnippet(
+            runtime: pool.runtime,
             labels: diagnostics.poolLabels.isNotEmpty
                 ? diagnostics.poolLabels
-                : pool.labels,
+                : pool.effectiveLabels,
             recommendedRunsOn: diagnostics.recommendedRunsOn,
           ),
           const SizedBox(height: 14),

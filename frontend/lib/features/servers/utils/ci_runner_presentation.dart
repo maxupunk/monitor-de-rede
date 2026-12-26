@@ -6,8 +6,78 @@ import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
 import 'package:netmonitor_app/features/servers/utils/status_visual.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
-/// Linha padrão recomendada de `runs-on` para rotear jobs para qualquer runner do NetMonitor.
+/// Linha padrão recomendada de `runs-on` para rotear jobs para qualquer runner Linux do NetMonitor.
 const String kRecommendedRunnerRunsOn = 'runs-on: [self-hosted, netmonitor]';
+
+/// Linha padrão recomendada de `runs-on` para pools nativos Windows (ADR 034).
+const String kRecommendedWindowsRunnerRunsOn =
+    'runs-on: [self-hosted, windows, netmonitor]';
+
+/// Rótulos rápidos sugeridos para pools nativos Windows (ADR 034).
+const List<String> kWindowsQuickRunnerLabels = <String>[
+  'flutter',
+  'x64',
+  'msvc',
+];
+
+/// Visual semântico do modo de execução (`native` Windows vs `docker` Linux).
+StatusVisual runnerRuntimeMeta(String runtime, {String? hostOs}) {
+  final isNative =
+      runtime.trim().toLowerCase() == 'native' ||
+      (runtime.isEmpty && (hostOs ?? '').trim().toLowerCase() == 'windows');
+  if (isNative) {
+    return const StatusVisual(
+      label: 'Windows · Nativo',
+      tone: SemanticTone.info,
+      icon: Icons.window_outlined,
+    );
+  }
+  return const StatusVisual(
+    label: 'Linux · Docker',
+    tone: SemanticTone.primary,
+    icon: Icons.view_in_ar_outlined,
+  );
+}
+
+/// Visual semântico do modo de escala (`on_demand` vs `fixed`).
+StatusVisual runnerScalingModeMeta(String scalingMode) {
+  if (scalingMode.trim().toLowerCase() == 'on_demand') {
+    return const StatusVisual(
+      label: 'Sob demanda',
+      tone: SemanticTone.success,
+      icon: Icons.bolt_outlined,
+    );
+  }
+  return const StatusVisual(
+    label: 'Fixo',
+    tone: SemanticTone.primary,
+    icon: Icons.layers_outlined,
+  );
+}
+
+/// Nome amigável de uma ferramenta detectada no host Windows (ADR 034).
+String runnerToolDisplayName(String name) {
+  return switch (name.trim().toLowerCase()) {
+    'git' => 'Git',
+    'flutter' => 'Flutter',
+    'vs_build_tools' || 'msvc' || 'vswhere' => 'VS Build Tools / MSVC',
+    'cmake' => 'CMake',
+    'dotnet' => '.NET',
+    _ => name.trim().isNotEmpty ? name.trim() : 'Ferramenta',
+  };
+}
+
+/// Ícone semântico para uma ferramenta detectada no host Windows (ADR 034).
+IconData runnerToolIcon(String name) {
+  return switch (name.trim().toLowerCase()) {
+    'git' => Icons.merge_type_outlined,
+    'flutter' => Icons.widgets_outlined,
+    'vs_build_tools' || 'msvc' || 'vswhere' => Icons.build_outlined,
+    'cmake' => Icons.architecture_outlined,
+    'dotnet' => Icons.developer_board_outlined,
+    _ => Icons.extension_outlined,
+  };
+}
 
 /// Texto discreto informando quando o supervisor fará a próxima tentativa
 /// automática de recuperação de um pool em erro/degradado.
@@ -232,7 +302,11 @@ StatusVisual runnerRecentRunStatusMeta(String status, String? conclusion) {
 }
 
 /// Resumo legível dos contadores do pool: ex. `"1 ocioso · 1 em job"`.
-String formatRunnerCountsSummary(RunnerCounts counts) {
+String formatRunnerCountsSummary(
+  RunnerCounts counts, {
+  int queuedJobs = 0,
+  bool isOnDemand = false,
+}) {
   final parts = <String>[];
   if (counts.idle > 0) {
     parts.add('${counts.idle} ${counts.idle == 1 ? 'ocioso' : 'ociosos'}');
@@ -243,15 +317,23 @@ String formatRunnerCountsSummary(RunnerCounts counts) {
   if (counts.starting > 0) {
     parts.add('${counts.starting} iniciando');
   }
-  return parts.isEmpty ? 'Nenhum runner ativo' : parts.join(' · ');
+  if (queuedJobs > 0) {
+    parts.add('$queuedJobs na fila');
+  }
+  if (parts.isEmpty) {
+    return isOnDemand ? '0 ativos · escala sob demanda' : 'Nenhum runner ativo';
+  }
+  return parts.join(' · ');
 }
 
 /// Valida rótulo customizado (`^[A-Za-z0-9._-]{1,50}$`, sem os reservados).
-bool isValidRunnerLabel(String raw) {
+bool isValidRunnerLabel(String raw, {bool native = false}) {
   final label = raw.trim();
   if (!_validRunnerLabelPattern.hasMatch(label)) return false;
   final lower = label.toLowerCase();
-  return lower != 'self-hosted' && lower != 'netmonitor';
+  if (lower == 'self-hosted' || lower == 'netmonitor') return false;
+  if (native && lower == 'windows') return false;
+  return true;
 }
 
 /// Sugere o rótulo de arquitetura a partir de `host.arch` do agente.
@@ -284,12 +366,24 @@ String buildAgentAllowRunnerLine(
   bool local = false,
 }) => buildAgentAllowLine(currentPolicy, 'runner', local: local);
 
-/// Prévia do array `runs-on` incluindo `self-hosted` e `netmonitor`.
-List<String> effectiveRunnerLabels(List<String> customLabels) {
-  final result = <String>['self-hosted', 'netmonitor'];
+/// Monta a linha `AGENT_ALLOW=...` acrescentando `runner_native` às permissões atuais.
+String buildAgentAllowRunnerNativeLine(
+  List<String> currentPolicy, {
+  bool local = false,
+}) => buildAgentAllowLine(currentPolicy, 'runner_native', local: local);
+
+/// Prévia do array `runs-on` incluindo `self-hosted`, `netmonitor` (e `windows` no modo nativo).
+List<String> effectiveRunnerLabels(
+  List<String> customLabels, {
+  bool native = false,
+}) {
+  final result = native
+      ? <String>['self-hosted', 'windows', 'netmonitor']
+      : <String>['self-hosted', 'netmonitor'];
+  final seen = result.map((e) => e.toLowerCase()).toSet();
   for (final label in customLabels) {
     final trimmed = label.trim();
-    if (trimmed.isNotEmpty && !result.contains(trimmed)) {
+    if (trimmed.isNotEmpty && seen.add(trimmed.toLowerCase())) {
       result.add(trimmed);
     }
   }
@@ -297,18 +391,25 @@ List<String> effectiveRunnerLabels(List<String> customLabels) {
 }
 
 /// A linha `runs-on` recomendada: os rótulos base mais os escolhidos pelo
-/// operador; o de arquitetura fica de fora, como na central.
-String recommendedRunnerRunsOn(List<String> customLabels) {
+/// operador; o de arquitetura Linux fica de fora, como na central.
+String recommendedRunnerRunsOn(
+  List<String> customLabels, {
+  bool native = false,
+}) {
   const archLabels = <String>{'linux-x64', 'linux-arm64'};
   final labels = effectiveRunnerLabels(
     customLabels,
-  ).where((label) => !archLabels.contains(label.toLowerCase()));
+    native: native,
+  ).where((label) => native || !archLabels.contains(label.toLowerCase()));
   return 'runs-on: [${labels.join(', ')}]';
 }
 
 /// Prévia do snippet direto (`runs-on: [self-hosted, netmonitor, ...]`).
-String buildPreviewWorkflowSnippet(List<String> customLabels) {
-  final labels = effectiveRunnerLabels(customLabels);
+String buildPreviewWorkflowSnippet(
+  List<String> customLabels, {
+  bool native = false,
+}) {
+  final labels = effectiveRunnerLabels(customLabels, native: native);
   return 'runs-on: [${labels.join(', ')}]';
 }
 
@@ -351,6 +452,12 @@ RunnerHostView effectiveRunnerHostLimits(
     return existing.copyWith(
       agentName: agent?.name.isNotEmpty == true ? agent!.name : null,
       agentOnline: agent?.connected,
+      os: existing.os ?? agent?.host.os,
+      supportsDocker:
+          existing.supportsDocker || (agent?.host.docker.available ?? false),
+      supportsNative:
+          existing.supportsNative ||
+          (agent?.host.supportsNativeRunners ?? false),
     );
   }
 
@@ -365,6 +472,13 @@ RunnerHostView effectiveRunnerHostLimits(
   final desiredRunners = agentPools
       .where((p) => p.enabled)
       .fold<int>(0, (acc, p) => acc + p.desiredRunners);
+  final resolvedOs = agent?.host.os ?? agentPools.firstOrNull?.hostOs;
+  final resolvedNative =
+      (agent?.host.supportsNativeRunners ?? false) ||
+      agentPools.any((p) => p.isNative);
+  final resolvedDocker = agent != null
+      ? agent.host.docker.available
+      : !resolvedNative;
 
   return RunnerHostView(
     agentId: agentId,
@@ -373,11 +487,14 @@ RunnerHostView effectiveRunnerHostLimits(
     maxRunners: kDefaultHostMaxRunners,
     liveRunners: liveRunners,
     desiredRunners: desiredRunners,
+    os: resolvedOs,
+    supportsDocker: resolvedDocker,
+    supportsNative: resolvedNative,
   );
 }
 
-/// Mescla servidores elegíveis (`policy` com `runner`), servidores com pools e
-/// entradas já carregadas em `hosts`, ordenados por nome (case-insensitive).
+/// Mescla servidores elegíveis (`policy` com `runner` ou `runner_native`),
+/// servidores com pools e entradas já carregadas em `hosts`, ordenados por nome.
 List<RunnerHostView> mergeRunnerHosts({
   required List<RunnerHostView> hosts,
   required List<AgentView> agents,
@@ -387,7 +504,9 @@ List<RunnerHostView> mergeRunnerHosts({
     for (final host in hosts) host.agentId,
     for (final pool in pools) pool.agentId,
     for (final agent in agents)
-      if (agent.host.policy.contains('runner')) agent.id,
+      if (agent.host.policy.contains('runner') ||
+          agent.host.policy.contains('runner_native'))
+        agent.id,
   };
   final merged =
       <RunnerHostView>[
