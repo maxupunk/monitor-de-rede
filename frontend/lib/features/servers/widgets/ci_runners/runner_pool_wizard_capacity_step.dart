@@ -175,9 +175,9 @@ class RunnerPoolWizardCapacityStep extends StatelessWidget {
               keyboardType: const TextInputType.numberWithOptions(
                 decimal: true,
               ),
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'Limite de CPU (vCPUs)',
-                hintText: '2',
+                hintText: isNative ? '4' : '2',
               ),
               validator: cpuValidator,
               onChanged: (_) => onResourcesChanged(),
@@ -185,9 +185,9 @@ class RunnerPoolWizardCapacityStep extends StatelessWidget {
             TextFormField(
               controller: memoryController,
               autovalidateMode: AutovalidateMode.onUserInteraction,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'Limite de memória',
-                hintText: '4g',
+                hintText: isNative ? '8g' : '4g',
                 helperText:
                     'Número inteiro + b, k, m ou g. Ex.: 512m, 4g (1,5 GB = 1536m).',
                 helperMaxLines: 2,

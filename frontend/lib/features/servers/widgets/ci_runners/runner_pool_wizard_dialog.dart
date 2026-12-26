@@ -69,6 +69,10 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     'Rótulos e capacidade',
     'Conferência',
   ];
+  static const double _defaultDockerCpus = 2.0;
+  static const double _defaultNativeCpus = 4.0;
+  static const String _defaultDockerMemory = '4g';
+  static const String _defaultNativeMemory = '8g';
 
   late int _step;
   int? _agentId;
@@ -281,13 +285,17 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
       _desiredRunners = maxRunners;
     }
     if (_resourcesEditedManually) return;
+    final isNative = _runtime == 'native';
+    final defaultCpus = isNative ? _defaultNativeCpus : _defaultDockerCpus;
+    final defaultMemory = isNative
+        ? _defaultNativeMemory
+        : _defaultDockerMemory;
     if (host?.cpus != null) {
-      final effectiveCpu = math.min(2.0, host!.cpus!);
+      final effectiveCpu = math.min(defaultCpus, host!.cpus!);
       _cpusCtrl.text = formatDecimal(effectiveCpu, maxDigits: 2);
     } else {
-      _cpusCtrl.text = '2';
+      _cpusCtrl.text = isNative ? '4' : '2';
     }
-    const defaultMemory = '4g';
     final defaultMemBytes = FormValidators.parseDockerMemoryBytes(
       defaultMemory,
     )!;
@@ -377,7 +385,6 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
       if (_agentId != agent.id) _forgetDecision();
       _agentId = agent.id;
       _archLabelSeeded = false;
-      _resourcesEditedManually = false;
       _customLabels.clear();
       _seedDefaultsForAgent(agent, runnersState);
       if (_runtime == 'native' && _selectedRepoIsPublic) {

@@ -1506,7 +1506,10 @@ void main() {
           await tester.pump();
         }
         await tester.pumpAndSettle();
-        expect(find.text('4'), findsOneWidget);
+        expect(
+          find.textContaining('limita até 4 builds simultâneos'),
+          findsOneWidget,
+        );
 
         // SSE reduz host.maxRunners para 2
         runnersNotifier.replaceHosts(const <RunnerHostView>[
@@ -1682,6 +1685,175 @@ void main() {
             .toList();
         expect(tooltips[0], contains('obrigatório para o runner'));
         expect(tooltips[2], contains(r'C:\flutter\bin\flutter.bat'));
+      },
+    );
+
+    testWidgets(
+      'Wizard usa 4 vCPUs e 8g no Windows nativo, respeita teto do host, alterna para 2/4g no Linux e preserva edição manual',
+      (tester) async {
+        tester.view.physicalSize = const Size(960, 1400);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final runnersNotifier = _FakeCiRunnersNotifier(
+          initialHosts: const <RunnerHostView>[
+            RunnerHostView(
+              agentId: 22,
+              agentName: 'win-capped-02',
+              agentOnline: true,
+              maxRunners: 2,
+              cpus: 2.5,
+              memory: '6g',
+              os: 'windows',
+              supportsDocker: false,
+              supportsNative: true,
+            ),
+            RunnerHostView(
+              agentId: 23,
+              agentName: 'win-large-03',
+              agentOnline: true,
+              maxRunners: 2,
+              cpus: 8.0,
+              memory: '16g',
+              os: 'windows',
+              supportsDocker: false,
+              supportsNative: true,
+            ),
+            RunnerHostView(
+              agentId: 10,
+              agentName: 'linux-builder-01',
+              agentOnline: true,
+              maxRunners: 4,
+              cpus: 8.0,
+              memory: '16g',
+              os: 'linux',
+              supportsDocker: true,
+              supportsNative: false,
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              agentsProvider.overrideWith(
+                () => _FakeAgentsNotifier(<AgentView>[
+                  _windowsAgent(id: 20, name: 'win-builder-01'),
+                  _windowsAgent(id: 22, name: 'win-capped-02'),
+                  _windowsAgent(id: 23, name: 'win-large-03'),
+                  _linuxAgent(id: 10, name: 'linux-builder-01'),
+                ]),
+              ),
+              deploysProvider.overrideWith(
+                () => _FakeDeploysNotifier(
+                  connections: <DeployGithubConnectionView>[_ghConn()],
+                  repositories: const <DeployRepositoryView>[
+                    DeployRepositoryView(
+                      fullName: 'maxupunk/app-privado',
+                      isPrivate: true,
+                      defaultBranch: 'main',
+                    ),
+                  ],
+                ),
+              ),
+              ciRunnersProvider.overrideWith(() => runnersNotifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: const Scaffold(
+                body: SingleChildScrollView(
+                  padding: EdgeInsets.all(16),
+                  child: RunnerPoolWizardBody(
+                    presetConnectionId: 3,
+                    presetRepository: 'maxupunk/app-privado',
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        Future<void> tapText(String label) async {
+          final finder = find.text(label);
+          await tester.ensureVisible(finder);
+          await tester.tap(finder);
+          await tester.pumpAndSettle();
+        }
+
+        final cpuField = find.widgetWithText(
+          TextFormField,
+          'Limite de CPU (vCPUs)',
+        );
+        final memField = find.widgetWithText(
+          TextFormField,
+          'Limite de memória',
+        );
+
+        String? cpuValue() =>
+            tester.widget<TextFormField>(cpuField).controller?.text;
+        String? memValue() =>
+            tester.widget<TextFormField>(memField).controller?.text;
+
+        // 1a. Windows nativo sem teto configurado -> 4 vCPUs e 8g
+        await tapText('Continuar');
+        await tapText('Continuar');
+        expect(cpuValue(), '4');
+        expect(memValue(), '8g');
+
+        // 1b. Windows nativo com teto menor no host (2,5 vCPU / 6g) -> respeita o teto
+        await tapText('Voltar');
+        await tapText('Voltar');
+        await tapText('win-capped-02');
+        await tapText('Continuar');
+        await tapText('Continuar');
+        expect(cpuValue(), '2,5');
+        expect(memValue(), '6g');
+
+        // 1c. Windows nativo com teto maior no host (8 vCPU / 16g) -> sugere 4 vCPUs e 8g
+        await tapText('Voltar');
+        await tapText('Voltar');
+        await tapText('win-large-03');
+        await tapText('Continuar');
+        await tapText('Continuar');
+        expect(cpuValue(), '4');
+        expect(memValue(), '8g');
+
+        // 2a. Trocar para Linux Docker sem edição manual -> 2 vCPUs e 4g
+        await tapText('Voltar');
+        await tapText('Voltar');
+        await tapText('linux-builder-01');
+        await tapText('Continuar');
+        await tapText('Continuar');
+        expect(cpuValue(), '2');
+        expect(memValue(), '4g');
+
+        // 2b. Trocar de volta para Windows nativo sem edição manual -> volta para 4 vCPUs e 8g
+        await tapText('Voltar');
+        await tapText('Voltar');
+        await tapText('win-builder-01');
+        await tapText('Continuar');
+        await tapText('Continuar');
+        expect(cpuValue(), '4');
+        expect(memValue(), '8g');
+
+        // 3. Após edição manual, trocar de servidor respeita os valores editados
+        await tester.enterText(cpuField, '6');
+        await tester.enterText(memField, '12g');
+        await tester.pumpAndSettle();
+
+        await tapText('Voltar');
+        await tapText('Voltar');
+        await tapText('linux-builder-01');
+        await tapText('Continuar');
+        await tapText('Continuar');
+        expect(cpuValue(), '6');
+        expect(memValue(), '12g');
+
+        await tapText('Continuar');
+        expect(runnersNotifier.checkedInputs, hasLength(1));
+        expect(runnersNotifier.checkedInputs.single.cpus, 6.0);
+        expect(runnersNotifier.checkedInputs.single.memory, '12g');
       },
     );
   });
