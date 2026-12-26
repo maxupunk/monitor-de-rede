@@ -322,6 +322,7 @@ pub fn old_exe_path(current_exe: &Path) -> PathBuf {
 
 /// Confere cabeçalho PE (`MZ`) para impedir substituição do executável por um
 /// arquivo corrompido ou não-executável no Windows.
+#[cfg(any(windows, test))]
 fn is_valid_pe_file(path: &Path) -> bool {
     use std::io::Read as _;
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -359,6 +360,21 @@ pub fn swap_executable(current_exe: &Path, staged: &Path) -> std::io::Result<()>
     Ok(())
 }
 
+/// Limpa a pasta `<state>/update` após a troca bem-sucedida do executável no
+/// Windows: o `.exe` já foi movido para o destino e o SCM reinicia sem
+/// `STAGED_ENV=1`, então manter marcadores antigos (`protocol`,
+/// `requested_build`, `starts`) faria a próxima partida tentar mover um
+/// arquivo já inexistente.
+#[cfg(any(windows, test))]
+fn cleanup_staged_after_swap(staged_binary: &Path) {
+    if let Some(dir) = staged_binary.parent() {
+        for marker in [PROTOCOL_FILE, REQUESTED_BUILD_FILE, STARTS_FILE] {
+            let _ = std::fs::remove_file(dir.join(marker));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[cfg(windows)]
 fn cleanup_old_executable_of_current() {
     if let Ok(current_exe) = std::env::current_exe() {
@@ -394,6 +410,7 @@ fn apply_staged(binary: &Path, service_mode: bool) -> StagedExecOutcome {
         );
         return StagedExecOutcome::Continue;
     }
+    cleanup_staged_after_swap(binary);
     if service_mode {
         tracing::warn!(
             binario = %current_exe.display(),
@@ -1057,12 +1074,18 @@ mod tests {
     fn troca_executavel_renomeia_antigo_para_old_e_posiciona_novo() {
         let dir = tempfile::tempdir().expect("tmp");
         let current = dir.path().join("netmonitor-agent.exe");
-        let staged = dir.path().join("staged.exe");
+        let staged_dir = update_dir(dir.path());
+        std::fs::create_dir_all(&staged_dir).expect("staged_dir");
+        let staged = staged_dir.join("netmonitor-agent.exe");
         std::fs::write(&current, b"MZ-old").expect("current");
         std::fs::write(&staged, b"MZ-new").expect("staged");
+        std::fs::write(staged_dir.join(PROTOCOL_FILE), "14").expect("protocol");
+        std::fs::write(staged_dir.join(REQUESTED_BUILD_FILE), "requested").expect("req");
+        std::fs::write(staged_dir.join(STARTS_FILE), "1").expect("starts");
 
         assert!(is_valid_pe_file(&staged));
         swap_executable(&current, &staged).expect("swap");
+        cleanup_staged_after_swap(&staged);
 
         assert_eq!(std::fs::read(&current).expect("new"), b"MZ-new");
         assert_eq!(
@@ -1070,5 +1093,8 @@ mod tests {
             b"MZ-old"
         );
         assert!(!staged.exists());
+        assert!(!staged_dir.exists());
+        assert_eq!(staged_protocol(&staged_dir), None);
+        assert_eq!(staged_requested_build(&staged_dir), None);
     }
 }
