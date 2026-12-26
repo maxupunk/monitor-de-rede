@@ -39,7 +39,16 @@ async fn hostname() -> String {
         .await
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("COMPUTERNAME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
         .unwrap_or_else(|| "desconhecido".into())
 }
 

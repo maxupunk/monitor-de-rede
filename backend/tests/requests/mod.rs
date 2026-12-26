@@ -63,6 +63,8 @@ mod fake_ollaya;
 mod health_rules;
 mod image_updates;
 mod link_tests;
+#[cfg(windows)]
+mod live_windows_agent;
 mod local_agent;
 mod maintenance_windows;
 mod mcp;
