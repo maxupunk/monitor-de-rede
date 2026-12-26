@@ -16,8 +16,8 @@ use std::collections::HashSet;
 use loco_rs::Result;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-/// As 78 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
-pub const CREATION_ORDER: [&str; 78] = [
+/// As 79 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
+pub const CREATION_ORDER: [&str; 79] = [
     "users",
     "sites",
     "probes",
@@ -96,6 +96,7 @@ pub const CREATION_ORDER: [&str; 78] = [
     "ci_runner_pools",
     "ci_runner_hosts",
     "ci_runners",
+    "ci_runner_demand",
     // Atualização de imagens nos servidores Docker (ADR 030). Depois de
     // `probes` e `deploy_credentials`.
     "image_update_policies",
@@ -143,7 +144,7 @@ pub const LOG_TABLES: [&str; 2] = ["device_logs", "log_templates"];
 /// Nome legível de cada tabela, para as telas que falam de banco (o espaço
 /// ocupado, o conteúdo de um backup). Um teste garante que nenhuma tabela do
 /// esquema fique sem nome.
-const LABELS: [(&str, &str); 81] = [
+const LABELS: [(&str, &str); 82] = [
     ("users", "Usuários"),
     ("sites", "Sites"),
     ("probes", "Agentes e sondas"),
@@ -207,6 +208,7 @@ const LABELS: [(&str, &str); 81] = [
     ("ci_runner_pools", "Pools de runners do GitHub"),
     ("ci_runner_hosts", "Limites de runners por servidor"),
     ("ci_runners", "Runners do GitHub"),
+    ("ci_runner_demand", "Fila de demanda de runners do GitHub"),
     (
         "image_update_policies",
         "Políticas de atualização de imagem",
@@ -347,9 +349,9 @@ mod tests {
 
     #[test]
     fn cobre_todas_as_tabelas_sem_repetir() {
-        assert_eq!(CREATION_ORDER.len(), 78);
+        assert_eq!(CREATION_ORDER.len(), 79);
         let unicas: HashSet<&&str> = CREATION_ORDER.iter().collect();
-        assert_eq!(unicas.len(), 78, "há nome de tabela repetido");
+        assert_eq!(unicas.len(), 79, "há nome de tabela repetido");
     }
 
     #[test]

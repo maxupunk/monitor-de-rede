@@ -48,6 +48,7 @@ const fn permission_bit(permission: Permission) -> u16 {
         Permission::Migrate => 1 << 12,
         Permission::Runner => 1 << 13,
         Permission::Cleanup => 1 << 14,
+        Permission::RunnerNative => 1 << 15,
     }
 }
 

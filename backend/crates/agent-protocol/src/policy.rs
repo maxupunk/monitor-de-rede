@@ -63,10 +63,15 @@ pub enum Permission {
     /// projeto o que ele não usa para subir (código-fonte, `.git`...). Fora
     /// do padrão: apaga arquivos do disco do host, sem cópia.
     Cleanup,
+    /// Runners nativos do GitHub Actions em Windows (ADR 034): executam jobs
+    /// de repositórios privados diretamente no host, sem container. Fora do
+    /// padrão: executa código de workflows diretamente no sistema operacional
+    /// do host.
+    RunnerNative,
 }
 
 impl Permission {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Read,
         Self::Lifecycle,
         Self::Update,
@@ -82,6 +87,7 @@ impl Permission {
         Self::Migrate,
         Self::Runner,
         Self::Cleanup,
+        Self::RunnerNative,
     ];
 
     #[must_use]
@@ -102,6 +108,7 @@ impl Permission {
             Self::Migrate => "migrate",
             Self::Runner => "runner",
             Self::Cleanup => "cleanup",
+            Self::RunnerNative => "runner_native",
         }
     }
 }
@@ -282,6 +289,21 @@ mod tests {
         let policy = Policy::parse("read,cleanup").expect("política");
         assert!(policy.allows(Permission::Cleanup));
         assert_eq!("cleanup".parse::<Permission>(), Ok(Permission::Cleanup));
+    }
+
+    #[test]
+    fn runner_nativo_fica_fora_do_padrao() {
+        assert!(!Policy::default().allows(Permission::RunnerNative));
+        let policy = Policy::parse("read,runner_native").expect("política");
+        assert!(policy.allows(Permission::RunnerNative));
+        assert_eq!(Permission::RunnerNative.to_string(), "runner_native");
+        assert_eq!(
+            "runner_native".parse::<Permission>(),
+            Ok(Permission::RunnerNative)
+        );
+        assert!(Policy::parse("all")
+            .expect("all")
+            .allows(Permission::RunnerNative));
     }
 
     #[test]

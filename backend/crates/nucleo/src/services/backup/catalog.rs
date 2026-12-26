@@ -249,6 +249,7 @@ static FULL: &[TableIo] = &[
     table_io!(Store::Main, _entities::ci_runner_pools, "ci_runner_pools"),
     table_io!(Store::Main, _entities::ci_runner_hosts, "ci_runner_hosts"),
     table_io!(Store::Main, _entities::ci_runners, "ci_runners"),
+    table_io!(Store::Main, _entities::ci_runner_demand, "ci_runner_demand"),
     table_io!(
         Store::Main,
         _entities::image_update_policies,

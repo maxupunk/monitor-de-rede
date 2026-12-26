@@ -10,6 +10,8 @@
 //! só no ambiente do container (`ACTIONS_RUNNER_INPUT_JITCONFIG`), nunca em
 //! linha de comando, banco, log ou SSE.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -50,6 +52,52 @@ pub fn default_runner_image() -> String {
 #[must_use]
 pub fn runner_cache_volume(pool_id: i64) -> String {
     format!("{RUNNER_CACHE_VOLUME_PREFIX}{pool_id}")
+}
+
+/// Modo de execução de um pool de runners (ADR 029 / ADR 034).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerRuntime {
+    #[default]
+    Docker,
+    Native,
+}
+
+impl RunnerRuntime {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Native => "native",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "docker" => Some(Self::Docker),
+            "native" => Some(Self::Native),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RunnerRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Estado de uma ferramenta detectada no host para runners nativos (ADR 034).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerToolStatus {
+    pub name: String,
+    pub available: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// Teto de CPU e memória de um runner. O agente aplica o menor entre o
@@ -160,13 +208,73 @@ impl RunnerStartRequest {
         }
         validate_runner_name(&self.name)?;
         validate_runner_image(&self.image)?;
-        let jit = self.jit_config.expose();
-        if jit.is_empty() || jit.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(invalid("Configuração JIT do runner inválida"));
-        }
-        validate_env_secret("Configuração JIT do runner", &self.jit_config)?;
+        validate_jit_config(&self.jit_config)?;
         self.limits.validate()
     }
+}
+
+/// `NativeRunnerCall::Start` (ADR 034): sem imagem Docker (ISP).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeRunnerStartRequest {
+    pub pool_id: i64,
+    /// `^netmonitor-[a-z0-9-]{1,55}$`: nome do runner efêmero.
+    pub name: String,
+    /// A configuração JIT de uso único gerada pela central.
+    pub jit_config: Secret,
+    #[serde(default)]
+    pub limits: RunnerLimits,
+    #[serde(default)]
+    pub tool_cache: bool,
+}
+
+impl NativeRunnerStartRequest {
+    /// Vale dos dois lados: a central não manda o que o agente recusaria.
+    ///
+    /// # Errors
+    ///
+    /// `Validation` com o primeiro problema encontrado.
+    pub fn validate(&self) -> Result<(), DockerError> {
+        if self.pool_id <= 0 {
+            return Err(invalid("Pool de runners inválido"));
+        }
+        validate_runner_name(&self.name)?;
+        validate_jit_config(&self.jit_config)?;
+        self.limits.validate()
+    }
+}
+
+/// Operações fechadas de runners nativos Windows (ADR 034), sob a permissão
+/// `runner_native`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "call", rename_all = "snake_case")]
+pub enum NativeRunnerCall {
+    Readiness,
+    List,
+    Start { request: NativeRunnerStartRequest },
+    Wait { name: String },
+    Stop { name: String },
+}
+
+impl NativeRunnerCall {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Readiness => "native_runner.readiness",
+            Self::List => "native_runner.list",
+            Self::Start { .. } => "native_runner.start",
+            Self::Wait { .. } => "native_runner.wait",
+            Self::Stop { .. } => "native_runner.stop",
+        }
+    }
+}
+
+fn validate_jit_config(jit_config: &Secret) -> Result<(), DockerError> {
+    let jit = jit_config.expose();
+    if jit.is_empty() || jit.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(invalid("Configuração JIT do runner inválida"));
+    }
+    validate_env_secret("Configuração JIT do runner", jit_config)
 }
 
 /// Nome de runner: `netmonitor-` seguido de 1 a 55 de `[a-z0-9-]`.
@@ -298,6 +406,18 @@ pub struct RunnerReadiness {
     pub host_memory_bytes: Option<u64>,
     pub disk_free_bytes: Option<u64>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub runtime: RunnerRuntime,
+    #[serde(default)]
+    pub tools: Vec<RunnerToolStatus>,
+    #[serde(default)]
+    pub is_elevated: Option<bool>,
+    #[serde(default)]
+    pub runner_binary_ready: bool,
+    #[serde(default)]
+    pub runner_binary_version: Option<String>,
 }
 
 fn invalid(message: impl Into<String>) -> DockerError {
@@ -454,5 +574,181 @@ mod tests {
         assert_eq!(lower.capped_by(&ceiling), lower);
         assert_eq!(RunnerLimits::default().capped_by(&ceiling), ceiling);
         assert_eq!(lower.capped_by(&RunnerLimits::default()), lower);
+    }
+
+    fn native_request() -> NativeRunnerStartRequest {
+        NativeRunnerStartRequest {
+            pool_id: 5,
+            name: "netmonitor-win-1-ab12cd".into(),
+            jit_config: Secret::new("eyJqaXQiOiJuYXRpdm8ifQ=="),
+            limits: RunnerLimits {
+                cpus: Some(4.0),
+                memory: Some("8g".into()),
+            },
+            tool_cache: true,
+        }
+    }
+
+    #[test]
+    fn runtime_faz_roundtrip_de_texto_e_serde() {
+        assert_eq!(RunnerRuntime::default(), RunnerRuntime::Docker);
+        assert_eq!(RunnerRuntime::Docker.as_str(), "docker");
+        assert_eq!(RunnerRuntime::Native.as_str(), "native");
+        assert_eq!(RunnerRuntime::Docker.to_string(), "docker");
+        assert_eq!(RunnerRuntime::Native.to_string(), "native");
+        assert_eq!(RunnerRuntime::parse("docker"), Some(RunnerRuntime::Docker));
+        assert_eq!(
+            RunnerRuntime::parse(" NATIVE "),
+            Some(RunnerRuntime::Native)
+        );
+        assert_eq!(RunnerRuntime::parse("podman"), None);
+        assert_eq!(
+            serde_json::to_value(RunnerRuntime::Native).unwrap(),
+            serde_json::json!("native")
+        );
+        assert_eq!(
+            serde_json::from_value::<RunnerRuntime>(serde_json::json!("docker")).unwrap(),
+            RunnerRuntime::Docker
+        );
+    }
+
+    #[test]
+    fn pedido_nativo_valida_mascara_debug_e_faz_roundtrip() {
+        let req = native_request();
+        req.validate().unwrap();
+
+        let debug = format!("{req:?}");
+        assert!(!debug.contains("eyJqaXQi"), "{debug}");
+        assert!(debug.contains("<oculto>"));
+
+        let value = serde_json::to_value(&req).unwrap();
+        assert_eq!(value["poolId"], 5);
+        assert_eq!(value["name"], "netmonitor-win-1-ab12cd");
+        assert_eq!(value["jitConfig"], "eyJqaXQiOiJuYXRpdm8ifQ==");
+        assert_eq!(value["toolCache"], true);
+        assert!(value.get("image").is_none());
+
+        let again: NativeRunnerStartRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(again.jit_config.expose(), req.jit_config.expose());
+        assert_eq!(again.limits, req.limits);
+
+        let mut bad_pool = native_request();
+        bad_pool.pool_id = 0;
+        assert!(bad_pool.validate().is_err());
+
+        let mut bad_name = native_request();
+        bad_name.name = "win-1".into();
+        assert!(bad_name.validate().is_err());
+
+        let mut bad_jit_empty = native_request();
+        bad_jit_empty.jit_config = Secret::new("");
+        assert!(bad_jit_empty.validate().is_err());
+
+        let mut bad_jit_space = native_request();
+        bad_jit_space.jit_config = Secret::new("abc def");
+        assert!(bad_jit_space.validate().is_err());
+
+        let mut bad_jit_nul = native_request();
+        bad_jit_nul.jit_config = Secret::new("abc\0def");
+        assert!(bad_jit_nul.validate().is_err());
+
+        let mut bad_limits = native_request();
+        bad_limits.limits.memory = Some("16".into());
+        assert!(bad_limits.validate().is_err());
+    }
+
+    #[test]
+    fn chamadas_de_runner_nativo_tem_label_e_serde() {
+        let cases = [
+            (
+                NativeRunnerCall::Readiness,
+                "readiness",
+                "native_runner.readiness",
+            ),
+            (NativeRunnerCall::List, "list", "native_runner.list"),
+            (
+                NativeRunnerCall::Start {
+                    request: native_request(),
+                },
+                "start",
+                "native_runner.start",
+            ),
+            (
+                NativeRunnerCall::Wait {
+                    name: "netmonitor-win-1".into(),
+                },
+                "wait",
+                "native_runner.wait",
+            ),
+            (
+                NativeRunnerCall::Stop {
+                    name: "netmonitor-win-1".into(),
+                },
+                "stop",
+                "native_runner.stop",
+            ),
+        ];
+        for (call, wire, label) in cases {
+            assert_eq!(call.label(), label);
+            let value = serde_json::to_value(&call).unwrap();
+            assert_eq!(value["call"], wire);
+            let again: NativeRunnerCall = serde_json::from_value(value).unwrap();
+            assert_eq!(again.label(), label);
+        }
+    }
+
+    #[test]
+    fn readiness_aceita_padrao_e_campos_nativos_no_serde() {
+        let default = RunnerReadiness::default();
+        assert_eq!(default.os, "");
+        assert_eq!(default.runtime, RunnerRuntime::Docker);
+        assert!(default.tools.is_empty());
+        assert_eq!(default.is_elevated, None);
+        assert!(!default.runner_binary_ready);
+        assert_eq!(default.runner_binary_version, None);
+
+        // JSON sem os campos novos (retrocompatibilidade de serde(default)).
+        let minimal = serde_json::json!({
+            "dockerAvailable": true,
+            "arch": "x86_64",
+            "supportedArch": true,
+            "imageAllowed": true,
+            "imagePresent": true,
+            "allowedImages": [],
+            "maxRunners": 2,
+            "running": 0,
+            "limits": {},
+            "hostCpus": 8,
+            "hostMemoryBytes": null,
+            "diskFreeBytes": null,
+            "warnings": []
+        });
+        let parsed: RunnerReadiness = serde_json::from_value(minimal).unwrap();
+        assert_eq!(parsed.runtime, RunnerRuntime::Docker);
+        assert!(!parsed.runner_binary_ready);
+
+        let full = RunnerReadiness {
+            os: "windows".into(),
+            runtime: RunnerRuntime::Native,
+            tools: vec![RunnerToolStatus {
+                name: "git".into(),
+                available: true,
+                version: Some("2.47.0".into()),
+                path: Some("C:\\Program Files\\Git\\cmd\\git.exe".into()),
+            }],
+            is_elevated: Some(false),
+            runner_binary_ready: true,
+            runner_binary_version: Some("2.338.2".into()),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&full).unwrap();
+        assert_eq!(encoded["os"], "windows");
+        assert_eq!(encoded["runtime"], "native");
+        assert_eq!(encoded["isElevated"], false);
+        assert_eq!(encoded["runnerBinaryReady"], true);
+        assert_eq!(encoded["runnerBinaryVersion"], "2.338.2");
+        assert_eq!(encoded["tools"][0]["name"], "git");
+        let back: RunnerReadiness = serde_json::from_value(encoded).unwrap();
+        assert_eq!(back, full);
     }
 }

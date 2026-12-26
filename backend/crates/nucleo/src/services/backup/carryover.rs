@@ -110,6 +110,10 @@ pub const CARRIED: &[CarriedTable] = &[
         references: &[belongs_to("pool_id", "ci_runner_pools")],
     },
     CarriedTable {
+        name: "ci_runner_demand",
+        references: &[belongs_to("pool_id", "ci_runner_pools")],
+    },
+    CarriedTable {
         name: "image_update_policies",
         references: &[belongs_to("probe_id", "probes")],
     },

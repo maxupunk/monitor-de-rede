@@ -3,6 +3,7 @@
 pub use super::ai_conversations::Entity as AiConversations;
 pub use super::alert_events::Entity as AlertEvents;
 pub use super::alert_rules::Entity as AlertRules;
+pub use super::ci_runner_demand::Entity as CiRunnerDemand;
 pub use super::ci_runner_hosts::Entity as CiRunnerHosts;
 pub use super::ci_runner_pools::Entity as CiRunnerPools;
 pub use super::ci_runners::Entity as CiRunners;

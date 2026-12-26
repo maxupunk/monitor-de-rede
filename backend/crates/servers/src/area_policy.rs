@@ -73,6 +73,7 @@ impl AreaPolicy for ServersPolicy {
             "ci_runner_pools",
             "ci_runner_hosts",
             "ci_runners",
+            "ci_runner_demand",
             "image_update_policies",
             "image_update_checks",
             "image_update_runs",

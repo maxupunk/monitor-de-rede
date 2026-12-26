@@ -678,6 +678,8 @@ mod tests {
             created_by: Some("Max".into()),
             created_at: now,
             updated_at: now,
+            runtime: "docker".into(),
+            scaling_mode: "fixed".into(),
         }
     }
 

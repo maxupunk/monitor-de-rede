@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::{
     device_io::DeviceIoCall,
     docker::{
-        ci_runners::RunnerStartRequest,
+        ci_runners::{NativeRunnerCall, RunnerStartRequest},
         images::{ImageBuildRequest, ImageImportRequest},
         projects::{ProjectPrunePlanRequest, ProjectPruneRequest},
         stacks::{RegistryAuth, StackDeployRequest},
@@ -89,8 +89,11 @@ use crate::{
 ///   só vão por aí, e o `Response` destes dois vira um aviso de fim. Traz
 ///   também `DockerCall::ProjectActivity`: se o agente ainda executa um
 ///   deploy ou uma limpeza de um projeto; e `DockerCall::StackDiscard`,
-///   que apaga a pasta deixada por uma migração desfeita.
-pub const PROTOCOL_VERSION: u16 = 13;
+///   que apaga a pasta deixada por uma migração desfeita;
+/// * **14** — runners nativos Windows (ADR 034): `Command::NativeRunner`
+///   sob a permissão `runner_native`; `RunnerReadiness` traz SO, runtime,
+///   ferramentas e elevação.
+pub const PROTOCOL_VERSION: u16 = 14;
 
 /// Código do quadro `Close` do WebSocket com que a central recusa um agente
 /// de outro protocolo (ADR 031). Fica na camada do WebSocket, fora do
@@ -519,6 +522,10 @@ pub enum Command {
         spec: ThroughputSpec,
         auth: Option<ThroughputAuth>,
     },
+    /// Runners nativos do GitHub Actions em Windows (ADR 034), sem container.
+    NativeRunner {
+        call: NativeRunnerCall,
+    },
 }
 
 /// Credencial MD5 do btest no fio. O `Debug` não mostra a senha: o comando
@@ -698,6 +705,7 @@ impl Command {
             Self::VolumeImport { .. } => "volume_import",
             Self::VolumeSync { .. } => "volume_sync",
             Self::Throughput { .. } => "throughput",
+            Self::NativeRunner { call } => call.label(),
         }
     }
 
@@ -718,6 +726,7 @@ impl Command {
                 Permission::Migrate
             }
             Self::Throughput { .. } => Permission::Throughput,
+            Self::NativeRunner { .. } => Permission::RunnerNative,
         }
     }
 }
@@ -1149,7 +1158,7 @@ mod tests {
         );
         let text = delivery.encode().expect("codifica");
         let value: Value = serde_json::from_str(&text).expect("json");
-        assert_eq!(value["v"], 13);
+        assert_eq!(value["v"], PROTOCOL_VERSION);
         assert_eq!(value["id"], id.to_string());
         assert_eq!(value["body"]["kind"], "delivery");
         assert_eq!(value["body"]["seq"], 7);
@@ -1313,6 +1322,68 @@ mod tests {
             assert!(!format!("{again:?}").contains("jit-segredo"));
         }
         assert!(!crate::policy::Policy::default().allows(Permission::Runner));
+    }
+
+    #[test]
+    fn runners_nativos_exigem_runner_native_e_fazem_ida_e_volta() {
+        use crate::docker::{
+            ci_runners::{NativeRunnerStartRequest, RunnerLimits},
+            stacks::Secret,
+        };
+        let calls = [
+            (
+                NativeRunnerCall::Readiness,
+                "readiness",
+                "native_runner.readiness",
+            ),
+            (NativeRunnerCall::List, "list", "native_runner.list"),
+            (
+                NativeRunnerCall::Start {
+                    request: NativeRunnerStartRequest {
+                        pool_id: 2,
+                        name: "netmonitor-win-1-abc".into(),
+                        jit_config: Secret::new("jit-nativo-segredo"),
+                        limits: RunnerLimits::default(),
+                        tool_cache: false,
+                    },
+                },
+                "start",
+                "native_runner.start",
+            ),
+            (
+                NativeRunnerCall::Wait {
+                    name: "netmonitor-win-1-abc".into(),
+                },
+                "wait",
+                "native_runner.wait",
+            ),
+            (
+                NativeRunnerCall::Stop {
+                    name: "netmonitor-win-1-abc".into(),
+                },
+                "stop",
+                "native_runner.stop",
+            ),
+        ];
+        for (call, wire, label) in calls {
+            let command = Command::NativeRunner { call };
+            assert_eq!(command.permission(), Permission::RunnerNative);
+            assert_eq!(command.label(), label);
+            let text = Envelope::new(Body::Request {
+                deadline_ms: 1_000,
+                command,
+            })
+            .encode()
+            .expect("codifica");
+            let value: Value = serde_json::from_str(&text).expect("json");
+            assert_eq!(value["v"], 14);
+            assert_eq!(value["body"]["command"]["op"], "native_runner");
+            assert_eq!(value["body"]["command"]["call"]["call"], wire);
+            let again = Envelope::decode(&text).expect("decodifica");
+            assert_eq!(again.encode().expect("recodifica"), text);
+            assert!(!format!("{again:?}").contains("jit-nativo-segredo"));
+        }
+        assert!(!crate::policy::Policy::default().allows(Permission::RunnerNative));
     }
 
     #[test]

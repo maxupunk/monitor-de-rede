@@ -2175,6 +2175,8 @@ mod tests {
             created_by: None,
             created_at: now,
             updated_at: now,
+            runtime: "docker".into(),
+            scaling_mode: "fixed".into(),
         };
         assert!(can_auto_recover_error(&pool, true, false, true));
         assert!(!can_auto_recover_error(&pool, false, false, true));
