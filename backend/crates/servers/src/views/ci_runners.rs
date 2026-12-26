@@ -7,6 +7,7 @@
 use serde::Serialize;
 use ts_rs::TS;
 
+use agent_protocol::docker::ci_runners::{RunnerRuntime, RunnerToolStatus};
 use netmonitor_core::models::{ci_runner_hosts, ci_runner_pools, ci_runners};
 
 use crate::ci_runners::{hosts::HostLimits, pools, RunnerStatus};
@@ -15,6 +16,10 @@ use crate::ci_runners::{hosts::HostLimits, pools, RunnerStatus};
 /// não existe (o pool fora do ar não trava a fila).
 pub const FALLBACK_SNIPPET: &str = "runs-on: ${{ vars.NETMONITOR_RUNNER_LABELS && \
                                     fromJSON(vars.NETMONITOR_RUNNER_LABELS) || 'ubuntu-latest' }}";
+
+/// O `runs-on` de fallback para pools nativos Windows.
+pub const FALLBACK_SNIPPET_WINDOWS: &str = "runs-on: ${{ vars.NETMONITOR_RUNNER_LABELS && \
+                                    fromJSON(vars.NETMONITOR_RUNNER_LABELS) || 'windows-latest' }}";
 
 fn timestamp(value: &sea_orm::prelude::DateTimeWithTimeZone) -> String {
     value.to_rfc3339()
@@ -91,6 +96,10 @@ impl RunnerCounts {
 pub struct PoolAgent {
     pub name: String,
     pub online: bool,
+    pub os: Option<String>,
+    pub supports_docker: bool,
+    pub supports_native: bool,
+    pub tools: Vec<RunnerToolStatus>,
 }
 
 /// Rótulos de arquitetura padrão que não precisam aparecer no `runs-on`
@@ -103,29 +112,31 @@ pub fn runs_on(labels: &[String]) -> String {
     format!("[{}]", labels.join(", "))
 }
 
-/// Trecho `runs-on` recomendado para colar no workflow: usa o mínimo
-/// `runs-on: [self-hosted, netmonitor]` quando o pool só possui os rótulos
-/// padrão (`self-hosted`, `netmonitor`, `linux-x64`/`linux-arm64`), incluindo
-/// rótulos personalizados extras quando existirem.
+/// Trecho `runs-on` recomendado para colar no workflow, considerando o
+/// runtime do pool:
+/// - `Docker` (Linux): `runs-on: [self-hosted, netmonitor]` (+ extras).
+/// - `Native` (Windows): `runs-on: [self-hosted, windows, netmonitor]` (+ extras).
 #[must_use]
-pub fn recommended_runs_on(labels: &[String]) -> String {
+pub fn recommended_runs_on(labels: &[String], runtime: RunnerRuntime) -> String {
     let custom: Vec<&str> = labels
         .iter()
         .map(String::as_str)
         .filter(|label| {
-            !pools::BASE_LABELS
+            let is_base = pools::BASE_LABELS
                 .iter()
                 .chain(DEFAULT_ARCH_LABELS.iter())
-                .any(|default| default.eq_ignore_ascii_case(label))
+                .any(|default| default.eq_ignore_ascii_case(label));
+            let is_windows = runtime == RunnerRuntime::Native
+                && label.eq_ignore_ascii_case(pools::WINDOWS_LABEL);
+            !is_base && !is_windows
         })
         .collect();
-    if custom.is_empty() {
-        "runs-on: [self-hosted, netmonitor]".to_string()
-    } else {
-        let mut minimal = vec!["self-hosted", "netmonitor"];
-        minimal.extend(custom);
-        format!("runs-on: [{}]", minimal.join(", "))
-    }
+    let mut minimal = match runtime {
+        RunnerRuntime::Docker => vec!["self-hosted", "netmonitor"],
+        RunnerRuntime::Native => vec!["self-hosted", "windows", "netmonitor"],
+    };
+    minimal.extend(custom);
+    format!("runs-on: [{}]", minimal.join(", "))
 }
 
 /// Um pool com os runners vivos.
@@ -144,11 +155,18 @@ pub struct RunnerPoolView {
     pub connection_id: i64,
     pub scope: String,
     pub repository: Option<String>,
-    /// Completos: `self-hosted`, `netmonitor` e os do pool.
+    /// Completos: `self-hosted`, `netmonitor` (e `windows` no modo nativo) + extras.
     pub labels: Vec<String>,
+    /// Alias explícito com os rótulos efetivos anunciados ao GitHub.
+    pub full_labels: Vec<String>,
     pub runs_on: String,
     pub workflow_snippet: String,
     pub fallback_snippet: String,
+    pub runtime: String,
+    pub scaling_mode: String,
+    #[ts(type = "number")]
+    pub queued_jobs: u64,
+    pub host_os: Option<String>,
     pub desired_runners: i32,
     pub enabled: bool,
     pub cpus: Option<f64>,
@@ -174,6 +192,7 @@ impl RunnerPoolView {
         pool: &ci_runner_pools::Model,
         runners: &[ci_runners::Model],
         agent: &PoolAgent,
+        queued_jobs: u64,
     ) -> Self {
         let live: Vec<ci_runners::Model> = runners
             .iter()
@@ -181,9 +200,19 @@ impl RunnerPoolView {
             .filter(|runner| RunnerStatus::parse(&runner.status).is_ok_and(RunnerStatus::is_live))
             .cloned()
             .collect();
-        let labels = pools::full_labels(&pools::stored_labels(pool));
-        let workflow_snippet = recommended_runs_on(&labels);
-        let runs_on = runs_on(&labels);
+        let runtime = RunnerRuntime::parse(&pool.runtime).unwrap_or(RunnerRuntime::Docker);
+        let scaling_mode = if pool.scaling_mode.trim().is_empty() {
+            pools::SCALING_FIXED.to_string()
+        } else {
+            pool.scaling_mode.clone()
+        };
+        let full_labels = pools::full_labels_for(runtime, &pools::stored_labels(pool));
+        let workflow_snippet = recommended_runs_on(&full_labels, runtime);
+        let fallback_snippet = match runtime {
+            RunnerRuntime::Native => FALLBACK_SNIPPET_WINDOWS.to_string(),
+            RunnerRuntime::Docker => FALLBACK_SNIPPET.to_string(),
+        };
+        let runs_on = runs_on(&full_labels);
         Self {
             id: pool.id,
             name: pool.name.clone(),
@@ -194,9 +223,14 @@ impl RunnerPoolView {
             scope: pool.scope.clone(),
             repository: pool.repository.clone(),
             workflow_snippet,
-            fallback_snippet: FALLBACK_SNIPPET.to_string(),
+            fallback_snippet,
             runs_on,
-            labels,
+            labels: full_labels.clone(),
+            full_labels,
+            runtime: runtime.as_str().to_string(),
+            scaling_mode,
+            queued_jobs,
+            host_os: agent.os.clone(),
             desired_runners: pool.desired_runners,
             enabled: pool.enabled,
             cpus: pools::stored_cpus(pool),
@@ -227,6 +261,14 @@ pub struct RunnerHostView {
     pub agent_id: i64,
     pub agent_name: String,
     pub agent_online: bool,
+    pub os: Option<String>,
+    pub supports_docker: bool,
+    pub supports_native: bool,
+    #[serde(default)]
+    #[ts(
+        type = "Array<{ name: string; available: boolean; version?: string | null; path?: string | null }>"
+    )]
+    pub tools: Vec<RunnerToolStatus>,
     pub max_runners: i32,
     pub cpus: Option<f64>,
     pub memory: Option<String>,
@@ -250,6 +292,10 @@ impl RunnerHostView {
             agent_id,
             agent_name: agent.name.clone(),
             agent_online: agent.online,
+            os: agent.os.clone(),
+            supports_docker: agent.supports_docker,
+            supports_native: agent.supports_native,
+            tools: agent.tools.clone(),
             max_runners: i32::try_from(limits.max_runners).unwrap_or(i32::MAX),
             cpus: limits.limits.cpus,
             memory: limits.limits.memory.clone(),
@@ -333,6 +379,15 @@ pub struct RunnerReadinessCheck {
 pub struct RunnerReadinessView {
     pub can_create: bool,
     pub repository_public: bool,
+    pub runtime: String,
+    pub host_os: Option<String>,
+    #[ts(
+        type = "Array<{ name: string; available: boolean; version?: string | null; path?: string | null }>"
+    )]
+    pub tools: Vec<RunnerToolStatus>,
+    pub is_elevated: Option<bool>,
+    pub webhook_active: bool,
+    pub webhook_settings_url: Option<String>,
     pub checks: Vec<RunnerReadinessCheck>,
 }
 
@@ -420,7 +475,7 @@ mod tests {
             "linux-x64".to_string(),
         ];
         assert_eq!(
-            recommended_runs_on(&default_labels),
+            recommended_runs_on(&default_labels, RunnerRuntime::Docker),
             "runs-on: [self-hosted, netmonitor]"
         );
 
@@ -431,8 +486,29 @@ mod tests {
             "rust".to_string(),
         ];
         assert_eq!(
-            recommended_runs_on(&custom_labels),
+            recommended_runs_on(&custom_labels, RunnerRuntime::Docker),
             "runs-on: [self-hosted, netmonitor, rust]"
+        );
+
+        let windows_labels = vec![
+            "self-hosted".to_string(),
+            "netmonitor".to_string(),
+            "windows".to_string(),
+        ];
+        assert_eq!(
+            recommended_runs_on(&windows_labels, RunnerRuntime::Native),
+            "runs-on: [self-hosted, windows, netmonitor]"
+        );
+
+        let windows_custom = vec![
+            "self-hosted".to_string(),
+            "netmonitor".to_string(),
+            "windows".to_string(),
+            "flutter".to_string(),
+        ];
+        assert_eq!(
+            recommended_runs_on(&windows_custom, RunnerRuntime::Native),
+            "runs-on: [self-hosted, windows, netmonitor, flutter]"
         );
     }
 

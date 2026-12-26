@@ -50,6 +50,16 @@ pub struct RunnerPoolInput {
     /// O termo de repositório público aceito por quem cria.
     #[serde(default)]
     pub acknowledge_public: bool,
+    /// Runtime do pool (`"docker"` | `"native"`). Se omitido, inferido do SO
+    /// do agente (`"windows"` → `"native"`, senão `"docker"`).
+    #[serde(default)]
+    #[ts(optional)]
+    pub runtime: Option<String>,
+    /// Modo de escala (`"fixed"` | `"on_demand"`). Se omitido, `"on_demand"`
+    /// quando `"native"` e `"fixed"` quando `"docker"`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub scaling_mode: Option<String>,
 }
 
 /// A edição de um pool: só o que vier muda.
@@ -75,6 +85,10 @@ pub struct RunnerPoolPatch {
     #[serde(default)]
     #[ts(optional)]
     pub memory: Option<String>,
+    /// Modo de escala (`"fixed"` | `"on_demand"`).
+    #[serde(default)]
+    #[ts(optional)]
+    pub scaling_mode: Option<String>,
 }
 
 /// Passar a exigir aprovação de todo PR de fork no repositório.

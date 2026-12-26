@@ -5,11 +5,17 @@
 //! e se dá para criar. A criação repete a mesma conferência
 //! ([`super::pools`]) — o que a tela mostrou é o que o servidor exige.
 
+use std::time::Duration;
+
 use loco_rs::app::AppContext;
 
 use agent_protocol::{
-    docker::ci_runners::{default_runner_image, parse_memory, RunnerLimits, RunnerReadiness},
+    docker::ci_runners::{
+        default_runner_image, parse_memory, NativeRunnerCall, RunnerLimits, RunnerReadiness,
+        RunnerRuntime, RunnerToolStatus,
+    },
     policy::Permission,
+    Command,
 };
 use netmonitor_core::{
     agents::{hub::AgentHub, identity},
@@ -20,7 +26,10 @@ use netmonitor_core::{
 use super::{
     github::{self as gh, ForkApproval, Visibility, REQUIRED_FORK_APPROVAL},
     hosts::{self as runner_hosts, HostLimits},
-    pools::{validate_desired, validate_limits, validate_repository, Draft},
+    pools::{
+        agent_os, is_windows_os, resolve_runtime, resolve_scaling_mode, validate_desired_for_mode,
+        validate_limits, validate_repository, Draft, NATIVE_PUBLIC_REPO_ERROR, SCALING_ON_DEMAND,
+    },
     SCOPE_REPOSITORY,
 };
 use crate::{
@@ -38,18 +47,27 @@ use crate::{
 
 use RunnerCheckStatus::{Error as Bad, Ok as Good, Warning as Warn};
 
+const MIN_NATIVE_MEMORY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MIN_NATIVE_DISK_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+const NATIVE_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// O agente, como a central o vê agora.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentFacts {
     pub name: String,
     pub online: bool,
+    pub os: Option<String>,
     pub allows_runner: bool,
+    pub allows_runner_native: bool,
     /// O agente local da central (serviço `netmonitor-agent` do compose),
     /// cuja política vem de `LOCAL_AGENT_ALLOW` no `.env` da central.
     pub local: bool,
     /// A linha do `AGENT_ALLOW` (ou `LOCAL_AGENT_ALLOW`) com `runner`
     /// acrescentado, para copiar.
     pub allow_line: String,
+    /// A linha do `AGENT_ALLOW` (ou `LOCAL_AGENT_ALLOW`) com `runner_native`
+    /// acrescentado, para copiar.
+    pub allow_native_line: String,
     pub version: Option<String>,
 }
 
@@ -60,6 +78,7 @@ pub struct ConnectionFacts {
     pub installed: bool,
     pub can_manage_runners: bool,
     pub permissions_url: String,
+    pub webhook_active: bool,
 }
 
 /// O que a conferência descobriu. `None` = não deu para perguntar (o passo
@@ -82,6 +101,8 @@ pub struct Wanted {
     pub limits: RunnerLimits,
     pub tool_cache: bool,
     pub acknowledge_public: bool,
+    pub runtime: RunnerRuntime,
+    pub scaling_mode: String,
 }
 
 impl Wanted {
@@ -93,6 +114,8 @@ impl Wanted {
             limits: draft.limits.clone(),
             tool_cache: draft.tool_cache,
             acknowledge_public,
+            runtime: draft.runtime,
+            scaling_mode: draft.scaling_mode.clone(),
         }
     }
 
@@ -101,19 +124,34 @@ impl Wanted {
     ///
     /// # Errors
     ///
-    /// `Validation` com escopo, repositório, quantidade ou limites inválidos.
+    /// `Validation` com escopo, repositório, quantidade, limites, runtime ou
+    /// modo de escala inválidos.
     pub fn from_input(input: &RunnerPoolInput) -> AppResult<Self> {
+        Self::from_input_for_os(input, None)
+    }
+
+    /// Como [`Self::from_input`], inferindo `runtime` e `scaling_mode` pelo SO
+    /// do agente quando omitidos na entrada.
+    ///
+    /// # Errors
+    ///
+    /// `Validation`.
+    pub fn from_input_for_os(input: &RunnerPoolInput, host_os: Option<&str>) -> AppResult<Self> {
         if input.scope != SCOPE_REPOSITORY {
             return Err(AppError::validation(
                 "Por enquanto só runners de repositório",
             ));
         }
+        let runtime = resolve_runtime(input.runtime.as_deref(), host_os)?;
+        let scaling_mode = resolve_scaling_mode(input.scaling_mode.as_deref(), runtime)?;
         Ok(Self {
             repository: validate_repository(input.repository.as_deref())?,
-            desired_runners: validate_desired(input.desired_runners)?,
+            desired_runners: validate_desired_for_mode(input.desired_runners, &scaling_mode)?,
             limits: validate_limits(input.cpus, input.memory.as_deref())?,
             tool_cache: input.tool_cache,
             acknowledge_public: input.acknowledge_public,
+            runtime,
+            scaling_mode,
         })
     }
 }
@@ -149,7 +187,24 @@ fn with_action(
     item
 }
 
-fn agent_checks(facts: &Facts, out: &mut Vec<RunnerReadinessCheck>) {
+fn resolved_host_os(facts: &Facts) -> Option<String> {
+    facts
+        .host
+        .as_ref()
+        .and_then(|res| res.as_ref().ok())
+        .map(|host| host.os.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            facts
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.os.clone())
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty())
+        })
+}
+
+fn agent_checks(facts: &Facts, wanted: &Wanted, out: &mut Vec<RunnerReadinessCheck>) {
     let Some(agent) = &facts.agent else {
         out.push(check(
             "agent_online",
@@ -174,6 +229,64 @@ fn agent_checks(facts: &Facts, out: &mut Vec<RunnerReadinessCheck>) {
         format!("{} conectado", agent.name),
         "O agente está falando com a central.",
     ));
+
+    if wanted.runtime == RunnerRuntime::Native {
+        let host_os = resolved_host_os(facts);
+        if is_windows_os(host_os.as_deref()) {
+            out.push(check(
+                "host_os",
+                Good,
+                "Sistema operacional Windows",
+                "O agente roda nativamente no Windows, sem precisar de Docker.",
+            ));
+        } else {
+            let detected = host_os.as_deref().unwrap_or("desconhecido");
+            out.push(check(
+                "host_os",
+                Bad,
+                "Servidor não é Windows",
+                format!(
+                    "Runners nativos exigem um agente Windows (SO detectado: {detected}). \
+                     Use o modo Docker para servidores Linux."
+                ),
+            ));
+        }
+        if agent.allows_runner_native {
+            out.push(check(
+                "agent_permission",
+                Good,
+                "Permissão runner_native liberada",
+                "A política local do agente aceita runners nativos do GitHub.",
+            ));
+        } else {
+            let (detail, label) = if agent.local {
+                (
+                    "Acrescente runner_native ao LOCAL_AGENT_ALLOW no .env da central e recrie o \
+                     agente: workflows de repositórios privados vão rodar nele.",
+                    "Copiar LOCAL_AGENT_ALLOW",
+                )
+            } else {
+                (
+                    "Acrescente runner_native ao AGENT_ALLOW do agente neste servidor Windows e \
+                     reinicie-o: workflows de repositórios privados vão rodar nele.",
+                    "Copiar AGENT_ALLOW",
+                )
+            };
+            out.push(with_action(
+                check(
+                    "agent_permission",
+                    Bad,
+                    "O agente não libera runners nativos",
+                    detail,
+                ),
+                RunnerCheckActionKind::Copy,
+                label,
+                Some(agent.allow_native_line.clone()),
+            ));
+        }
+        return;
+    }
+
     if agent.allows_runner {
         out.push(check(
             "agent_permission",
@@ -235,7 +348,243 @@ fn host_limits_detail(limits: &RunnerLimits, host_limits: &HostLimits) -> Option
     None
 }
 
+fn capacity_and_limits_checks(
+    facts: &Facts,
+    wanted: &Wanted,
+    host: &RunnerReadiness,
+    out: &mut Vec<RunnerReadinessCheck>,
+) {
+    let desired = u32::try_from(wanted.desired_runners).unwrap_or(0);
+    let server_max = facts.host_limits.max_runners;
+    out.push(if desired > server_max {
+        check(
+            "capacity",
+            Bad,
+            format!("Até {server_max} runner(s) neste servidor"),
+            format!(
+                "Pedidos {desired}; o servidor permite {server_max}. Aumente o limite em Runners do GitHub → Limites por servidor."
+            ),
+        )
+    } else if let Some(detail) = host_limits_detail(&wanted.limits, &facts.host_limits) {
+        check(
+            "capacity",
+            Bad,
+            "Recursos acima do limite do servidor",
+            detail,
+        )
+    } else if let Some(detail) = memory_detail(&wanted.limits, host) {
+        check("capacity", Warn, "Memória acima do servidor", detail)
+    } else {
+        check(
+            "capacity",
+            Good,
+            "Capacidade suficiente",
+            format!(
+                "{desired} de até {server_max} runner(s); {} rodando agora.",
+                host.running
+            ),
+        )
+    });
+    if host.max_runners < server_max {
+        out.push(check(
+            "agent_limit",
+            Warn,
+            format!("O agente deste servidor aceita só {}", host.max_runners),
+            "Defina AGENT_RUNNER_MAX no agente ou atualize-o (agentes antigos usam 2).",
+        ));
+    }
+    let version = facts.agent.as_ref().and_then(|a| a.version.as_deref());
+    if let Some(warning) = runner_hosts::shared_slots_warning(version, server_max) {
+        out.push(check(
+            "agent_limit",
+            Warn,
+            "Agente desatualizado para tantos runners",
+            warning,
+        ));
+    }
+}
+
+fn find_tool<'a>(tools: &'a [RunnerToolStatus], name: &str) -> Option<&'a RunnerToolStatus> {
+    tools
+        .iter()
+        .find(|tool| tool.name.eq_ignore_ascii_case(name))
+}
+
+fn format_tool_label(tool: &RunnerToolStatus) -> String {
+    let lower = tool.name.to_ascii_lowercase();
+    let pretty = match lower.as_str() {
+        "git" => "Git",
+        "flutter" => "Flutter",
+        "vs_build_tools" => "VS Build Tools",
+        "cmake" => "CMake",
+        "dotnet" => ".NET",
+        other => other,
+    };
+    match tool
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(ver) => format!("{pretty} ({ver})"),
+        None => pretty.to_string(),
+    }
+}
+
+fn native_host_checks(facts: &Facts, wanted: &Wanted, out: &mut Vec<RunnerReadinessCheck>) {
+    let Some(host) = &facts.host else {
+        return;
+    };
+    let host = match host {
+        Ok(host) => host,
+        Err(message) => {
+            out.push(check(
+                "native_host",
+                Bad,
+                "Não deu para conferir o servidor Windows",
+                message.clone(),
+            ));
+            return;
+        }
+    };
+
+    // Binário do GitHub Actions Runner.
+    if host.runner_binary_ready {
+        let version = host
+            .runner_binary_version
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(|v| format!(" (v{v})"))
+            .unwrap_or_default();
+        out.push(check(
+            "runner_binary",
+            Good,
+            format!("Binário do runner pronto{version}"),
+            "O pacote oficial actions-runner-win-x64 já está pronto no servidor.",
+        ));
+    } else {
+        out.push(check(
+            "runner_binary",
+            Warn,
+            "Binário do runner será baixado automaticamente",
+            "Será baixado e verificado por SHA-256 na primeira execução.",
+        ));
+    }
+
+    // Git obrigatório no Actions Runner.
+    match find_tool(&host.tools, "git") {
+        Some(git) if git.available => {
+            let detail = match (&git.version, &git.path) {
+                (Some(v), Some(p)) => format!("Git {v} encontrado em {p}."),
+                (Some(v), None) => format!("Git {v} encontrado no servidor."),
+                _ => "Git disponível no servidor Windows.".to_string(),
+            };
+            out.push(check("tools_git", Good, "Git disponível", detail));
+        }
+        _ => {
+            out.push(check(
+                "tools_git",
+                Bad,
+                "Git ausente no servidor Windows",
+                "Git é obrigatório para o GitHub Actions Runner executar checkout e ações. \
+                 Instale o Git for Windows e garanta git.exe no PATH do serviço.",
+            ));
+        }
+    }
+
+    // Resumo de ferramentas de build (Flutter, VS Build Tools, CMake, etc.).
+    let build_keys = ["flutter", "vs_build_tools", "cmake"];
+    let mut present = Vec::new();
+    let mut missing = Vec::new();
+    for key in build_keys {
+        match find_tool(&host.tools, key) {
+            Some(tool) if tool.available => present.push(format_tool_label(tool)),
+            _ => missing.push(match key {
+                "flutter" => "Flutter",
+                "vs_build_tools" => "VS Build Tools",
+                "cmake" => "CMake",
+                other => other,
+            }),
+        }
+    }
+    if missing.is_empty() {
+        out.push(check(
+            "tools_build",
+            Good,
+            "Ferramentas de build Windows detectadas",
+            format!("Disponíveis: {}.", present.join(", ")),
+        ));
+    } else {
+        let present_part = if present.is_empty() {
+            "Nenhuma ferramenta de build Flutter/MSVC detectada ainda".to_string()
+        } else {
+            format!("Detectadas: {}", present.join(", "))
+        };
+        out.push(check(
+            "tools_build",
+            Warn,
+            "Ferramentas de build parcialmente detectadas",
+            format!(
+                "{present_part}. Ausentes para builds Flutter Desktop/C++: {}.",
+                missing.join(", ")
+            ),
+        ));
+    }
+
+    // Privilégio elevado (aviso, não bloqueia teste local).
+    if host.is_elevated == Some(true) {
+        out.push(check(
+            "is_elevated",
+            Warn,
+            "Agente rodando como Administrador",
+            "Recomenda-se rodar o serviço Windows com uma conta local dedicada sem privilégio \
+             de administrador em produção.",
+        ));
+    }
+
+    // Memória RAM (< 8 GB -> Warning para Flutter/MSVC).
+    if let Some(mem) = host.host_memory_bytes {
+        if mem < MIN_NATIVE_MEMORY_BYTES {
+            let gb = mem as f64 / (1024.0 * 1024.0 * 1024.0);
+            out.push(check(
+                "host_memory",
+                Warn,
+                format!("Memória RAM baixa ({gb:.1} GB)"),
+                "Builds Flutter Desktop e MSVC no Windows recomendam pelo menos 8 GB de RAM.",
+            ));
+        }
+    }
+
+    // Disco livre (< 20 GB -> Warning).
+    if let Some(disk) = host.disk_free_bytes {
+        if disk < MIN_NATIVE_DISK_BYTES {
+            let gb = disk as f64 / (1024.0 * 1024.0 * 1024.0);
+            out.push(check(
+                "host_disk",
+                Warn,
+                format!("Espaço livre em disco baixo ({gb:.1} GB)"),
+                "Recomenda-se pelo menos 20 GB livres para SDKs, cache e workspaces efêmeros.",
+            ));
+        }
+    }
+
+    capacity_and_limits_checks(facts, wanted, host, out);
+
+    for warning in &host.warnings {
+        out.push(check(
+            "native_host",
+            Warn,
+            "Aviso do servidor",
+            warning.clone(),
+        ));
+    }
+}
+
 fn host_checks(facts: &Facts, wanted: &Wanted, out: &mut Vec<RunnerReadinessCheck>) {
+    if wanted.runtime == RunnerRuntime::Native {
+        native_host_checks(facts, wanted, out);
+        return;
+    }
     let Some(host) = &facts.host else {
         return;
     };
@@ -314,54 +663,7 @@ fn host_checks(facts: &Facts, wanted: &Wanted, out: &mut Vec<RunnerReadinessChec
             "O primeiro runner demora um pouco mais: a imagem ainda não está no servidor.",
         )
     });
-    let desired = u32::try_from(wanted.desired_runners).unwrap_or(0);
-    let server_max = facts.host_limits.max_runners;
-    out.push(if desired > server_max {
-        check(
-            "capacity",
-            Bad,
-            format!("Até {server_max} runner(s) neste servidor"),
-            format!(
-                "Pedidos {desired}; o servidor permite {server_max}. Aumente o limite em Runners do GitHub → Limites por servidor."
-            ),
-        )
-    } else if let Some(detail) = host_limits_detail(&wanted.limits, &facts.host_limits) {
-        check(
-            "capacity",
-            Bad,
-            "Recursos acima do limite do servidor",
-            detail,
-        )
-    } else if let Some(detail) = memory_detail(&wanted.limits, host) {
-        check("capacity", Warn, "Memória acima do servidor", detail)
-    } else {
-        check(
-            "capacity",
-            Good,
-            "Capacidade suficiente",
-            format!(
-                "{desired} de até {server_max} runner(s); {} rodando agora.",
-                host.running
-            ),
-        )
-    });
-    if host.max_runners < server_max {
-        out.push(check(
-            "agent_limit",
-            Warn,
-            format!("O agente deste servidor aceita só {}", host.max_runners),
-            "Defina AGENT_RUNNER_MAX no agente ou atualize-o (agentes antigos usam 2).",
-        ));
-    }
-    let version = facts.agent.as_ref().and_then(|a| a.version.as_deref());
-    if let Some(warning) = runner_hosts::shared_slots_warning(version, server_max) {
-        out.push(check(
-            "agent_limit",
-            Warn,
-            "Agente desatualizado para tantos runners",
-            warning,
-        ));
-    }
+    capacity_and_limits_checks(facts, wanted, host, out);
     for warning in &host.warnings {
         out.push(check("docker", Warn, "Aviso do servidor", warning.clone()));
     }
@@ -450,7 +752,25 @@ fn repository_checks(
     ));
     let public = !visibility.private;
     if !public {
+        if wanted.runtime == RunnerRuntime::Native && wanted.tool_cache {
+            out.push(check(
+                "tool_cache",
+                Good,
+                "Cache de ferramentas habilitado",
+                "Preserva PUB_CACHE e RUNNER_TOOL_CACHE entre execuções para acelerar builds; \
+                 a pasta _work continua efêmera a cada job.",
+            ));
+        }
         return Some(false);
+    }
+    if wanted.runtime == RunnerRuntime::Native {
+        out.push(check(
+            "repository_public",
+            Bad,
+            "Repositório público bloqueado no modo nativo",
+            NATIVE_PUBLIC_REPO_ERROR,
+        ));
+        return Some(true);
     }
     out.push(check(
         "repository_public",
@@ -508,36 +828,95 @@ fn repository_checks(
     Some(true)
 }
 
-/// O checklist e se dá para criar. Criar exige nenhum `error` e, em
-/// repositório público, o termo aceito.
+fn webhook_checks(facts: &Facts, wanted: &Wanted, out: &mut Vec<RunnerReadinessCheck>) {
+    if wanted.scaling_mode != SCALING_ON_DEMAND {
+        return;
+    }
+    let Some(connection) = &facts.connection else {
+        return;
+    };
+    if connection.webhook_active {
+        out.push(check(
+            "webhook_workflow_job",
+            Good,
+            "Webhook workflow_job ativo",
+            "A central já recebeu eventos workflow_job deste GitHub App para escalar sob demanda.",
+        ));
+    } else {
+        out.push(with_action(
+            check(
+                "webhook_workflow_job",
+                Warn,
+                "Nenhum evento workflow_job recebido ainda",
+                "Para escalar sob demanda automaticamente, confirme que o evento Workflow job \
+                 está marcado em Permissions & events do GitHub App (não bloqueia a criação para \
+                 permitir o primeiro disparo).",
+            ),
+            RunnerCheckActionKind::OpenUrl,
+            "Abrir eventos do GitHub App",
+            Some(connection.permissions_url.clone()),
+        ));
+    }
+}
+
+/// O checklist e se dá para criar. Criar exige nenhum `error`, bloqueia
+/// sempre repositório público em `Native`, e exige o termo aceito em
+/// repositório público no modo `Docker`.
 #[must_use]
 pub fn assemble(facts: &Facts, wanted: &Wanted) -> RunnerReadinessView {
     let mut checks = Vec::new();
-    agent_checks(facts, &mut checks);
+    agent_checks(facts, wanted, &mut checks);
     host_checks(facts, wanted, &mut checks);
     let repository_public = if connection_checks(facts, &mut checks) {
         repository_checks(facts, wanted, &mut checks)
     } else {
         None
     };
+    webhook_checks(facts, wanted, &mut checks);
     let no_errors = checks.iter().all(|item| item.status != Bad);
     let known = repository_public.is_some();
     let public = repository_public.unwrap_or(false);
+    let blocked_public_native = wanted.runtime == RunnerRuntime::Native && public;
+    let host_ok = facts.host.as_ref().and_then(|res| res.as_ref().ok());
+    let tools = host_ok.map_or_else(Vec::new, |host| host.tools.clone());
+    let is_elevated = host_ok.and_then(|host| host.is_elevated);
+    let webhook_active = facts
+        .connection
+        .as_ref()
+        .is_some_and(|conn| conn.webhook_active);
+    let webhook_settings_url = facts
+        .connection
+        .as_ref()
+        .map(|conn| conn.permissions_url.clone());
+
     RunnerReadinessView {
-        can_create: no_errors && known && (!public || wanted.acknowledge_public),
+        can_create: no_errors
+            && known
+            && !blocked_public_native
+            && (!public || wanted.acknowledge_public),
         repository_public: public,
+        runtime: wanted.runtime.as_str().to_string(),
+        host_os: resolved_host_os(facts),
+        tools,
+        is_elevated,
+        webhook_active,
+        webhook_settings_url,
         checks,
     }
 }
 
 // ── Coleta ───────────────────────────────────────────────────────────────
 
-fn allow_line(allowed: impl Iterator<Item = Permission>, local: bool) -> String {
+fn allow_line_for(
+    allowed: impl Iterator<Item = Permission>,
+    local: bool,
+    permission: Permission,
+) -> String {
     let mut names: Vec<String> = allowed
-        .filter(|permission| *permission != Permission::Runner)
-        .map(|permission| permission.to_string())
+        .filter(|item| *item != permission)
+        .map(|item| item.to_string())
         .collect();
-    names.push(Permission::Runner.to_string());
+    names.push(permission.to_string());
     let variable = if local {
         "LOCAL_AGENT_ALLOW"
     } else {
@@ -549,29 +928,55 @@ fn allow_line(allowed: impl Iterator<Item = Permission>, local: bool) -> String 
 async fn agent_facts(ctx: &AppContext, agent_id: i64) -> Option<AgentFacts> {
     let probe = super::pools::find_agent(&ctx.db, agent_id).await.ok()?;
     let local = identity::is_local(&probe);
+    let info = identity::host_info(&probe);
     let session = AgentHub::from_context(ctx)
         .ok()
         .and_then(|hub| hub.get(agent_id));
     Some(match session {
-        Some(session) => AgentFacts {
-            name: probe.name,
-            online: true,
-            allows_runner: session.allows(Permission::Runner),
-            local,
-            allow_line: allow_line(
-                Permission::ALL
-                    .into_iter()
-                    .filter(|permission| session.allows(*permission)),
+        Some(session) => {
+            let os = Some(session.hello.os.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    info.os
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .filter(|v| !v.is_empty())
+                });
+            AgentFacts {
+                name: probe.name,
+                online: true,
+                os,
+                allows_runner: session.allows(Permission::Runner),
+                allows_runner_native: session.allows(Permission::RunnerNative),
                 local,
-            ),
-            version: probe.version,
-        },
+                allow_line: allow_line_for(
+                    Permission::ALL
+                        .into_iter()
+                        .filter(|permission| session.allows(*permission)),
+                    local,
+                    Permission::Runner,
+                ),
+                allow_native_line: allow_line_for(
+                    Permission::ALL
+                        .into_iter()
+                        .filter(|permission| session.allows(*permission)),
+                    local,
+                    Permission::RunnerNative,
+                ),
+                version: probe.version,
+            }
+        }
         None => AgentFacts {
             name: probe.name,
             online: false,
+            os: info
+                .os
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty()),
             allows_runner: false,
+            allows_runner_native: false,
             local,
-            allow_line: allow_line(std::iter::empty(), local),
+            allow_line: allow_line_for(std::iter::empty(), local, Permission::Runner),
+            allow_native_line: allow_line_for(std::iter::empty(), local, Permission::RunnerNative),
             version: probe.version,
         },
     })
@@ -589,6 +994,27 @@ pub(crate) async fn host_facts_for_image(
         .map_err(|error| error.to_string())
 }
 
+pub(crate) async fn native_host_facts(
+    ctx: &AppContext,
+    agent_id: i64,
+) -> Result<RunnerReadiness, String> {
+    let hub = AgentHub::from_context(ctx).map_err(|error| error.to_string())?;
+    let session = hub
+        .get(agent_id)
+        .ok_or_else(|| "O agente não está conectado à central".to_string())?;
+    let value = session
+        .request(
+            Command::NativeRunner {
+                call: NativeRunnerCall::Readiness,
+            },
+            NATIVE_READINESS_TIMEOUT,
+        )
+        .await
+        .map_err(|error| error.message)?;
+    serde_json::from_value(value)
+        .map_err(|error| format!("Resposta inválida de prontidão nativa: {error}"))
+}
+
 async fn host_facts(ctx: &AppContext, agent_id: i64) -> Result<RunnerReadiness, String> {
     host_facts_for_image(ctx, agent_id, &default_runner_image()).await
 }
@@ -599,6 +1025,7 @@ fn connection_facts(row: &deploy_github_connections::Model) -> ConnectionFacts {
         installed: row.installation_id.is_some(),
         can_manage_runners: row.can_manage_runners,
         permissions_url: DeployGithubConnectionView::from(row).permissions_url,
+        webhook_active: row.last_workflow_job_at.is_some(),
     }
 }
 
@@ -632,13 +1059,19 @@ pub async fn gather(
     agent_id: i64,
     connection_id: i64,
     repository: &str,
+    runtime: RunnerRuntime,
 ) -> Facts {
     let agent = agent_facts(ctx, agent_id).await;
     let host_limits = runner_hosts::find(&ctx.db, agent_id)
         .await
         .unwrap_or_default();
-    let host = match &agent {
-        Some(agent) if agent.online && agent.allows_runner => Some(host_facts(ctx, agent_id).await),
+    let host = match (&agent, runtime) {
+        (Some(agent), RunnerRuntime::Native) if agent.online && agent.allows_runner_native => {
+            Some(native_host_facts(ctx, agent_id).await)
+        }
+        (Some(agent), RunnerRuntime::Docker) if agent.online && agent.allows_runner => {
+            Some(host_facts(ctx, agent_id).await)
+        }
         _ => None,
     };
     let row = connections::find(&ctx.db, connection_id).await.ok();
@@ -665,7 +1098,14 @@ pub async fn evaluate(
     draft: &Draft,
     acknowledge_public: bool,
 ) -> RunnerReadinessView {
-    let facts = gather(ctx, draft.agent_id, draft.connection_id, &draft.repository).await;
+    let facts = gather(
+        ctx,
+        draft.agent_id,
+        draft.connection_id,
+        &draft.repository,
+        draft.runtime,
+    )
+    .await;
     assemble(&facts, &Wanted::of(draft, acknowledge_public))
 }
 
@@ -673,13 +1113,26 @@ pub async fn evaluate(
 ///
 /// # Errors
 ///
-/// `Validation` com escopo, repositório, quantidade ou limites inválidos.
+/// `Validation` com escopo, repositório, quantidade, limites, runtime ou modo
+/// de escala inválidos.
 pub async fn evaluate_input(
     ctx: &AppContext,
     input: &RunnerPoolInput,
 ) -> AppResult<RunnerReadinessView> {
-    let wanted = Wanted::from_input(input)?;
-    let facts = gather(ctx, input.agent_id, input.connection_id, &wanted.repository).await;
+    let host_os = if input.runtime.is_none() {
+        agent_os(ctx, input.agent_id).await
+    } else {
+        None
+    };
+    let wanted = Wanted::from_input_for_os(input, host_os.as_deref())?;
+    let facts = gather(
+        ctx,
+        input.agent_id,
+        input.connection_id,
+        &wanted.repository,
+        wanted.runtime,
+    )
+    .await;
     Ok(assemble(&facts, &wanted))
 }
 
@@ -691,10 +1144,27 @@ mod tests {
         AgentFacts {
             name: "central".into(),
             online: true,
+            os: Some("linux".into()),
             allows_runner: true,
+            allows_runner_native: false,
             local: false,
             allow_line: "AGENT_ALLOW=read,runner".into(),
+            allow_native_line: "AGENT_ALLOW=read,runner_native".into(),
             version: Some("v1.0.23".into()),
+        }
+    }
+
+    fn windows_agent() -> AgentFacts {
+        AgentFacts {
+            name: "win-build-01".into(),
+            online: true,
+            os: Some("windows".into()),
+            allows_runner: false,
+            allows_runner_native: true,
+            local: false,
+            allow_line: "AGENT_ALLOW=read,runner".into(),
+            allow_native_line: "AGENT_ALLOW=read,runner_native".into(),
+            version: Some("v1.0.30".into()),
         }
     }
 
@@ -708,6 +1178,56 @@ mod tests {
             allowed_images: vec!["ghcr.io/actions/actions-runner".into()],
             max_runners: agent_protocol::docker::ci_runners::MAX_RUNNERS_PER_HOST,
             running: 0,
+            os: "linux".into(),
+            runtime: RunnerRuntime::Docker,
+            ..Default::default()
+        }
+    }
+
+    fn windows_host() -> RunnerReadiness {
+        RunnerReadiness {
+            docker_available: false,
+            arch: "x86_64".into(),
+            supported_arch: true,
+            image_allowed: false,
+            image_present: false,
+            allowed_images: Vec::new(),
+            max_runners: 4,
+            running: 0,
+            host_cpus: Some(8),
+            host_memory_bytes: Some(16 * 1024 * 1024 * 1024),
+            disk_free_bytes: Some(80 * 1024 * 1024 * 1024),
+            os: "windows".into(),
+            runtime: RunnerRuntime::Native,
+            tools: vec![
+                RunnerToolStatus {
+                    name: "git".into(),
+                    available: true,
+                    version: Some("2.47.1".into()),
+                    path: Some("C:\\Program Files\\Git\\cmd\\git.exe".into()),
+                },
+                RunnerToolStatus {
+                    name: "flutter".into(),
+                    available: true,
+                    version: Some("3.27.0".into()),
+                    path: Some("C:\\flutter\\bin\\flutter.bat".into()),
+                },
+                RunnerToolStatus {
+                    name: "vs_build_tools".into(),
+                    available: true,
+                    version: Some("17.12".into()),
+                    path: None,
+                },
+                RunnerToolStatus {
+                    name: "cmake".into(),
+                    available: true,
+                    version: Some("3.30.0".into()),
+                    path: None,
+                },
+            ],
+            is_elevated: Some(false),
+            runner_binary_ready: true,
+            runner_binary_version: Some("2.338.2".into()),
             ..Default::default()
         }
     }
@@ -718,6 +1238,7 @@ mod tests {
             installed: true,
             can_manage_runners: true,
             permissions_url: "https://github.com/settings/apps/x/permissions".into(),
+            webhook_active: false,
         }
     }
 
@@ -743,6 +1264,20 @@ mod tests {
             limits: RunnerLimits::default(),
             tool_cache: false,
             acknowledge_public: false,
+            runtime: RunnerRuntime::Docker,
+            scaling_mode: "fixed".into(),
+        }
+    }
+
+    fn native_wanted() -> Wanted {
+        Wanted {
+            repository: "maxupunk/monitor-de-rede".into(),
+            desired_runners: 1,
+            limits: RunnerLimits::default(),
+            tool_cache: true,
+            acknowledge_public: false,
+            runtime: RunnerRuntime::Native,
+            scaling_mode: SCALING_ON_DEMAND.into(),
         }
     }
 
@@ -910,13 +1445,180 @@ mod tests {
     #[test]
     fn linha_do_agent_allow_acrescenta_runner_uma_vez() {
         assert_eq!(
-            allow_line([Permission::Read, Permission::Runner].into_iter(), false),
+            allow_line_for(
+                [Permission::Read, Permission::Runner].into_iter(),
+                false,
+                Permission::Runner
+            ),
             "AGENT_ALLOW=read,runner"
         );
-        assert_eq!(allow_line(std::iter::empty(), false), "AGENT_ALLOW=runner");
         assert_eq!(
-            allow_line([Permission::Read].into_iter(), true),
+            allow_line_for(std::iter::empty(), false, Permission::Runner),
+            "AGENT_ALLOW=runner"
+        );
+        assert_eq!(
+            allow_line_for([Permission::Read].into_iter(), true, Permission::Runner),
             "LOCAL_AGENT_ALLOW=read,runner"
+        );
+        assert_eq!(
+            allow_line_for(
+                [Permission::Read].into_iter(),
+                false,
+                Permission::RunnerNative
+            ),
+            "AGENT_ALLOW=read,runner_native"
+        );
+    }
+
+    #[test]
+    fn nativo_windows_privado_pronto_cria_sem_docker_e_avisa_webhook_e_elevacao() {
+        let mut win_facts = Facts {
+            agent: Some(windows_agent()),
+            host: Some(Ok(RunnerReadiness {
+                is_elevated: Some(true),
+                runner_binary_ready: false,
+                host_memory_bytes: Some(4 * 1024 * 1024 * 1024),
+                disk_free_bytes: Some(10 * 1024 * 1024 * 1024),
+                ..windows_host()
+            })),
+            host_limits: HostLimits::default(),
+            connection: Some(connection()),
+            repository: Some(Ok(Visibility { private: true })),
+            fork: None,
+        };
+        let view = assemble(&win_facts, &native_wanted());
+        assert!(view.can_create, "{view:?}");
+        assert_eq!(view.runtime, "native");
+        assert_eq!(view.host_os.as_deref(), Some("windows"));
+        assert_eq!(view.is_elevated, Some(true));
+        assert!(!view.webhook_active);
+        assert_eq!(
+            view.webhook_settings_url.as_deref(),
+            Some("https://github.com/settings/apps/x/permissions")
+        );
+        assert_eq!(view.tools.len(), 4);
+        assert_eq!(
+            status_of(&view, "is_elevated"),
+            vec![RunnerCheckStatus::Warning]
+        );
+        assert_eq!(
+            status_of(&view, "runner_binary"),
+            vec![RunnerCheckStatus::Warning]
+        );
+        assert_eq!(
+            status_of(&view, "host_memory"),
+            vec![RunnerCheckStatus::Warning]
+        );
+        assert_eq!(
+            status_of(&view, "host_disk"),
+            vec![RunnerCheckStatus::Warning]
+        );
+        assert_eq!(status_of(&view, "tool_cache"), vec![RunnerCheckStatus::Ok]);
+        let wh = view
+            .checks
+            .iter()
+            .find(|c| c.key == "webhook_workflow_job")
+            .expect("webhook");
+        assert_eq!(wh.status, RunnerCheckStatus::Warning);
+        assert_eq!(
+            wh.action.as_ref().map(|a| a.kind),
+            Some(RunnerCheckActionKind::OpenUrl)
+        );
+        assert!(
+            status_of(&view, "docker").is_empty(),
+            "nativo não exige Docker"
+        );
+
+        // Quando webhook já recebeu eventos, fica Ok.
+        win_facts.connection.as_mut().unwrap().webhook_active = true;
+        let active_view = assemble(&win_facts, &native_wanted());
+        assert!(active_view.webhook_active);
+        assert_eq!(
+            status_of(&active_view, "webhook_workflow_job"),
+            vec![RunnerCheckStatus::Ok]
+        );
+    }
+
+    #[test]
+    fn nativo_windows_bloqueia_publico_git_ausente_permissao_e_linux() {
+        // Repositório público bloqueado SEMPRE, mesmo com acknowledge_public = true.
+        let public_facts = Facts {
+            agent: Some(windows_agent()),
+            host: Some(Ok(windows_host())),
+            host_limits: HostLimits::default(),
+            connection: Some(connection()),
+            repository: Some(Ok(Visibility { private: false })),
+            fork: Some(Ok(ForkApproval {
+                approval_policy: REQUIRED_FORK_APPROVAL.into(),
+            })),
+        };
+        let mut acked = native_wanted();
+        acked.acknowledge_public = true;
+        let view = assemble(&public_facts, &acked);
+        assert!(view.repository_public);
+        assert!(!view.can_create, "nativo nunca libera repositório público");
+        assert_eq!(
+            status_of(&view, "repository_public"),
+            vec![RunnerCheckStatus::Error]
+        );
+
+        // Git ausente bloqueia criação.
+        let mut no_git = Facts {
+            agent: Some(windows_agent()),
+            host: Some(Ok(RunnerReadiness {
+                tools: vec![RunnerToolStatus {
+                    name: "git".into(),
+                    available: false,
+                    version: None,
+                    path: None,
+                }],
+                ..windows_host()
+            })),
+            host_limits: HostLimits::default(),
+            connection: Some(connection()),
+            repository: Some(Ok(Visibility { private: true })),
+            fork: None,
+        };
+        let no_git_view = assemble(&no_git, &native_wanted());
+        assert!(!no_git_view.can_create);
+        assert_eq!(
+            status_of(&no_git_view, "tools_git"),
+            vec![RunnerCheckStatus::Error]
+        );
+
+        // Falta runner_native mostra Copy com runner_native.
+        no_git.agent = Some(AgentFacts {
+            allows_runner_native: false,
+            ..windows_agent()
+        });
+        no_git.host = None;
+        let no_perm = assemble(&no_git, &native_wanted());
+        assert!(!no_perm.can_create);
+        let perm = no_perm
+            .checks
+            .iter()
+            .find(|c| c.key == "agent_permission")
+            .expect("perm");
+        assert_eq!(perm.status, RunnerCheckStatus::Error);
+        assert_eq!(
+            perm.action.as_ref().and_then(|a| a.value.as_deref()),
+            Some("AGENT_ALLOW=read,runner_native")
+        );
+
+        // Agente Linux no modo nativo é recusado.
+        let linux_native = Facts {
+            agent: Some(agent()),
+            host: None,
+            host_limits: HostLimits::default(),
+            connection: Some(connection()),
+            repository: Some(Ok(Visibility { private: true })),
+            fork: None,
+        };
+        let linux_view = assemble(&linux_native, &native_wanted());
+        assert!(!linux_view.can_create);
+        assert_eq!(
+            status_of(&linux_view, "host_os"),
+            vec![RunnerCheckStatus::Error]
         );
     }
 }

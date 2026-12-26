@@ -8,7 +8,7 @@
 
 use serde::Serialize;
 
-use agent_protocol::docker::ci_runners::{RunnerReadiness, DEFAULT_RUNNER_IMAGE};
+use agent_protocol::docker::ci_runners::{RunnerReadiness, RunnerRuntime, DEFAULT_RUNNER_IMAGE};
 
 use super::hosts::{shared_slots_warning, HostLimits};
 
@@ -19,7 +19,9 @@ pub struct HostFacts {
     pub agent_name: String,
     pub local: bool,
     pub online: bool,
+    pub os: Option<String>,
     pub allows_runner: bool,
+    pub allows_runner_native: bool,
     pub refused_protocol: Option<i32>,
     pub agent_version: Option<String>,
     pub limits: HostLimits,
@@ -71,15 +73,24 @@ fn agent_ceiling_fix(local: bool) -> String {
     }
 }
 
-fn agent_allow_fix(local: bool) -> String {
+fn agent_allow_fix(local: bool, permission: &str) -> String {
     if local {
-        "Acrescente runner em LOCAL_AGENT_ALLOW no .env da central e recrie o agente local \
-         (docker compose up -d netmonitor-agent)."
-            .to_string()
+        format!(
+            "Acrescente {permission} em LOCAL_AGENT_ALLOW no .env da central e recrie o agente local \
+             (docker compose up -d netmonitor-agent)."
+        )
     } else {
-        "Acrescente runner em AGENT_ALLOW no próprio servidor remoto e reinicie o agente lá."
-            .to_string()
+        format!(
+            "Acrescente {permission} em AGENT_ALLOW no próprio servidor remoto e reinicie o agente lá."
+        )
     }
+}
+
+fn is_windows_host(host: &HostFacts) -> bool {
+    host.os
+        .as_deref()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("windows"))
+        || matches!(&host.agent, Some(Ok(r)) if r.runtime == RunnerRuntime::Native)
 }
 
 /// Analisa os servidores e pools de runners e devolve todos os achados
@@ -123,6 +134,8 @@ pub fn diagnose(hosts: &[HostFacts], pools: &[PoolFacts]) -> Vec<Finding> {
             });
         }
 
+        let is_windows = is_windows_host(host);
+
         // 1. Agente offline.
         if !host.online {
             findings.push(Finding {
@@ -139,8 +152,25 @@ pub fn diagnose(hosts: &[HostFacts], pools: &[PoolFacts]) -> Vec<Finding> {
                     "Verifique o serviço/container do netmonitor-agent no servidor remoto e a conectividade com a central.".into()
                 },
             });
-        } else if !host.allows_runner {
-            // 2. Sem permissão `runner`.
+        } else if is_windows && !host.allows_runner_native {
+            // 2a. Windows sem permissão `runner_native`.
+            findings.push(Finding {
+                severity: "error",
+                agent_id: Some(host.agent_id),
+                agent_name: Some(host.agent_name.clone()),
+                pool_id: None,
+                pool_name: None,
+                title: format!(
+                    "Servidor '{}' não libera a permissão runner_native",
+                    host.agent_name
+                ),
+                detail:
+                    "A política local do agente Windows bloqueia operações Command::NativeRunner."
+                        .into(),
+                fix: agent_allow_fix(host.local, "runner_native"),
+            });
+        } else if !is_windows && !host.allows_runner {
+            // 2b. Linux/Docker sem permissão `runner`.
             findings.push(Finding {
                 severity: "error",
                 agent_id: Some(host.agent_id),
@@ -152,7 +182,7 @@ pub fn diagnose(hosts: &[HostFacts], pools: &[PoolFacts]) -> Vec<Finding> {
                     host.agent_name
                 ),
                 detail: "A política local do agente bloqueia operações DockerCall::Runner*.".into(),
-                fix: agent_allow_fix(host.local),
+                fix: agent_allow_fix(host.local, "runner"),
             });
         }
 
@@ -213,37 +243,76 @@ pub fn diagnose(hosts: &[HostFacts], pools: &[PoolFacts]) -> Vec<Finding> {
         let mut emitted_ceiling_finding = false;
         match &host.agent {
             Some(Ok(readiness)) => {
-                // 10. Docker indisponível.
-                if !readiness.docker_available {
-                    findings.push(Finding {
-                        severity: "error",
-                        agent_id: Some(host.agent_id),
-                        agent_name: Some(host.agent_name.clone()),
-                        pool_id: None,
-                        pool_name: None,
-                        title: format!("Docker indisponível em '{}'", host.agent_name),
-                        detail: "O agente não conseguiu falar com a Engine Docker deste servidor.".into(),
-                        fix: "Verifique o serviço Docker e o acesso ao /var/run/docker.sock no servidor.".into(),
-                    });
-                }
+                if is_windows {
+                    let git_missing = readiness
+                        .tools
+                        .iter()
+                        .find(|tool| tool.name.eq_ignore_ascii_case("git"))
+                        .is_some_and(|tool| !tool.available);
+                    if git_missing {
+                        findings.push(Finding {
+                            severity: "error",
+                            agent_id: Some(host.agent_id),
+                            agent_name: Some(host.agent_name.clone()),
+                            pool_id: None,
+                            pool_name: None,
+                            title: format!("Git ausente no servidor Windows '{}'", host.agent_name),
+                            detail:
+                                "O GitHub Actions Runner exige git.exe disponível no host Windows."
+                                    .into(),
+                            fix: "Instale o Git for Windows e reinicie o serviço do agente.".into(),
+                        });
+                    }
+                    if readiness.is_elevated == Some(true) {
+                        findings.push(Finding {
+                            severity: "warning",
+                            agent_id: Some(host.agent_id),
+                            agent_name: Some(host.agent_name.clone()),
+                            pool_id: None,
+                            pool_name: None,
+                            title: format!(
+                                "Agente Windows '{}' rodando como Administrador",
+                                host.agent_name
+                            ),
+                            detail: "Executar jobs nativos sob privilégio administrativo amplia o risco em produção."
+                                .into(),
+                            fix: "Configure o serviço Windows do netmonitor-agent para usar uma conta local dedicada sem privilégios de administrador."
+                                .into(),
+                        });
+                    }
+                } else {
+                    // 10. Docker indisponível.
+                    if !readiness.docker_available {
+                        findings.push(Finding {
+                            severity: "error",
+                            agent_id: Some(host.agent_id),
+                            agent_name: Some(host.agent_name.clone()),
+                            pool_id: None,
+                            pool_name: None,
+                            title: format!("Docker indisponível em '{}'", host.agent_name),
+                            detail: "O agente não conseguiu falar com a Engine Docker deste servidor.".into(),
+                            fix: "Verifique o serviço Docker e o acesso ao /var/run/docker.sock no servidor.".into(),
+                        });
+                    }
 
-                // 9. Imagem não liberada.
-                if !readiness.image_allowed {
-                    findings.push(Finding {
-                        severity: "error",
-                        agent_id: Some(host.agent_id),
-                        agent_name: Some(host.agent_name.clone()),
-                        pool_id: None,
-                        pool_name: None,
-                        title: format!("Imagem do runner não liberada em '{}'", host.agent_name),
-                        detail: format!(
-                            "O agente aceita apenas: {}.",
-                            readiness.allowed_images.join(", ")
-                        ),
-                        fix: format!(
-                            "Adicione a imagem em AGENT_RUNNER_IMAGES (ex.: AGENT_RUNNER_IMAGES={DEFAULT_RUNNER_IMAGE}) no ambiente do agente e reinicie-o."
-                        ),
-                    });
+                    // 9. Imagem não liberada.
+                    if !readiness.image_allowed {
+                        findings.push(Finding {
+                            severity: "error",
+                            agent_id: Some(host.agent_id),
+                            agent_name: Some(host.agent_name.clone()),
+                            pool_id: None,
+                            pool_name: None,
+                            title: format!("Imagem do runner não liberada em '{}'", host.agent_name),
+                            detail: format!(
+                                "O agente aceita apenas: {}.",
+                                readiness.allowed_images.join(", ")
+                            ),
+                            fix: format!(
+                                "Adicione a imagem em AGENT_RUNNER_IMAGES (ex.: AGENT_RUNNER_IMAGES={DEFAULT_RUNNER_IMAGE}) no ambiente do agente e reinicie-o."
+                            ),
+                        });
+                    }
                 }
 
                 // 5. Teto local do agente menor que o limite da central.
@@ -386,7 +455,9 @@ mod tests {
             agent_name: "srv-2-mini-dell".into(),
             local,
             online: true,
+            os: Some("linux".into()),
             allows_runner: true,
+            allows_runner_native: false,
             refused_protocol: None,
             agent_version: Some("v1.0.23".into()),
             limits: HostLimits {
@@ -534,5 +605,47 @@ mod tests {
         assert!(f3
             .iter()
             .any(|f| f.pool_id == Some(9) && f.fix.contains("resume_pool")));
+    }
+
+    #[test]
+    fn host_windows_nativo_nao_acusa_falta_de_docker_e_checa_runner_native_git_e_elevacao() {
+        let win = HostFacts {
+            agent_id: 9,
+            agent_name: "win-vm".into(),
+            local: false,
+            online: true,
+            os: Some("windows".into()),
+            allows_runner: false,
+            allows_runner_native: true,
+            refused_protocol: None,
+            agent_version: Some("v1.0.30".into()),
+            limits: HostLimits {
+                max_runners: 2,
+                limits: RunnerLimits::default(),
+            },
+            live: 0,
+            desired: 1,
+            agent: Some(Ok(RunnerReadiness {
+                docker_available: false,
+                image_allowed: false,
+                max_runners: 2,
+                running: 0,
+                os: "windows".into(),
+                runtime: RunnerRuntime::Native,
+                is_elevated: Some(true),
+                tools: vec![agent_protocol::docker::ci_runners::RunnerToolStatus {
+                    name: "git".into(),
+                    available: false,
+                    version: None,
+                    path: None,
+                }],
+                ..Default::default()
+            })),
+        };
+        let findings = diagnose(&[win], &[]);
+        assert!(!findings.iter().any(|f| f.title.contains("Docker")));
+        assert!(!findings.iter().any(|f| f.title.contains("Imagem")));
+        assert!(findings.iter().any(|f| f.title.contains("Git ausente")));
+        assert!(findings.iter().any(|f| f.title.contains("Administrador")));
     }
 }

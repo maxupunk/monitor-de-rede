@@ -89,9 +89,11 @@ async fn create(
         AuditAction::Create,
         (row.id, &row.name),
         format!(
-            "Pool de runners do GitHub '{}' criado para {} com {} runner(s){public}",
+            "Pool de runners do GitHub '{}' criado para {} (runtime {}, escala {}, até {} runner(s)){public}",
             row.name,
             row.repository.as_deref().unwrap_or_default(),
+            row.runtime,
+            row.scaling_mode,
             row.desired_runners
         ),
     )
@@ -114,9 +116,10 @@ async fn update(
         AuditAction::Update,
         (row.id, &row.name),
         format!(
-            "Pool de runners do GitHub '{}' atualizado: {} runner(s), {}",
+            "Pool de runners do GitHub '{}' atualizado: {} runner(s), escala {}, {}",
             row.name,
             row.desired_runners,
+            row.scaling_mode,
             if row.enabled { "ativo" } else { "pausado" }
         ),
     )

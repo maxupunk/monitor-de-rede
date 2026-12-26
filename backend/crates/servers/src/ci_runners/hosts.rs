@@ -471,4 +471,21 @@ mod tests {
         assert_eq!(budget(2, 5), 0);
         assert_eq!(budget(0, 0), 0);
     }
+
+    #[test]
+    fn host_view_expoe_os_e_capacidades_docker_e_nativa() {
+        let win_agent = crate::views::ci_runners::PoolAgent {
+            name: "win-build".into(),
+            online: true,
+            os: Some("windows".into()),
+            supports_docker: false,
+            supports_native: true,
+            tools: Vec::new(),
+        };
+        let view = RunnerHostView::new(7, &win_agent, &HostLimits::default(), None, 0, 1);
+        assert_eq!(view.os.as_deref(), Some("windows"));
+        assert!(!view.supports_docker);
+        assert!(view.supports_native);
+        assert!(view.tools.is_empty());
+    }
 }

@@ -20,6 +20,7 @@ use sea_orm::ConnectionTrait;
 use serde::Deserialize;
 use serde_yaml_ng::Value as YamlValue;
 
+use agent_protocol::docker::ci_runners::RunnerRuntime;
 use netmonitor_core::{
     models::ci_runner_pools,
     shared::errors::{AppError, AppResult},
@@ -292,7 +293,104 @@ fn detect_job_hint(job: &serde_yaml_ng::Mapping) -> Option<String> {
     (!hints.is_empty()).then(|| hints.join(" "))
 }
 
-fn label_matches_pool(label: &str, pool_labels: &[String], is_self_hosted: bool) -> bool {
+fn detect_windows_job_hint(job: &serde_yaml_ng::Mapping) -> Option<String> {
+    let steps = job.get("steps").and_then(YamlValue::as_sequence)?;
+    let mut uses_flutter = false;
+    let mut uses_msix = false;
+    let mut uses_msvc_cmake = false;
+    let mut uses_rust = false;
+    let mut uses_dotnet = false;
+    let mut uses_gh = false;
+
+    for step in steps {
+        let Some(map) = step.as_mapping() else {
+            continue;
+        };
+        if let Some(uses) = map.get("uses").and_then(YamlValue::as_str) {
+            let lower = uses.to_ascii_lowercase();
+            if lower.contains("flutter-action") || lower.contains("setup-flutter") {
+                uses_flutter = true;
+            }
+            if lower.contains("setup-msbuild") || lower.contains("ilammy/msvc-dev-cmd") {
+                uses_msvc_cmake = true;
+            }
+            if lower.contains("rust-toolchain") || lower.contains("cargo") {
+                uses_rust = true;
+            }
+            if lower.contains("setup-dotnet") {
+                uses_dotnet = true;
+            }
+        }
+        if let Some(run) = map.get("run").and_then(YamlValue::as_str) {
+            let lower = run.to_ascii_lowercase();
+            if lower.contains("flutter ") {
+                uses_flutter = true;
+            }
+            if lower.contains("msix") {
+                uses_msix = true;
+            }
+            if lower.contains("cmake")
+                || lower.contains("msbuild")
+                || lower.contains("vsdevcmd")
+                || lower.contains("vcvars")
+            {
+                uses_msvc_cmake = true;
+            }
+            if lower.contains("cargo ") || lower.contains("rustup") {
+                uses_rust = true;
+            }
+            if lower.contains("dotnet ") {
+                uses_dotnet = true;
+            }
+            if run.lines().any(|line| {
+                let t = line.trim();
+                !t.starts_with('#')
+                    && (t.starts_with("gh ")
+                        || t.contains(" gh ")
+                        || t.contains("| gh ")
+                        || t.contains("&& gh "))
+            }) {
+                uses_gh = true;
+            }
+        }
+    }
+
+    let mut hints = Vec::new();
+    if uses_flutter || uses_msix {
+        hints.push(
+            "Usa Flutter Windows/MSIX: garanta Visual Studio Build Tools (Desenvolvimento para \
+             desktop com C++), CMake e cache de ferramentas (PUB_CACHE) habilitado no pool para \
+             acelerar builds.",
+        );
+    } else if uses_msvc_cmake {
+        hints.push(
+            "Usa Visual Studio/CMake: confirme VS Build Tools e CMake detectados na prontidão do \
+             servidor Windows.",
+        );
+    }
+    if uses_rust {
+        hints.push(
+            "Usa Rust no Windows: confirme Visual Studio Build Tools (MSVC) e rustup instalados \
+             no servidor.",
+        );
+    }
+    if uses_dotnet {
+        hints.push(
+            "Usa .NET: confirme que o .NET SDK requerido está instalado no servidor Windows.",
+        );
+    }
+    if uses_gh {
+        hints.push("Usa gh CLI: confirme que gh.exe está no PATH do serviço Windows.");
+    }
+    (!hints.is_empty()).then(|| hints.join(" "))
+}
+
+fn label_matches_pool(
+    label: &str,
+    pool_labels: &[String],
+    is_self_hosted: bool,
+    runtime: RunnerRuntime,
+) -> bool {
     if pool_labels
         .iter()
         .any(|pool_label| pool_label.eq_ignore_ascii_case(label))
@@ -300,22 +398,31 @@ fn label_matches_pool(label: &str, pool_labels: &[String], is_self_hosted: bool)
         return true;
     }
     if is_self_hosted {
-        if label.eq_ignore_ascii_case("linux") {
-            return true;
-        }
-        if label.eq_ignore_ascii_case("x64")
-            && pool_labels
-                .iter()
-                .any(|item| item.eq_ignore_ascii_case("linux-x64"))
-        {
-            return true;
-        }
-        if label.eq_ignore_ascii_case("arm64")
-            && pool_labels
-                .iter()
-                .any(|item| item.eq_ignore_ascii_case("linux-arm64"))
-        {
-            return true;
+        match runtime {
+            RunnerRuntime::Docker => {
+                if label.eq_ignore_ascii_case("linux") {
+                    return true;
+                }
+                if label.eq_ignore_ascii_case("x64")
+                    && pool_labels
+                        .iter()
+                        .any(|item| item.eq_ignore_ascii_case("linux-x64"))
+                {
+                    return true;
+                }
+                if label.eq_ignore_ascii_case("arm64")
+                    && pool_labels
+                        .iter()
+                        .any(|item| item.eq_ignore_ascii_case("linux-arm64"))
+                {
+                    return true;
+                }
+            }
+            RunnerRuntime::Native => {
+                if label.eq_ignore_ascii_case("windows") || label.eq_ignore_ascii_case("x64") {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -326,6 +433,7 @@ fn classify_job(
     job: &serde_yaml_ng::Mapping,
     pool_labels: &[String],
     recommended: &str,
+    runtime: RunnerRuntime,
 ) -> RunnerWorkflowJobView {
     let name = job
         .get("name")
@@ -363,7 +471,7 @@ fn classify_job(
             .map(|labels| {
                 labels
                     .into_iter()
-                    .filter(|label| !label_matches_pool(label, pool_labels, true))
+                    .filter(|label| !label_matches_pool(label, pool_labels, true, runtime))
                     .collect()
             })
             .unwrap_or_default();
@@ -409,6 +517,81 @@ fn classify_job(
             reason:
                 "Usa expressão dinâmica em runs-on (${{ ... }}): conferência manual recomendada."
                     .to_string(),
+            hint: None,
+        };
+    }
+
+    if runtime == RunnerRuntime::Native {
+        if lower.contains("ubuntu") || lower.contains("linux") {
+            return RunnerWorkflowJobView {
+                job_id: job_id.to_string(),
+                name,
+                current_runs_on,
+                classification: "github_hosted_only".to_string(),
+                reason: "Job Linux — este pool é Windows.".to_string(),
+                hint: None,
+            };
+        }
+        if lower.contains("macos") {
+            return RunnerWorkflowJobView {
+                job_id: job_id.to_string(),
+                name,
+                current_runs_on,
+                classification: "github_hosted_only".to_string(),
+                reason: "Job macOS — este pool é Windows.".to_string(),
+                hint: None,
+            };
+        }
+        if job.contains_key("services") {
+            return RunnerWorkflowJobView {
+                job_id: job_id.to_string(),
+                name,
+                current_runs_on,
+                classification: "github_hosted_only".to_string(),
+                reason: "Usa services: (containers Docker auxiliares) — indisponível no runner \
+                         nativo Windows."
+                    .to_string(),
+                hint: None,
+            };
+        }
+        if job.contains_key("container") {
+            return RunnerWorkflowJobView {
+                job_id: job_id.to_string(),
+                name,
+                current_runs_on,
+                classification: "github_hosted_only".to_string(),
+                reason: "Usa container: — indisponível no runner nativo Windows.".to_string(),
+                hint: None,
+            };
+        }
+        if job_uses_docker_in_steps(job) {
+            return RunnerWorkflowJobView {
+                job_id: job_id.to_string(),
+                name,
+                current_runs_on,
+                classification: "github_hosted_only".to_string(),
+                reason: "Usa Docker (build/run/compose/buildx) — mantido fora do runner nativo \
+                         Windows."
+                    .to_string(),
+                hint: None,
+            };
+        }
+        if lower.contains("windows") {
+            return RunnerWorkflowJobView {
+                job_id: job_id.to_string(),
+                name,
+                current_runs_on,
+                classification: "ready_to_migrate".to_string(),
+                reason: format!("Job Windows compatível: pronto para `{recommended}`."),
+                hint: detect_windows_job_hint(job),
+            };
+        }
+        return RunnerWorkflowJobView {
+            job_id: job_id.to_string(),
+            name,
+            current_runs_on,
+            classification: "github_hosted_only".to_string(),
+            reason: "Job Linux/macOS ou runner personalizado — este pool é Windows.".to_string(),
             hint: None,
         };
     }
@@ -481,13 +664,26 @@ fn classify_job(
     }
 }
 
-/// Analisa um arquivo `.github/workflows/*.yml`/`.yaml` e classifica cada job
-/// como `uses_runner`, `ready_to_migrate` ou `github_hosted_only`.
+/// Analisa um arquivo `.github/workflows/*.yml`/`.yaml` para um pool Docker
+/// (Linux) e classifica cada job como `uses_runner`, `ready_to_migrate` ou
+/// `github_hosted_only`.
 #[must_use]
 pub fn analyze_workflow(
     path: &str,
     content: &str,
     pool_labels: &[String],
+) -> RunnerWorkflowFileView {
+    analyze_workflow_for_runtime(path, content, pool_labels, RunnerRuntime::Docker)
+}
+
+/// Analisa um arquivo `.github/workflows/*.yml`/`.yaml` considerando o runtime
+/// do pool (`Docker` = Linux, `Native` = Windows).
+#[must_use]
+pub fn analyze_workflow_for_runtime(
+    path: &str,
+    content: &str,
+    pool_labels: &[String],
+    runtime: RunnerRuntime,
 ) -> RunnerWorkflowFileView {
     let Ok(root) = serde_yaml_ng::from_str::<YamlValue>(content) else {
         return RunnerWorkflowFileView {
@@ -502,7 +698,7 @@ pub fn analyze_workflow(
         };
     };
 
-    let recommended = recommended_runs_on(pool_labels);
+    let recommended = recommended_runs_on(pool_labels, runtime);
     let mut jobs = Vec::with_capacity(jobs_map.len());
     for (key, value) in jobs_map {
         let Some(job_id) = key.as_str() else {
@@ -511,7 +707,13 @@ pub fn analyze_workflow(
         let Some(job_map) = value.as_mapping() else {
             continue;
         };
-        jobs.push(classify_job(job_id, job_map, pool_labels, &recommended));
+        jobs.push(classify_job(
+            job_id,
+            job_map,
+            pool_labels,
+            &recommended,
+            runtime,
+        ));
     }
 
     RunnerWorkflowFileView {
@@ -546,6 +748,16 @@ fn is_self_hosted_job(job: &GitHubRunJob) -> bool {
 /// GitHub-hosted e quais rótulos pedidos não casam com o pool.
 #[must_use]
 pub fn summarize_run_jobs(jobs: &[GitHubRunJob], pool_labels: &[String]) -> RunJobsSummary {
+    summarize_run_jobs_for_runtime(jobs, pool_labels, RunnerRuntime::Docker)
+}
+
+/// Como [`summarize_run_jobs`], ciente da plataforma do pool.
+#[must_use]
+pub fn summarize_run_jobs_for_runtime(
+    jobs: &[GitHubRunJob],
+    pool_labels: &[String],
+    runtime: RunnerRuntime,
+) -> RunJobsSummary {
     let mut jobs_on_self_hosted = 0;
     let mut jobs_on_github_hosted = 0;
     let mut unmatched_labels = Vec::new();
@@ -562,7 +774,8 @@ pub fn summarize_run_jobs(jobs: &[GitHubRunJob], pool_labels: &[String]) -> RunJ
         }
         for label in &job.labels {
             let trimmed = label.trim();
-            if trimmed.is_empty() || label_matches_pool(trimmed, pool_labels, self_hosted) {
+            if trimmed.is_empty() || label_matches_pool(trimmed, pool_labels, self_hosted, runtime)
+            {
                 continue;
             }
             let key = trimmed.to_ascii_lowercase();
@@ -591,6 +804,7 @@ fn short_sha(sha: &str) -> String {
 fn workflow_self_hosted_missing_labels(
     workflows: &[RunnerWorkflowFileView],
     pool_labels: &[String],
+    runtime: RunnerRuntime,
 ) -> Vec<String> {
     let mut missing = Vec::new();
     let mut seen = HashSet::new();
@@ -610,7 +824,7 @@ fn workflow_self_hosted_missing_labels(
                 let label = part.trim();
                 if label.is_empty()
                     || label.contains('=')
-                    || label_matches_pool(label, pool_labels, true)
+                    || label_matches_pool(label, pool_labels, true, runtime)
                 {
                     continue;
                 }
@@ -634,6 +848,33 @@ pub fn summarize_diagnosis(
     workflows_error: Option<&str>,
     runs_error: Option<&str>,
 ) -> DiagnosisSummary {
+    summarize_diagnosis_for_runtime(
+        pool_labels,
+        recommended,
+        workflows,
+        recent_runs,
+        workflows_error,
+        runs_error,
+        RunnerRuntime::Docker,
+    )
+}
+
+/// Como [`summarize_diagnosis`], adaptando a plataforma do pool (`Linux` vs
+/// `Windows`).
+#[must_use]
+pub fn summarize_diagnosis_for_runtime(
+    pool_labels: &[String],
+    recommended: &str,
+    workflows: &[RunnerWorkflowFileView],
+    recent_runs: &[RunnerRecentRunView],
+    workflows_error: Option<&str>,
+    runs_error: Option<&str>,
+    runtime: RunnerRuntime,
+) -> DiagnosisSummary {
+    let platform = match runtime {
+        RunnerRuntime::Native => "Windows",
+        RunnerRuntime::Docker => "Linux",
+    };
     if workflows_error.is_some() && runs_error.is_some() {
         return DiagnosisSummary {
             severity: "warning".to_string(),
@@ -659,14 +900,13 @@ pub fn summarize_diagnosis(
         }
     }
 
-    let missing_workflow_labels = workflow_self_hosted_missing_labels(workflows, pool_labels);
+    let missing_workflow_labels =
+        workflow_self_hosted_missing_labels(workflows, pool_labels, runtime);
     let latest_run = recent_runs.first();
 
     // 1. Execução recente já usou runner self-hosted.
     if let Some(run) = latest_run {
         if run.jobs_on_self_hosted > 0 {
-            // Se todos os jobs self-hosted parecem presos/incompatíveis com os rótulos do pool
-            // (ex.: workflow pede [self-hosted, gpu] num pool linux-x64), avisar explicitamente.
             if !missing_workflow_labels.is_empty()
                 && run.status != "completed"
                 && run.unmatched_labels.iter().any(|label| {
@@ -692,7 +932,7 @@ pub fn summarize_diagnosis(
 
             let extra = if ready_to_migrate_jobs > 0 {
                 format!(
-                    " Ainda há {ready_to_migrate_jobs} job(s) Linux nos workflows que podem \
+                    " Ainda há {ready_to_migrate_jobs} job(s) {platform} nos workflows que podem \
                      migrar para `{recommended}`."
                 )
             } else {
@@ -725,7 +965,7 @@ pub fn summarize_diagnosis(
         };
     }
 
-    // 3. Workflows não usam self-hosted e existem jobs Linux prontos para migrar.
+    // 3. Workflows não usam self-hosted e existem jobs elegíveis prontos para migrar.
     if uses_runner_jobs == 0 && ready_to_migrate_jobs > 0 {
         let run_context = latest_run
             .filter(|run| run.jobs_on_github_hosted > 0)
@@ -746,7 +986,7 @@ pub fn summarize_diagnosis(
             severity: "warning".to_string(),
             title: "Nenhum workflow usa este runner ainda".to_string(),
             detail: format!(
-                "{run_context}Há {ready_to_migrate_jobs} job(s) Linux prontos para migrar: \
+                "{run_context}Há {ready_to_migrate_jobs} job(s) {platform} prontos para migrar: \
                  troque `runs-on` para `{recommended}`."
             ),
         };
@@ -795,7 +1035,7 @@ pub fn summarize_diagnosis(
                 title: "Última execução rodou apenas no GitHub-hosted".to_string(),
                 detail: format!(
                     "A última execução ({}, {}) rodou {} job(s) no GitHub-hosted{labels_hint}. \
-                     Ajuste `runs-on` para `{recommended}` nos jobs Linux.",
+                     Ajuste `runs-on` para `{recommended}` nos jobs {platform}.",
                     run.workflow_name, run.head_sha, run.jobs_on_github_hosted
                 ),
             };
@@ -805,7 +1045,7 @@ pub fn summarize_diagnosis(
             title: "Sem execuções recentes para diagnosticar".to_string(),
             detail: format!(
                 "Não foi possível ler os workflows e ainda não há execuções recentes no Actions. \
-                 Use `{recommended}` nos jobs Linux."
+                 Use `{recommended}` nos jobs {platform}."
             ),
         };
     }
@@ -822,14 +1062,18 @@ pub fn summarize_diagnosis(
         };
     }
 
-    // 7. Só jobs que exigem GitHub-hosted (Docker, services:, Windows, macOS).
+    // 7. Só jobs que exigem outra plataforma ou GitHub-hosted.
     if github_hosted_only_jobs > 0 {
+        let incompatible = match runtime {
+            RunnerRuntime::Native => "Linux, macOS, Docker, services: ou expressão dinâmica",
+            RunnerRuntime::Docker => "Docker, services:, Windows, macOS ou expressão dinâmica",
+        };
         return DiagnosisSummary {
             severity: "info".to_string(),
             title: "Todos os jobs atuais exigem GitHub-hosted".to_string(),
             detail: format!(
-                "Os {github_hosted_only_jobs} job(s) encontrados dependem de Docker, services:, \
-                 Windows, macOS ou expressão dinâmica — por isso este runner permanece ocioso."
+                "Os {github_hosted_only_jobs} job(s) encontrados dependem de {incompatible} — \
+                 por isso este runner permanece ocioso."
             ),
         };
     }
@@ -839,7 +1083,7 @@ pub fn summarize_diagnosis(
         title: "Nenhum job encontrado nos workflows".to_string(),
         detail: format!(
             "Os arquivos em `.github/workflows` não definem jobs elegíveis. Adicione \
-             `{recommended}` aos jobs Linux que devem rodar neste pool."
+             `{recommended}` aos jobs {platform} que devem rodar neste pool."
         ),
     }
 }
@@ -861,6 +1105,7 @@ pub async fn inspect_workflows(
     client: &Client,
     repository: &str,
     pool_labels: &[String],
+    runtime: RunnerRuntime,
 ) -> Result<Vec<RunnerWorkflowFileView>, GitHubError> {
     let repo: RepoInfo = client.get(&format!("/repos/{repository}")).await?;
     let ref_query = encode(&repo.default_branch);
@@ -884,7 +1129,12 @@ pub async fn inspect_workflows(
             ))
             .await?
         {
-            out.push(analyze_workflow(&entry.path, &content, pool_labels));
+            out.push(analyze_workflow_for_runtime(
+                &entry.path,
+                &content,
+                pool_labels,
+                runtime,
+            ));
         }
     }
     Ok(out)
@@ -900,6 +1150,7 @@ pub async fn inspect_recent_runs(
     client: &Client,
     repository: &str,
     pool_labels: &[String],
+    runtime: RunnerRuntime,
 ) -> Result<Vec<RunnerRecentRunView>, GitHubError> {
     let response: WorkflowRunsResponse = client
         .get(&format!(
@@ -915,7 +1166,7 @@ pub async fn inspect_recent_runs(
                 run.id
             ))
             .await?;
-        let summary = summarize_run_jobs(&jobs_response.jobs, pool_labels);
+        let summary = summarize_run_jobs_for_runtime(&jobs_response.jobs, pool_labels, runtime);
         out.push(RunnerRecentRunView {
             id: run.id,
             workflow_name: run
@@ -947,25 +1198,46 @@ pub async fn diagnose_with_client(
     pool_name: &str,
     pool_labels: &[String],
 ) -> RunnerPoolDiagnosticsView {
-    let recommended = recommended_runs_on(pool_labels);
+    diagnose_with_client_for_runtime(
+        client,
+        repository,
+        pool_name,
+        pool_labels,
+        RunnerRuntime::Docker,
+    )
+    .await
+}
+
+/// Como [`diagnose_with_client`], ciente da plataforma do pool (`Docker` vs
+/// `Native`).
+#[must_use]
+pub async fn diagnose_with_client_for_runtime(
+    client: &Client,
+    repository: &str,
+    pool_name: &str,
+    pool_labels: &[String],
+    runtime: RunnerRuntime,
+) -> RunnerPoolDiagnosticsView {
+    let recommended = recommended_runs_on(pool_labels, runtime);
     let (workflows, workflows_error) =
-        match inspect_workflows(client, repository, pool_labels).await {
+        match inspect_workflows(client, repository, pool_labels, runtime).await {
             Ok(list) => (list, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
-    let (recent_runs, runs_error) = match inspect_recent_runs(client, repository, pool_labels).await
-    {
-        Ok(list) => (list, None),
-        Err(error) => (Vec::new(), Some(error.to_string())),
-    };
+    let (recent_runs, runs_error) =
+        match inspect_recent_runs(client, repository, pool_labels, runtime).await {
+            Ok(list) => (list, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
 
-    let summary = summarize_diagnosis(
+    let summary = summarize_diagnosis_for_runtime(
         pool_labels,
         &recommended,
         &workflows,
         &recent_runs,
         workflows_error.as_deref(),
         runs_error.as_deref(),
+        runtime,
     );
 
     RunnerPoolDiagnosticsView {
@@ -1005,20 +1277,22 @@ pub async fn diagnose_pool<C: ConnectionTrait>(
     let pool = pools::find(db, pool_id).await?;
     let repository = pool_repository(&pool)?;
     let connection = connections::find(db, pool.github_connection_id).await?;
-    let pool_labels = pools::full_labels(&pools::stored_labels(&pool));
-    let recommended = recommended_runs_on(&pool_labels);
+    let runtime = RunnerRuntime::parse(&pool.runtime).unwrap_or(RunnerRuntime::Docker);
+    let pool_labels = pools::full_labels_for(runtime, &pools::stored_labels(&pool));
+    let recommended = recommended_runs_on(&pool_labels, runtime);
 
     let client = match access::runner_read_client(&connection, &repository).await {
         Ok(client) => client,
         Err(error) => {
             let message = error.to_string();
-            let summary = summarize_diagnosis(
+            let summary = summarize_diagnosis_for_runtime(
                 &pool_labels,
                 &recommended,
                 &[],
                 &[],
                 Some(&message),
                 Some(&message),
+                runtime,
             );
             return Ok(RunnerPoolDiagnosticsView {
                 repository,
@@ -1036,7 +1310,10 @@ pub async fn diagnose_pool<C: ConnectionTrait>(
         }
     };
 
-    Ok(diagnose_with_client(&client, &repository, &pool.name, &pool_labels).await)
+    Ok(
+        diagnose_with_client_for_runtime(&client, &repository, &pool.name, &pool_labels, runtime)
+            .await,
+    )
 }
 
 #[cfg(test)]
@@ -1163,7 +1440,7 @@ jobs:
     #[test]
     fn diagnostico_consolidado_cobre_cenarios_principais() {
         let labels = default_labels();
-        let recommended = recommended_runs_on(&labels);
+        let recommended = recommended_runs_on(&labels, RunnerRuntime::Docker);
 
         // 1. Ocioso porque último run pediu ubuntu-latest e há jobs prontos para migrar.
         let workflows_ready = vec![RunnerWorkflowFileView {
@@ -1354,5 +1631,76 @@ jobs:
         assert_eq!(partial.workflows.len(), 1);
         assert!(partial.recent_runs.is_empty());
         assert_eq!(partial.diagnosis_severity, "warning");
+    }
+
+    #[test]
+    fn workflow_flutter_windows_em_pool_windows_nativo_e_pronto_para_migrar() {
+        let yaml = r#"
+name: Windows Desktop
+on: [push]
+jobs:
+  flutter_win:
+    name: Flutter Windows MSIX
+    runs-on: windows-latest
+    steps:
+      - uses: subosito/flutter-action@v2
+      - run: flutter build windows --release
+      - run: dart run msix:create
+  win_already:
+    runs-on: [self-hosted, windows, netmonitor]
+    steps:
+      - run: cmake --version
+  linux_job:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test
+  mac_job:
+    runs-on: macos-14
+    steps:
+      - run: echo mac
+"#;
+        let win_labels = vec![
+            "self-hosted".to_string(),
+            "netmonitor".to_string(),
+            "windows".to_string(),
+        ];
+        let result = analyze_workflow_for_runtime(
+            ".github/workflows/windows.yml",
+            yaml,
+            &win_labels,
+            RunnerRuntime::Native,
+        );
+        let by_id = |id: &str| {
+            result
+                .jobs
+                .iter()
+                .find(|job| job.job_id == id)
+                .expect("job")
+        };
+
+        let flutter = by_id("flutter_win");
+        assert_eq!(flutter.classification, "ready_to_migrate");
+        assert!(
+            flutter
+                .reason
+                .contains("runs-on: [self-hosted, windows, netmonitor]"),
+            "{}",
+            flutter.reason
+        );
+        let hint = flutter.hint.as_deref().unwrap_or("");
+        assert!(hint.contains("Flutter Windows"), "{hint}");
+        assert!(hint.contains("Visual Studio"), "{hint}");
+
+        let already = by_id("win_already");
+        assert_eq!(already.classification, "uses_runner");
+        assert!(already.hint.is_none());
+
+        let linux = by_id("linux_job");
+        assert_eq!(linux.classification, "github_hosted_only");
+        assert!(linux.reason.contains("Windows"), "{}", linux.reason);
+
+        let mac = by_id("mac_job");
+        assert_eq!(mac.classification, "github_hosted_only");
+        assert!(mac.reason.contains("Windows"), "{}", mac.reason);
     }
 }

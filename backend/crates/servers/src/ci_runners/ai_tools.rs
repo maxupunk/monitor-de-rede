@@ -69,12 +69,18 @@ fn opt_float(args: &ToolArgs, key: &str) -> Option<f64> {
 
 fn readiness_json(readiness: &RunnerReadiness) -> Value {
     json!({
+        "runtime": readiness.runtime,
+        "os": readiness.os,
         "maxRunners": readiness.max_runners,
         "running": readiness.running,
         "cpus": readiness.limits.cpus,
         "memory": readiness.limits.memory,
         "imageAllowed": readiness.image_allowed,
         "dockerAvailable": readiness.docker_available,
+        "tools": readiness.tools,
+        "isElevated": readiness.is_elevated,
+        "runnerBinaryReady": readiness.runner_binary_ready,
+        "runnerBinaryVersion": readiness.runner_binary_version,
         "warnings": readiness.warnings,
     })
 }
@@ -85,6 +91,11 @@ fn pool_summary_json(pool: &RunnerPoolView) -> Value {
         "name": pool.name,
         "agentId": pool.agent_id,
         "repository": pool.repository,
+        "runtime": pool.runtime,
+        "scalingMode": pool.scaling_mode,
+        "queuedJobs": pool.queued_jobs,
+        "hostOs": pool.host_os,
+        "fullLabels": pool.full_labels,
         "status": pool.status,
         "enabled": pool.enabled,
         "desiredRunners": pool.desired_runners,
@@ -200,14 +211,22 @@ impl AiToolHandler for CiRunnerStatus {
             let allows_runner = session
                 .as_ref()
                 .is_some_and(|session| session.allows(Permission::Runner));
-            let should_probe = live
+            let allows_runner_native = session
+                .as_ref()
+                .is_some_and(|session| session.allows(Permission::RunnerNative));
+            let is_windows = pools::is_windows_os(host.os.as_deref());
+            let should_probe_native = live && online && is_windows && allows_runner_native;
+            let should_probe_docker = live
                 && online
+                && !is_windows
                 && allows_runner
                 && (target_agent_id.is_some()
                     || agents_with_pools.contains(&host.agent_id)
                     || allows_runner);
 
-            let live_readiness = if should_probe {
+            let live_readiness = if should_probe_native {
+                Some(readiness::native_host_facts(ctx, host.agent_id).await)
+            } else if should_probe_docker {
                 let image = image_by_agent
                     .get(&host.agent_id)
                     .map_or(default_image.as_str(), String::as_str);
@@ -216,10 +235,10 @@ impl AiToolHandler for CiRunnerStatus {
                 None
             };
 
-            let (agent_ceiling, agent_error) = match &live_readiness {
-                Some(Ok(report)) => (Some(readiness_json(report)), None),
-                Some(Err(err)) => (None, Some(err.clone())),
-                None => (None, None),
+            let (agent_ceiling, agent_error, live_tools) = match &live_readiness {
+                Some(Ok(report)) => (Some(readiness_json(report)), None, report.tools.clone()),
+                Some(Err(err)) => (None, Some(err.clone()), host.tools.clone()),
+                None => (None, None, host.tools.clone()),
             };
 
             let mut entry = json!({
@@ -227,6 +246,10 @@ impl AiToolHandler for CiRunnerStatus {
                 "name": host.agent_name,
                 "local": local,
                 "online": online,
+                "os": host.os,
+                "supportsDocker": host.supports_docker,
+                "supportsNative": host.supports_native,
+                "tools": live_tools,
                 "agentVersion": agent_version,
                 "refusedProtocol": refused_protocol,
                 "limits": {
@@ -249,6 +272,7 @@ impl AiToolHandler for CiRunnerStatus {
             let relevant = target_agent_id.is_some()
                 || agents_with_pools.contains(&host.agent_id)
                 || allows_runner
+                || allows_runner_native
                 || refused_protocol.is_some();
             if relevant {
                 host_facts.push(HostFacts {
@@ -256,7 +280,9 @@ impl AiToolHandler for CiRunnerStatus {
                     agent_name: host.agent_name.clone(),
                     local,
                     online,
+                    os: host.os.clone(),
                     allows_runner,
+                    allows_runner_native,
                     refused_protocol,
                     agent_version: probe.and_then(|item| item.version.clone()),
                     limits: hosts::HostLimits {
@@ -383,7 +409,7 @@ impl AiToolHandler for CiRunnerAction {
     }
 
     fn description(&self) -> &'static str {
-        "Configura runners do GitHub (admin): 'set_host_limits' (agentId, maxRunners 0-32, cpus?, memory?), 'update_pool' (poolId, desiredRunners?, cpus?, memory?, enabled?), 'resume_pool' (poolId, limpa erro e retoma) ou 'stop_runner' (poolId, runnerId)."
+        "Configura runners do GitHub (admin): 'set_host_limits' (agentId, maxRunners 0-32, cpus?, memory?), 'update_pool' (poolId, desiredRunners?, cpus?, memory?, enabled?, scalingMode?), 'resume_pool' (poolId, limpa erro e retoma) ou 'stop_runner' (poolId, runnerId)."
     }
 
     fn parameters(&self) -> Value {
@@ -398,7 +424,8 @@ impl AiToolHandler for CiRunnerAction {
                 "desiredRunners": { "type": "integer", "description": "Quantidade desejada de runners no pool (update_pool)" },
                 "cpus": { "type": "number", "description": "vCPUs por runner (set_host_limits, update_pool)" },
                 "memory": { "type": "string", "description": "Memória Docker, ex.: 4g, 2048m (set_host_limits, update_pool)" },
-                "enabled": { "type": "boolean", "description": "Ativar ou pausar o pool (update_pool)" }
+                "enabled": { "type": "boolean", "description": "Ativar ou pausar o pool (update_pool)" },
+                "scalingMode": { "type": "string", "enum": ["fixed", "on_demand"], "description": "Modo de escala do pool: 'fixed' ou 'on_demand' (update_pool)" }
             },
             "required": ["action"]
         })
@@ -511,6 +538,7 @@ impl AiToolHandler for CiRunnerAction {
                     cpus: opt_float(args, "cpus"),
                     memory: args.text("memory"),
                     enabled: opt_bool(args, "enabled"),
+                    scaling_mode: args.text("scalingMode"),
                     ..Default::default()
                 };
                 let row = pools::update(&ctx.db, pool_id, &patch).await?;
@@ -708,6 +736,8 @@ mod tests {
             memory: Some("4g".into()),
             tool_cache: false,
             acknowledge_public: true,
+            runtime: None,
+            scaling_mode: None,
         })
         .expect("rascunho");
         pools::create(&ctx.db, &draft, false, None, Some("Max"))
@@ -804,6 +834,21 @@ mod tests {
         assert_eq!(resumed.data["status"], "starting");
         assert_eq!(resumed.data["enabled"], true);
         assert!(resumed.data["lastError"].is_null());
+
+        // Alterna scalingMode via ci_runner_action.
+        let switched = CiRunnerAction
+            .execute(
+                &ctx,
+                &ToolArgs::from_value(json!({
+                    "action": "update_pool",
+                    "poolId": pool.id,
+                    "scalingMode": "on_demand"
+                }))
+                .with_actor(actor(admin.id)),
+            )
+            .await
+            .expect("scalingMode");
+        assert_eq!(switched.data["scalingMode"], "on_demand");
     }
 
     #[tokio::test]
@@ -822,6 +867,10 @@ mod tests {
         assert!(out.data["centralVersion"].is_string());
         assert_eq!(out.data["hosts"].as_array().unwrap().len(), 1);
         assert_eq!(out.data["pools"].as_array().unwrap().len(), 2);
+        assert_eq!(out.data["pools"][0]["runtime"], "docker");
+        assert_eq!(out.data["pools"][0]["scalingMode"], "fixed");
+        assert_eq!(out.data["pools"][0]["queuedJobs"], 0);
+        assert!(out.data["hosts"][0]["tools"].is_array());
         let findings = out.data["findings"].as_array().expect("findings");
         assert!(
             findings.iter().any(|f| f["title"]
