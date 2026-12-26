@@ -916,7 +916,7 @@
           "type": "function",
           "function": {
             "name": "ci_runner_action",
-            "description": "Configura runners do GitHub (admin): 'set_host_limits' (agentId, maxRunners 0-32, cpus?, memory?), 'update_pool' (poolId, desiredRunners?, cpus?, memory?, enabled?), 'resume_pool' (poolId, limpa erro e retoma) ou 'stop_runner' (poolId, runnerId).",
+            "description": "Configura runners do GitHub (admin): 'set_host_limits' (agentId, maxRunners 0-32, cpus?, memory?), 'update_pool' (poolId, desiredRunners?, cpus?, memory?, enabled?, scalingMode?), 'resume_pool' (poolId, limpa erro e retoma) ou 'stop_runner' (poolId, runnerId).",
             "parameters": {
               "properties": {
                 "action": {
@@ -959,6 +959,14 @@
                 "runnerId": {
                   "description": "Id do runner vivo a parar (stop_runner)",
                   "type": "integer"
+                },
+                "scalingMode": {
+                  "description": "Modo de escala do pool: 'fixed' ou 'on_demand' (update_pool)",
+                  "enum": [
+                    "fixed",
+                    "on_demand"
+                  ],
+                  "type": "string"
                 }
               },
               "required": [

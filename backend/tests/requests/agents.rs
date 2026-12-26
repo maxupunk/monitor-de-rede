@@ -926,7 +926,10 @@ async fn agente_do_protocolo_anterior_recebe_o_fechamento_4426() {
         .unwrap()
         .expect("fechamento com motivo");
         assert_eq!(u16::from(close.code), 4426);
-        assert_eq!(close.reason.as_str(), "protocolo 13");
+        assert_eq!(
+            close.reason.as_str(),
+            format!("protocolo {PROTOCOL_VERSION}")
+        );
         server.abort();
     })
     .await;

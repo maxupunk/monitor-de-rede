@@ -76,26 +76,8 @@ pub fn is_on_demand(pool: &ci_runner_pools::Model) -> bool {
 ///   sem duplicar rótulos (case-insensitive).
 #[must_use]
 pub fn effective_labels(runtime: &str, extra: &[String]) -> Vec<String> {
-    let base: &[&str] = match RunnerRuntime::parse(runtime) {
-        Some(RunnerRuntime::Native) => &["self-hosted", "netmonitor", "windows"],
-        Some(RunnerRuntime::Docker) | None => &["self-hosted", "netmonitor"],
-    };
-    let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(base.len() + extra.len());
-    for label in base {
-        seen.insert(label.to_ascii_lowercase());
-        out.push((*label).to_string());
-    }
-    for raw in extra {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if seen.insert(trimmed.to_ascii_lowercase()) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
+    let parsed = RunnerRuntime::parse(runtime).unwrap_or(RunnerRuntime::Docker);
+    pools::full_labels_for(parsed, extra)
 }
 
 /// Semântica exata de casamento de `runs-on` do GitHub Actions:

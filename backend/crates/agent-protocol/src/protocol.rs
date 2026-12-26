@@ -99,7 +99,7 @@ pub const PROTOCOL_VERSION: u16 = 14;
 /// de outro protocolo (ADR 031). Fica na camada do WebSocket, fora do
 /// envelope, para valer entre quaisquer duas versões: é o que o agente lê
 /// para saber que precisa se atualizar. A razão do quadro leva a versão da
-/// central (`"protocolo 13"`).
+/// central (ex.: `"protocolo 14"`).
 pub const CLOSE_OUTDATED: u16 = 4426;
 
 /// Código do quadro `Close` do WebSocket com que a central pede a um agente
