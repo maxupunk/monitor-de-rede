@@ -1,0 +1,150 @@
+---
+source: crates/nucleo/src/services/agents/install.rs
+expression: powershell_script()
+---
+# Instala o agente NetMonitor no Windows como Windows Service ou em modo console.
+# Uso:
+#   $env:AGENT_SERVER_URL = 'https://central.exemplo.com'
+#   $env:AGENT_ENROLL_CODE = '<codigo>'
+#   $env:AGENT_ALLOW = 'read,runner_native'
+#   irm "$env:AGENT_SERVER_URL/api/agents/install.ps1" | iex
+$ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($env:AGENT_SERVER_URL)) {
+    throw 'Defina $env:AGENT_SERVER_URL com o endereço da central (ex.: https://central.exemplo.com).'
+}
+
+$ServerUrl = $env:AGENT_SERVER_URL.Trim().TrimEnd('/')
+$AgentAllow = if ([string]::IsNullOrWhiteSpace($env:AGENT_ALLOW)) { 'read,runner_native' } else { $env:AGENT_ALLOW.Trim() }
+$AgentMode = if ([string]::IsNullOrWhiteSpace($env:AGENT_MODE)) { 'service' } else { $env:AGENT_MODE.Trim().ToLowerInvariant() }
+if ($AgentMode -ne 'service' -and $AgentMode -ne 'console') {
+    throw "AGENT_MODE inválido: '$AgentMode' (use 'service' ou 'console')."
+}
+
+$ServiceName = 'NetMonitorAgent'
+$ServiceAccount = if ([string]::IsNullOrWhiteSpace($env:AGENT_SERVICE_ACCOUNT)) { $null } else { $env:AGENT_SERVICE_ACCOUNT.Trim() }
+$ServicePassword = if ([string]::IsNullOrWhiteSpace($env:AGENT_SERVICE_PASSWORD)) { $null } else { $env:AGENT_SERVICE_PASSWORD }
+
+if ($AgentMode -eq 'service') {
+    $Principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Execute este PowerShell como Administrador para instalar o serviço NetMonitorAgent (ou defina $env:AGENT_MODE = "console").'
+    }
+    $InstallDir = 'C:\Program Files\NetMonitorAgent'
+    $StateDir = if ([string]::IsNullOrWhiteSpace($env:AGENT_STATE_DIR)) { 'C:\ProgramData\NetMonitorAgent' } else { $env:AGENT_STATE_DIR.Trim() }
+} else {
+    $BaseDir = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $env:LOCALAPPDATA } else { (Get-Location).Path }
+    $InstallDir = Join-Path $BaseDir 'NetMonitorAgent'
+    $StateDir = if ([string]::IsNullOrWhiteSpace($env:AGENT_STATE_DIR)) { Join-Path $InstallDir 'state' } else { $env:AGENT_STATE_DIR.Trim() }
+}
+
+$BinaryPath = Join-Path $InstallDir 'netmonitor-agent.exe'
+$DownloadTmp = "$BinaryPath.new"
+$EnvFile = Join-Path $StateDir 'agent.env'
+
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+
+$DownloadUrl = "$ServerUrl/api/agents/download/windows-x86_64"
+Write-Host "Baixando o agente (windows-x86_64) de $DownloadUrl..."
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+}
+Invoke-WebRequest -Uri $DownloadUrl -OutFile $DownloadTmp -UseBasicParsing
+
+if ($AgentMode -eq 'service') {
+    $ExistingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($ExistingService -and $ExistingService.Status -ne 'Stopped') {
+        Write-Host "Parando serviço $ServiceName para substituir o binário..."
+        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+        $ExistingService.WaitForStatus('Stopped', (New-TimeSpan -Seconds 30))
+    }
+}
+
+Move-Item -Path $DownloadTmp -Destination $BinaryPath -Force
+
+# Preserva variáveis locais customizadas (AGENT_RUNNER_MAX, AGENT_RUNNER_BIN_DIR,
+# AGENT_RUNNER_CPUS, AGENT_RUNNER_MEMORY, AGENT_DEVICE_CIDRS, etc.) ao reinstalar.
+$ManagedPattern = '^(AGENT_SERVER_URL|AGENT_ALLOW|AGENT_ENROLL_CODE|AGENT_DATABASE_TARGETS|AGENT_TOKEN|AGENT_STATE_DIR)='
+$KeepLines = @()
+if (Test-Path -LiteralPath $EnvFile) {
+    $KeepLines = Get-Content -LiteralPath $EnvFile | Where-Object {
+        $Line = $_.Trim()
+        ($Line.Length -gt 0) -and (-not $Line.StartsWith('#')) -and ($Line -notmatch $ManagedPattern)
+    }
+}
+
+$NewLines = New-Object System.Collections.Generic.List[string]
+$NewLines.Add("AGENT_SERVER_URL=$ServerUrl")
+$NewLines.Add("AGENT_ALLOW=$AgentAllow")
+$NewLines.Add("AGENT_STATE_DIR=$StateDir")
+if (-not [string]::IsNullOrWhiteSpace($env:AGENT_ENROLL_CODE)) {
+    $NewLines.Add("AGENT_ENROLL_CODE=$($env:AGENT_ENROLL_CODE.Trim())")
+}
+if (-not [string]::IsNullOrWhiteSpace($env:AGENT_DATABASE_TARGETS)) {
+    $NewLines.Add("AGENT_DATABASE_TARGETS=$($env:AGENT_DATABASE_TARGETS.Trim())")
+}
+foreach ($Line in $KeepLines) {
+    $NewLines.Add($Line)
+}
+[System.IO.File]::WriteAllLines($EnvFile, $NewLines, (New-Object System.Text.UTF8Encoding($false)))
+
+# Reinstalação com código novo: descarta credencial antiga e artefatos de
+# autoatualização para forçar o enrollment novo com o binário recém-instalado.
+if (-not [string]::IsNullOrWhiteSpace($env:AGENT_ENROLL_CODE)) {
+    Remove-Item -LiteralPath (Join-Path $StateDir 'token') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $StateDir 'update') -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $StateDir 'update-rejected') -Force -ErrorAction SilentlyContinue
+} else {
+    Remove-Item -LiteralPath (Join-Path $StateDir 'update') -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $StateDir 'update-rejected') -Force -ErrorAction SilentlyContinue
+}
+
+if ($AgentMode -eq 'console') {
+    Write-Host "Agente NetMonitor instalado em modo console em $BinaryPath."
+    Write-Host "Para iniciar agora, execute:"
+    Write-Host "  `$env:AGENT_STATE_DIR = '$StateDir'; & '$BinaryPath'"
+    return
+}
+
+$BinPathArg = "`"$BinaryPath`" --service"
+$ExistingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if (-not $ExistingService) {
+    $CreateArgs = @('create', $ServiceName, 'binPath=', $BinPathArg, 'start=', 'auto', 'DisplayName=', 'NetMonitor Agent')
+    if ($ServiceAccount) {
+        $CreateArgs += @('obj=', $ServiceAccount)
+        if ($ServicePassword) {
+            $CreateArgs += @('password=', $ServicePassword)
+        }
+    }
+    & sc.exe @CreateArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Falha ao criar o serviço $ServiceName (sc.exe saiu com $LASTEXITCODE)."
+    }
+} else {
+    $ConfigArgs = @('config', $ServiceName, 'binPath=', $BinPathArg, 'start=', 'auto', 'DisplayName=', 'NetMonitor Agent')
+    if ($ServiceAccount) {
+        $ConfigArgs += @('obj=', $ServiceAccount)
+        if ($ServicePassword) {
+            $ConfigArgs += @('password=', $ServicePassword)
+        }
+    }
+    & sc.exe @ConfigArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Falha ao reconfigurar o serviço $ServiceName (sc.exe saiu com $LASTEXITCODE)."
+    }
+}
+
+& sc.exe description $ServiceName 'Agente remoto NetMonitor (runners nativos Windows e monitoramento)' | Out-Null
+# Reinício automático em falha e no código 75 de autoatualização (ADR 034).
+& sc.exe failure $ServiceName reset= 60 actions= restart/2000/restart/5000/restart/10000 | Out-Null
+& sc.exe failureflag $ServiceName 1 | Out-Null
+
+if ($ServiceAccount) {
+    & icacls $StateDir /grant "${ServiceAccount}:(OI)(CI)M" /T /Q | Out-Null
+    & icacls $InstallDir /grant "${ServiceAccount}:(OI)(CI)M" /T /Q | Out-Null
+}
+
+Start-Service -Name $ServiceName
+Write-Host "Serviço $ServiceName instalado e iniciado. Estado: $StateDir"

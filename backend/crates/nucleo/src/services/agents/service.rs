@@ -106,6 +106,14 @@ fn agent_image() -> String {
         .unwrap_or_else(|| DEFAULT_AGENT_IMAGE.to_string())
 }
 
+/// Comandos prontos de instalação gerados pela central (Docker, systemd e PowerShell).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedInstallCommands {
+    pub docker: String,
+    pub systemd: String,
+    pub powershell: String,
+}
+
 /// Comandos de instalação exibidos uma vez, com o código embutido.
 ///
 /// O container recebe o socket do Docker, `/proc` e a raiz do host somente
@@ -118,7 +126,11 @@ fn agent_image() -> String {
 /// `AGENT_DATABASE_TARGETS`): é o operador que a escolhe na tela, e ela fica
 /// gravada no host.
 #[must_use]
-pub fn install_commands(server_url: &str, code: &str, policy: &InstallPolicy) -> (String, String) {
+pub fn install_commands(
+    server_url: &str,
+    code: &str,
+    policy: &InstallPolicy,
+) -> RenderedInstallCommands {
     let allow = policy.allow_env();
     let targets = policy.database_targets_env();
     let docker_targets = if targets.is_empty() {
@@ -130,6 +142,11 @@ pub fn install_commands(server_url: &str, code: &str, policy: &InstallPolicy) ->
         String::new()
     } else {
         format!(" AGENT_DATABASE_TARGETS={targets}")
+    };
+    let powershell_targets = if targets.is_empty() {
+        String::new()
+    } else {
+        format!("$env:AGENT_DATABASE_TARGETS = '{targets}'\n")
     };
     let image = agent_image();
     // Reinstalação: baixa antes, senão o Docker reaproveitaria a `:latest`
@@ -159,7 +176,17 @@ pub fn install_commands(server_url: &str, code: &str, policy: &InstallPolicy) ->
          sudo AGENT_SERVER_URL={server_url} AGENT_ENROLL_CODE={code} \\\n  \
          AGENT_ALLOW={allow}{systemd_targets} sh"
     );
-    (docker, systemd)
+    let powershell = format!(
+        "$env:AGENT_SERVER_URL = '{server_url}'\n\
+         $env:AGENT_ENROLL_CODE = '{code}'\n\
+         $env:AGENT_ALLOW = '{allow}'\n\
+         {powershell_targets}irm {server_url}/api/agents/install.ps1 | iex"
+    );
+    RenderedInstallCommands {
+        docker,
+        systemd,
+        powershell,
+    }
 }
 
 /// A central tem uma versão diferente para oferecer a este agente? Uma central
@@ -778,42 +805,69 @@ mod tests {
     #[serial_test::serial]
     fn comandos_de_instalacao() {
         std::env::remove_var("AGENT_IMAGE");
-        let (docker, systemd) = install_commands(
+        let RenderedInstallCommands {
+            docker,
+            systemd,
+            powershell,
+        } = install_commands(
             "http://10.8.0.1:3333",
             "nma_abc",
             &InstallPolicy::suggested(),
         );
         insta::assert_snapshot!(format!("{docker}\n\n{systemd}"));
+        assert!(powershell.contains("$env:AGENT_SERVER_URL = 'http://10.8.0.1:3333'"));
+        assert!(powershell.contains("$env:AGENT_ENROLL_CODE = 'nma_abc'"));
+        assert!(powershell.contains("irm http://10.8.0.1:3333/api/agents/install.ps1 | iex"));
+    }
+
+    #[test]
+    fn comando_powershell_com_runner_native() {
+        let policy = InstallPolicy::new(
+            &[crate::services::agents::policy::Permission::RunnerNative],
+            "",
+        )
+        .expect("policy");
+        let commands = install_commands("https://central.exemplo.com", "nma_win", &policy);
+        assert_eq!(
+            commands.powershell,
+            "$env:AGENT_SERVER_URL = 'https://central.exemplo.com'\n\
+             $env:AGENT_ENROLL_CODE = 'nma_win'\n\
+             $env:AGENT_ALLOW = 'read,runner_native'\n\
+             irm https://central.exemplo.com/api/agents/install.ps1 | iex"
+        );
     }
 
     #[test]
     #[serial_test::serial]
     fn imagem_propria_substitui_a_padrao() {
         std::env::set_var("AGENT_IMAGE", "registry.exemplo/netmonitor-agent:1.0");
-        let (docker, _) = install_commands(
+        let docker = install_commands(
             "http://10.8.0.1:3333",
             "nma_abc",
             &InstallPolicy::suggested(),
-        );
+        )
+        .docker;
         std::env::remove_var("AGENT_IMAGE");
         assert!(docker.ends_with(" registry.exemplo/netmonitor-agent:1.0; }"));
         std::env::set_var("AGENT_IMAGE", "netmonitor-agent:dev");
-        let (so_no_host, _) = install_commands(
+        let so_no_host = install_commands(
             "http://10.8.0.1:3333",
             "nma_abc",
             &InstallPolicy::suggested(),
-        );
+        )
+        .docker;
         std::env::remove_var("AGENT_IMAGE");
         assert!(!so_no_host.contains("docker pull"), "{so_no_host}");
         assert!(
             so_no_host.starts_with("docker image inspect netmonitor-agent:dev >/dev/null && { "),
             "{so_no_host}"
         );
-        let (padrao, _) = install_commands(
+        let padrao = install_commands(
             "http://10.8.0.1:3333",
             "nma_abc",
             &InstallPolicy::suggested(),
-        );
+        )
+        .docker;
         assert!(padrao.ends_with(&format!(" {DEFAULT_AGENT_IMAGE}; }}")));
     }
 
@@ -822,11 +876,12 @@ mod tests {
     #[serial_test::serial]
     fn download_que_falha_nao_remove_o_agente_em_uso() {
         std::env::remove_var("AGENT_IMAGE");
-        let (docker, _) = install_commands(
+        let docker = install_commands(
             "http://10.8.0.1:3333",
             "nma_abc",
             &InstallPolicy::suggested(),
-        );
+        )
+        .docker;
         let (download, rest) = docker.split_once(" && { ").expect("condição");
         assert_eq!(download, format!("docker pull {DEFAULT_AGENT_IMAGE}"));
         assert!(rest.starts_with("docker rm -f netmonitor-agent"), "{rest}");
@@ -837,11 +892,12 @@ mod tests {
     #[serial_test::serial]
     fn imagem_insegura_volta_para_padrao() {
         std::env::set_var("AGENT_IMAGE", "img; rm -rf /");
-        let (docker, _) = install_commands(
+        let docker = install_commands(
             "http://10.8.0.1:3333",
             "nma_abc",
             &InstallPolicy::suggested(),
-        );
+        )
+        .docker;
         std::env::remove_var("AGENT_IMAGE");
         assert!(docker.ends_with(&format!(" {DEFAULT_AGENT_IMAGE}; }}")));
     }

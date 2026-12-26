@@ -47,6 +47,9 @@ use super::config::AgentConfig;
 pub const STAGED_ENV: &str = "NETMONITOR_AGENT_STAGED";
 const AUTO_UPDATE_ENV: &str = "AGENT_AUTO_UPDATE";
 const UPDATE_DIR: &str = "update";
+#[cfg(windows)]
+const BINARY_NAME: &str = "netmonitor-agent.exe";
+#[cfg(not(windows))]
 const BINARY_NAME: &str = "netmonitor-agent";
 const PROTOCOL_FILE: &str = "protocol";
 const REQUESTED_BUILD_FILE: &str = "requested_build";
@@ -58,6 +61,38 @@ const REJECTED_FILE: &str = "update-rejected";
 pub const MAX_STAGED_STARTS: u32 = 5;
 /// O download pode levar minutos por uma VPN lenta; o resto é rápido.
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Identificador do binário publicado para este sistema/arquitetura.
+///
+/// No Linux continua sendo apenas `std::env::consts::ARCH` (`"x86_64"`,
+/// `"aarch64"`) para 100% de retrocompatibilidade com agentes antigos em
+/// produção (ADR 031); no Windows é `"windows-<arch>"` (ex.: `"windows-x86_64"`)
+/// para jamais colidir com o filtro de agentes Linux antigos (ADR 034).
+#[must_use]
+pub fn binary_target() -> String {
+    binary_target_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Função pura para determinar a chave de alvo usada em `/api/agents/release`
+/// e `/api/agents/download/{target}`.
+#[must_use]
+pub fn binary_target_for(os: &str, arch: &str) -> String {
+    if os == "windows" {
+        format!("{os}-{arch}")
+    } else {
+        arch.to_string()
+    }
+}
+
+/// Resultado de [`exec_staged_if_newer_with_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedExecOutcome {
+    /// Nenhum binário novo assumiu o processo: seguir com o executável atual.
+    Continue,
+    /// No Windows em modo serviço, o executável novo já está no lugar e o
+    /// processo deve encerrar com código 75 para o SCM reiniciar nele.
+    ExitForServiceRestart,
+}
 
 /// O que fazer com a versão que a central publica.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +235,18 @@ fn staged_requested_build(dir: &Path) -> Option<String> {
 /// (o instalado já o alcançou), apaga o que sobrou. Só retorna quando não houve
 /// troca.
 pub fn exec_staged_if_newer(state_dir: &Path) {
+    let _ = exec_staged_if_newer_with_mode(state_dir, false);
+}
+
+/// Como [`exec_staged_if_newer`], distinguindo modo serviço Windows (`--service`)
+/// de modo console: no serviço Windows o executável novo é posicionado no lugar
+/// do corrente e a função retorna [`StagedExecOutcome::ExitForServiceRestart`]
+/// para que o processo saia com código 75 e o SCM reinicie no novo binário.
+#[must_use]
+pub fn exec_staged_if_newer_with_mode(state_dir: &Path, service_mode: bool) -> StagedExecOutcome {
+    #[cfg(windows)]
+    cleanup_old_executable_of_current();
+
     let dir = update_dir(state_dir);
     let staged = staged_protocol(&dir);
     let requested_build = staged_requested_build(&dir);
@@ -223,17 +270,16 @@ pub fn exec_staged_if_newer(state_dir: &Path) {
                 let _ = std::fs::write(state_dir.join(REJECTED_FILE), sha256);
             }
             let _ = std::fs::remove_dir_all(&dir);
-            return;
+            return StagedExecOutcome::Continue;
         }
         let _ = std::fs::write(dir.join(STARTS_FILE), (starts + 1).to_string());
-        let error = exec(&binary);
-        tracing::error!(%error, "não foi possível executar o agente atualizado; seguindo com o instalado");
-        return;
+        return apply_staged(&binary, service_mode);
     }
     if !already && dir.exists() {
         // Instalado igual ou mais novo que o preparado: o preparado sobrou.
         let _ = std::fs::remove_dir_all(&dir);
     }
+    StagedExecOutcome::Continue
 }
 
 fn staged_starts(dir: &Path) -> u32 {
@@ -255,21 +301,127 @@ fn is_rejected(state_dir: &Path, binary: &AgentBinary) -> bool {
 }
 
 #[cfg(unix)]
-fn exec(binary: &Path) -> std::io::Error {
+fn apply_staged(binary: &Path, _service_mode: bool) -> StagedExecOutcome {
     use std::os::unix::process::CommandExt as _;
     tracing::warn!(binario = %binary.display(), "reiniciando com o agente atualizado");
-    std::process::Command::new(binary)
+    let error = std::process::Command::new(binary)
         .args(std::env::args_os().skip(1))
         .env(STAGED_ENV, "1")
-        .exec()
+        .exec();
+    tracing::error!(%error, "não foi possível executar o agente atualizado; seguindo com o instalado");
+    StagedExecOutcome::Continue
 }
 
-#[cfg(not(unix))]
-fn exec(_binary: &Path) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "autoatualização só existe no Linux",
-    )
+/// Caminho do backup `.old` criado ao trocar o executável em uso no Windows.
+#[must_use]
+pub fn old_exe_path(current_exe: &Path) -> PathBuf {
+    let mut os = current_exe.as_os_str().to_os_string();
+    os.push(".old");
+    PathBuf::from(os)
+}
+
+/// Confere cabeçalho PE (`MZ`) para impedir substituição do executável por um
+/// arquivo corrompido ou não-executável no Windows.
+fn is_valid_pe_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0_u8; 2];
+    file.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+}
+
+/// Troca atômica no Windows: renomeia `<current_exe>` para `<current_exe>.old`
+/// (permitido pelo kernel mesmo com o executável em uso) e move `staged` para
+/// `<current_exe>`. Em falha na movimentação, desfaz a renomeação.
+///
+/// # Errors
+///
+/// Falha de sistema de arquivos ao renomear ou copiar o executável.
+pub fn swap_executable(current_exe: &Path, staged: &Path) -> std::io::Result<()> {
+    let backup = old_exe_path(current_exe);
+    if backup.exists() {
+        let _ = std::fs::remove_file(&backup);
+    }
+    std::fs::rename(current_exe, &backup)?;
+    let placed = match std::fs::rename(staged, current_exe) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // `state_dir` pode estar em outro volume que `Program Files`:
+            // copia e remove o original como fallback seguro.
+            std::fs::copy(staged, current_exe).and_then(|_| std::fs::remove_file(staged))
+        }
+    };
+    if let Err(error) = placed {
+        let _ = std::fs::rename(&backup, current_exe);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cleanup_old_executable_of_current() {
+    if let Ok(current_exe) = std::env::current_exe() {
+        let backup = old_exe_path(&current_exe);
+        if backup.exists() {
+            let _ = std::fs::remove_file(&backup);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_staged(binary: &Path, service_mode: bool) -> StagedExecOutcome {
+    if !is_valid_pe_file(binary) {
+        tracing::error!(
+            binario = %binary.display(),
+            "o binário preparado não é um executável Windows válido (PE/MZ); seguindo com o instalado"
+        );
+        return StagedExecOutcome::Continue;
+    }
+    let current_exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::error!(%error, "não foi possível descobrir o caminho do executável atual");
+            return StagedExecOutcome::Continue;
+        }
+    };
+    if let Err(error) = swap_executable(&current_exe, binary) {
+        tracing::error!(
+            %error,
+            atual = %current_exe.display(),
+            preparado = %binary.display(),
+            "não foi possível substituir o executável do agente no Windows; seguindo com o instalado"
+        );
+        return StagedExecOutcome::Continue;
+    }
+    if service_mode {
+        tracing::warn!(
+            binario = %current_exe.display(),
+            "agente atualizado posicionado; encerrando com código 75 para o Windows Service reiniciar"
+        );
+        return StagedExecOutcome::ExitForServiceRestart;
+    }
+    tracing::warn!(
+        binario = %current_exe.display(),
+        "reiniciando o agente atualizado em modo console"
+    );
+    match std::process::Command::new(&current_exe)
+        .args(std::env::args_os().skip(1))
+        .env(STAGED_ENV, "1")
+        .spawn()
+    {
+        Ok(_) => std::process::exit(0),
+        Err(error) => {
+            tracing::error!(%error, "não foi possível iniciar o novo executável em modo console");
+            StagedExecOutcome::Continue
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn apply_staged(_binary: &Path, _service_mode: bool) -> StagedExecOutcome {
+    tracing::error!("autoatualização não suportada nesta plataforma");
+    StagedExecOutcome::Continue
 }
 
 /// Resultado de [`prepare`].
@@ -305,7 +457,8 @@ pub async fn prepare(config: &AgentConfig) -> Result<Prepared, String> {
         .json()
         .await
         .map_err(|error| format!("descrição de versão inválida: {error}"))?;
-    let binary = match plan(&release, std::env::consts::ARCH, PROTOCOL_VERSION) {
+    let target = binary_target();
+    let binary = match plan(&release, &target, PROTOCOL_VERSION) {
         Plan::Download(binary) => binary,
         Plan::CentralNotNewer { central } => {
             return Ok(Prepared::Skipped(format!(
@@ -378,9 +531,10 @@ pub async fn prepare_requested(config: &AgentConfig) -> Result<Prepared, String>
     .flatten();
     let own_build = app_version();
 
+    let target = binary_target();
     let binary = match plan_requested(
         &release,
-        std::env::consts::ARCH,
+        &target,
         PROTOCOL_VERSION,
         &own_build,
         own_sha256.as_deref(),
@@ -532,10 +686,32 @@ mod tests {
             protocol,
             build: Some("v1.0.17 (a1b2c3d)".into()),
             binaries: vec![AgentBinary {
+                os: "linux".into(),
                 arch: "x86_64".into(),
                 sha256: "ab".repeat(32),
                 size: 10,
             }],
+        }
+    }
+
+    fn multi_os_release(protocol: u16) -> AgentRelease {
+        AgentRelease {
+            protocol,
+            build: Some("v1.0.17 (a1b2c3d)".into()),
+            binaries: vec![
+                AgentBinary {
+                    os: "windows".into(),
+                    arch: "windows-x86_64".into(),
+                    sha256: "cd".repeat(32),
+                    size: 20,
+                },
+                AgentBinary {
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    sha256: "ab".repeat(32),
+                    size: 10,
+                },
+            ],
         }
     }
 
@@ -594,11 +770,13 @@ mod tests {
     async fn central(announced: &[u8], served: &[u8], state_dir: &Path) -> AgentConfig {
         use axum::{routing::get, Json, Router};
 
+        let target = binary_target();
         let described = AgentRelease {
             protocol: PROTOCOL_VERSION + 1,
             build: Some("v1.0.17 (a1b2c3d)".into()),
             binaries: vec![AgentBinary {
-                arch: std::env::consts::ARCH.into(),
+                os: std::env::consts::OS.into(),
+                arch: target.clone(),
                 sha256: hex::encode(Sha256::digest(announced)),
                 size: announced.len() as u64,
             }],
@@ -613,7 +791,7 @@ mod tests {
                 }),
             )
             .route(
-                &format!("/api/agents/download/{}", std::env::consts::ARCH),
+                &format!("/api/agents/download/{target}"),
                 get(move || {
                     let body = body.clone();
                     async move { body }
@@ -807,5 +985,90 @@ mod tests {
             "v1.0.16 (0000000)",
             false,
         ));
+    }
+
+    #[test]
+    fn alvo_windows_e_linux_nunca_colidem_no_plano() {
+        assert_eq!(binary_target_for("windows", "x86_64"), "windows-x86_64");
+        assert_eq!(binary_target_for("linux", "x86_64"), "x86_64");
+        assert_eq!(binary_target_for("linux", "aarch64"), "aarch64");
+
+        let multi = multi_os_release(14);
+        // Mesmo com o binário Windows listado primeiro, Linux `x86_64` casa
+        // apenas com o binário Linux.
+        assert_eq!(
+            plan(&multi, "x86_64", 13),
+            Plan::Download(&multi.binaries[1])
+        );
+        assert_eq!(
+            plan(&multi, "windows-x86_64", 13),
+            Plan::Download(&multi.binaries[0])
+        );
+        assert_eq!(
+            plan_requested(
+                &multi,
+                "windows-x86_64",
+                14,
+                "v1.0.16 (0000000)",
+                Some(&"ef".repeat(32))
+            ),
+            Plan::Download(&multi.binaries[0])
+        );
+        assert_eq!(
+            plan_requested(
+                &multi,
+                "windows-x86_64",
+                14,
+                "v1.0.16 (0000000)",
+                Some(&"cd".repeat(32))
+            ),
+            Plan::AlreadyUpToDate
+        );
+
+        // Central só com binário Windows: agente Linux antigo (`x86_64`) NÃO casa!
+        let only_windows = AgentRelease {
+            protocol: 14,
+            build: Some("v1.0.17 (a1b2c3d)".into()),
+            binaries: vec![multi.binaries[0].clone()],
+        };
+        assert_eq!(
+            plan(&only_windows, "x86_64", 13),
+            Plan::NoBinary {
+                arch: "x86_64".into()
+            }
+        );
+        assert_eq!(
+            plan_requested(&only_windows, "x86_64", 14, "v1.0.16 (0000000)", None),
+            Plan::NoBinary {
+                arch: "x86_64".into()
+            }
+        );
+    }
+
+    #[test]
+    fn agent_binary_sem_campo_os_assume_linux_por_padrao() {
+        let json = r#"{"arch":"x86_64","sha256":"abcd","size":42}"#;
+        let parsed: AgentBinary = serde_json::from_str(json).expect("deserializa legado");
+        assert_eq!(parsed.os, "linux");
+        assert_eq!(parsed.arch, "x86_64");
+    }
+
+    #[test]
+    fn troca_executavel_renomeia_antigo_para_old_e_posiciona_novo() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let current = dir.path().join("netmonitor-agent.exe");
+        let staged = dir.path().join("staged.exe");
+        std::fs::write(&current, b"MZ-old").expect("current");
+        std::fs::write(&staged, b"MZ-new").expect("staged");
+
+        assert!(is_valid_pe_file(&staged));
+        swap_executable(&current, &staged).expect("swap");
+
+        assert_eq!(std::fs::read(&current).expect("new"), b"MZ-new");
+        assert_eq!(
+            std::fs::read(old_exe_path(&current)).expect("old"),
+            b"MZ-old"
+        );
+        assert!(!staged.exists());
     }
 }

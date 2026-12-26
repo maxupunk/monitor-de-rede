@@ -235,6 +235,12 @@ COPY --from=builder /usr/local/bin/backend-cli /usr/local/bin/backend-cli
 # `AGENT_DIST_DIR` com o nome `netmonitor-agent-<arch>`.
 COPY --from=agent-builder /usr/local/bin/netmonitor-agent /app/agent-dist/netmonitor-agent
 RUN mv /app/agent-dist/netmonitor-agent "/app/agent-dist/netmonitor-agent-$(uname -m)"
+# Binários adicionais pré-compilados no CI (ex.: `netmonitor-agent-windows-x86_64.exe`,
+# ADR 034). Em builds locais a pasta opcional não existe e o passo segue sem erro.
+RUN --mount=type=bind,source=docker,target=/mnt/docker \
+    for bin in /mnt/docker/agent-dist/netmonitor-agent-*; do \
+      [ -f "$bin" ] && cp "$bin" /app/agent-dist/; \
+    done; true
 COPY --from=builder /usr/src/app/config /app/config
 COPY --from=web /web/dist /app/web
 COPY --from=rsync-rootfs /rsync /app/rsync

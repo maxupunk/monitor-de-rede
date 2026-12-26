@@ -81,13 +81,14 @@ fn fingerprint(path: &Path) -> Option<Fingerprint> {
 /// Protocolo desta central e os binários publicados (só os que existem).
 #[must_use]
 pub fn describe() -> AgentRelease {
-    let binaries = install::SUPPORTED_ARCHES
+    let binaries = install::SUPPORTED_TARGETS
         .iter()
-        .filter_map(|arch| {
-            let path = install::binary_path(arch)?;
+        .filter_map(|target| {
+            let path = install::binary_path(target.arch)?;
             let found = fingerprint(&path)?;
             Some(AgentBinary {
-                arch: (*arch).to_string(),
+                os: target.os.to_string(),
+                arch: target.arch.to_string(),
                 sha256: found.sha256,
                 size: found.size,
             })
@@ -120,5 +121,37 @@ mod tests {
         assert_eq!(second.size, 4);
         assert_ne!(second.sha256, first.sha256);
         assert!(fingerprint(&dir.path().join("nada")).is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn describe_publica_binarios_linux_e_windows_com_alvos_distintos() {
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::write(dir.path().join("netmonitor-agent-x86_64"), b"linux-bin").expect("linux");
+        std::fs::write(
+            dir.path().join("netmonitor-agent-windows-x86_64.exe"),
+            b"win-bin",
+        )
+        .expect("win");
+        std::env::set_var("AGENT_DIST_DIR", dir.path());
+        let described = describe();
+        std::env::remove_var("AGENT_DIST_DIR");
+
+        assert_eq!(described.binaries.len(), 2);
+        let linux = described
+            .binaries
+            .iter()
+            .find(|b| b.os == "linux")
+            .expect("linux");
+        assert_eq!(linux.arch, "x86_64");
+        assert_eq!(linux.size, 9);
+
+        let windows = described
+            .binaries
+            .iter()
+            .find(|b| b.os == "windows")
+            .expect("windows");
+        assert_eq!(windows.arch, "windows-x86_64");
+        assert_eq!(windows.size, 7);
     }
 }

@@ -210,12 +210,13 @@ fn render(
     code: &str,
     policy: &InstallPolicy,
 ) -> AgentInstallCommands {
-    let (docker_command, systemd_command) = install_commands(&server_url, code, policy);
+    let rendered = install_commands(&server_url, code, policy);
     AgentInstallCommands {
         address_id,
         server_url,
-        docker_command,
-        systemd_command,
+        docker_command: rendered.docker,
+        systemd_command: rendered.systemd,
+        powershell: rendered.powershell,
         policy: policy.view(),
     }
 }

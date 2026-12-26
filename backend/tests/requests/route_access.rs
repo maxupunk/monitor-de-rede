@@ -37,6 +37,7 @@ const PUBLIC: &[&str] = &[
     "POST /api/agents/enroll",
     "GET /api/agents/connect",
     "GET /api/agents/install.sh",
+    "GET /api/agents/install.ps1",
     "GET /api/agents/release",
     "GET /api/agents/download/{arch}",
     // Token da execução do plugin, na própria URL.

@@ -13,14 +13,18 @@
 //! | `AGENT_OUTBOX_MAX`    | 10 000 eventos (e, sempre, no máximo 64 MiB); acima disso saem os mais antigos |
 //! | `HOST_PROC`/`HOST_ROOT` | `/proc` e `/`                 |
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::services::agents::policy::Policy;
 
 use super::tunnel::{parse_targets, TunnelTarget};
 
+#[cfg(windows)]
+pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\NetMonitorAgent";
+#[cfg(not(windows))]
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/netmonitor-agent";
 const DEFAULT_OUTBOX_MAX: usize = 10_000;
+const ENV_FILE_NAME: &str = "agent.env";
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -41,6 +45,69 @@ fn env(key: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// Caminho padrão do arquivo `agent.env` lido na inicialização quando as
+/// variáveis não chegam pelo ambiente do processo (ex.: Windows Service, ADR 034).
+#[must_use]
+pub fn default_env_file_path() -> PathBuf {
+    if let Some(explicit) = env("AGENT_ENV_FILE") {
+        return PathBuf::from(explicit);
+    }
+    let state_dir = env("AGENT_STATE_DIR").map_or_else(|| DEFAULT_STATE_DIR.into(), PathBuf::from);
+    state_dir.join(ENV_FILE_NAME)
+}
+
+/// Interpreta linhas `CHAVE=VALOR` de um `agent.env`, ignorando comentários,
+/// linhas vazias e eventual BOM UTF-8.
+#[must_use]
+pub fn parse_env_file(contents: &str) -> Vec<(String, String)> {
+    let stripped = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    stripped
+        .lines()
+        .filter_map(|raw_line| {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (raw_key, raw_value) = line.split_once('=')?;
+            let key = raw_key.trim();
+            if key.is_empty() {
+                return None;
+            }
+            let mut value = raw_value.trim();
+            if value.len() >= 2
+                && ((value.starts_with('"') && value.ends_with('"'))
+                    || (value.starts_with('\'') && value.ends_with('\'')))
+            {
+                value = &value[1..value.len() - 1];
+            }
+            Some((key.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// Carrega variáveis ausentes do processo a partir de um arquivo `agent.env`.
+///
+/// Variáveis já presentes no ambiente do processo têm precedência e não são
+/// sobrescritas. Deve ser chamada na partida, antes de subir o runtime async.
+pub fn load_env_file_defaults(path: &Path) -> usize {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let mut loaded = 0;
+    for (key, value) in parse_env_file(&contents) {
+        if std::env::var_os(&key).is_none() {
+            std::env::set_var(key, value);
+            loaded += 1;
+        }
+    }
+    loaded
+}
+
+/// Carrega `<state_dir>/agent.env` (ou `AGENT_ENV_FILE`) antes de ler o ambiente.
+pub fn load_default_env_file() -> usize {
+    load_env_file_defaults(&default_env_file_path())
 }
 
 impl AgentConfig {
@@ -140,5 +207,53 @@ mod tests {
             "http://10.8.0.1:3333"
         );
         assert!(normalize_server_url("10.8.0.1:3333").is_err());
+    }
+
+    #[test]
+    fn parse_env_file_ignora_comentarios_bom_e_aspas() {
+        let raw = "\u{feff}# comentário\n\nAGENT_SERVER_URL=https://central.exemplo.com\r\nAGENT_ALLOW=\"read,runner_native\"\r\nAGENT_RUNNER_BIN_DIR='C:\\Runner\\bin'\nLINHA_SEM_IGUAL\n=sem_chave\n";
+        let pairs = parse_env_file(raw);
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "AGENT_SERVER_URL".to_string(),
+                    "https://central.exemplo.com".to_string()
+                ),
+                ("AGENT_ALLOW".to_string(), "read,runner_native".to_string()),
+                (
+                    "AGENT_RUNNER_BIN_DIR".to_string(),
+                    r"C:\Runner\bin".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_env_file_defaults_preenche_ausentes_e_preserva_existentes() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("agent.env");
+        std::fs::write(
+            &path,
+            "NETMONITOR_TEST_ENV_A=do_arquivo\nNETMONITOR_TEST_ENV_B=valor_b\n",
+        )
+        .expect("write");
+        std::env::set_var("NETMONITOR_TEST_ENV_A", "do_processo");
+        std::env::remove_var("NETMONITOR_TEST_ENV_B");
+
+        let count = load_env_file_defaults(&path);
+        assert_eq!(count, 1);
+        assert_eq!(
+            std::env::var("NETMONITOR_TEST_ENV_A").as_deref(),
+            Ok("do_processo")
+        );
+        assert_eq!(
+            std::env::var("NETMONITOR_TEST_ENV_B").as_deref(),
+            Ok("valor_b")
+        );
+
+        std::env::remove_var("NETMONITOR_TEST_ENV_A");
+        std::env::remove_var("NETMONITOR_TEST_ENV_B");
     }
 }

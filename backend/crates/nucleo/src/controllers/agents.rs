@@ -509,6 +509,14 @@ async fn install_script() -> impl IntoResponse {
     )
 }
 
+/// `GET /api/agents/install.ps1` — script PowerShell para Windows (sem segredo, ADR 034).
+async fn install_powershell_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        install::powershell_script(),
+    )
+}
+
 /// `GET /api/agents/release` — protocolo desta central e o hash de cada
 /// binário publicado; é o que o agente recusado por versão consulta antes de
 /// se atualizar (ADR 031). Público como o download: não carrega segredo.
@@ -521,8 +529,9 @@ async fn release_info() -> AppResult<Response> {
 
 /// `GET /api/agents/download/{arch}` — binário do agente.
 async fn download(Path(arch): Path<String>) -> AppResult<Response> {
-    let path = install::binary_path(&arch)
+    let target = install::find_target(&arch)
         .ok_or_else(|| AppError::not_found("Arquitetura não suportada"))?;
+    let path = install::dist_dir().join(target.filename);
     let file = tokio::fs::File::open(&path).await.map_err(|_| {
         AppError::not_found("Binário do agente não publicado nesta central (AGENT_DIST_DIR)")
     })?;
@@ -532,9 +541,9 @@ async fn download(Path(arch): Path<String>) -> AppResult<Response> {
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/octet-stream"),
     );
-    if let Ok(disposition) = header::HeaderValue::from_str(&format!(
-        r#"attachment; filename="netmonitor-agent-{arch}""#
-    )) {
+    if let Ok(disposition) =
+        header::HeaderValue::from_str(&format!(r#"attachment; filename="{}""#, target.filename))
+    {
         headers.insert(header::CONTENT_DISPOSITION, disposition);
     }
     if let Some(len) = content_length {
@@ -605,6 +614,7 @@ pub fn agent_routes() -> Routes {
         .add("/enroll", post(enroll))
         .add("/connect", get(connect))
         .add("/install.sh", get(install_script))
+        .add("/install.ps1", get(install_powershell_script))
         .add("/release", get(release_info))
         .add("/download/{arch}", get(download))
 }

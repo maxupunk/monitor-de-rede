@@ -112,6 +112,10 @@ thiserror = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2" }
 
+# Integração do agente com o Windows Service Control Manager (ADR 034).
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+
 [dev-dependencies]
 # Só nos testes: o esquema da VPN, que o endereço do túnel lê pelas entidades do core.
 netmonitor-vpn = { workspace = true }

@@ -44,12 +44,35 @@ pub struct InstallPolicyView {
     pub database_targets: String,
 }
 
+/// Permissões sugeridas por padrão na instalação Linux/Docker.
+/// `Permission::RunnerNative` é voltada a hosts Windows nativos e fica fora do
+/// preset padrão Linux, podendo ser selecionada livremente pelo operador (ADR 034).
+const SUGGESTED_PERMISSIONS: [Permission; 15] = [
+    Permission::Read,
+    Permission::Lifecycle,
+    Permission::Update,
+    Permission::Compose,
+    Permission::Monitor,
+    Permission::Discovery,
+    Permission::DeviceIo,
+    Permission::Database,
+    Permission::VolumeExport,
+    Permission::Throughput,
+    Permission::Deploy,
+    Permission::Build,
+    Permission::Migrate,
+    Permission::Runner,
+    Permission::Cleanup,
+];
+
 impl InstallPolicy {
-    /// A sugestão da tela: tudo liberado e os bancos em contêiner deste host.
+    /// A sugestão da tela para Linux/Docker: permissões Linux liberadas e os
+    /// bancos em contêiner deste host (`runner_native` fica fora do preset
+    /// padrão Linux e pode ser selecionada livremente).
     #[must_use]
     pub fn suggested() -> Self {
         Self {
-            policy: Policy::from_permissions(Permission::ALL),
+            policy: Policy::from_permissions(SUGGESTED_PERMISSIONS),
             database_targets: parse_targets(DOCKER_DATABASE_TARGETS).unwrap_or_default(),
         }
     }
@@ -145,11 +168,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_sugestao_libera_tudo_e_os_bancos_do_docker() {
+    fn a_sugestao_libera_tudo_do_linux_e_os_bancos_do_docker() {
         let suggested = InstallPolicy::suggested();
-        assert_eq!(suggested.view().allow.len(), Permission::ALL.len());
+        assert_eq!(suggested.view().allow.len(), SUGGESTED_PERMISSIONS.len());
+        assert!(!suggested.view().allow.contains(&Permission::RunnerNative));
         assert!(suggested.allow_env().contains("database"));
         assert_eq!(suggested.database_targets_env(), DOCKER_DATABASE_TARGETS);
+    }
+
+    #[test]
+    fn runner_native_pode_ser_selecionada_livremente() {
+        let policy = InstallPolicy::new(&[Permission::RunnerNative], "").unwrap();
+        assert_eq!(policy.allow_env(), "read,runner_native");
+        assert_eq!(policy.database_targets_env(), "");
     }
 
     #[test]

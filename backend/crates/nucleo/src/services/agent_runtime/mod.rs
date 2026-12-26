@@ -16,3 +16,4 @@ pub mod sampler;
 pub mod session;
 pub mod tunnel;
 pub mod update;
+pub mod windows_service;

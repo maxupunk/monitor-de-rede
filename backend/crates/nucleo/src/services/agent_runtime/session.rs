@@ -32,7 +32,7 @@ use crate::{
 };
 
 use agent_protocol::docker::{
-    ci_runners::MAX_RUNNERS_PER_HOST,
+    ci_runners::{NativeRunnerCall, MAX_RUNNERS_PER_HOST},
     images::ImageImportRequest,
     transfers::{ImageSaveRequest, VolumeImportRequest, VolumeSyncRequest},
 };
@@ -184,6 +184,8 @@ const fn is_long_running(command: &Command) -> bool {
                 | DockerCall::Compose { .. }
                 | DockerCall::UpdateContainer { .. }
                 | DockerCall::RunnerStart { .. }
+        } | Command::NativeRunner {
+            call: NativeRunnerCall::Start { .. }
         } | Command::Throughput { .. }
             | Command::Discovery { .. }
     )
@@ -194,6 +196,8 @@ const fn is_runner_wait(command: &Command) -> bool {
         command,
         Command::Docker {
             call: DockerCall::RunnerWait { .. }
+        } | Command::NativeRunner {
+            call: NativeRunnerCall::Wait { .. }
         }
     )
 }
@@ -1516,5 +1520,159 @@ mod tests {
             .expect("confirmação");
         assert_eq!(deliveries(&mut from_agent, 3).await.len(), 3);
         assert_eq!(outbox.len(), 3);
+    }
+
+    #[test]
+    fn native_runner_classificacao_de_semaforos() {
+        use agent_protocol::docker::ci_runners::{NativeRunnerStartRequest, RunnerLimits};
+        use agent_protocol::docker::stacks::Secret;
+
+        let wait = Command::NativeRunner {
+            call: NativeRunnerCall::Wait {
+                name: "netmonitor-ci-1-win".into(),
+            },
+        };
+        let start = Command::NativeRunner {
+            call: NativeRunnerCall::Start {
+                request: NativeRunnerStartRequest {
+                    pool_id: 1,
+                    name: "netmonitor-ci-1-win".into(),
+                    jit_config: Secret::new("jit"),
+                    limits: RunnerLimits::default(),
+                    tool_cache: false,
+                },
+            },
+        };
+        let readiness = Command::NativeRunner {
+            call: NativeRunnerCall::Readiness,
+        };
+        let list = Command::NativeRunner {
+            call: NativeRunnerCall::List,
+        };
+        let stop = Command::NativeRunner {
+            call: NativeRunnerCall::Stop {
+                name: "netmonitor-ci-1-win".into(),
+            },
+        };
+
+        assert!(is_runner_wait(&wait));
+        assert!(!is_long_running(&wait));
+
+        assert!(!is_runner_wait(&start));
+        assert!(is_long_running(&start));
+
+        for fast in [readiness, list, stop] {
+            assert!(!is_runner_wait(&fast));
+            assert!(!is_long_running(&fast));
+        }
+    }
+
+    struct EndlessNativeWaitsAndStarts;
+
+    #[async_trait]
+    impl CommandExecutor for EndlessNativeWaitsAndStarts {
+        async fn execute(
+            &self,
+            command: Command,
+            _chunks: mpsc::UnboundedSender<Value>,
+            cancel: CancellationToken,
+        ) -> Result<Value, RemoteError> {
+            match command {
+                Command::NativeRunner {
+                    call: NativeRunnerCall::Wait { .. } | NativeRunnerCall::Start { .. },
+                } => {
+                    cancel.cancelled().await;
+                    Err(RemoteError::cancelled())
+                }
+                _ => Ok(json!(["ok"])),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_runner_wait_e_start_nao_travam_requisicoes_rapidas() {
+        use agent_protocol::docker::ci_runners::{NativeRunnerStartRequest, RunnerLimits};
+        use agent_protocol::docker::stacks::Secret;
+
+        let (to_agent, incoming) = mpsc::channel(64);
+        let (outgoing, mut from_agent) = mpsc::channel(64);
+        let deps = SessionDeps {
+            executor: Arc::new(EndlessNativeWaitsAndStarts),
+            outbox: Arc::new(Outbox::in_memory(10)),
+            live: Arc::new(NoLiveSource),
+            tunnels: Arc::new(NoTunnels),
+        };
+        let agent = tokio::spawn(run(deps, hello(), incoming, outgoing));
+
+        from_agent.recv().await.expect("hello");
+        to_agent
+            .send(text(&Envelope::new(Body::Welcome(Welcome {
+                probe_id: 1,
+                name: "win-srv".into(),
+                live_interval_ms: 0,
+            }))))
+            .await
+            .expect("welcome");
+
+        // Lotar todos os slots de MAX_RUNNER_WAITS com NativeRunnerCall::Wait.
+        for i in 0..MAX_RUNNERS_PER_HOST {
+            let wait = Envelope::new(Body::Request {
+                deadline_ms: 60_000,
+                command: Command::NativeRunner {
+                    call: NativeRunnerCall::Wait {
+                        name: format!("netmonitor-ci-1-w{i}"),
+                    },
+                },
+            });
+            to_agent.send(text(&wait)).await.expect("wait");
+        }
+        // Lotar todos os slots de MAX_CONCURRENT_STREAMS com NativeRunnerCall::Start.
+        for i in 0..MAX_CONCURRENT_STREAMS {
+            let start = Envelope::new(Body::Request {
+                deadline_ms: 60_000,
+                command: Command::NativeRunner {
+                    call: NativeRunnerCall::Start {
+                        request: NativeRunnerStartRequest {
+                            pool_id: 1,
+                            name: format!("netmonitor-ci-1-s{i}"),
+                            jit_config: Secret::new("jit"),
+                            limits: RunnerLimits::default(),
+                            tool_cache: false,
+                        },
+                    },
+                },
+            });
+            to_agent.send(text(&start)).await.expect("start");
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let readiness = Envelope::new(Body::Request {
+            deadline_ms: 5_000,
+            command: Command::NativeRunner {
+                call: NativeRunnerCall::Readiness,
+            },
+        });
+        to_agent.send(text(&readiness)).await.expect("readiness");
+
+        let answered = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(WireFrame::Text(raw)) = from_agent.recv().await {
+                let env = Envelope::decode(&raw).expect("quadro");
+                if env.id == readiness.id {
+                    return Some(env.body);
+                }
+            }
+            None
+        })
+        .await
+        .expect("pedido rápido não pode esperar Wait nem Start nativos");
+        assert!(matches!(
+            answered,
+            Some(Body::Response {
+                outcome: Outcome::Ok { .. }
+            })
+        ));
+
+        drop(to_agent);
+        let _ = tokio::time::timeout(Duration::from_secs(2), agent).await;
     }
 }

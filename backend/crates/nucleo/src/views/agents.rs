@@ -81,6 +81,9 @@ pub struct AgentInstallCommands {
     pub server_url: String,
     pub docker_command: String,
     pub systemd_command: String,
+    /// Comando PowerShell pronto para instalar o agente nativo no Windows (ADR 034).
+    #[serde(default)]
+    pub powershell: String,
     /// O que os comandos liberam no host.
     pub policy: InstallPolicyView,
 }
@@ -117,11 +120,21 @@ pub struct AgentRelease {
     pub binaries: Vec<AgentBinary>,
 }
 
+fn default_linux_os() -> String {
+    "linux".to_string()
+}
+
 /// Um binário de `AGENT_DIST_DIR`, com o que o agente confere ao baixá-lo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../frontend/src/bindings/")]
 pub struct AgentBinary {
+    /// Sistema operacional do binário (`"linux"` ou `"windows"`).
+    /// Padrão `"linux"` para retrocompatibilidade com centrais anteriores.
+    #[serde(default = "default_linux_os")]
+    pub os: String,
+    /// Identificador do alvo (`"x86_64"`, `"aarch64"` no Linux; `"windows-x86_64"`
+    /// no Windows para que agentes Linux antigos jamais casem com o `.exe`).
     pub arch: String,
     pub sha256: String,
     #[ts(type = "number")]

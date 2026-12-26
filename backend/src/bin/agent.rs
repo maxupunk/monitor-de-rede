@@ -1,8 +1,13 @@
-//! `netmonitor-agent` — o agente que roda nos servidores remotos (ADR 011).
+//! `netmonitor-agent` — o agente que roda nos servidores remotos (ADR 011 / ADR 034).
 //!
-//! Não sobe o Loco nem abre banco: lê o ambiente, obtém o token (enrollment
-//! na primeira vez), amostra host e containers e mantém o canal de saída com
-//! a central. Ver `services::agent_runtime`.
+//! Não sobe o Loco nem abre banco: lê o ambiente (e `<state_dir>/agent.env`
+//! quando ausente do processo, como no Windows Service), obtém o token
+//! (enrollment na primeira vez), amostra host e containers e mantém o canal de
+//! saída com a central. Ver `services::agent_runtime`.
+//!
+//! No Windows:
+//! - `--service`: integra ao Windows Service Control Manager (`NetMonitorAgent`).
+//! - sem `--service`: executa em modo console (Ctrl+C).
 
 use backend::registries;
 
@@ -12,62 +17,107 @@ use netmonitor_core::{
 };
 use netmonitor_nucleo::services::agent_runtime::{
     client::{self, AgentExit, AgentHost},
-    config::AgentConfig,
-    update,
+    config::{self, AgentConfig},
+    update::{self, StagedExecOutcome},
+    windows_service::{self, ServiceOutcome, UPGRADE_EXIT_CODE},
 };
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Carrega `<state_dir>/agent.env` antes de subir threads ou o logger, para
+    // que Windows Service e console respeitem `AGENT_LOG`, `AGENT_SERVER_URL`,
+    // `AGENT_ALLOW`, `AGENT_RUNNER_*`, etc. Variáveis já definidas vencem.
+    config::load_default_env_file();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("AGENT_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
+    if windows_service::is_service_mode() {
+        if let Err(error) = windows_service::run(|shutdown| run_agent_blocking(shutdown, true)) {
+            tracing::error!(%error, "falha ao executar o agente como serviço Windows");
+            std::process::exit(2);
+        }
+        return;
+    }
+
+    let shutdown = CancellationToken::new();
+    let outcome = run_agent_blocking(shutdown, false);
+    match outcome {
+        ServiceOutcome::Stopped => {}
+        ServiceOutcome::ConfigError => std::process::exit(2),
+        ServiceOutcome::Upgrade => std::process::exit(UPGRADE_EXIT_CODE as i32),
+    }
+}
+
+fn run_agent_blocking(shutdown: CancellationToken, service_mode: bool) -> ServiceOutcome {
     let config = match AgentConfig::from_env() {
         Ok(config) => config,
         Err(error) => {
             tracing::error!(%error, "configuração inválida do agente");
-            std::process::exit(2);
+            return ServiceOutcome::ConfigError;
         }
     };
-    // Autoatualização (ADR 031): um binário mais novo já preparado assume
+    // Autoatualização (ADR 031/034): um binário mais novo já preparado assume
     // daqui, antes de qualquer conexão.
-    update::exec_staged_if_newer(&config.state_dir);
-    tracing::info!(
-        versao = %netmonitor_core::build::app_version(),
-        central = %config.server_url,
-        politica = ?config.policy.permissions(),
-        "iniciando o agente NetMonitor"
-    );
-    // As peças das áreas (ponto de montagem do agente): os tipos de monitor
-    // com a Engine local, os comandos e o Docker deste host.
-    let deps = CheckDeps {
-        ping: Some(PingClientCell::open()),
-        checkers: registries::agent_monitor_checkers(),
-    };
-    let host = AgentHost {
-        handlers: registries::agent_command_handlers(&deps, DeviceNetworks::from_env()),
-        docker: registries::agent_host_docker(),
-        deps,
-    };
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let signal_token = shutdown.clone();
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        tracing::info!("sinal de encerramento recebido; finalizando o agente");
-        signal_token.cancel();
-    });
-
-    let state_dir = config.state_dir.clone();
-    if client::run_until_shutdown(config, host, shutdown).await == AgentExit::Upgrade {
-        update::exec_staged_if_newer(&state_dir);
-        // A troca falhou: sair com erro deixa o supervisor (systemd ou a
-        // política de reinício do container) subir de novo, e a partida
-        // tenta outra vez.
-        std::process::exit(75);
+    if update::exec_staged_if_newer_with_mode(&config.state_dir, service_mode)
+        == StagedExecOutcome::ExitForServiceRestart
+    {
+        return ServiceOutcome::Upgrade;
     }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            tracing::error!(%error, "não foi possível iniciar o runtime async do agente");
+            return ServiceOutcome::ConfigError;
+        }
+    };
+
+    runtime.block_on(async move {
+        tracing::info!(
+            versao = %netmonitor_core::build::app_version(),
+            central = %config.server_url,
+            politica = ?config.policy.permissions(),
+            modo = if service_mode { "windows-service" } else { "console" },
+            "iniciando o agente NetMonitor"
+        );
+        // As peças das áreas (ponto de montagem do agente): os tipos de monitor
+        // com a Engine local, os comandos e o Docker deste host.
+        let deps = CheckDeps {
+            ping: Some(PingClientCell::open()),
+            checkers: registries::agent_monitor_checkers(),
+        };
+        let host = AgentHost {
+            handlers: registries::agent_command_handlers(&deps, DeviceNetworks::from_env()),
+            docker: registries::agent_host_docker(),
+            deps,
+        };
+        if !service_mode {
+            let signal_token = shutdown.clone();
+            tokio::spawn(async move {
+                wait_for_shutdown_signal().await;
+                tracing::info!("sinal de encerramento recebido; finalizando o agente");
+                signal_token.cancel();
+            });
+        }
+
+        let state_dir = config.state_dir.clone();
+        if client::run_until_shutdown(config, host, shutdown).await == AgentExit::Upgrade {
+            let _ = update::exec_staged_if_newer_with_mode(&state_dir, service_mode);
+            // No modo serviço Windows o executável novo já está no lugar; em
+            // falha da troca, sair com 75 deixa o supervisor (SCM/systemd/Docker)
+            // reiniciar e tentar novamente na partida.
+            return ServiceOutcome::Upgrade;
+        }
+        ServiceOutcome::Stopped
+    })
 }
 
 async fn wait_for_shutdown_signal() {
