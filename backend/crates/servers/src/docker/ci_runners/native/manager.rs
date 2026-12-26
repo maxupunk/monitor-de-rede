@@ -70,7 +70,7 @@ pub fn default_state_dir() -> PathBuf {
     #[cfg(windows)]
     {
         let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
-        PathBuf::from(base).join("NetMonitor").join("agent")
+        PathBuf::from(base).join("NetMonitorAgent")
     }
     #[cfg(not(windows))]
     {
