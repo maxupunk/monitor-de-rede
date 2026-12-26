@@ -10,6 +10,12 @@
 > (§11); ao terminar, confira se a tela ficou clara para quem usa (§12) e se
 > cada peça tem uma responsabilidade só (§10).
 
+> **Fluxo de branches (`dev` → `main`):** mantenha apenas `main` e `dev` como
+> branches fixas. Toda nova feature, evolução ou correção deve ser desenvolvida
+> na branch `dev` (ou em branch temporária derivada dela) e só ir para `main`
+> depois de concluída, revisada e com todas as validações (§1) passando. Ao
+> mesclar, remova branches temporárias já integradas.
+
 ## 🧪 Padrões Obrigatórios de Teste & Estabilidade
 
 1. **Validação Obrigatória Pré-Finalização**:
