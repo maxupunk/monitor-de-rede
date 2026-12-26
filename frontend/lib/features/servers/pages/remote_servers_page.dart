@@ -882,14 +882,23 @@ class _AgentCard extends StatelessWidget {
     ].join(' · ');
 
     final showOverflowMenu = isAdmin && !agent.local;
+    final useRunnersPrimary =
+        readyForWindowsRunners && !agent.host.docker.available;
     final primaryActions = <Widget>[
-      FilledButton.tonalIcon(
-        onPressed: () => context.go(
-          '/docker?host=${Uri.encodeQueryComponent(agent.hostKey)}',
+      if (useRunnersPrimary)
+        FilledButton.tonalIcon(
+          onPressed: () => context.go('/deploys/runners'),
+          icon: const Icon(Icons.directions_run_outlined, size: 18),
+          label: const Text('Runners'),
+        )
+      else
+        FilledButton.tonalIcon(
+          onPressed: () => context.go(
+            '/docker?host=${Uri.encodeQueryComponent(agent.hostKey)}',
+          ),
+          icon: const Icon(Icons.view_in_ar_outlined, size: 18),
+          label: const Text('Docker'),
         ),
-        icon: const Icon(Icons.view_in_ar_outlined, size: 18),
-        label: const Text('Docker'),
-      ),
       OutlinedButton.icon(
         onPressed: () => context.go(
           '/docker/history?host=${Uri.encodeQueryComponent(agent.hostKey)}',

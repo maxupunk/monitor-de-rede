@@ -9,6 +9,7 @@ import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.da
 import 'package:netmonitor_app/features/servers/utils/agent_presentation.dart';
 import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_sheet.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_tools_wrap.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -185,29 +186,7 @@ class _RunnerHostRow extends StatelessWidget {
           ),
           if (host.tools.isNotEmpty) ...<Widget>[
             const SizedBox(height: 8),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: host.tools
-                  .map((tool) {
-                    final label = runnerToolDisplayName(tool.name);
-                    return SemanticChip(
-                      compact: true,
-                      tone: tool.available
-                          ? SemanticTone.success
-                          : SemanticTone.warning,
-                      icon: tool.available
-                          ? runnerToolIcon(tool.name)
-                          : Icons.warning_amber_outlined,
-                      label: tool.available
-                          ? (tool.version != null
-                                ? '$label ${tool.version}'
-                                : label)
-                          : '$label · ausente',
-                    );
-                  })
-                  .toList(growable: false),
-            ),
+            RunnerToolsWrap(tools: host.tools),
           ],
           if (exceedsLimit) ...<Widget>[
             const SizedBox(height: 8),

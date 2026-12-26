@@ -21,9 +21,12 @@ import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dar
 import 'package:netmonitor_app/features/servers/widgets/agent_enrollment_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_card.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_card.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_edit_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_wizard_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_readiness_panel.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_tools_wrap.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_workflow_snippet.dart';
+import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_repository_picker.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -66,18 +69,48 @@ class _NoHttpApiClient extends ApiClient {
 }
 
 class _FakeAgentsNotifier extends AgentsNotifier {
-  _FakeAgentsNotifier(this._agents);
+  _FakeAgentsNotifier(this._agents, {this.onInstallCommands});
 
   final List<AgentView> _agents;
+  final Future<AgentInstallCommands?> Function({
+    required String code,
+    String? addressId,
+    InstallPolicyView? policy,
+  })?
+  onInstallCommands;
 
   @override
   AgentsState build() => AgentsState(agents: _agents, loaded: true);
+
+  void replaceAgents(List<AgentView> next) {
+    state = state.copyWith(agents: next);
+  }
 
   @override
   Future<void> fetchAgents() async {}
 
   @override
   Future<void> fetchServerAddresses() async {}
+
+  @override
+  Future<AgentInstallCommands?> installCommands({
+    required String code,
+    String? addressId,
+    InstallPolicyView? policy,
+  }) async {
+    if (onInstallCommands != null) {
+      return onInstallCommands!(
+        code: code,
+        addressId: addressId,
+        policy: policy,
+      );
+    }
+    return super.installCommands(
+      code: code,
+      addressId: addressId,
+      policy: policy,
+    );
+  }
 }
 
 class _FakeDeploysNotifier extends DeploysNotifier {
@@ -135,6 +168,10 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
   @override
   CiRunnersState build() =>
       CiRunnersState(pools: initialPools, hosts: initialHosts, loaded: true);
+
+  void replaceHosts(List<RunnerHostView> nextHosts) {
+    state = state.copyWith(hosts: nextHosts);
+  }
 
   @override
   Future<void> fetchPools() async {}
@@ -244,6 +281,28 @@ class _FakeCiRunnersNotifier extends CiRunnersNotifier {
       diagnosisDetail: 'Aponte os jobs Windows para este pool.',
     );
   }
+}
+
+AgentView _linuxAgent({
+  int id = 10,
+  String name = 'linux-builder-01',
+  bool connected = true,
+  List<String> policy = const <String>['read', 'runner'],
+}) {
+  return AgentView(
+    id: id,
+    name: name,
+    hostKey: 'agent-$id',
+    status: connected ? 'online' : 'offline',
+    connected: connected,
+    host: AgentHostInfo(
+      hostname: 'LINUX-BUILD-01',
+      os: 'linux',
+      arch: 'x86_64',
+      policy: policy,
+      docker: const AgentCapabilityView(available: true, version: '27.3.1'),
+    ),
+  );
 }
 
 AgentView _windowsAgent({
@@ -570,7 +629,7 @@ void main() {
           ),
           findsOneWidget,
         );
-        expect(find.text('Público · bloqueado no modo nativo'), findsOneWidget);
+        expect(find.text('Bloqueado (público)'), findsOneWidget);
 
         // Tentar tocar no público não seleciona
         await tester.tap(find.text('maxupunk/repo-publico'));
@@ -1018,6 +1077,611 @@ void main() {
 
         expect(find.text('Configurar webhook no GitHub App'), findsNothing);
         expect(find.text('Servidor conectado'), findsOneWidget);
+      },
+    );
+  });
+
+  group('Regressões da auditoria UX/Fluxo/Bugs/SOLID (#57)', () {
+    testWidgets(
+      'aba Windows (PowerShell) oferece preset 1-clique (read, runner_native) e regenera comando',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 1800);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        InstallPolicyView? sentPolicy;
+        final agentsNotifier = _FakeAgentsNotifier(
+          <AgentView>[
+            _windowsAgent(connected: false, policy: const <String>['read']),
+          ],
+          onInstallCommands:
+              ({
+                required String code,
+                String? addressId,
+                InstallPolicyView? policy,
+              }) async {
+                sentPolicy = policy;
+                return AgentInstallCommands(
+                  addressId: addressId,
+                  serverUrl: 'https://central.local',
+                  dockerCommand: 'docker run netmonitor-agent',
+                  systemdCommand: 'curl ... | sudo bash',
+                  powershell:
+                      r'$env:AGENT_ALLOW="read,runner_native"; irm https://central.local/api/agents/install.ps1 | iex',
+                  policy:
+                      policy ??
+                      const InstallPolicyView(
+                        allow: <String>['read', 'runner_native'],
+                        databaseTargets: '',
+                      ),
+                );
+              },
+        );
+
+        final enrollment = AgentEnrollmentView.fromJson(<String, dynamic>{
+          'code': 'nma_win_preset',
+          'expiresInSeconds': 900,
+          'commands': <String, dynamic>{
+            'addressId': null,
+            'serverUrl': 'https://central.local',
+            'dockerCommand': 'docker run netmonitor-agent',
+            'systemdCommand': 'curl ... | sudo bash',
+            'powershell':
+                r'$env:AGENT_ALLOW="read,lifecycle"; irm https://central.local/api/agents/install.ps1 | iex',
+            'policy': <String, dynamic>{
+              'allow': <String>['read', 'lifecycle'],
+              'databaseTargets': '',
+            },
+          },
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              authProvider.overrideWith(_AdminAuthNotifier.new),
+              agentsProvider.overrideWith(() => agentsNotifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: Builder(
+                  builder: (context) => TextButton(
+                    onPressed: () => showAgentEnrollmentDialog(
+                      context,
+                      agent: _windowsAgent(
+                        connected: false,
+                        policy: const <String>['read'],
+                      ),
+                      enrollment: enrollment,
+                    ),
+                    child: const Text('abrir'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('abrir'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Windows (PowerShell)'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Permissão runner_native desativada'), findsOneWidget);
+        expect(
+          find.text('Aplicar preset Windows (read, runner_native)'),
+          findsOneWidget,
+        );
+
+        await tester.tap(
+          find.text('Aplicar preset Windows (read, runner_native)'),
+        );
+        await tester.pumpAndSettle();
+
+        expect(sentPolicy?.allow, <String>['read', 'runner_native']);
+        expect(find.text('Permissão runner_native desativada'), findsNothing);
+        final viewer = tester.widget<CodeViewer>(find.byType(CodeViewer));
+        expect(viewer.code, contains('read,runner_native'));
+      },
+    );
+
+    testWidgets(
+      'banner _connectedNow avisa falta de runner_native quando agente Windows conecta sem a permissão',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 1800);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final agentsNotifier = _FakeAgentsNotifier(<AgentView>[
+          _windowsAgent(connected: false, policy: const <String>['read']),
+        ]);
+        final enrollment = AgentEnrollmentView.fromJson(<String, dynamic>{
+          'code': 'nma_win_conn',
+          'expiresInSeconds': 900,
+          'commands': <String, dynamic>{
+            'serverUrl': 'https://central.local',
+            'dockerCommand': 'docker run',
+            'systemdCommand': 'curl ...',
+            'powershell': 'irm ... | iex',
+            'policy': <String, dynamic>{
+              'allow': <String>['read'],
+              'databaseTargets': '',
+            },
+          },
+        });
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              authProvider.overrideWith(_AdminAuthNotifier.new),
+              agentsProvider.overrideWith(() => agentsNotifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: Builder(
+                  builder: (context) => TextButton(
+                    onPressed: () => showAgentEnrollmentDialog(
+                      context,
+                      agent: _windowsAgent(
+                        connected: false,
+                        policy: const <String>['read'],
+                      ),
+                      enrollment: enrollment,
+                    ),
+                    child: const Text('abrir'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('abrir'));
+        await tester.pumpAndSettle();
+
+        // Conecta agente Windows SEM runner_native
+        agentsNotifier.replaceAgents(<AgentView>[
+          _windowsAgent(connected: true, policy: const <String>['read']),
+        ]);
+        await tester.pumpAndSettle();
+
+        expect(find.text('win-builder-01 conectado!'), findsOneWidget);
+        expect(
+          find.textContaining('permissão runner_native não está ativa'),
+          findsOneWidget,
+        );
+        expect(find.text('Abrir Runners do GitHub'), findsNothing);
+
+        // Quando recebe runner_native, libera o atalho de Runners
+        agentsNotifier.replaceAgents(<AgentView>[
+          _windowsAgent(
+            connected: true,
+            policy: const <String>['read', 'runner_native'],
+          ),
+        ]);
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('pronto para métricas e runners nativos'),
+          findsOneWidget,
+        );
+        expect(find.text('Abrir Runners do GitHub'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'trocar Linux para Windows limpa repositório público bloqueado sem travar a lista privada',
+      (tester) async {
+        tester.view.physicalSize = const Size(960, 1400);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final deploysNotifier = _FakeDeploysNotifier(
+          connections: <DeployGithubConnectionView>[_ghConn()],
+          repositories: const <DeployRepositoryView>[
+            DeployRepositoryView(
+              fullName: 'maxupunk/repo-publico',
+              isPrivate: false,
+              defaultBranch: 'main',
+            ),
+            DeployRepositoryView(
+              fullName: 'maxupunk/app-privado',
+              isPrivate: true,
+              defaultBranch: 'main',
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              agentsProvider.overrideWith(
+                () => _FakeAgentsNotifier(<AgentView>[
+                  _linuxAgent(id: 10, name: 'linux-builder-01'),
+                  _windowsAgent(id: 20, name: 'win-builder-01'),
+                ]),
+              ),
+              deploysProvider.overrideWith(() => deploysNotifier),
+              ciRunnersProvider.overrideWith(_FakeCiRunnersNotifier.new),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: const Scaffold(
+                body: SingleChildScrollView(
+                  padding: EdgeInsets.all(16),
+                  child: RunnerPoolWizardBody(),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Passo 1 (Linux já selecionado) -> Passo 2 -> seleciona repo público
+        await tester.tap(find.text('Continuar'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('maxupunk/repo-publico'));
+        await tester.pumpAndSettle();
+
+        // Volta ao Passo 1 -> troca para Windows -> volta ao Passo 2
+        await tester.tap(find.text('Voltar'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('win-builder-01'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Continuar'));
+        await tester.pumpAndSettle();
+
+        // Repo privado aparece imediatamente sem travar atrás da busca do repo público
+        expect(find.text('maxupunk/app-privado'), findsOneWidget);
+        expect(find.text('Ocultar'), findsNothing);
+        expect(find.text('Bloqueado (público)'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'DeployRepositoryPicker em tela estreita (320px) não sofre overflow, remove Opacity e esconde Ocultar quando bloqueado',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 800);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: Scaffold(
+              body: Padding(
+                padding: const EdgeInsets.all(8),
+                child: DeployRepositoryPicker(
+                  repositories: const <DeployRepositoryView>[
+                    DeployRepositoryView(
+                      fullName:
+                          'organizacao-muito-longa/repositorio-publico-extenso-mobile',
+                      description:
+                          'Descrição longa para validar ausência de overflow',
+                      isPrivate: false,
+                      defaultBranch: 'main',
+                    ),
+                    DeployRepositoryView(
+                      fullName: 'organizacao-muito-longa/app-privado',
+                      isPrivate: true,
+                      defaultBranch: 'main',
+                    ),
+                  ],
+                  query:
+                      'organizacao-muito-longa/repositorio-publico-extenso-mobile',
+                  selectedRepository:
+                      'organizacao-muito-longa/repositorio-publico-extenso-mobile',
+                  loading: false,
+                  expanded: false,
+                  accountLabel: 'organizacao-muito-longa',
+                  connectionInstalled: true,
+                  blockPublicRepositories: true,
+                  onSelect: (_) {},
+                  onRefresh: () {},
+                  onToggleExpanded: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('Ocultar'), findsNothing);
+        expect(find.text('Bloqueado (público)'), findsOneWidget);
+        // Mesmo com a query preenchida com o repo público bloqueado, o privado continua visível
+        expect(
+          find.text('organizacao-muito-longa/app-privado'),
+          findsOneWidget,
+        );
+        // Nenhum Opacity com opacity < 1 reduzindo contraste no item bloqueado
+        final dimmedOpacities = tester
+            .widgetList<Opacity>(find.byType(Opacity))
+            .where((o) => o.opacity < 1.0);
+        expect(dimmedOpacities, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'Passo 3 em servidor Linux/Docker condiciona texto de Sob demanda sem citar VM Windows nem repetir badge',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 1200);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              agentsProvider.overrideWith(
+                () => _FakeAgentsNotifier(<AgentView>[_linuxAgent()]),
+              ),
+              deploysProvider.overrideWith(
+                () => _FakeDeploysNotifier(
+                  connections: <DeployGithubConnectionView>[_ghConn()],
+                ),
+              ),
+              ciRunnersProvider.overrideWith(_FakeCiRunnersNotifier.new),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: const Scaffold(
+                body: SingleChildScrollView(
+                  padding: EdgeInsets.all(16),
+                  child: RunnerPoolWizardBody(
+                    presetAgentId: 10,
+                    presetConnectionId: 3,
+                    presetRepository: 'maxupunk/app-privado',
+                    initialStep: 2,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Sob demanda'), findsOneWidget);
+        expect(find.textContaining('VM Windows'), findsNothing);
+        expect(find.textContaining('containers ociosos'), findsOneWidget);
+        expect(find.text('Padrão para Docker'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'Passo 3 mantém Continuar habilitado e usa valor clampado quando host.maxRunners cai via SSE',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 1200);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final runnersNotifier = _FakeCiRunnersNotifier(
+          initialHosts: const <RunnerHostView>[
+            RunnerHostView(
+              agentId: 20,
+              agentName: 'win-builder-01',
+              agentOnline: true,
+              maxRunners: 4,
+              os: 'windows',
+              supportsDocker: false,
+              supportsNative: true,
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              agentsProvider.overrideWith(
+                () => _FakeAgentsNotifier(<AgentView>[_windowsAgent()]),
+              ),
+              deploysProvider.overrideWith(
+                () => _FakeDeploysNotifier(
+                  connections: <DeployGithubConnectionView>[_ghConn()],
+                ),
+              ),
+              ciRunnersProvider.overrideWith(() => runnersNotifier),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: const Scaffold(
+                body: SingleChildScrollView(
+                  padding: EdgeInsets.all(16),
+                  child: RunnerPoolWizardBody(
+                    presetAgentId: 20,
+                    presetConnectionId: 3,
+                    presetRepository: 'maxupunk/app-privado',
+                    initialStep: 2,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Sobe desiredRunners para 4
+        for (var i = 0; i < 3; i++) {
+          await tester.tap(find.byTooltip('Aumentar'));
+          await tester.pump();
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('4'), findsOneWidget);
+
+        // SSE reduz host.maxRunners para 2
+        runnersNotifier.replaceHosts(const <RunnerHostView>[
+          RunnerHostView(
+            agentId: 20,
+            agentName: 'win-builder-01',
+            agentOnline: true,
+            maxRunners: 2,
+            os: 'windows',
+            supportsDocker: false,
+            supportsNative: true,
+          ),
+        ]);
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('limita até 2 builds simultâneos'),
+          findsOneWidget,
+        );
+        final continueBtn = tester.widget<FilledButton>(
+          find.ancestor(
+            of: find.text('Continuar'),
+            matching: find.byWidgetPredicate((w) => w is FilledButton),
+          ),
+        );
+        expect(continueBtn.onPressed, isNotNull);
+
+        await tester.ensureVisible(find.text('Continuar'));
+        await tester.tap(find.text('Continuar'));
+        await tester.pumpAndSettle();
+
+        expect(runnersNotifier.checkedInputs, hasLength(1));
+        expect(runnersNotifier.checkedInputs.single.desiredRunners, 2);
+      },
+    );
+
+    testWidgets(
+      'RemoteServersPage oferece ação primária Runners em agente Windows sem Docker',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 1000);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              authProvider.overrideWith(_AdminAuthNotifier.new),
+              agentsProvider.overrideWith(
+                () => _FakeAgentsNotifier(<AgentView>[_windowsAgent()]),
+              ),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              home: const Scaffold(body: RemoteServersPage()),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Runners'), findsOneWidget);
+        expect(find.text('Docker'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'EditRunnerPoolBody e validateRunnerLabel unificam erro de rótulo reservado',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 1200);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        expect(
+          validateRunnerLabel('windows', native: true),
+          contains('reservado'),
+        );
+        expect(validateRunnerLabel('windows', native: false), isNull);
+        expect(validateRunnerLabel('self-hosted'), contains('reservado'));
+        expect(validateRunnerLabel('netmonitor'), contains('reservado'));
+
+        final pool = RunnerPoolView.fromJson(<String, dynamic>{
+          'id': 88,
+          'name': 'win-pool',
+          'agentId': 20,
+          'agentName': 'win-builder-01',
+          'agentOnline': true,
+          'connectionId': 3,
+          'scope': 'repository',
+          'repository': 'maxupunk/app-privado',
+          'labels': <String>['self-hosted', 'windows', 'netmonitor'],
+          'runtime': 'native',
+          'scalingMode': 'on_demand',
+          'desiredRunners': 1,
+          'enabled': true,
+          'status': 'healthy',
+        });
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: <Override>[
+              ciRunnersProvider.overrideWith(
+                () => _FakeCiRunnersNotifier(
+                  initialPools: <RunnerPoolView>[pool],
+                ),
+              ),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.dark(),
+              home: Scaffold(
+                body: SingleChildScrollView(
+                  padding: const EdgeInsets.all(16),
+                  child: EditRunnerPoolBody(pool: pool),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Adicionar rótulo'),
+          'windows',
+        );
+        await tester.tap(find.text('Adicionar'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('O rótulo "windows" é reservado'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'RunnerToolsWrap aplica severidade error para git ausente e preserva tooltips de caminho',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.dark(),
+            home: const Scaffold(
+              body: Padding(
+                padding: EdgeInsets.all(16),
+                child: RunnerToolsWrap(
+                  tools: <RunnerToolStatus>[
+                    RunnerToolStatus(name: 'git', available: false),
+                    RunnerToolStatus(name: 'cmake', available: false),
+                    RunnerToolStatus(
+                      name: 'flutter',
+                      available: true,
+                      version: '3.29.0',
+                      path: r'C:\flutter\bin\flutter.bat',
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final chips = tester
+            .widgetList<SemanticChip>(find.byType(SemanticChip))
+            .toList();
+        expect(chips, hasLength(3));
+        expect(chips[0].label, 'Git · ausente');
+        expect(chips[0].tone, SemanticTone.error);
+        expect(chips[1].label, 'CMake · ausente');
+        expect(chips[1].tone, SemanticTone.warning);
+        expect(chips[2].label, 'Flutter 3.29.0');
+        expect(chips[2].tone, SemanticTone.success);
+
+        final tooltips = tester
+            .widgetList<Tooltip>(find.byType(Tooltip))
+            .map((t) => t.message)
+            .toList();
+        expect(tooltips[0], contains('obrigatório para o runner'));
+        expect(tooltips[2], contains(r'C:\flutter\bin\flutter.bat'));
       },
     );
   });

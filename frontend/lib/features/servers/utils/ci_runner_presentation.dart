@@ -326,15 +326,29 @@ String formatRunnerCountsSummary(
   return parts.join(' · ');
 }
 
-/// Valida rótulo customizado (`^[A-Za-z0-9._-]{1,50}$`, sem os reservados).
-bool isValidRunnerLabel(String raw, {bool native = false}) {
+/// Retorna a mensagem de erro para um rótulo customizado de runner, ou `null`
+/// quando o rótulo é válido.
+String? validateRunnerLabel(String raw, {bool native = false}) {
   final label = raw.trim();
-  if (!_validRunnerLabelPattern.hasMatch(label)) return false;
   final lower = label.toLowerCase();
-  if (lower == 'self-hosted' || lower == 'netmonitor') return false;
-  if (native && lower == 'windows') return false;
-  return true;
+  if (lower == 'self-hosted' ||
+      lower == 'netmonitor' ||
+      (native && lower == 'windows')) {
+    return native
+        ? 'O rótulo "$label" é reservado: self-hosted, netmonitor e windows já são aplicados automaticamente.'
+        : 'O rótulo "$label" é reservado: self-hosted e netmonitor já são aplicados automaticamente.';
+  }
+  if (!_validRunnerLabelPattern.hasMatch(label)) {
+    return native
+        ? 'Use apenas letras, números, ".", "_" ou "-" (até 50 caracteres; self-hosted, netmonitor e windows já são aplicados automaticamente).'
+        : 'Use apenas letras, números, ".", "_" ou "-" (até 50 caracteres, sem self-hosted ou netmonitor).';
+  }
+  return null;
 }
+
+/// Valida rótulo customizado (`^[A-Za-z0-9._-]{1,50}$`, sem os reservados).
+bool isValidRunnerLabel(String raw, {bool native = false}) =>
+    validateRunnerLabel(raw, native: native) == null;
 
 /// Sugere o rótulo de arquitetura a partir de `host.arch` do agente.
 String suggestRunnerArchLabel(String? arch) {

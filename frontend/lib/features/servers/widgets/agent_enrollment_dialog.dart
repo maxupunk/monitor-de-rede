@@ -222,6 +222,15 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
     unawaited(_regenerateCommands());
   }
 
+  void _selectWindowsPreset() {
+    setState(
+      () => _policy = _policy.copyWith(
+        allow: const <String>['read', 'runner_native'],
+      ),
+    );
+    unawaited(_regenerateCommands());
+  }
+
   @override
   Widget build(BuildContext context) {
     final agentsState = ref.watch(agentsProvider);
@@ -258,6 +267,20 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
         ? '${_enrollment.code.substring(0, 12)}…'
         : _enrollment.code;
 
+    final readyForNativeRunners = liveAgent.host.supportsNativeRunners;
+    final readyForDocker = liveAgent.host.docker.available;
+    final connectedSummary = readyForNativeRunners && !readyForDocker
+        ? 'O agente Windows já se registrou na central e está pronto para métricas e runners nativos.'
+        : (liveAgent.host.isWindows && !readyForNativeRunners && !readyForDocker
+              ? 'O agente Windows conectou à central para métricas, mas a permissão runner_native não está ativa em AGENT_ALLOW. '
+                    'Aplique o preset Windows (read, runner_native) ou acrescente runner_native em '
+                    r'C:\ProgramData\NetMonitorAgent\agent.env e reinicie o serviço para usar runners nativos.'
+              : (readyForNativeRunners && readyForDocker
+                    ? 'O agente Windows já se registrou na central e está pronto para Docker, métricas e runners nativos.'
+                    : (liveAgent.host.isWindows && readyForDocker
+                          ? 'O agente Windows conectou à central com Docker, mas sem a permissão runner_native para runners nativos.'
+                          : 'O agente já se registrou na central e está pronto para Docker, métricas e deploys.')));
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -285,18 +308,13 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
                   ],
                 ),
                 const SizedBox(height: 6),
-                Text(
-                  liveAgent.host.isWindows && !liveAgent.host.docker.available
-                      ? 'O agente Windows já se registrou na central e está pronto para métricas e runners nativos.'
-                      : 'O agente já se registrou na central e está pronto para Docker, métricas e deploys.',
-                ),
+                Text(connectedSummary),
                 const SizedBox(height: 12),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
                   children: <Widget>[
-                    if (liveAgent.host.docker.available ||
-                        !liveAgent.host.isWindows)
+                    if (readyForDocker || !liveAgent.host.isWindows)
                       FilledButton.icon(
                         onPressed: () {
                           Navigator.of(context).pop();
@@ -307,8 +325,8 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
                         icon: const Icon(Icons.view_in_ar_outlined),
                         label: const Text('Abrir Docker'),
                       ),
-                    if (liveAgent.host.isWindows ||
-                        liveAgent.host.policy.contains('runner_native'))
+                    if (readyForNativeRunners ||
+                        liveAgent.host.supportsDockerRunners)
                       FilledButton.icon(
                         onPressed: () {
                           Navigator.of(context).pop();
@@ -570,6 +588,55 @@ class _AgentEnrollmentBodyState extends ConsumerState<_AgentEnrollmentBody> {
               setState(() => _selectedCommandTab = set.first),
         ),
         const SizedBox(height: 12),
+
+        if (_selectedCommandTab == 2 &&
+            !_policy.allow.contains('runner_native')) ...<Widget>[
+          NestedPanel(
+            tone: SemanticTone.warning,
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.warning_amber_rounded,
+                      size: 18,
+                      color: context.semanticColors
+                          .resolve(SemanticTone.warning, context.colorScheme)
+                          .foreground,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Permissão runner_native desativada',
+                        style: context.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'A política atual (AGENT_ALLOW) ainda não inclui runner_native. '
+                  'Sem ela, o agente Windows conecta apenas para métricas e não '
+                  'poderá executar runners nativos do GitHub.',
+                  style: context.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 10),
+                FilledButton.icon(
+                  onPressed: _selectWindowsPreset,
+                  icon: const Icon(Icons.window_outlined, size: 18),
+                  label: const Text(
+                    'Aplicar preset Windows (read, runner_native)',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
 
         // Sem comando do que está marcado, o antigo não fica à mão: ele
         // instalaria com outras permissões.

@@ -13,10 +13,11 @@ import 'package:netmonitor_app/features/servers/providers/agents_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/ci_runners_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/deploys_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
-import 'package:netmonitor_app/features/servers/widgets/agent_allow_line.dart';
-import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_sheet.dart';
-import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_readiness_panel.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_diagnostics_dialog.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_host_limits_sheet.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_wizard_capacity_step.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_pool_wizard_server_step.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_readiness_panel.dart';
 import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_workflow_snippet.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/deploy_repository_picker.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -75,7 +76,6 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
 
   final TextEditingController _repoSearchCtrl = TextEditingController();
   final TextEditingController _nameCtrl = TextEditingController();
-  final TextEditingController _labelCtrl = TextEditingController();
   final TextEditingController _cpusCtrl = TextEditingController(text: '2');
   final TextEditingController _memoryCtrl = TextEditingController(text: '4g');
 
@@ -312,7 +312,6 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
   void dispose() {
     _repoSearchCtrl.dispose();
     _nameCtrl.dispose();
-    _labelCtrl.dispose();
     _cpusCtrl.dispose();
     _memoryCtrl.dispose();
     super.dispose();
@@ -368,6 +367,28 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     _syncSuggestedName(agents);
   }
 
+  int _effectiveDesiredRunners(RunnerHostView host) {
+    final hostMax = host.maxRunners > 0 ? host.maxRunners : 1;
+    return _desiredRunners.clamp(1, hostMax);
+  }
+
+  void _selectAgent(AgentView agent, CiRunnersState runnersState) {
+    setState(() {
+      if (_agentId != agent.id) _forgetDecision();
+      _agentId = agent.id;
+      _archLabelSeeded = false;
+      _resourcesEditedManually = false;
+      _customLabels.clear();
+      _seedDefaultsForAgent(agent, runnersState);
+      if (_runtime == 'native' && _selectedRepoIsPublic) {
+        _repository = '';
+        _repoSearchCtrl.clear();
+        _showRepoPicker = true;
+      }
+      _syncSuggestedName(ref.read(agentsProvider).agents);
+    });
+  }
+
   RunnerPoolInput? _buildInput() {
     final agentId = _agentId;
     final connectionId = _connectionId;
@@ -375,12 +396,15 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     if (agentId == null || connectionId == null || repo.isEmpty) {
       return null;
     }
+    final agents = ref.read(agentsProvider).agents;
+    final runnersState = ref.read(ciRunnersProvider);
+    final host = _currentHostLimits(runnersState, agents);
     final cpus = parseUserDecimal(_cpusCtrl.text);
     final name = _nameCtrl.text.trim().isNotEmpty
         ? _nameCtrl.text.trim()
         : suggestRunnerPoolName(
             repo,
-            _selectedAgent(ref.read(agentsProvider).agents)?.name ?? 'servidor',
+            _selectedAgent(agents)?.name ?? 'servidor',
           );
     final isPublic = _isPublicRepo;
 
@@ -391,7 +415,7 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
       scope: 'repository',
       repository: repo,
       labels: List<String>.unmodifiable(_customLabels),
-      desiredRunners: _desiredRunners,
+      desiredRunners: _effectiveDesiredRunners(host),
       cpus: cpus,
       memory: _memoryCtrl.text.trim(),
       toolCache: isPublic ? false : _toolCache,
@@ -514,46 +538,6 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     }
   }
 
-  void _addLabel() {
-    final label = _labelCtrl.text.trim();
-    final isNative = _runtime == 'native';
-    if (!isValidRunnerLabel(label, native: isNative)) {
-      setState(
-        () => _error = isNative
-            ? 'Rótulo inválido: use letras, números, ".", "_" ou "-" (até 50 caracteres; self-hosted, netmonitor e windows já são aplicados automaticamente).'
-            : 'Rótulo inválido: use letras, números, ".", "_" ou "-" (até 50 caracteres, sem self-hosted/netmonitor).',
-      );
-      return;
-    }
-    if (_customLabels.length >= 10) {
-      setState(() => _error = 'Máximo de 10 rótulos customizados por pool.');
-      return;
-    }
-    if (_customLabels.any((l) => l.toLowerCase() == label.toLowerCase())) {
-      _labelCtrl.clear();
-      return;
-    }
-    setState(() {
-      _customLabels.add(label);
-      _labelCtrl.clear();
-      _error = null;
-    });
-  }
-
-  void _toggleQuickLabel(String label) {
-    setState(() {
-      _error = null;
-      final idx = _customLabels.indexWhere(
-        (l) => l.toLowerCase() == label.toLowerCase(),
-      );
-      if (idx >= 0) {
-        _customLabels.removeAt(idx);
-      } else if (_customLabels.length < 10) {
-        _customLabels.add(label);
-      }
-    });
-  }
-
   FormFieldValidator<String> _cpuValidator(RunnerHostView host) {
     return FormValidators.positiveDecimal(
       max: host.cpus ?? 1024,
@@ -590,10 +574,11 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     }
     if (step == 2) {
       final host = _currentHostLimits(runnersState, agents);
+      final effectiveDesired = _effectiveDesiredRunners(host);
       return _nameCtrl.text.trim().isNotEmpty &&
           host.maxRunners > 0 &&
-          _desiredRunners >= 1 &&
-          _desiredRunners <= host.maxRunners &&
+          effectiveDesired >= 1 &&
+          effectiveDesired <= host.maxRunners &&
           _cpuValidator(host)(_cpusCtrl.text) == null &&
           _memoryValidator(host)(_memoryCtrl.text) == null;
     }
@@ -714,13 +699,16 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
         ),
         const SizedBox(height: 16),
         if (_step == 0)
-          _buildStepServer(
-            context,
+          RunnerPoolWizardServerStep(
             loading: agentsState.loading && candidateAgents.isEmpty,
             loadError: agentsState.error,
             eligible: eligibleAgents,
             ineligible: ineligibleAgents,
+            selectedAgentId: _agentId,
             runnersState: runnersState,
+            runtimeForAgent: _runtimeForAgent,
+            onRetryLoad: ref.read(agentsProvider.notifier).fetchAgents,
+            onSelectAgent: (agent) => _selectAgent(agent, runnersState),
           )
         else if (_step == 1)
           _buildStepRepository(
@@ -730,10 +718,53 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
             agents: agentsState.agents,
           )
         else if (_step == 2)
-          _buildStepCapacity(
-            context,
+          RunnerPoolWizardCapacityStep(
             host: currentHost,
-            runnersState: runnersState,
+            isNative: _runtime == 'native',
+            isPublic: _isPublicRepo,
+            scalingMode: _scalingMode,
+            desiredRunners: _effectiveDesiredRunners(currentHost),
+            customLabels: List<String>.unmodifiable(_customLabels),
+            toolCache: _toolCache,
+            nameController: _nameCtrl,
+            cpusController: _cpusCtrl,
+            memoryController: _memoryCtrl,
+            cpuValidator: _cpuValidator(currentHost),
+            memoryValidator: _memoryValidator(currentHost),
+            onAdjustHostLimits: _agentId == null
+                ? null
+                : () async {
+                    final updated = await showRunnerHostLimitsSheet(
+                      context,
+                      host: currentHost,
+                    );
+                    if (updated != null && mounted) {
+                      setState(() {
+                        if (updated.maxRunners > 0 &&
+                            _desiredRunners > updated.maxRunners) {
+                          _desiredRunners = updated.maxRunners;
+                        }
+                        if (!_resourcesEditedManually) {
+                          _applyResourceDefaultsForHost(
+                            updated.agentId,
+                            ref.read(ciRunnersProvider),
+                          );
+                        }
+                      });
+                    }
+                  },
+            onScalingModeChanged: (mode) => setState(() => _scalingMode = mode),
+            onNameChanged: (_) => setState(() => _nameEditedManually = true),
+            onLabelsChanged: (nextLabels) => setState(() {
+              _customLabels
+                ..clear()
+                ..addAll(nextLabels);
+            }),
+            onDesiredChanged: (nextDesired) =>
+                setState(() => _desiredRunners = nextDesired),
+            onResourcesChanged: () =>
+                setState(() => _resourcesEditedManually = true),
+            onToolCacheChanged: (value) => setState(() => _toolCache = value),
           )
         else
           _buildStepReadiness(context, selectedAgent: selectedAgent),
@@ -783,150 +814,6 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
               ),
           ],
         ),
-      ],
-    );
-  }
-
-  Widget _buildStepServer(
-    BuildContext context, {
-    required bool loading,
-    required String? loadError,
-    required List<AgentView> eligible,
-    required List<AgentView> ineligible,
-    required CiRunnersState runnersState,
-  }) {
-    if (loading) {
-      return const LoadingStateView(message: 'Carregando servidores...');
-    }
-    if (eligible.isEmpty && ineligible.isEmpty && loadError != null) {
-      return InlineErrorPanel(
-        message: loadError,
-        onRetry: ref.read(agentsProvider.notifier).fetchAgents,
-      );
-    }
-    if (eligible.isEmpty && ineligible.isEmpty) {
-      return const NestedPanel(
-        tone: SemanticTone.warning,
-        child: Text(
-          'Nenhum servidor Linux com Docker ou Windows nativo foi encontrado. '
-          'Cadastre ou conecte um agente em Servidores remotos.',
-        ),
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Text(
-          'Escolha em qual servidor os runners vão executar',
-          style: context.textTheme.titleSmall?.copyWith(
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        const SizedBox(height: 10),
-        for (final agent in eligible) ...<Widget>[
-          Builder(
-            builder: (context) {
-              final runtime = _runtimeForAgent(agent);
-              final isNative = runtime == 'native';
-              final runtimeMeta = runnerRuntimeMeta(
-                runtime,
-                hostOs: agent.host.os,
-              );
-              final hostView = runnersState.hostFor(agent.id);
-              final hostTools = hostView?.tools ?? const <RunnerToolStatus>[];
-              final subtitleParts = <String>[
-                agent.host.arch ?? 'x86_64',
-                if (isNative)
-                  'Execução nativa (sem Docker) · Permissão runner_native ativa'
-                else
-                  'Docker ${agent.host.docker.version ?? 'disponível'} · Permissão runner ativa',
-              ];
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  ChoiceCard(
-                    title: agent.name,
-                    subtitle: subtitleParts.join(' · '),
-                    icon: runtimeMeta.icon,
-                    tone: runtimeMeta.tone,
-                    badge: runtimeMeta.label,
-                    badgeTone: runtimeMeta.tone,
-                    selected: _agentId == agent.id,
-                    onTap: () => setState(() {
-                      if (_agentId != agent.id) _forgetDecision();
-                      _agentId = agent.id;
-                      _archLabelSeeded = false;
-                      _resourcesEditedManually = false;
-                      _customLabels.clear();
-                      _seedDefaultsForAgent(agent, runnersState);
-                      _syncSuggestedName(ref.read(agentsProvider).agents);
-                    }),
-                  ),
-                  if (hostTools.isNotEmpty) ...<Widget>[
-                    const SizedBox(height: 6),
-                    Padding(
-                      padding: const EdgeInsets.only(left: 4),
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: hostTools
-                            .map((tool) {
-                              final displayName = runnerToolDisplayName(
-                                tool.name,
-                              );
-                              final isRequiredMissing =
-                                  !tool.available &&
-                                  tool.name.trim().toLowerCase() == 'git';
-                              return SemanticChip(
-                                compact: true,
-                                tone: tool.available
-                                    ? SemanticTone.success
-                                    : (isRequiredMissing
-                                          ? SemanticTone.error
-                                          : SemanticTone.warning),
-                                icon: tool.available
-                                    ? runnerToolIcon(tool.name)
-                                    : (isRequiredMissing
-                                          ? Icons.error_outline
-                                          : Icons.warning_amber_outlined),
-                                label: tool.available
-                                    ? (tool.version != null
-                                          ? '$displayName ${tool.version}'
-                                          : displayName)
-                                    : '$displayName · ausente',
-                              );
-                            })
-                            .toList(growable: false),
-                      ),
-                    ),
-                  ],
-                ],
-              );
-            },
-          ),
-          const SizedBox(height: 8),
-        ],
-        if (ineligible.isNotEmpty) ...<Widget>[
-          const SizedBox(height: 6),
-          Text(
-            'Servidores indisponíveis para runners',
-            style: context.textTheme.labelLarge?.copyWith(
-              fontWeight: FontWeight.w700,
-              color: context.colorScheme.onSurfaceVariant,
-            ),
-          ),
-          const SizedBox(height: 8),
-          for (final agent in ineligible) ...<Widget>[
-            _IneligibleAgentCard(
-              agent: agent,
-              maxRunners:
-                  runnersState.hostFor(agent.id)?.maxRunners ??
-                  kDefaultHostMaxRunners,
-            ),
-            const SizedBox(height: 8),
-          ],
-        ],
       ],
     );
   }
@@ -1098,280 +985,6 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
     );
   }
 
-  Widget _buildStepCapacity(
-    BuildContext context, {
-    required RunnerHostView host,
-    required CiRunnersState runnersState,
-  }) {
-    final isPublic = _isPublicRepo;
-    final isNative = _runtime == 'native';
-    final isOnDemand = _scalingMode == 'on_demand';
-    final hostMax = host.maxRunners > 0 ? host.maxRunners : 1;
-    final desired = _desiredRunners.clamp(1, hostMax);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        NestedPanel(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            runSpacing: 8,
-            children: <Widget>[
-              Text(
-                'Limite do servidor: ${countNoun(host.maxRunners, 'runner')} · ${formatRunnerHostResourceSummary(host.cpus, host.memory)}',
-                style: context.textTheme.bodySmall?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              if (_agentId != null)
-                OutlinedButton.icon(
-                  onPressed: () async {
-                    final updated = await showRunnerHostLimitsSheet(
-                      context,
-                      host: host,
-                    );
-                    if (updated != null && mounted) {
-                      setState(() {
-                        if (updated.maxRunners > 0 &&
-                            _desiredRunners > updated.maxRunners) {
-                          _desiredRunners = updated.maxRunners;
-                        }
-                        if (!_resourcesEditedManually) {
-                          _applyResourceDefaultsForHost(
-                            updated.agentId,
-                            ref.read(ciRunnersProvider),
-                          );
-                        }
-                      });
-                    }
-                  },
-                  icon: const Icon(Icons.tune, size: 16),
-                  label: const Text('Ajustar limites'),
-                ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        Text(
-          'Modo de escala',
-          style: context.textTheme.titleSmall?.copyWith(
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        const SizedBox(height: 8),
-        ChoiceCard(
-          title: 'Sob demanda',
-          subtitle:
-              'Escala a partir de 0 via webhook workflow_job. Uma única VM '
-              'Windows atende vários repositórios privados em fila justa sem '
-              'runners ociosos.',
-          icon: Icons.bolt_outlined,
-          tone: SemanticTone.success,
-          badge: isNative ? 'Recomendado para Windows' : 'Sob demanda',
-          badgeTone: SemanticTone.success,
-          selected: isOnDemand,
-          onTap: () => setState(() => _scalingMode = 'on_demand'),
-        ),
-        const SizedBox(height: 8),
-        ChoiceCard(
-          title: 'Fixo (Sempre pronto)',
-          subtitle:
-              'Mantém N runners conectados esperando jobs. Ideal se a central '
-              'não recebe webhook público do GitHub.',
-          icon: Icons.layers_outlined,
-          tone: SemanticTone.primary,
-          selected: !isOnDemand,
-          onTap: () => setState(() => _scalingMode = 'fixed'),
-        ),
-        const SizedBox(height: 12),
-        TextField(
-          controller: _nameCtrl,
-          decoration: const InputDecoration(
-            labelText: 'Nome do pool',
-            hintText: 'monitor-de-rede-central',
-          ),
-          onChanged: (_) => setState(() => _nameEditedManually = true),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: <Widget>[
-            Expanded(
-              child: TextField(
-                controller: _labelCtrl,
-                decoration: InputDecoration(
-                  labelText: 'Rótulos customizados',
-                  hintText: isNative
-                      ? 'Ex.: flutter, x64, msvc'
-                      : 'Ex.: linux-x64, rust',
-                ),
-                onSubmitted: (_) => _addLabel(),
-              ),
-            ),
-            const SizedBox(width: 8),
-            OutlinedButton(
-              onPressed: _addLabel,
-              child: const Text('Adicionar'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: <Widget>[
-            const SemanticChip(
-              label: 'self-hosted',
-              tone: SemanticTone.secondary,
-              compact: true,
-            ),
-            const SemanticChip(
-              label: 'netmonitor',
-              tone: SemanticTone.secondary,
-              compact: true,
-            ),
-            if (isNative)
-              const SemanticChip(
-                label: 'windows',
-                tone: SemanticTone.info,
-                icon: Icons.window_outlined,
-                compact: true,
-              ),
-            for (final label in _customLabels)
-              InputChip(
-                label: Text(label),
-                onDeleted: () => setState(() => _customLabels.remove(label)),
-              ),
-          ],
-        ),
-        if (isNative) ...<Widget>[
-          const SizedBox(height: 8),
-          Text(
-            'Os rótulos self-hosted, netmonitor e windows já são aplicados automaticamente. Sugestões rápidas:',
-            style: context.textTheme.bodySmall?.copyWith(
-              color: context.colorScheme.onSurfaceVariant,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: kWindowsQuickRunnerLabels
-                .map((quickLabel) {
-                  final selected = _customLabels.any(
-                    (l) => l.toLowerCase() == quickLabel.toLowerCase(),
-                  );
-                  return FilterChip(
-                    selected: selected,
-                    label: Text(quickLabel),
-                    onSelected: (_) => _toggleQuickLabel(quickLabel),
-                  );
-                })
-                .toList(growable: false),
-          ),
-        ],
-        const SizedBox(height: 12),
-        Row(
-          children: <Widget>[
-            Flexible(
-              child: Text(
-                isOnDemand
-                    ? 'Máximo de builds simultâneos:'
-                    : 'Runners sempre prontos:',
-                style: context.textTheme.labelLarge?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            IconButton(
-              tooltip: 'Diminuir',
-              onPressed: desired > 1
-                  ? () => setState(() => _desiredRunners = desired - 1)
-                  : null,
-              icon: const Icon(Icons.remove_circle_outline),
-            ),
-            Text(
-              '$desired',
-              style: context.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-            IconButton(
-              tooltip: 'Aumentar',
-              onPressed: desired < hostMax
-                  ? () => setState(() => _desiredRunners = desired + 1)
-                  : null,
-              icon: const Icon(Icons.add_circle_outline),
-            ),
-          ],
-        ),
-        if (isOnDemand) ...<Widget>[
-          const SizedBox(height: 2),
-          Text(
-            'Mantém 0 runners ociosos quando não há jobs na fila e limita até '
-            '${countNoun(desired, 'build simultâneo', 'builds simultâneos')} deste pool.',
-            style: context.textTheme.bodySmall?.copyWith(
-              color: context.colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ],
-        const SizedBox(height: 10),
-        ResponsiveFieldRow(
-          breakpoint: 440,
-          spacing: 10,
-          runSpacing: 10,
-          children: <Widget>[
-            TextFormField(
-              controller: _cpusCtrl,
-              autovalidateMode: AutovalidateMode.onUserInteraction,
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
-              ),
-              decoration: const InputDecoration(
-                labelText: 'Limite de CPU (vCPUs)',
-                hintText: '2',
-              ),
-              validator: _cpuValidator(host),
-              onChanged: (_) => setState(() => _resourcesEditedManually = true),
-            ),
-            TextFormField(
-              controller: _memoryCtrl,
-              autovalidateMode: AutovalidateMode.onUserInteraction,
-              decoration: const InputDecoration(
-                labelText: 'Limite de memória',
-                hintText: '4g',
-                helperText:
-                    'Número inteiro + b, k, m ou g. Ex.: 512m, 4g (1,5 GB = 1536m).',
-                helperMaxLines: 2,
-              ),
-              validator: _memoryValidator(host),
-              onChanged: (_) => setState(() => _resourcesEditedManually = true),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          value: isPublic ? false : _toolCache,
-          title: const Text('Ativar cache de ferramentas entre jobs'),
-          subtitle: Text(
-            isPublic
-                ? 'Bloqueado em repositórios públicos para impedir vazamento entre execuções.'
-                : (isNative
-                      ? 'Preserva PUB_CACHE e RUNNER_TOOL_CACHE entre builds para acelerar Flutter/SDKs; a pasta de trabalho (_work) continua limpa a cada job.'
-                      : 'Volume dedicado (/opt/hostedtoolcache) sem acesso ao disco do host.'),
-          ),
-          onChanged: isPublic
-              ? null
-              : (value) => setState(() => _toolCache = value),
-        ),
-      ],
-    );
-  }
-
   Widget _buildStepReadiness(
     BuildContext context, {
     required AgentView? selectedAgent,
@@ -1472,112 +1085,6 @@ class _RunnerPoolWizardBodyState extends ConsumerState<RunnerPoolWizardBody> {
           labels: effectiveRunnerLabels(_customLabels, native: isNative),
         ),
       ],
-    );
-  }
-}
-
-class _IneligibleAgentCard extends StatelessWidget {
-  const _IneligibleAgentCard({required this.agent, required this.maxRunners});
-
-  final AgentView agent;
-  final int maxRunners;
-
-  @override
-  Widget build(BuildContext context) {
-    final isWindows = agent.host.isWindows;
-    final requiredPerm = isWindows ? 'runner_native' : 'runner';
-    final runtimeMeta = runnerRuntimeMeta(
-      isWindows ? 'native' : 'docker',
-      hostOs: agent.host.os,
-    );
-    final missingPermission = !agent.host.policy.contains(requiredPerm);
-    final zeroLimit = agent.connected && !missingPermission && maxRunners <= 0;
-    final reason = !agent.connected
-        ? 'Agente offline no momento.'
-        : missingPermission
-        ? (isWindows
-              ? 'A permissão "runner_native" não está liberada em AGENT_ALLOW '
-                    'neste servidor Windows. Acrescente a linha abaixo em '
-                    r'C:\ProgramData\NetMonitorAgent\agent.env (ou gere um novo '
-                    'código de instalação com Runners nativos marcado) e '
-                    'reinicie o serviço NetMonitorAgent.'
-              : (agent.local
-                    ? 'A permissão "runner" não está liberada para o agente local da '
-                          'central. Acrescente-a ao LOCAL_AGENT_ALLOW no .env da central '
-                          '(a linha abaixo) e recrie o agente: '
-                          'docker compose up -d netmonitor-agent. A política é local '
-                          'ao servidor — a central não a amplia sozinha.'
-                    : 'A permissão "runner" não está liberada em AGENT_ALLOW neste '
-                          'servidor. Acrescente a linha abaixo à configuração do agente e '
-                          'reinicie-o.'))
-        : zeroLimit
-        ? 'Limite de runners zerado neste servidor (0). Ajuste em Limites por servidor.'
-        : 'Servidor indisponível para runners.';
-    final envLine = isWindows
-        ? buildAgentAllowRunnerNativeLine(agent.host.policy, local: agent.local)
-        : buildAgentAllowRunnerLine(agent.host.policy, local: agent.local);
-    final badgeLabel = !agent.connected
-        ? 'Offline'
-        : (missingPermission
-              ? 'Sem permissão $requiredPerm'
-              : 'Limite zerado (0)');
-
-    return NestedPanel(
-      tone: SemanticTone.warning,
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            runSpacing: 6,
-            children: <Widget>[
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(runtimeMeta.icon, size: 18),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      agent.name,
-                      style: context.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              Wrap(
-                spacing: 6,
-                runSpacing: 4,
-                children: <Widget>[
-                  SemanticChip(
-                    compact: true,
-                    tone: runtimeMeta.tone,
-                    icon: runtimeMeta.icon,
-                    label: runtimeMeta.label,
-                  ),
-                  SemanticChip(
-                    compact: true,
-                    tone: !agent.connected
-                        ? SemanticTone.error
-                        : SemanticTone.warning,
-                    label: badgeLabel,
-                  ),
-                ],
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Text(reason, style: context.textTheme.bodySmall),
-          if (missingPermission) ...<Widget>[
-            const SizedBox(height: 8),
-            AgentAllowLine(line: envLine),
-          ],
-        ],
-      ),
     );
   }
 }

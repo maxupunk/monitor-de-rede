@@ -1,7 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/clipboard_utils.dart';
 import 'package:netmonitor_app/features/servers/models/ci_runner_models.dart';
-import 'package:netmonitor_app/features/servers/utils/ci_runner_presentation.dart';
+import 'package:netmonitor_app/features/servers/widgets/ci_runners/runner_tools_wrap.dart';
 import 'package:netmonitor_app/features/servers/widgets/readiness_check_tile.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -326,48 +326,7 @@ class _DetectedToolsSection extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: tools
-                .map((tool) {
-                  final displayName = runnerToolDisplayName(tool.name);
-                  final isRequiredMissing =
-                      !tool.available &&
-                      tool.name.trim().toLowerCase() == 'git';
-                  final tone = tool.available
-                      ? SemanticTone.success
-                      : (isRequiredMissing
-                            ? SemanticTone.error
-                            : SemanticTone.warning);
-                  final label = tool.available
-                      ? (tool.version != null
-                            ? '$displayName ${tool.version}'
-                            : displayName)
-                      : '$displayName · ausente';
-                  final tooltipMsg = tool.available
-                      ? (tool.path != null
-                            ? '$displayName disponível em ${tool.path}'
-                            : '$displayName disponível no servidor')
-                      : (isRequiredMissing
-                            ? '$displayName não encontrado no PATH (obrigatório para o runner)'
-                            : '$displayName não detectado no PATH do servidor');
-                  return Tooltip(
-                    message: tooltipMsg,
-                    child: SemanticChip(
-                      compact: true,
-                      tone: tone,
-                      icon: tool.available
-                          ? runnerToolIcon(tool.name)
-                          : (isRequiredMissing
-                                ? Icons.error_outline
-                                : Icons.warning_amber_outlined),
-                      label: label,
-                    ),
-                  );
-                })
-                .toList(growable: false),
-          ),
+          RunnerToolsWrap(tools: tools, spacing: 8, runSpacing: 6),
         ],
       ),
     );
