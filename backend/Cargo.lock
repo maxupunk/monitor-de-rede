@@ -3846,6 +3846,8 @@ dependencies = [
  "tracing",
  "ts-rs",
  "uuid",
+ "windows-sys 0.59.0",
+ "zip",
 ]
 
 [[package]]

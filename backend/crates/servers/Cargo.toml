@@ -42,6 +42,8 @@ jsonwebtoken = { version = "12", default-features = false, features = ["rust_cry
 serde_yaml_ng = { version = "0.10" }
 # A imagem auxiliar do rsync que a central entrega aos hosts (ADR 026).
 tar = { version = "0.4", default-features = false }
+# Extração do pacote oficial actions-runner-win-x64 (ADR 034).
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # A assinatura dos avisos do GitHub App (`X-Hub-Signature-256`, ADR 023).
 hmac = { version = "0.13" }
 # A Docker Engine do host — usada só no agente (ADR 014).
@@ -64,6 +66,18 @@ sqlx = { version = "0.9", default-features = false, features = [
 # (`docker/cli.rs`). Só em Unix: o agente em container é Linux.
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2" }
+
+# Contenção por Job Object, RAM, espaço livre e elevação de privilégios para
+# runners Windows nativos (`docker/ci_runners/native/`, ADR 034).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_JobObjects",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 loco-rs = { workspace = true, features = ["testing"] }

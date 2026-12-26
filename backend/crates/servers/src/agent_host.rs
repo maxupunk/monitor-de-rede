@@ -9,7 +9,10 @@
 use std::sync::Arc;
 
 use agent_protocol::{
-    docker::views::{DockerInventorySnapshot, DockerLiveSnapshot, DockerMetricsResponse},
+    docker::{
+        ci_runners::NativeRunnerCall,
+        views::{DockerInventorySnapshot, DockerLiveSnapshot, DockerMetricsResponse},
+    },
     tunnel::TunnelStream,
     Capability, Command, DockerCall, ErrorCode, RemoteError,
 };
@@ -22,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::docker::{
     builds::{BuildChunk, ImageHost, ImageImportRequest},
-    ci_runners::{RunnerChunk, RunnerHost},
+    ci_runners::{native::NativeRunnerManager, NativeRunnerHost, RunnerChunk, RunnerHost},
     compose,
     engine::ContainerAction,
     lifecycle_guard,
@@ -309,6 +312,73 @@ impl AgentCommandHandler for DockerCommands {
             ));
         };
         self.docker(call, chunks, cancel).await
+    }
+}
+
+/// Os comandos de runners nativos Windows no host do agente (ADR 034).
+///
+/// Mantém um [`NativeRunnerManager`] dedicado dentro do próprio handler (sem
+/// estado global `static`), desacoplado do Docker Engine.
+pub struct NativeRunnerCommands {
+    manager: Arc<NativeRunnerManager>,
+}
+
+impl NativeRunnerCommands {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            manager: Arc::new(NativeRunnerManager::from_env()),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_manager(manager: Arc<NativeRunnerManager>) -> Self {
+        Self { manager }
+    }
+}
+
+impl Default for NativeRunnerCommands {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AgentCommandHandler for NativeRunnerCommands {
+    fn handles(&self, command: &Command) -> bool {
+        matches!(command, Command::NativeRunner { .. })
+    }
+
+    async fn execute(
+        &self,
+        command: Command,
+        chunks: mpsc::UnboundedSender<Value>,
+        cancel: CancellationToken,
+    ) -> Result<Value, RemoteError> {
+        let Command::NativeRunner { call } = command else {
+            return Err(RemoteError::new(
+                ErrorCode::Internal,
+                "comando entregue ao handler errado",
+            ));
+        };
+        let manager = self.manager.as_ref();
+        match call {
+            NativeRunnerCall::Readiness => docker(manager.native_runner_readiness().await),
+            NativeRunnerCall::List => docker(manager.list_native_runners().await),
+            NativeRunnerCall::Start { request } => {
+                DockerCommands::streamed::<RunnerChunk, _, _>(chunks, |events| async move {
+                    manager.start_native_runner(&request, events).await
+                })
+                .await
+            }
+            NativeRunnerCall::Wait { name } => {
+                DockerCommands::streamed::<RunnerChunk, _, _>(chunks, |events| async move {
+                    manager.wait_native_runner(&name, events, cancel).await
+                })
+                .await
+            }
+            NativeRunnerCall::Stop { name } => docker(manager.stop_native_runner(&name).await),
+        }
     }
 }
 

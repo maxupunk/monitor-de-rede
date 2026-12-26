@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use agent_protocol::{Command, DockerCall};
+use agent_protocol::{docker::ci_runners::NativeRunnerCall, Command, DockerCall};
 use netmonitor_core::agents::{bridge, session::AgentSession};
 
 use super::{
@@ -21,8 +21,8 @@ use super::{
         ImageImportRequest,
     },
     ci_runners::{
-        RunnerChunk, RunnerContainer, RunnerEvents, RunnerExit, RunnerHost, RunnerReadiness,
-        RunnerStartRequest, RunnerStarted,
+        NativeRunnerHost, NativeRunnerStartRequest, RunnerChunk, RunnerContainer, RunnerEvents,
+        RunnerExit, RunnerHost, RunnerReadiness, RunnerStartRequest, RunnerStarted,
     },
     engine::{ContainerAction, LogFilters},
     maintenance::{
@@ -126,8 +126,30 @@ impl AgentEngine {
         events: &RunnerEvents,
         cancel: &CancellationToken,
     ) -> Result<Value, agent_protocol::RemoteError> {
+        self.stream_runner_command(Command::Docker { call }, timeout, events, cancel)
+            .await
+    }
+
+    async fn native_runner_call(
+        &self,
+        call: NativeRunnerCall,
+        timeout: Duration,
+    ) -> Result<Value, DockerError> {
         self.session
-            .stream(Command::Docker { call }, timeout, cancel, |chunk| {
+            .request(Command::NativeRunner { call }, timeout)
+            .await
+            .map_err(DockerError::from)
+    }
+
+    async fn stream_runner_command(
+        &self,
+        command: Command,
+        timeout: Duration,
+        events: &RunnerEvents,
+        cancel: &CancellationToken,
+    ) -> Result<Value, agent_protocol::RemoteError> {
+        self.session
+            .stream(command, timeout, cancel, |chunk| {
                 if let Ok(chunk) = serde_json::from_value::<RunnerChunk>(chunk) {
                     let _ = events.send(chunk);
                 }
@@ -630,6 +652,85 @@ impl RunnerHost for AgentEngine {
         agent_protocol::docker::ci_runners::validate_runner_name(name)?;
         self.call(
             DockerCall::RunnerStop { name: name.into() },
+            LIFECYCLE_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+/// Os runners nativos Windows pelo canal (ADR 034). O pedido é validado aqui
+/// também: a central não manda ao fio o que o agente recusaria.
+#[async_trait]
+impl NativeRunnerHost for AgentEngine {
+    async fn native_runner_readiness(&self) -> Result<RunnerReadiness, DockerError> {
+        decode(
+            self.native_runner_call(NativeRunnerCall::Readiness, QUERY_TIMEOUT)
+                .await?,
+        )
+    }
+
+    async fn list_native_runners(&self) -> Result<Vec<RunnerContainer>, DockerError> {
+        decode(
+            self.native_runner_call(NativeRunnerCall::List, QUERY_TIMEOUT)
+                .await?,
+        )
+    }
+
+    async fn start_native_runner(
+        &self,
+        request: &NativeRunnerStartRequest,
+        events: RunnerEvents,
+    ) -> Result<RunnerStarted, DockerError> {
+        request.validate()?;
+        let cancel = CancellationToken::new();
+        let value = self
+            .stream_runner_command(
+                Command::NativeRunner {
+                    call: NativeRunnerCall::Start {
+                        request: request.clone(),
+                    },
+                },
+                OPERATION_TIMEOUT,
+                &events,
+                &cancel,
+            )
+            .await
+            .map_err(DockerError::from)?;
+        decode(value)
+    }
+
+    /// Cancelada aqui, o agente recebe o `Cancel` e só para de acompanhar.
+    async fn wait_native_runner(
+        &self,
+        name: &str,
+        events: RunnerEvents,
+        cancel: CancellationToken,
+    ) -> Result<RunnerExit, DockerError> {
+        agent_protocol::docker::ci_runners::validate_runner_name(name)?;
+        match self
+            .stream_runner_command(
+                Command::NativeRunner {
+                    call: NativeRunnerCall::Wait { name: name.into() },
+                },
+                RUNNER_WAIT_TIMEOUT,
+                &events,
+                &cancel,
+            )
+            .await
+        {
+            Ok(value) => decode(value),
+            Err(_) if cancel.is_cancelled() => Err(DockerError::Validation(
+                "Acompanhamento do runner cancelado".into(),
+            )),
+            Err(error) => Err(DockerError::from(error)),
+        }
+    }
+
+    async fn stop_native_runner(&self, name: &str) -> Result<(), DockerError> {
+        agent_protocol::docker::ci_runners::validate_runner_name(name)?;
+        self.native_runner_call(
+            NativeRunnerCall::Stop { name: name.into() },
             LIFECYCLE_TIMEOUT,
         )
         .await

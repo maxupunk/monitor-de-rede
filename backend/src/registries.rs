@@ -315,9 +315,10 @@ impl network::CentralServices for NetworkCentral {
 /// no executor, antes deles.
 #[must_use]
 pub fn agent_command_handlers(deps: &CheckDeps, networks: DeviceNetworks) -> AgentCommandHandlers {
-    let mut handlers: Vec<Arc<dyn AgentCommandHandler>> = vec![Arc::new(
-        netmonitor_servers::agent_host::DockerCommands::default(),
-    )];
+    let mut handlers: Vec<Arc<dyn AgentCommandHandler>> = vec![
+        Arc::new(netmonitor_servers::agent_host::DockerCommands::default()),
+        Arc::new(netmonitor_servers::agent_host::NativeRunnerCommands::new()),
+    ];
     handlers.extend(netmonitor_network::agent_commands::handlers(
         deps.clone(),
         networks,
