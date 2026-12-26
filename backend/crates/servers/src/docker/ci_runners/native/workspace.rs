@@ -23,10 +23,17 @@ use agent_protocol::docker::ci_runners::validate_runner_name;
 use super::binary::listener_path;
 use crate::docker::DockerError;
 
-/// Tentativas extras de remoção no Windows para lidar com atrasos breves de
-/// liberação de handle pelo antivírus ou indexador.
-const CLEANUP_ATTEMPTS: usize = 4;
-const CLEANUP_BACKOFF: Duration = Duration::from_millis(120);
+/// Tentativas extras de remoção no Windows com backoff progressivo para
+/// tolerar handles de `msbuild.exe`/`cl.exe`/`dart.exe` ou do antivírus
+/// fechando após `TerminateJobObject`.
+const CLEANUP_ATTEMPTS: usize = 8;
+const CLEANUP_BACKOFF_STEP_MS: u64 = 120;
+
+fn cleanup_backoff(attempt: usize) -> Duration {
+    Duration::from_millis(
+        CLEANUP_BACKOFF_STEP_MS.saturating_mul((attempt as u64).saturating_add(1)),
+    )
+}
 
 /// Estrutura em disco de um workspace efêmero preparado para execução.
 #[derive(Debug, Clone)]
@@ -162,22 +169,27 @@ pub fn cleanup(dir: &Path) -> io::Result<()> {
         return Ok(());
     }
 
-    // Remove primeiro os vínculos sem seguir o alvo.
-    for entry in ["bin", "externals"] {
-        remove_link_or_dir(&dir.join(entry))?;
-    }
-
     let mut last_error = None;
     for attempt in 0..CLEANUP_ATTEMPTS {
-        match fs::remove_dir_all(dir) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => {
-                last_error = Some(error);
-                if attempt + 1 < CLEANUP_ATTEMPTS {
-                    std::thread::sleep(CLEANUP_BACKOFF);
-                }
+        // Remove primeiro os vínculos sem seguir o alvo.
+        let mut links_error = None;
+        for entry in ["bin", "externals"] {
+            if let Err(error) = remove_link_or_dir(&dir.join(entry)) {
+                links_error = Some(error);
+                break;
             }
+        }
+        if let Some(error) = links_error {
+            last_error = Some(error);
+        } else {
+            match fs::remove_dir_all(dir) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if attempt + 1 < CLEANUP_ATTEMPTS {
+            std::thread::sleep(cleanup_backoff(attempt));
         }
     }
     Err(last_error.unwrap_or_else(|| io::Error::other("falha ao remover workspace")))
@@ -302,6 +314,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_usa_oito_tentativas_com_backoff_progressivo() {
+        assert_eq!(CLEANUP_ATTEMPTS, 8);
+        assert_eq!(cleanup_backoff(0), Duration::from_millis(120));
+        assert_eq!(cleanup_backoff(1), Duration::from_millis(240));
+        assert_eq!(cleanup_backoff(7), Duration::from_millis(960));
+    }
 
     #[test]
     fn recusa_nome_com_path_traversal_ou_pool_invalido() {

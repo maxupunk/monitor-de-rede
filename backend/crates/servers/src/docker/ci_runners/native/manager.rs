@@ -50,6 +50,9 @@ const STATE_DIR_ENV: &str = "AGENT_STATE_DIR";
 const EXIT_RETENTION: Duration = Duration::from_secs(5 * 60);
 /// Tempo de drenagem dos pipes de stdout/stderr após o processo sair.
 const LOG_DRAIN: Duration = Duration::from_secs(5);
+/// Prazo máximo que `stop` aguarda o `spawn_monitor` finalizar a drenagem e a
+/// limpeza do workspace antes de executar o fallback.
+const STOP_MONITOR_WAIT: Duration = Duration::from_secs(2);
 /// Teto de eventos `RunnerChunk` guardados por runner para replay idempotente.
 const MAX_STORED_CHUNKS: usize = 256;
 
@@ -209,6 +212,9 @@ struct ManagedRunner {
     job: Arc<JobObject>,
     state: Mutex<RunnerRunState>,
     updates: watch::Sender<u64>,
+    monitor_done: watch::Sender<bool>,
+    #[cfg(not(windows))]
+    stop_signal: CancellationToken,
 }
 
 /// Guarda RAII que reserva um slot de inicialização em [`NativeRunnerManager::starting`]
@@ -466,6 +472,7 @@ impl NativeRunnerManager {
 
         let pid = child.id().unwrap_or(0);
         let (updates_tx, _) = watch::channel(0_u64);
+        let (monitor_done_tx, _) = watch::channel(false);
         let managed = Arc::new(ManagedRunner {
             name: request.name.clone(),
             pool_id: request.pool_id,
@@ -478,6 +485,9 @@ impl NativeRunnerManager {
                 ..Default::default()
             }),
             updates: updates_tx,
+            monitor_done: monitor_done_tx,
+            #[cfg(not(windows))]
+            stop_signal: CancellationToken::new(),
         });
 
         {
@@ -553,8 +563,10 @@ impl NativeRunnerManager {
         }
     }
 
-    /// Encerra o Job Object do runner nomeado, limpa o workspace efêmero e
-    /// marca como parado. Já parado/removido conta como concluído.
+    /// Encerra o Job Object do runner nomeado, aguarda `spawn_monitor` concluir
+    /// drenagem e limpeza do workspace (evitando corrida de dois `cleanup`
+    /// simultâneos) e só roda fallback se o workspace ainda existir após o
+    /// timeout. Já parado/removido conta como concluído.
     ///
     /// # Errors
     ///
@@ -566,7 +578,16 @@ impl NativeRunnerManager {
             return Ok(());
         };
 
+        let mut done_rx = runner.monitor_done.subscribe();
         runner.job.terminate();
+        #[cfg(not(windows))]
+        runner.stop_signal.cancel();
+
+        let monitor_finished = matches!(
+            tokio::time::timeout(STOP_MONITOR_WAIT, done_rx.wait_for(|done| *done)).await,
+            Ok(Ok(_))
+        );
+
         {
             let mut state = runner.state.lock().await;
             state.running = false;
@@ -580,9 +601,25 @@ impl NativeRunnerManager {
         }
         runner.updates.send_modify(|v| *v = v.wrapping_add(1));
 
-        let root = runner.workspace_root.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || workspace::cleanup(&root)).await {
-            tracing::warn!(%error, runner = name, "falha ao limpar workspace no stop");
+        if !monitor_finished {
+            let root = runner.workspace_root.clone();
+            match tokio::task::spawn_blocking(move || {
+                if std::fs::symlink_metadata(&root).is_ok() {
+                    workspace::cleanup(&root)
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, runner = name, "falha no fallback de limpeza de workspace no stop");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, runner = name, "tarefa de fallback de limpeza de workspace no stop falhou");
+                }
+            }
         }
         Ok(())
     }
@@ -618,11 +655,23 @@ fn spawn_monitor(
             }
         });
 
-        let exit_code = match child.wait().await {
-            Ok(status) => status.code().map(i64::from),
-            Err(error) => {
-                tracing::debug!(%error, runner = %managed.name, "erro ao aguardar saída do runner");
-                None
+        let exit_code = {
+            #[cfg(windows)]
+            let wait_result = child.wait().await;
+            #[cfg(not(windows))]
+            let wait_result = tokio::select! {
+                result = child.wait() => result,
+                () = managed.stop_signal.cancelled() => {
+                    let _ = child.start_kill();
+                    child.wait().await
+                }
+            };
+            match wait_result {
+                Ok(status) => status.code().map(i64::from),
+                Err(error) => {
+                    tracing::debug!(%error, runner = %managed.name, "erro ao aguardar saída do runner");
+                    None
+                }
             }
         };
 
@@ -657,6 +706,7 @@ fn spawn_monitor(
             }
         }
         managed.updates.send_modify(|v| *v = v.wrapping_add(1));
+        let _ = managed.monitor_done.send(true);
 
         // Mantém o resultado final por um período curto para `wait` tardio e
         // depois libera a entrada (sem remover uma instância mais nova).

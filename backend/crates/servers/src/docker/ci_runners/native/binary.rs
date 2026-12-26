@@ -42,6 +42,10 @@ pub const DEFAULT_WIN_X64_SHA256: &str =
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const PROGRESS_STEP_BYTES: u64 = 10 * 1024 * 1024;
+/// Tentativas de `rename` na instalação atômica do pacote para tolerar
+/// `ERROR_ACCESS_DENIED` transitório do Windows Defender sobre `.exe`/`.dll`.
+const RENAME_ATTEMPTS: usize = 5;
+const RENAME_BACKOFF: Duration = Duration::from_millis(200);
 
 /// Especificação validada de versão, URL oficial e SHA-256 esperado.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,15 +426,37 @@ pub fn extract_zip_atomic(
         ));
     }
 
-    if let Err(error) = std::fs::rename(staging_dir, target) {
-        if is_valid_bin_dir(target) {
-            let _ = std::fs::remove_dir_all(staging_dir);
-            return Ok(());
+    rename_with_retry(staging_dir, target)
+}
+
+fn rename_with_retry(staging_dir: &Path, target: &Path) -> Result<(), DockerError> {
+    let mut last_error = None;
+    for attempt in 0..RENAME_ATTEMPTS {
+        match std::fs::rename(staging_dir, target) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if is_valid_bin_dir(target) {
+                    let _ = std::fs::remove_dir_all(staging_dir);
+                    return Ok(());
+                }
+                tracing::debug!(
+                    %error,
+                    attempt = attempt + 1,
+                    max_attempts = RENAME_ATTEMPTS,
+                    target = %target.display(),
+                    "tentativa de mover pacote do runner falhou; tentando novamente"
+                );
+                last_error = Some(error);
+                if attempt + 1 < RENAME_ATTEMPTS {
+                    std::thread::sleep(RENAME_BACKOFF);
+                }
+            }
         }
-        tracing::error!(%error, target = %target.display(), "falha ao mover pacote do runner para o destino");
-        return Err(DockerError::Engine);
     }
-    Ok(())
+    if let Some(error) = last_error {
+        tracing::error!(%error, target = %target.display(), "falha ao mover pacote do runner para o destino");
+    }
+    Err(DockerError::Engine)
 }
 
 #[cfg(test)]

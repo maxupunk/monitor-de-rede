@@ -187,11 +187,11 @@ if ($AgentMode -eq 'service') {
         throw 'Execute este PowerShell como Administrador para instalar o serviço NetMonitorAgent (ou defina $env:AGENT_MODE = "console").'
     }
     $InstallDir = 'C:\Program Files\NetMonitorAgent'
-    $StateDir = if ([string]::IsNullOrWhiteSpace($env:AGENT_STATE_DIR)) { 'C:\ProgramData\NetMonitorAgent' } else { $env:AGENT_STATE_DIR.Trim() }
+    $StateDir = if ([string]::IsNullOrWhiteSpace($env:AGENT_STATE_DIR)) { 'C:\ProgramData\NetMonitorAgent' } else { $env:AGENT_STATE_DIR.Trim().TrimEnd('\') }
 } else {
     $BaseDir = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $env:LOCALAPPDATA } else { (Get-Location).Path }
     $InstallDir = Join-Path $BaseDir 'NetMonitorAgent'
-    $StateDir = if ([string]::IsNullOrWhiteSpace($env:AGENT_STATE_DIR)) { Join-Path $InstallDir 'state' } else { $env:AGENT_STATE_DIR.Trim() }
+    $StateDir = if ([string]::IsNullOrWhiteSpace($env:AGENT_STATE_DIR)) { Join-Path $InstallDir 'state' } else { $env:AGENT_STATE_DIR.Trim().TrimEnd('\') }
 }
 
 $BinaryPath = Join-Path $InstallDir 'netmonitor-agent.exe'
@@ -264,10 +264,16 @@ if ($AgentMode -eq 'console') {
     return
 }
 
-$BinPathArg = "`"$BinaryPath`" --service"
+$BinPathArg = "`"$BinaryPath`" --service --state-dir `"$StateDir`""
+$NativeArgVar = Get-Variable -Name PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue
+$ScBinPathArg = if (-not $NativeArgVar -or $NativeArgVar.Value -eq 'Legacy') {
+    $BinPathArg.Replace('"', '\"')
+} else {
+    $BinPathArg
+}
 $ExistingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if (-not $ExistingService) {
-    $CreateArgs = @('create', $ServiceName, 'binPath=', $BinPathArg, 'start=', 'auto', 'DisplayName=', 'NetMonitor Agent')
+    $CreateArgs = @('create', $ServiceName, 'binPath=', $ScBinPathArg, 'start=', 'auto', 'DisplayName=', 'NetMonitor Agent')
     if ($ServiceAccount) {
         $CreateArgs += @('obj=', $ServiceAccount)
         if ($ServicePassword) {
@@ -279,7 +285,7 @@ if (-not $ExistingService) {
         throw "Falha ao criar o serviço $ServiceName (sc.exe saiu com $LASTEXITCODE)."
     }
 } else {
-    $ConfigArgs = @('config', $ServiceName, 'binPath=', $BinPathArg, 'start=', 'auto', 'DisplayName=', 'NetMonitor Agent')
+    $ConfigArgs = @('config', $ServiceName, 'binPath=', $ScBinPathArg, 'start=', 'auto', 'DisplayName=', 'NetMonitor Agent')
     if ($ServiceAccount) {
         $ConfigArgs += @('obj=', $ServiceAccount)
         if ($ServicePassword) {
@@ -296,6 +302,10 @@ if (-not $ExistingService) {
 # Reinício automático em falha e no código 75 de autoatualização (ADR 034).
 & sc.exe failure $ServiceName reset= 60 actions= restart/2000/restart/5000/restart/10000 | Out-Null
 & sc.exe failureflag $ServiceName 1 | Out-Null
+
+# Restringe $StateDir a SYSTEM (*S-1-5-18) e Administrators (*S-1-5-32-544)
+# via SIDs canônicos (independentes do idioma do Windows), removendo herança de Users.
+& icacls $StateDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /Q | Out-Null
 
 if ($ServiceAccount) {
     & icacls $StateDir /grant "${ServiceAccount}:(OI)(CI)M" /T /Q | Out-Null
@@ -350,11 +360,28 @@ mod tests {
         assert!(ps.contains("AGENT_ENROLL_CODE"));
         assert!(ps.contains("Join-Path $StateDir 'token'"));
         assert!(ps.contains("Join-Path $StateDir 'update'"));
-        assert!(ps.contains("--service"));
+        assert!(ps.contains("--service --state-dir"));
         assert!(ps.contains("sc.exe failure"));
         assert!(ps.contains("sc.exe failureflag"));
         assert!(ps.contains("AGENT_MODE"));
         assert!(ps.contains("AGENT_SERVICE_ACCOUNT"));
+    }
+
+    #[test]
+    fn powershell_passa_state_dir_e_restringe_acl_sem_heranca_no_modo_servico() {
+        let ps = powershell_script();
+        assert!(ps.contains(r#"--service --state-dir `"$StateDir`""#));
+        let restrict_acl = ps
+            .find("/inheritance:r /grant:r")
+            .expect("remove herança e restringe ACL em $StateDir");
+        assert!(ps.contains(r#""*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F""#));
+        let account_grant = ps
+            .find(r#"& icacls $StateDir /grant "${ServiceAccount}:(OI)(CI)M" /T /Q"#)
+            .expect("concede permissão à conta dedicada após restringir ACL");
+        assert!(
+            restrict_acl < account_grant,
+            "ACL restritiva precisa rodar antes da concessão à conta do serviço"
+        );
     }
 
     #[test]

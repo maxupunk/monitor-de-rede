@@ -105,9 +105,48 @@ pub fn load_env_file_defaults(path: &Path) -> usize {
     loaded
 }
 
+/// Extrai o diretório de estado passado na linha de comando via
+/// `--state-dir <path>` ou `--state-dir=<path>`, ignorando valores vazios.
+#[must_use]
+pub fn state_dir_from_args(args: &[String]) -> Option<PathBuf> {
+    let mut found = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--state-dir" {
+            if let Some(value) = iter.next() {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    found = Some(PathBuf::from(trimmed));
+                }
+            }
+        } else if let Some(raw) = arg.strip_prefix("--state-dir=") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                found = Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    found
+}
+
 /// Carrega `<state_dir>/agent.env` (ou `AGENT_ENV_FILE`) antes de ler o ambiente.
 pub fn load_default_env_file() -> usize {
     load_env_file_defaults(&default_env_file_path())
+}
+
+/// Carrega `<state_dir>/agent.env` quando `--state-dir` foi informado na CLI,
+/// aplicando `AGENT_STATE_DIR` no ambiente do processo; quando `None` (ou
+/// vazio), mantém o comportamento padrão de [`load_default_env_file`].
+pub fn load_env_file_for_state_dir(state_dir: Option<&Path>) -> usize {
+    match state_dir.filter(|path| !path.as_os_str().is_empty()) {
+        Some(dir) => {
+            std::env::set_var("AGENT_STATE_DIR", dir);
+            let env_path =
+                env("AGENT_ENV_FILE").map_or_else(|| dir.join(ENV_FILE_NAME), PathBuf::from);
+            load_env_file_defaults(&env_path)
+        }
+        None => load_default_env_file(),
+    }
 }
 
 impl AgentConfig {
@@ -255,5 +294,78 @@ mod tests {
 
         std::env::remove_var("NETMONITOR_TEST_ENV_A");
         std::env::remove_var("NETMONITOR_TEST_ENV_B");
+    }
+
+    #[test]
+    fn state_dir_from_args_aceita_duas_formas_e_ignora_vazios() {
+        assert_eq!(state_dir_from_args(&[]), None);
+        assert_eq!(state_dir_from_args(&["--service".into()]), None);
+        assert_eq!(state_dir_from_args(&["--state-dir".into()]), None);
+        assert_eq!(
+            state_dir_from_args(&["--state-dir".into(), "   ".into()]),
+            None
+        );
+        assert_eq!(state_dir_from_args(&["--state-dir=".into()]), None);
+        assert_eq!(state_dir_from_args(&["--state-dir=   ".into()]), None);
+
+        assert_eq!(
+            state_dir_from_args(&[
+                "--service".into(),
+                "--state-dir".into(),
+                r"D:\NetMonitor\State".into(),
+            ]),
+            Some(PathBuf::from(r"D:\NetMonitor\State"))
+        );
+        assert_eq!(
+            state_dir_from_args(&[
+                "--service".into(),
+                r"--state-dir=D:\NetMonitor\Custom State".into(),
+            ]),
+            Some(PathBuf::from(r"D:\NetMonitor\Custom State"))
+        );
+        // Último valor não-vazio prevalece; valor vazio seguinte é ignorado.
+        assert_eq!(
+            state_dir_from_args(&[
+                "--state-dir".into(),
+                r"C:\First".into(),
+                "--state-dir=".into(),
+            ]),
+            Some(PathBuf::from(r"C:\First"))
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_env_file_for_state_dir_define_agent_state_dir_e_carrega_arquivo() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("agent.env");
+        std::fs::write(&path, "NETMONITOR_TEST_CLI_KEY=carregado_da_cli\n").expect("write");
+
+        let prev_state_dir = std::env::var_os("AGENT_STATE_DIR");
+        let prev_env_file = std::env::var_os("AGENT_ENV_FILE");
+        std::env::remove_var("AGENT_STATE_DIR");
+        std::env::remove_var("AGENT_ENV_FILE");
+        std::env::remove_var("NETMONITOR_TEST_CLI_KEY");
+
+        let loaded = load_env_file_for_state_dir(Some(dir.path()));
+        assert_eq!(loaded, 1);
+        assert_eq!(
+            std::env::var_os("AGENT_STATE_DIR"),
+            Some(dir.path().as_os_str().to_os_string())
+        );
+        assert_eq!(
+            std::env::var("NETMONITOR_TEST_CLI_KEY").as_deref(),
+            Ok("carregado_da_cli")
+        );
+
+        std::env::remove_var("NETMONITOR_TEST_CLI_KEY");
+        match prev_state_dir {
+            Some(val) => std::env::set_var("AGENT_STATE_DIR", val),
+            None => std::env::remove_var("AGENT_STATE_DIR"),
+        }
+        match prev_env_file {
+            Some(val) => std::env::set_var("AGENT_ENV_FILE", val),
+            None => std::env::remove_var("AGENT_ENV_FILE"),
+        }
     }
 }

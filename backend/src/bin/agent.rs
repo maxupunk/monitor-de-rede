@@ -26,9 +26,12 @@ use tracing_subscriber::EnvFilter;
 
 fn main() {
     // Carrega `<state_dir>/agent.env` antes de subir threads ou o logger, para
-    // que Windows Service e console respeitem `AGENT_LOG`, `AGENT_SERVER_URL`,
-    // `AGENT_ALLOW`, `AGENT_RUNNER_*`, etc. Variáveis já definidas vencem.
-    config::load_default_env_file();
+    // que Windows Service e console respeitem `--state-dir`, `AGENT_LOG`,
+    // `AGENT_SERVER_URL`, `AGENT_ALLOW`, `AGENT_RUNNER_*`, etc. Variáveis já
+    // definidas no processo vencem (exceto `--state-dir` explícito da CLI).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_state_dir = config::state_dir_from_args(&args);
+    config::load_env_file_for_state_dir(cli_state_dir.as_deref());
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -36,7 +39,7 @@ fn main() {
         )
         .init();
 
-    if windows_service::is_service_mode() {
+    if windows_service::is_service_mode_args(&args) {
         if let Err(error) = windows_service::run(|shutdown| run_agent_blocking(shutdown, true)) {
             tracing::error!(%error, "falha ao executar o agente como serviço Windows");
             std::process::exit(2);

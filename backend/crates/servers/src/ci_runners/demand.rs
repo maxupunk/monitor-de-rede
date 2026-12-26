@@ -20,7 +20,8 @@ use serde::Deserialize;
 
 use agent_protocol::docker::ci_runners::RunnerRuntime;
 use netmonitor_core::{
-    models::{ci_runner_demand, ci_runner_pools, deploy_github_connections},
+    agents::{hub::AgentHub, identity},
+    models::{ci_runner_demand, ci_runner_pools, deploy_github_connections, probes},
     shared::{
         errors::{AppError, AppResult},
         transaction::begin_write,
@@ -78,6 +79,56 @@ pub fn is_on_demand(pool: &ci_runner_pools::Model) -> bool {
 pub fn effective_labels(runtime: &str, extra: &[String]) -> Vec<String> {
     let parsed = RunnerRuntime::parse(runtime).unwrap_or(RunnerRuntime::Docker);
     pools::full_labels_for(parsed, extra)
+}
+
+fn push_label_unique(labels: &mut Vec<String>, candidate: &str) {
+    if !labels
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(candidate))
+    {
+        labels.push(candidate.to_string());
+    }
+}
+
+/// Rótulos aceitos no casamento de `runs-on`, combinando [`effective_labels`]
+/// com os rótulos implícitos que o próprio GitHub Actions atribui a um runner
+/// self-hosted de acordo com o SO e a arquitetura do servidor.
+///
+/// * `RunnerRuntime::Native`: garante `"windows"` e a arquitetura (`"arm64"`
+///   para `"aarch64"`/`"arm64"`, caso contrário `"x64"`).
+/// * `RunnerRuntime::Docker`: garante `"linux"` e a arquitetura quando
+///   conhecida (`"x64"` para `"x86_64"`/`"amd64"`, `"arm64"` para
+///   `"aarch64"`/`"arm64"`).
+///
+/// Jamais inclui rótulos de runners hospedados pelo GitHub (`ubuntu-latest`,
+/// `windows-latest`).
+#[must_use]
+pub fn matchable_labels(runtime: &str, host_arch: Option<&str>, extra: &[String]) -> Vec<String> {
+    let parsed = RunnerRuntime::parse(runtime).unwrap_or(RunnerRuntime::Docker);
+    let mut labels = effective_labels(runtime, extra);
+    let arch = host_arch
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+
+    match parsed {
+        RunnerRuntime::Native => {
+            push_label_unique(&mut labels, pools::WINDOWS_LABEL);
+            let arch_label = match arch.as_deref() {
+                Some("aarch64" | "arm64") => "arm64",
+                _ => "x64",
+            };
+            push_label_unique(&mut labels, arch_label);
+        }
+        RunnerRuntime::Docker => {
+            push_label_unique(&mut labels, "linux");
+            match arch.as_deref() {
+                Some("x86_64" | "amd64") => push_label_unique(&mut labels, "x64"),
+                Some("aarch64" | "arm64") => push_label_unique(&mut labels, "arm64"),
+                _ => {}
+            }
+        }
+    }
+    labels
 }
 
 /// Semântica exata de casamento de `runs-on` do GitHub Actions:
@@ -247,7 +298,26 @@ async fn handle_queued(
         .all(&ctx.db)
         .await?;
 
-    let mut matched_pool: Option<ci_runner_pools::Model> = None;
+    let probe_ids: Vec<i64> = candidates
+        .iter()
+        .map(|pool| pool.probe_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let probes_by_id: HashMap<i64, probes::Model> = if probe_ids.is_empty() {
+        HashMap::new()
+    } else {
+        probes::Entity::find()
+            .filter(probes::Column::Id.is_in(probe_ids))
+            .all(&ctx.db)
+            .await?
+            .into_iter()
+            .map(|probe| (probe.id, probe))
+            .collect()
+    };
+    let hub = AgentHub::from_context(ctx).ok();
+
+    let mut best_match: Option<((bool, bool, i64), ci_runner_pools::Model)> = None;
     let mut refused_public_native = false;
 
     for pool in candidates {
@@ -258,7 +328,22 @@ async fn handle_queued(
         if !repo_matches {
             continue;
         }
-        let offered = effective_labels(&pool.runtime, &pools::stored_labels(&pool));
+        let session = hub.as_ref().and_then(|hub| hub.get(pool.probe_id));
+        let host_arch = probes_by_id
+            .get(&pool.probe_id)
+            .and_then(|probe| identity::host_info(probe).arch)
+            .filter(|arch| !arch.trim().is_empty())
+            .or_else(|| {
+                session
+                    .as_ref()
+                    .map(|active| active.hello.arch.trim().to_string())
+                    .filter(|arch| !arch.is_empty())
+            });
+        let offered = matchable_labels(
+            &pool.runtime,
+            host_arch.as_deref(),
+            &pools::stored_labels(&pool),
+        );
         if !labels_match(&payload.workflow_job.labels, &offered) {
             continue;
         }
@@ -276,11 +361,20 @@ async fn handle_queued(
             refused_public_native = true;
             continue;
         }
-        matched_pool = Some(pool);
-        break;
+        let priority = (
+            session.is_none(),
+            pool.status == PoolStatus::Error.as_str(),
+            pool.id,
+        );
+        if best_match
+            .as_ref()
+            .is_none_or(|(best_priority, _)| priority < *best_priority)
+        {
+            best_match = Some((priority, pool));
+        }
     }
 
-    let Some(pool) = matched_pool else {
+    let Some((_, pool)) = best_match else {
         return Ok(response(if refused_public_native {
             "Demanda recusada: repositórios públicos não podem usar runners nativos"
         } else {
@@ -592,11 +686,22 @@ pub async fn release_dispatched_demand<C: ConnectionTrait + TransactionTrait>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use agent_protocol::policy::Permission;
     use chrono::TimeZone;
     use sea_orm::{ConnectOptions, Database};
     use serde_json::json;
+    use tokio::sync::mpsc;
 
-    use netmonitor_core::{agents::hub::AgentHub, events::EventBus, models::probes};
+    use netmonitor_core::{
+        agents::{
+            hub::AgentHub,
+            session::{testing::hello, AgentSession},
+        },
+        events::EventBus,
+        models::probes,
+    };
 
     use super::*;
     use crate::migrations::{MigratorTrait, TestMigrator};
@@ -715,6 +820,299 @@ mod tests {
             &["self-hosted".into(), "windows".into(), "gpu".into()],
             &pool_win
         ));
+    }
+
+    #[test]
+    fn matchable_labels_inclui_rotulos_implicitos_sem_hospedados_github() {
+        let native_x64 = matchable_labels("native", Some("x86_64"), &[]);
+        assert_eq!(
+            native_x64,
+            vec!["self-hosted", "netmonitor", "windows", "x64"]
+        );
+        assert!(labels_match(
+            &["self-hosted".into(), "windows".into(), "x64".into()],
+            &native_x64
+        ));
+        assert!(!labels_match(&["windows-latest".into()], &native_x64));
+        assert!(!labels_match(&["ubuntu-latest".into()], &native_x64));
+
+        // Sem host_arch conhecido, native assume x64 e não duplica rótulos extras.
+        let native_default = matchable_labels("native", None, &["X64".into(), "flutter".into()]);
+        assert_eq!(
+            native_default,
+            vec!["self-hosted", "netmonitor", "windows", "X64", "flutter"]
+        );
+
+        let native_arm64 = matchable_labels("native", Some("aarch64"), &[]);
+        assert_eq!(
+            native_arm64,
+            vec!["self-hosted", "netmonitor", "windows", "arm64"]
+        );
+
+        let docker_x64 = matchable_labels("docker", Some("x86_64"), &[]);
+        assert_eq!(
+            docker_x64,
+            vec!["self-hosted", "netmonitor", "linux", "x64"]
+        );
+        assert!(labels_match(
+            &[
+                "self-hosted".into(),
+                "linux".into(),
+                "x64".into(),
+                "netmonitor".into(),
+            ],
+            &docker_x64
+        ));
+        assert!(!labels_match(&["ubuntu-latest".into()], &docker_x64));
+        assert!(!labels_match(&["windows-latest".into()], &docker_x64));
+
+        let docker_arm64 = matchable_labels("docker", Some("arm64"), &[]);
+        assert_eq!(
+            docker_arm64,
+            vec!["self-hosted", "netmonitor", "linux", "arm64"]
+        );
+
+        let docker_unknown = matchable_labels("docker", None, &[]);
+        assert_eq!(docker_unknown, vec!["self-hosted", "netmonitor", "linux"]);
+    }
+
+    #[tokio::test]
+    async fn webhook_casa_rotulos_implicitos_e_prioriza_pool_online_e_saudavel() {
+        let ctx = test_ctx().await;
+        let conn = deploy_github_connections::ActiveModel {
+            account_login: Set("dono".into()),
+            account_type: Set("User".into()),
+            app_id: Set(42),
+            app_slug: Set("netmonitor-ci".into()),
+            client_id: Set("Iv1.xyz".into()),
+            private_key_encrypted: Set("ilegivel".into()),
+            installation_id: Set(Some(9)),
+            can_write: Set(false),
+            can_manage_runners: Set(true),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .expect("conexão");
+
+        let insert_agent = |name: &'static str, os: &'static str, arch: &'static str| {
+            let db = ctx.db.clone();
+            async move {
+                probes::ActiveModel {
+                    name: Set(name.into()),
+                    token_hash: Set("hash".into()),
+                    status: Set("online".into()),
+                    configuration: Set(Some(json!({
+                        "role": "agent",
+                        "host": { "os": os, "arch": arch }
+                    }))),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await
+                .expect("agente")
+            }
+        };
+
+        let offline_agent = insert_agent("win-offline", "windows", "x86_64").await;
+        let error_agent = insert_agent("win-error", "windows", "x86_64").await;
+        let healthy_agent = insert_agent("win-healthy", "windows", "x86_64").await;
+        let docker_agent = insert_agent("linux-docker", "linux", "x86_64").await;
+
+        let insert_pool =
+            |name: &'static str, probe_id: i64, runtime: &'static str, status: PoolStatus| {
+                let db = ctx.db.clone();
+                let conn_id = conn.id;
+                async move {
+                    ci_runner_pools::ActiveModel {
+                        name: Set(name.into()),
+                        probe_id: Set(probe_id),
+                        github_connection_id: Set(conn_id),
+                        scope: Set("repository".into()),
+                        repository: Set(Some("dono/app-desktop".into())),
+                        labels: Set("[]".into()),
+                        desired_runners: Set(1),
+                        image: Set("native-windows".into()),
+                        tool_cache: Set(false),
+                        public_repository: Set(false),
+                        enabled: Set(true),
+                        status: Set(status.as_str().into()),
+                        failures: Set(0),
+                        runtime: Set(runtime.into()),
+                        scaling_mode: Set(SCALING_ON_DEMAND.into()),
+                        ..Default::default()
+                    }
+                    .insert(&db)
+                    .await
+                    .expect("pool")
+                }
+            };
+
+        // Ordem de ID propositalmente inversa à prioridade:
+        // pool_offline (menor ID) < pool_online_error < pool_online_healthy (maior ID).
+        let _pool_offline = insert_pool(
+            "win-offline-pool",
+            offline_agent.id,
+            "native",
+            PoolStatus::Healthy,
+        )
+        .await;
+        let pool_online_error = insert_pool(
+            "win-error-pool",
+            error_agent.id,
+            "native",
+            PoolStatus::Error,
+        )
+        .await;
+        let pool_online_healthy = insert_pool(
+            "win-healthy-pool",
+            healthy_agent.id,
+            "native",
+            PoolStatus::Healthy,
+        )
+        .await;
+        let pool_docker = insert_pool(
+            "linux-docker-pool",
+            docker_agent.id,
+            "docker",
+            PoolStatus::Healthy,
+        )
+        .await;
+
+        let hub = AgentHub::from_context(&ctx).expect("hub");
+        let mut _receivers = Vec::new();
+        for (probe_id, name, perms) in [
+            (
+                error_agent.id,
+                "win-error",
+                vec![Permission::Read, Permission::RunnerNative],
+            ),
+            (
+                healthy_agent.id,
+                "win-healthy",
+                vec![Permission::Read, Permission::RunnerNative],
+            ),
+            (
+                docker_agent.id,
+                "linux-docker",
+                vec![Permission::Read, Permission::Runner],
+            ),
+        ] {
+            let (tx, rx) = mpsc::channel(4);
+            _receivers.push(rx);
+            hub.register(Arc::new(AgentSession::new(
+                probe_id,
+                name,
+                hello(perms),
+                tx,
+            )));
+        }
+
+        // Job pedindo rótulos implícitos `[self-hosted, windows, x64]` escolhe o
+        // pool com agente online e saudável em vez dos pools de menor ID.
+        let win_job = serde_json::to_vec(&json!({
+            "action": "queued",
+            "workflow_job": {
+                "id": 5001,
+                "name": "build-win-x64",
+                "labels": ["self-hosted", "windows", "x64"]
+            },
+            "repository": { "full_name": "dono/app-desktop", "private": true }
+        }))
+        .expect("json");
+        let resp = handle_webhook_at(&ctx, &conn, None, &win_job, at(10))
+            .await
+            .expect("queued win");
+        assert!(
+            resp.message.contains("win-healthy-pool"),
+            "{}",
+            resp.message
+        );
+        let row = ci_runner_demand::Entity::find()
+            .filter(ci_runner_demand::Column::GithubJobId.eq(5001))
+            .one(&ctx.db)
+            .await
+            .expect("row")
+            .expect("existe");
+        assert_eq!(row.pool_id, pool_online_healthy.id);
+
+        // Se o pool saudável ficar offline, online em erro ainda vence o offline saudável.
+        let healthy_session = hub.get(healthy_agent.id).expect("sessão saudável");
+        hub.unregister(&healthy_session);
+        let win_job_2 = serde_json::to_vec(&json!({
+            "action": "queued",
+            "workflow_job": {
+                "id": 5002,
+                "name": "build-win-x64-fallback",
+                "labels": ["self-hosted", "windows", "x64"]
+            },
+            "repository": { "full_name": "dono/app-desktop", "private": true }
+        }))
+        .expect("json");
+        let resp_2 = handle_webhook_at(&ctx, &conn, None, &win_job_2, at(20))
+            .await
+            .expect("queued win 2");
+        assert!(
+            resp_2.message.contains("win-error-pool"),
+            "{}",
+            resp_2.message
+        );
+        let row_2 = ci_runner_demand::Entity::find()
+            .filter(ci_runner_demand::Column::GithubJobId.eq(5002))
+            .one(&ctx.db)
+            .await
+            .expect("row")
+            .expect("existe");
+        assert_eq!(row_2.pool_id, pool_online_error.id);
+
+        // Docker casa com rótulos implícitos `[self-hosted, linux, x64, netmonitor]`.
+        let linux_job = serde_json::to_vec(&json!({
+            "action": "queued",
+            "workflow_job": {
+                "id": 5003,
+                "name": "build-linux-x64",
+                "labels": ["self-hosted", "linux", "x64", "netmonitor"]
+            },
+            "repository": { "full_name": "dono/app-desktop", "private": true }
+        }))
+        .expect("json");
+        let resp_linux = handle_webhook_at(&ctx, &conn, None, &linux_job, at(30))
+            .await
+            .expect("queued linux");
+        assert!(
+            resp_linux.message.contains("linux-docker-pool"),
+            "{}",
+            resp_linux.message
+        );
+        let row_linux = ci_runner_demand::Entity::find()
+            .filter(ci_runner_demand::Column::GithubJobId.eq(5003))
+            .one(&ctx.db)
+            .await
+            .expect("row")
+            .expect("existe");
+        assert_eq!(row_linux.pool_id, pool_docker.id);
+
+        // Runners hospedados pelo GitHub continuam recusados.
+        for (job_id, hosted_label) in [(5004, "windows-latest"), (5005, "ubuntu-latest")] {
+            let hosted_job = serde_json::to_vec(&json!({
+                "action": "queued",
+                "workflow_job": {
+                    "id": job_id,
+                    "name": hosted_label,
+                    "labels": [hosted_label]
+                },
+                "repository": { "full_name": "dono/app-desktop", "private": true }
+            }))
+            .expect("json");
+            let resp_hosted = handle_webhook_at(&ctx, &conn, None, &hosted_job, at(40))
+                .await
+                .expect("hosted");
+            assert!(
+                resp_hosted.message.contains("Nenhum pool"),
+                "{}",
+                resp_hosted.message
+            );
+        }
     }
 
     #[test]
