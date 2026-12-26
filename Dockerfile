@@ -25,7 +25,7 @@
 # O Flutter entra na versão exata de `environment.flutter` do `pubspec.yaml` —
 # a mesma do CI e do ambiente local. Uma imagem `:stable` trocaria de versão
 # sozinha (e a do cirruslabs parou de publicar versões novas).
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS web
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS web
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git curl unzip xz-utils ca-certificates \
@@ -142,7 +142,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # o socket da Engine já é equivalente a root no host, e o GID do grupo docker
 # muda de servidor para servidor. O `git` é do deploy contínuo (ADR 021): o
 # agente sincroniza o repositório da stack no commit da imagem.
-FROM docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d AS agent
+FROM docker:29-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 AS agent
 RUN apk add --no-cache tini ca-certificates git
 COPY --from=agent-builder /usr/local/bin/netmonitor-agent /usr/local/bin/netmonitor-agent
 # O registro do builder dedicado do buildx (ADR 023) mora no volume do
@@ -168,7 +168,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
           target/release/examples/spike_async_snmp \
           /usr/local/bin/
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS spike
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS spike
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates iputils-ping \
@@ -192,7 +192,7 @@ CMD ["spike_icmp_dgram", "1.1.1.1"]
 # únicos que o auxiliar usa. Cada par é `<arquitetura no Alpine>:<nome que a
 # Engine informa>` (`uname -m`), e o tar leva o segundo: é por ele que a
 # central escolhe o arquivo do host.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS rsync-rootfs
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS rsync-rootfs
 RUN set -e; mkdir -p /rsync; \
     for pair in x86_64:x86_64 aarch64:aarch64 armv7:armv7l armhf:armv6l \
                 ppc64le:ppc64le s390x:s390x riscv64:riscv64; do \
@@ -212,7 +212,7 @@ RUN set -e; mkdir -p /rsync; \
     done
 
 # --------------------------------------------------------------- runtime ----
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 
 # `wireguard-tools` traz `wg` e `wg-quick`; `iproute2` e `iptables` são o que o
 # `wg-quick` chama para criar a interface e aplicar as regras de `PostUp`.
