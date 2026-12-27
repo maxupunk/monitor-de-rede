@@ -94,8 +94,10 @@ jobs:
         shell: pwsh
         run: |
           $exe = "backend\target\release\netmonitor-agent.exe"
+          $PSNativeCommandUseErrorActionPreference = $false
           $output = & $exe 2>&1
           $code = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
           $output | ForEach-Object { Write-Host $_ }
           if ($code -ne 2) {
             throw "Esperado código de saída 2 sem AGENT_SERVER_URL, obtido $code"
@@ -106,6 +108,7 @@ jobs:
           $dist = Join-Path $env:RUNNER_TEMP "agent-dist"
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           Copy-Item -Path $exe -Destination (Join-Path $dist "netmonitor-agent-windows-x86_64.exe") -Force
+          exit 0
 
       - name: Upload Windows agent binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
