@@ -36,7 +36,7 @@ use tokio::io::AsyncWriteExt as _;
 use netmonitor_core::build::{app_version, compare_release};
 
 use crate::{
-    services::agents::{protocol::PROTOCOL_VERSION, release::sha256_file},
+    services::agents::{install, protocol::PROTOCOL_VERSION, release::sha256_file},
     views::agents::{AgentBinary, AgentRelease},
 };
 
@@ -77,11 +77,7 @@ pub fn binary_target() -> String {
 /// e `/api/agents/download/{target}`.
 #[must_use]
 pub fn binary_target_for(os: &str, arch: &str) -> String {
-    if os == "windows" {
-        format!("{os}-{arch}")
-    } else {
-        arch.to_string()
-    }
+    install::target_for_host(os, arch)
 }
 
 /// Resultado de [`exec_staged_if_newer_with_mode`].
@@ -244,13 +240,36 @@ pub fn exec_staged_if_newer(state_dir: &Path) {
 /// para que o processo saia com código 75 e o SCM reinicie no novo binário.
 #[must_use]
 pub fn exec_staged_if_newer_with_mode(state_dir: &Path, service_mode: bool) -> StagedExecOutcome {
+    exec_staged_internal(state_dir, service_mode, true)
+}
+
+/// Executa o binário recém-baixado após [`super::client::AgentExit::Upgrade`],
+/// ignorando um `NETMONITOR_AGENT_STAGED` herdado de uma atualização anterior
+/// para que atualizações consecutivas funcionem sem precisar de reinício prévio.
+pub fn exec_prepared_upgrade(state_dir: &Path) {
+    let _ = exec_prepared_upgrade_with_mode(state_dir, false);
+}
+
+/// Como [`exec_prepared_upgrade`], distinguindo modo serviço Windows (`--service`)
+/// de modo console.
+#[must_use]
+pub fn exec_prepared_upgrade_with_mode(state_dir: &Path, service_mode: bool) -> StagedExecOutcome {
+    exec_staged_internal(state_dir, service_mode, false)
+}
+
+fn exec_staged_internal(
+    state_dir: &Path,
+    service_mode: bool,
+    respect_staged_env: bool,
+) -> StagedExecOutcome {
     #[cfg(windows)]
     cleanup_old_executable_of_current();
 
     let dir = update_dir(state_dir);
     let staged = staged_protocol(&dir);
     let requested_build = staged_requested_build(&dir);
-    let already = std::env::var_os(STAGED_ENV).is_some();
+    let inherited_staged = std::env::var_os(STAGED_ENV).is_some();
+    let already = respect_staged_env && inherited_staged;
     let own_build = app_version();
     if should_run_staged_with_build(
         staged,
@@ -275,7 +294,7 @@ pub fn exec_staged_if_newer_with_mode(state_dir: &Path, service_mode: bool) -> S
         let _ = std::fs::write(dir.join(STARTS_FILE), (starts + 1).to_string());
         return apply_staged(&binary, service_mode);
     }
-    if !already && dir.exists() {
+    if !inherited_staged && dir.exists() {
         // Instalado igual ou mais novo que o preparado: o preparado sobrou.
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -289,10 +308,18 @@ fn staged_starts(dir: &Path) -> u32 {
         .unwrap_or(0)
 }
 
-/// O processo está de pé há tempo suficiente: as partidas do preparado voltam
-/// a zero. Sem preparado, não faz nada.
+/// O processo está de pé há tempo suficiente: zera as partidas do preparado
+/// apenas quando este processo é de fato o binário preparado
+/// (`NETMONITOR_AGENT_STAGED` presente), para que uma falha de `execve` que
+/// caiu de volta ao binário instalado não limpe o contador de falhas.
 pub fn confirm_staged(state_dir: &Path) {
-    let _ = std::fs::remove_file(update_dir(state_dir).join(STARTS_FILE));
+    confirm_staged_if(state_dir, std::env::var_os(STAGED_ENV).is_some());
+}
+
+fn confirm_staged_if(state_dir: &Path, running_staged: bool) {
+    if running_staged {
+        let _ = std::fs::remove_file(update_dir(state_dir).join(STARTS_FILE));
+    }
 }
 
 fn is_rejected(state_dir: &Path, binary: &AgentBinary) -> bool {
@@ -773,6 +800,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn preparado_velho_e_apagado_na_partida() {
         let state = tempfile::tempdir().expect("tmp");
         let dir = update_dir(state.path());
@@ -861,6 +889,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn preparado_que_nao_fica_de_pe_e_descartado_e_nao_volta_sozinho() {
         let state = tempfile::tempdir().expect("tmp");
         let dir = stage(state.path(), PROTOCOL_VERSION + 1, b"quebrado");
@@ -884,15 +913,75 @@ mod tests {
         ));
     }
 
+    struct StagedEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl StagedEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let previous = std::env::var_os(STAGED_ENV);
+            match value {
+                Some(v) => std::env::set_var(STAGED_ENV, v),
+                None => std::env::remove_var(STAGED_ENV),
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for StagedEnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(STAGED_ENV, v),
+                None => std::env::remove_var(STAGED_ENV),
+            }
+        }
+    }
+
     #[test]
-    fn partida_confirmada_zera_a_contagem() {
+    #[serial_test::serial]
+    fn partida_confirmada_zera_a_contagem_apenas_quando_staged() {
+        let _unset = StagedEnvGuard::set(None);
         let state = tempfile::tempdir().expect("tmp");
         let dir = stage(state.path(), PROTOCOL_VERSION + 1, b"x");
         exec_staged_if_newer(state.path());
         assert_eq!(staged_starts(&dir), 1);
+
+        // Processo instalado que caiu de volta após falha de execve não pode
+        // zerar o contador de falhas do preparado.
+        confirm_staged(state.path());
+        assert_eq!(staged_starts(&dir), 1);
+        assert!(dir.join(BINARY_NAME).exists());
+
+        // Processo preparado (com STAGED_ENV) confirma e zera o contador.
+        let _staged = StagedEnvGuard::set(Some("1"));
         confirm_staged(state.path());
         assert_eq!(staged_starts(&dir), 0);
         assert!(dir.join(BINARY_NAME).exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn segunda_autoatualizacao_nao_e_bloqueada_por_staged_env() {
+        let _staged = StagedEnvGuard::set(Some("1"));
+        let state = tempfile::tempdir().expect("tmp");
+        let dir = stage(state.path(), PROTOCOL_VERSION + 1, b"x");
+
+        // Na partida, STAGED_ENV impede reexecução em laço e preserva a pasta.
+        assert_eq!(
+            exec_staged_if_newer_with_mode(state.path(), false),
+            StagedExecOutcome::Continue
+        );
+        assert_eq!(staged_starts(&dir), 0);
+        assert!(dir.exists());
+
+        // Após AgentExit::Upgrade, o binário recém-baixado precisa ser aplicado
+        // mesmo que o processo anterior já estivesse com STAGED_ENV=1.
+        assert_eq!(
+            exec_prepared_upgrade_with_mode(state.path(), false),
+            StagedExecOutcome::Continue
+        );
+        assert_eq!(staged_starts(&dir), 1);
+        assert!(dir.exists());
     }
 
     #[tokio::test]

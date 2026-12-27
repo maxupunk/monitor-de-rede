@@ -240,6 +240,18 @@ pub trait AgentUpdater: Send + Sync {
     async fn update_one(&self, agent_id: i64, expected_version: &str) -> Result<(), String>;
 }
 
+fn ensure_binary_available(os: &str, arch: &str) -> Result<(), String> {
+    let target = install::target_for_host(os, arch);
+    if install::binary_path(&target).is_some_and(|path| path.is_file()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Esta central não tem o binário do agente para {target} (AGENT_DIST_DIR): \
+             atualize o agente no próprio servidor."
+        ))
+    }
+}
+
 struct HubAgentUpdater {
     ctx: AppContext,
     timeout: Duration,
@@ -253,13 +265,7 @@ impl AgentUpdater for HubAgentUpdater {
             return Err("O servidor desconectou antes de receber o pedido de atualização.".into());
         };
         // Sem binário para ele, o pedido só derrubaria a conexão.
-        let arch = previous.hello.arch.as_str();
-        if !install::binary_path(arch).is_some_and(|path| path.is_file()) {
-            return Err(format!(
-                "Esta central não tem o binário do agente para {arch} (AGENT_DIST_DIR): \
-                 atualize o agente no próprio servidor."
-            ));
-        }
+        ensure_binary_available(&previous.hello.os, &previous.hello.arch)?;
         previous.request_update();
         let Some(replacement) = hub
             .wait_for_replacement(agent_id, &previous, self.timeout)
@@ -630,5 +636,47 @@ mod tests {
         assert_eq!(done.items[0].status, UpdateStatus::Done);
         assert_eq!(done.items[1].status, UpdateStatus::Skipped);
         assert_eq!(done.items[2].status, UpdateStatus::Skipped);
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn ensure_binary_available_valida_alvo_windows_e_linux() {
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::write(dir.path().join("netmonitor-agent-x86_64"), b"linux").expect("linux");
+        let _guard = EnvVarGuard::set("AGENT_DIST_DIR", dir.path());
+
+        assert!(ensure_binary_available("Debian GNU/Linux 13 (trixie)", "x86_64").is_ok());
+        let err = ensure_binary_available("windows", "x86_64").expect_err("sem exe Windows");
+        assert!(err.contains("windows-x86_64"), "{err}");
+
+        std::fs::write(
+            dir.path().join("netmonitor-agent-windows-x86_64.exe"),
+            b"MZ",
+        )
+        .expect("win");
+        assert!(ensure_binary_available("windows", "x86_64").is_ok());
+        assert!(ensure_binary_available("Windows Server 2025", "x86_64").is_ok());
     }
 }

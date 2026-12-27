@@ -63,6 +63,26 @@ pub fn binary_path(arch: &str) -> Option<std::path::PathBuf> {
     find_target(arch).map(|target| dist_dir().join(target.filename))
 }
 
+/// Chave de alvo em `/api/agents/release` e `/api/agents/download/{target}`
+/// para um host que se apresentou com `(os, arch)`.
+///
+/// Linux usa apenas `arch` (`x86_64`, `aarch64`) por retrocompatibilidade
+/// com agentes antigos (ADR 031); Windows usa `windows-<arch>` (ADR 034),
+/// aceitando tanto `"windows"` quanto nomes descritivos (`"Windows Server 2025"`).
+#[must_use]
+pub fn target_for_host(os: &str, arch: &str) -> String {
+    let normalized = os.trim();
+    if normalized.eq_ignore_ascii_case("windows")
+        || normalized
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("windows "))
+    {
+        format!("windows-{arch}")
+    } else {
+        arch.to_string()
+    }
+}
+
 /// Script `install.sh`.
 #[must_use]
 pub fn script() -> String {
@@ -344,6 +364,21 @@ mod tests {
         assert!(binary_path("../etc/passwd").is_none());
         assert!(binary_path("windows-x86_64/../../secret").is_none());
         assert!(binary_path("mips").is_none());
+    }
+
+    #[test]
+    fn target_for_host_distingue_windows_e_linux() {
+        assert_eq!(target_for_host("windows", "x86_64"), "windows-x86_64");
+        assert_eq!(target_for_host("Windows", "x86_64"), "windows-x86_64");
+        assert_eq!(
+            target_for_host("Windows Server 2025", "x86_64"),
+            "windows-x86_64"
+        );
+        assert_eq!(
+            target_for_host("Debian GNU/Linux 13 (trixie)", "x86_64"),
+            "x86_64"
+        );
+        assert_eq!(target_for_host("linux", "aarch64"), "aarch64");
     }
 
     #[test]

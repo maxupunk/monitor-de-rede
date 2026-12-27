@@ -205,7 +205,7 @@ pub async fn run_forever(config: AgentConfig, host: AgentHost) {
     if run_until_shutdown(config.clone(), host, CancellationToken::new()).await
         == AgentExit::Upgrade
     {
-        update::exec_staged_if_newer(&config.state_dir);
+        update::exec_prepared_upgrade(&config.state_dir);
     }
 }
 

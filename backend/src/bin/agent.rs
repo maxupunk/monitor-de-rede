@@ -113,7 +113,7 @@ fn run_agent_blocking(shutdown: CancellationToken, service_mode: bool) -> Servic
 
         let state_dir = config.state_dir.clone();
         if client::run_until_shutdown(config, host, shutdown).await == AgentExit::Upgrade {
-            let _ = update::exec_staged_if_newer_with_mode(&state_dir, service_mode);
+            let _ = update::exec_prepared_upgrade_with_mode(&state_dir, service_mode);
             // No modo serviço Windows o executável novo já está no lugar; em
             // falha da troca, sair com 75 deixa o supervisor (SCM/systemd/Docker)
             // reiniciar e tentar novamente na partida.
