@@ -462,6 +462,10 @@ definidos; qualquer coisa fora do catálogo é rejeitada.
   adotar o host já cria o dispositivo apontando para ele. O segredo nunca
   entra no resultado descoberto, e o agente remoto (que não recebe segredos da
   central) varre só com o `public` de fábrica.
+- **A tabela ARP de um roteador lida por SNMP (`snmp_arp`) é pista, não prova
+  de presença**: ela lembra IPs que o aparelho já deixou. No mesmo enlace, um
+  IP que só o roteador conhece não entra no resultado; em rede roteada ele
+  aparece na descoberta, mas a auditoria de IP/MAC duplicado o ignora.
 
 ## 7. Esquema de dados
 

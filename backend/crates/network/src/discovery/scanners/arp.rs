@@ -9,6 +9,9 @@ use std::{collections::BTreeSet, net::IpAddr};
 use crate::discovery::merger::DiscoveredHost;
 use netmonitor_core::network_tools::neighbor_cache;
 
+/// Marca, em `data.scanner`, de quem foi visto na tabela de vizinhos daqui.
+pub const SCANNER: &str = "arp";
+
 pub async fn scan(allowed: &[IpAddr]) -> Vec<DiscoveredHost> {
     let allowed: BTreeSet<_> = allowed.iter().map(ToString::to_string).collect();
     neighbor_cache::read_system_neighbors()
@@ -20,7 +23,7 @@ pub async fn scan(allowed: &[IpAddr]) -> Vec<DiscoveredHost> {
             mac_address: Some(entry.mac_address),
             confidence: 80,
             data: serde_json::json!({
-                "scanner": "arp",
+                "scanner": SCANNER,
                 "neighborState": entry.state,
             }),
             ..Default::default()

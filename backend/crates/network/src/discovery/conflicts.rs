@@ -8,6 +8,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::scanners::{arp, snmp};
 use crate::vendors;
 use netmonitor_core::{
     alerts::contracts::AlertStatus,
@@ -127,7 +128,7 @@ async fn conflicts_between(
             .find(|neighbor| in_network(&neighbor.ip_address, &network.cidr))
             .and_then(|neighbor| neighbor.interface.clone())
             .unwrap_or_else(|| format!("rede {}", network.id));
-        let entries = results.into_iter().filter_map(|disc| {
+        let entries = results.into_iter().filter(is_firsthand).filter_map(|disc| {
             let mac = disc
                 .mac_address
                 .as_deref()
@@ -162,6 +163,21 @@ async fn conflicts_between(
         .await?,
     );
     Ok(conflicts)
+}
+
+/// O par (IP, MAC) foi visto por quem varreu? O que só a tabela ARP de um
+/// roteador conta (`snmp_arp`) pode ser de um aparelho que já saiu ou trocou de
+/// IP: serve para descobrir, não para acusar conflito.
+fn is_firsthand(result: &discovery_results::Model) -> bool {
+    let Some(sources) = result
+        .data
+        .as_ref()
+        .and_then(|data| data["details"]["sources"].as_array())
+    else {
+        return true;
+    };
+    let seen_by = |scanner: &str| sources.iter().any(|source| source == scanner);
+    seen_by(arp::SCANNER) || !seen_by(snmp::ROUTER_ARP_SCANNER)
 }
 
 fn in_network(ip: &str, cidr: &str) -> bool {
@@ -549,6 +565,43 @@ mod tests {
             .collect();
         macs.sort();
         assert_eq!(macs, ["aa:aa:aa:aa:aa:02", "aa:aa:aa:aa:aa:04"]);
+    }
+
+    /// O roteador guarda os IPs que o aparelho já teve: não é MAC duplicado. Dois
+    /// IPs vistos pela própria varredura continuam sendo.
+    #[tokio::test]
+    async fn memoria_do_roteador_nao_vira_mac_duplicado() {
+        for (sources, expected) in [
+            (serde_json::json!(["snmp_arp"]), 0),
+            (serde_json::json!(["arp", "snmp_arp"]), 1),
+        ] {
+            let db = db().await;
+            let rede = network(&db, "192.168.0.0/24").await;
+            let mac = "40:ca:63:7d:2b:58";
+            let run = run_with(&db, rede, "completed", mac).await;
+            let now = Utc::now().fixed_offset();
+            for ip in ["192.168.0.244", "192.168.0.245"] {
+                discovery_results::ActiveModel {
+                    discovery_run_id: Set(run),
+                    ip_address: Set(ip.into()),
+                    mac_address: Set(Some(mac.into())),
+                    confidence: Set(80),
+                    data: Set(Some(
+                        serde_json::json!({ "details": { "sources": sources.clone() } }),
+                    )),
+                    first_seen_at: Set(now),
+                    last_seen_at: Set(now),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(&db)
+                .await
+                .unwrap();
+            }
+            let conflicts = conflicts_between(&db, Vec::new(), None).await.unwrap();
+            assert_eq!(conflicts.len(), expected, "{conflicts:?}");
+        }
     }
 
     fn vizinho(ip: &str, mac: &str, interface: &str) -> NeighborEntry {

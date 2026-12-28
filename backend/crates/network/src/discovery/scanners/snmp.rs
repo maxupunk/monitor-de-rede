@@ -14,6 +14,11 @@ use futures::{stream, StreamExt};
 use netmonitor_core::devices::systems;
 use tokio_util::sync::CancellationToken;
 
+/// Marca, em `data.scanner`, do que veio da tabela ARP de um roteador. É
+/// memória dele, não prova de presença: a entrada sobrevive horas ao aparelho
+/// que saiu da rede ou trocou de IP.
+pub const ROUTER_ARP_SCANNER: &str = "snmp_arp";
+
 /// Agentes consultados ao mesmo tempo. Cada consulta testa as credenciais
 /// cadastradas em paralelo, então o custo real é este número vezes elas.
 const CONCURRENCY: usize = 48;
@@ -122,7 +127,7 @@ async fn query(ip: IpAddr, candidates: &[DetectCandidate]) -> Vec<DiscoveredHost
                 mac_address: Some(entry.mac_address),
                 confidence: 80,
                 data: serde_json::json!({
-                    "scanner": "snmp_arp",
+                    "scanner": ROUTER_ARP_SCANNER,
                     "sourceRouter": ip_address,
                 }),
                 ..Default::default()

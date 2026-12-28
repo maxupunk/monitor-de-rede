@@ -178,6 +178,7 @@ pub async fn scan(
         )
         .await;
         let identified = in_scope(identified, &target.cidr);
+        let identified = trust_router_arp(identified, &merged, presence.on_link);
         merged = merge_with_gateway([merged, identified], gateway.as_deref());
         reporter.hosts(&merged);
 
@@ -210,6 +211,7 @@ pub async fn scan(
             )
             .await;
             let identified = in_scope(identified, &target.cidr);
+            let identified = trust_router_arp(identified, &merged, presence.on_link);
             merged = merge_with_gateway([merged, identified], gateway.as_deref());
         }
         reporter.hosts(&merged);
@@ -237,6 +239,9 @@ struct Presence {
     stale: Vec<DiscoveredHost>,
     pinged: usize,
     neighbors: usize,
+    /// A faixa é do mesmo enlace e foi pingada: quem existe já apareceu na
+    /// tabela de vizinhos daqui.
+    on_link: bool,
     /// O ping rodou. Sem ele, `pinged` é zero por falta de medição, não de hosts.
     icmp: bool,
 }
@@ -290,7 +295,7 @@ async fn presence(
     // ICMP ainda aparece na tabela de vizinhos.
     let neighbors = arp::scan(addresses).await;
     let neighbor_count = neighbors.len();
-    let on_link = neighbors.iter().any(arp::is_confirmed);
+    let on_link = ping.is_some() && neighbors.iter().any(arp::is_confirmed);
     let (confirmed, stale): (Vec<_>, Vec<_>) = neighbors
         .into_iter()
         .partition(|host| arp::is_confirmed(host) || pinged.contains(&host.ip_address));
@@ -303,7 +308,7 @@ async fn presence(
     // No mesmo enlace, quem não respondeu ARP não existe: só as lembranças
     // velhas da tabela precisam de prova. Fora dele, todo mudo é suspeito — e
     // sem ping também, porque foi o ping que faria o kernel perguntar o ARP.
-    let silent: Vec<IpAddr> = if on_link && ping.is_some() {
+    let silent: Vec<IpAddr> = if on_link {
         stale
             .iter()
             .filter_map(|host| host.ip_address.parse().ok())
@@ -318,6 +323,7 @@ async fn presence(
     Ok(Presence {
         pinged: pinged.len(),
         neighbors: neighbor_count,
+        on_link,
         icmp: ping.is_some(),
         alive: [icmp_hosts, confirmed].concat(),
         silent,
@@ -454,9 +460,74 @@ fn in_scope(hosts: Vec<DiscoveredHost>, cidr: &str) -> Vec<DiscoveredHost> {
         .collect()
 }
 
+/// O quanto vale a tabela ARP de um roteador. No mesmo enlace a central já
+/// perguntou a todos: IP que só o roteador lembra não existe mais, e o MAC visto
+/// daqui prevalece sobre o dele. Fora do enlace ela é a única fonte de MAC, e
+/// fica como veio (a auditoria de conflitos a desconsidera).
+fn trust_router_arp(
+    hosts: Vec<DiscoveredHost>,
+    present: &[DiscoveredHost],
+    on_link: bool,
+) -> Vec<DiscoveredHost> {
+    if !on_link {
+        return hosts;
+    }
+    let has_mac: BTreeMap<&str, bool> = present
+        .iter()
+        .map(|host| (host.ip_address.as_str(), host.mac_address.is_some()))
+        .collect();
+    hosts
+        .into_iter()
+        .filter(|host| {
+            host.data["scanner"] != snmp::ROUTER_ARP_SCANNER
+                || has_mac.get(host.ip_address.as_str()) == Some(&false)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memoria_do_roteador_nao_cria_host_no_mesmo_enlace() {
+        let host = |ip: &str, mac: Option<&str>, scanner: &str| DiscoveredHost {
+            ip_address: ip.into(),
+            mac_address: mac.map(Into::into),
+            data: serde_json::json!({ "scanner": scanner }),
+            ..Default::default()
+        };
+        let present = [
+            host("10.0.0.237", Some("40:ca:63:7d:2b:58"), arp::SCANNER),
+            // A própria central: responde ao ping, mas não está na tabela dela.
+            host("10.0.0.4", None, "icmp"),
+        ];
+        let identified = vec![
+            host("10.0.0.2", None, "snmp"),
+            host(
+                "10.0.0.4",
+                Some("02:11:32:2f:c3:69"),
+                snmp::ROUTER_ARP_SCANNER,
+            ),
+            host(
+                "10.0.0.237",
+                Some("aa:aa:aa:aa:aa:01"),
+                snmp::ROUTER_ARP_SCANNER,
+            ),
+            host(
+                "10.0.0.244",
+                Some("40:ca:63:7d:2b:58"),
+                snmp::ROUTER_ARP_SCANNER,
+            ),
+        ];
+
+        let kept = trust_router_arp(identified.clone(), &present, true);
+        let ips: Vec<&str> = kept.iter().map(|host| host.ip_address.as_str()).collect();
+        assert_eq!(ips, ["10.0.0.2", "10.0.0.4"]);
+
+        // Rede roteada: a tabela do roteador é a única fonte.
+        assert_eq!(trust_router_arp(identified, &present, false).len(), 4);
+    }
 
     #[test]
     fn arp_do_roteador_fora_da_faixa_ou_no_endereco_de_rede_fica_de_fora() {
@@ -497,6 +568,7 @@ mod tests {
             stale: Vec::new(),
             pinged: 48,
             neighbors: 0,
+            on_link: false,
             icmp: true,
         };
         assert!(presence.summary(254).contains("Sem MAC visível"));
