@@ -70,6 +70,9 @@ servidor remoto.
   e com validade curta. O `DEFAULT_VPN_PROBE_TOKEN` segue exclusivo do
   `vpn-probe`. Quando o agente está vinculado a um dispositivo VPN, a conexão
   precisa vir do IP daquele túnel.
+  O instalador nunca apaga o token salvo: quem troca um código novo é o agente,
+  e o token só é substituído se a central aceitar (`<state>/enroll-spent` guarda
+  o hash do código já usado). Rodar o mesmo comando duas vezes é inofensivo.
 - **O CLI `docker compose` só roda no agente**, no host remoto. O processo da
   API continua sem executar `docker` (ADR 010 e AGENTS §7).
 - **O tempo real segue a regra do SSE.** O navegador continua recebendo tudo

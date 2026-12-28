@@ -27,7 +27,10 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use netmonitor_core::agents::{command::AgentCommandHandlers, host::HostDocker};
+use netmonitor_core::{
+    agents::{command::AgentCommandHandlers, host::HostDocker},
+    shared::crypto::sha256_hex,
+};
 
 use crate::{
     services::{
@@ -132,7 +135,43 @@ async fn ensure_writable(path: std::path::PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-/// Obtém o token: ambiente, arquivo ou troca do código de enrollment.
+/// Por que o código de enrollment não virou token.
+#[derive(Debug)]
+enum EnrollError {
+    /// A central respondeu que o código não vale (já usado, vencido, revogado):
+    /// tentar de novo com ele nunca dá certo.
+    Refused(String),
+    /// Rede, disco ou central com defeito: o código ainda pode valer.
+    Other(String),
+}
+
+impl std::fmt::Display for EnrollError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Refused(text) | Self::Other(text)) = self;
+        f.write_str(text)
+    }
+}
+
+/// O código já foi trocado (ou recusado) neste host?
+async fn is_code_spent(config: &AgentConfig, code: &str) -> bool {
+    tokio::fs::read_to_string(config.spent_code_path())
+        .await
+        .is_ok_and(|saved| saved.trim() == sha256_hex(code))
+}
+
+/// Guarda só o hash: o código some daqui, mas segue no `agent.env`.
+async fn mark_code_spent(config: &AgentConfig, code: &str) {
+    if let Err(error) = tokio::fs::write(config.spent_code_path(), sha256_hex(code)).await {
+        tracing::warn!(%error, "não foi possível anotar que o código de instalação já foi usado");
+    }
+}
+
+/// Obtém o token: ambiente, código de enrollment novo ou arquivo.
+///
+/// O código fica no `agent.env` para sempre e vale uma vez. Um que este host
+/// ainda não usou é uma reinstalação e vem antes do token salvo; se a central
+/// não o aceitar, o token salvo continua valendo. Assim rodar o instalador duas
+/// vezes com o mesmo comando não deixa o agente sem credencial.
 ///
 /// Chamada a cada tentativa de conexão: o agente local lê um arquivo que a
 /// central regrava quando gera um token novo (ADR 014), e um token recusado
@@ -145,14 +184,33 @@ pub async fn obtain_token(config: &AgentConfig) -> Result<String, String> {
     if let Some(token) = &config.token {
         return Ok(token.clone());
     }
-    if let Some(token) = read_token_file(config.token_path()).await {
-        return Ok(token);
+    let saved = read_token_file(config.token_path()).await;
+    let Some(code) = config.enroll_code.as_deref() else {
+        return saved.ok_or_else(|| {
+            "Sem token: defina AGENT_ENROLL_CODE com o código gerado na central (ou, no \
+             agente local, monte o arquivo de AGENT_TOKEN_FILE que a central grava)"
+                .into()
+        });
+    };
+    let Some(saved) = saved else {
+        return enroll(config, code)
+            .await
+            .map_err(|error| error.to_string());
+    };
+    // O arquivo do agente local é da central: ela o regrava quando troca o token.
+    if config.token_file.is_some() || is_code_spent(config, code).await {
+        return Ok(saved);
     }
-    let code = config.enroll_code.as_deref().ok_or(
-        "Sem token: defina AGENT_ENROLL_CODE com o código gerado na central (ou, no \
-             agente local, monte o arquivo de AGENT_TOKEN_FILE que a central grava)",
-    )?;
-    enroll(config, code).await
+    match enroll(config, code).await {
+        Ok(token) => Ok(token),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "AGENT_ENROLL_CODE não foi trocado; seguindo com o token já salvo"
+            );
+            Ok(saved)
+        }
+    }
 }
 
 /// Troca o código de enrollment por um token e só então o grava, por cima do
@@ -160,22 +218,36 @@ pub async fn obtain_token(config: &AgentConfig) -> Result<String, String> {
 ///
 /// O código vale uma vez: antes de gastá-lo, confere que o token vai caber no
 /// disco. Senão a central trocaria o token e ninguém ficaria com ele.
-async fn enroll(config: &AgentConfig, code: &str) -> Result<String, String> {
-    ensure_writable(config.token_path()).await?;
-    let response = http_client()?
+async fn enroll(config: &AgentConfig, code: &str) -> Result<String, EnrollError> {
+    let other = EnrollError::Other;
+    ensure_writable(config.token_path()).await.map_err(other)?;
+    let response = http_client()
+        .map_err(other)?
         .post(format!("{}/api/agents/enroll", config.server_url))
         .json(&serde_json::json!({ "code": code, "hostname": identity::env_hostname() }))
         .send()
         .await
-        .map_err(|error| format!("central inacessível: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "a central recusou o código de enrollment ({}): gere um novo na tela de agentes",
-            response.status()
-        ));
+        .map_err(|error| other(format!("central inacessível: {error}")))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        mark_code_spent(config, code).await;
+        return Err(EnrollError::Refused(format!(
+            "a central recusou o código de enrollment ({status}): gere um novo na tela de agentes"
+        )));
     }
-    let enrolled: AgentEnrollResponse = response.json().await.map_err(|error| error.to_string())?;
-    write_token_file(config.token_path(), enrolled.token.clone()).await?;
+    if !status.is_success() {
+        return Err(other(format!(
+            "a central não trocou o código de enrollment agora ({status})"
+        )));
+    }
+    let enrolled: AgentEnrollResponse = response
+        .json()
+        .await
+        .map_err(|error| other(error.to_string()))?;
+    write_token_file(config.token_path(), enrolled.token.clone())
+        .await
+        .map_err(other)?;
+    mark_code_spent(config, code).await;
     tracing::info!(probe_id = enrolled.probe_id, name = %enrolled.name, "agente registrado na central");
     Ok(enrolled.token)
 }
@@ -608,7 +680,100 @@ mod tests {
             .expect("estado")
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
             .collect();
-        assert_eq!(left, vec![std::ffi::OsString::from("token")]);
+        assert_eq!(left.len(), 2, "o token e a anotação do código: {left:?}");
+        assert!(left.contains(&std::ffi::OsString::from("token")));
+    }
+
+    /// Uma central que troca cada código uma única vez.
+    async fn central_with_code(valid: &'static str) -> String {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+
+        let left = Arc::new(std::sync::Mutex::new(Some(valid)));
+        let app = Router::new().route(
+            "/api/agents/enroll",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let mut left = left.lock().expect("código");
+                let accepted = left.is_some() && body["code"].as_str() == *left;
+                if accepted {
+                    *left = None;
+                }
+                async move {
+                    if accepted {
+                        Ok(Json(
+                            serde_json::json!({ "probeId": 1, "name": "srv", "token": "novo" }),
+                        ))
+                    } else {
+                        Err(StatusCode::UNAUTHORIZED)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn config_with(server_url: String, code: &str, state_dir: std::path::PathBuf) -> AgentConfig {
+        AgentConfig {
+            server_url,
+            enroll_code: Some(code.into()),
+            token: None,
+            token_file: None,
+            state_dir,
+            policy: crate::services::agents::policy::Policy::default(),
+            outbox_max: 10,
+            database_targets: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn instalar_duas_vezes_com_o_mesmo_codigo_mantem_o_token() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let url = central_with_code("nma_a").await;
+        let config = config_with(url, "nma_a", dir.path().to_path_buf());
+        for _ in 0..3 {
+            assert_eq!(obtain_token(&config).await.as_deref(), Ok("novo"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codigo_novo_troca_o_token_salvo_e_o_recusado_nao() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("token");
+        write_token_file(path.clone(), "antigo".into())
+            .await
+            .expect("token");
+        let url = central_with_code("nma_b").await;
+
+        let refused = config_with(url.clone(), "nma_vencido", dir.path().to_path_buf());
+        assert_eq!(obtain_token(&refused).await.as_deref(), Ok("antigo"));
+        assert!(is_code_spent(&refused, "nma_vencido").await);
+
+        let fresh = config_with(url, "nma_b", dir.path().to_path_buf());
+        assert_eq!(obtain_token(&fresh).await.as_deref(), Ok("novo"));
+        assert_eq!(read_token_file(path).await.as_deref(), Some("novo"));
+    }
+
+    #[tokio::test]
+    async fn central_fora_do_ar_nao_gasta_o_codigo_nem_o_token() {
+        let dir = tempfile::tempdir().expect("tmp");
+        write_token_file(dir.path().join("token"), "antigo".into())
+            .await
+            .expect("token");
+        // Porta fechada: ninguém escuta nela depois do `drop`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let config = config_with(format!("http://{addr}"), "nma_c", dir.path().to_path_buf());
+        assert_eq!(obtain_token(&config).await.as_deref(), Ok("antigo"));
+        assert!(!is_code_spent(&config, "nma_c").await);
     }
 
     #[test]

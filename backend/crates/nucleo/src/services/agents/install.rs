@@ -138,11 +138,8 @@ fi
   if [ -n "${{AGENT_DATABASE_TARGETS:-}}" ]; then echo "AGENT_DATABASE_TARGETS=$AGENT_DATABASE_TARGETS"; fi
   if [ -n "$KEEP" ]; then printf '%s\n' "$KEEP"; fi
 }} > /etc/netmonitor-agent/agent.env
-# Reinstalação com código novo: descarta credencial antiga (inclusive no
-# StateDirectory de DynamicUser) para forçar o enrollment novo em vez de 401.
-if [ -n "${{AGENT_ENROLL_CODE:-}}" ]; then
-  rm -f /var/lib/netmonitor-agent/token /var/lib/private/netmonitor-agent/token
-fi
+# A credencial salva fica: é o agente que troca o código novo e só então a
+# substitui. O código vale uma vez, e rodar este comando de novo a perderia.
 
 # O binário recém-instalado vale: um preparado antes pela autoatualização
 # (ADR 031) não pode tomar o lugar dele.
@@ -266,16 +263,10 @@ foreach ($Line in $KeepLines) {
 }
 [System.IO.File]::WriteAllLines($EnvFile, $NewLines, (New-Object System.Text.UTF8Encoding($false)))
 
-# Reinstalação com código novo: descarta credencial antiga e artefatos de
-# autoatualização para forçar o enrollment novo com o binário recém-instalado.
-if (-not [string]::IsNullOrWhiteSpace($env:AGENT_ENROLL_CODE)) {
-    Remove-Item -LiteralPath (Join-Path $StateDir 'token') -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $StateDir 'update') -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $StateDir 'update-rejected') -Force -ErrorAction SilentlyContinue
-} else {
-    Remove-Item -LiteralPath (Join-Path $StateDir 'update') -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $StateDir 'update-rejected') -Force -ErrorAction SilentlyContinue
-}
+# A credencial salva fica: é o agente que troca o código novo e só então a
+# substitui. O binário preparado pela autoatualização sai: vale o recém-instalado.
+Remove-Item -LiteralPath (Join-Path $StateDir 'update') -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $StateDir 'update-rejected') -Force -ErrorAction SilentlyContinue
 
 if ($AgentMode -eq 'console') {
     Write-Host "Agente NetMonitor instalado em modo console em $BinaryPath."
@@ -393,7 +384,7 @@ mod tests {
         let write = ps.find("WriteAllLines($EnvFile").expect("grava agent.env");
         assert!(keep < write, "lido antes de sobrescrever");
         assert!(ps.contains("AGENT_ENROLL_CODE"));
-        assert!(ps.contains("Join-Path $StateDir 'token'"));
+        assert!(!ps.contains("Join-Path $StateDir 'token'"));
         assert!(ps.contains("Join-Path $StateDir 'update'"));
         assert!(ps.contains("--service --state-dir"));
         assert!(ps.contains("sc.exe failure"));
@@ -445,10 +436,10 @@ mod tests {
     }
 
     #[test]
-    fn codigo_novo_descarta_token_de_instalacao_anterior() {
-        let generated = script();
-        assert!(generated.contains(
-            "if [ -n \"${AGENT_ENROLL_CODE:-}\" ]; then\n  rm -f /var/lib/netmonitor-agent/token /var/lib/private/netmonitor-agent/token\nfi"
-        ));
+    fn instalador_nao_apaga_o_token_salvo() {
+        // O código vale uma vez: rodar o mesmo comando de novo deixaria o
+        // agente sem credencial. Quem a troca é o agente (`obtain_token`).
+        assert!(!script().contains("netmonitor-agent/token"));
+        assert!(!powershell_script().contains("'token'"));
     }
 }

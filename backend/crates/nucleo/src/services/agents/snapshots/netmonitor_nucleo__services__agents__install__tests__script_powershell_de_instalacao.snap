@@ -90,16 +90,10 @@ foreach ($Line in $KeepLines) {
 }
 [System.IO.File]::WriteAllLines($EnvFile, $NewLines, (New-Object System.Text.UTF8Encoding($false)))
 
-# Reinstalação com código novo: descarta credencial antiga e artefatos de
-# autoatualização para forçar o enrollment novo com o binário recém-instalado.
-if (-not [string]::IsNullOrWhiteSpace($env:AGENT_ENROLL_CODE)) {
-    Remove-Item -LiteralPath (Join-Path $StateDir 'token') -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $StateDir 'update') -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $StateDir 'update-rejected') -Force -ErrorAction SilentlyContinue
-} else {
-    Remove-Item -LiteralPath (Join-Path $StateDir 'update') -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $StateDir 'update-rejected') -Force -ErrorAction SilentlyContinue
-}
+# A credencial salva fica: é o agente que troca o código novo e só então a
+# substitui. O binário preparado pela autoatualização sai: vale o recém-instalado.
+Remove-Item -LiteralPath (Join-Path $StateDir 'update') -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $StateDir 'update-rejected') -Force -ErrorAction SilentlyContinue
 
 if ($AgentMode -eq 'console') {
     Write-Host "Agente NetMonitor instalado em modo console em $BinaryPath."

@@ -3,7 +3,7 @@
 //! | Variável              | Padrão                          |
 //! |-----------------------|---------------------------------|
 //! | `AGENT_SERVER_URL`    | obrigatória                     |
-//! | `AGENT_ENROLL_CODE`   | usada só se ainda não há token  |
+//! | `AGENT_ENROLL_CODE`   | trocado uma vez pelo token      |
 //! | `AGENT_TOKEN`         | lido de `AGENT_TOKEN_FILE`      |
 //! | `AGENT_TOKEN_FILE`    | `<state>/token`; o agente local lê o que a central grava (ADR 014) |
 //! | `AGENT_STATE_DIR`     | `/var/lib/netmonitor-agent`     |
@@ -181,6 +181,12 @@ impl AgentConfig {
             .unwrap_or_else(|| self.state_dir.join("token"))
     }
 
+    #[must_use]
+    pub fn spent_code_path(&self) -> PathBuf {
+        self.state_dir.join("enroll-spent")
+    }
+
+    /// Fila do que ainda não chegou à central.
     #[must_use]
     pub fn outbox_path(&self) -> PathBuf {
         self.state_dir.join("deliveries.jsonl")

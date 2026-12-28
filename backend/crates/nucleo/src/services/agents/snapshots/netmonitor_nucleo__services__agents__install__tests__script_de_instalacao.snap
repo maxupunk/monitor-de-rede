@@ -53,11 +53,8 @@ fi
   if [ -n "${AGENT_DATABASE_TARGETS:-}" ]; then echo "AGENT_DATABASE_TARGETS=$AGENT_DATABASE_TARGETS"; fi
   if [ -n "$KEEP" ]; then printf '%s\n' "$KEEP"; fi
 } > /etc/netmonitor-agent/agent.env
-# Reinstalação com código novo: descarta credencial antiga (inclusive no
-# StateDirectory de DynamicUser) para forçar o enrollment novo em vez de 401.
-if [ -n "${AGENT_ENROLL_CODE:-}" ]; then
-  rm -f /var/lib/netmonitor-agent/token /var/lib/private/netmonitor-agent/token
-fi
+# A credencial salva fica: é o agente que troca o código novo e só então a
+# substitui. O código vale uma vez, e rodar este comando de novo a perderia.
 
 # O binário recém-instalado vale: um preparado antes pela autoatualização
 # (ADR 031) não pode tomar o lugar dele.
