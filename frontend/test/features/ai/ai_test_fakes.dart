@@ -206,6 +206,27 @@ class FakeAiRepository implements AiRepository {
   Future<AiProviderModelsCatalog> fetchOllamaModels({String? baseUrl}) async =>
       const AiProviderModelsCatalog(isOnline: true);
 
+  /// Só esta chave do Google é aceita.
+  static const String goodGoogleKey = 'chave-boa';
+  final List<String?> googleKeys = <String?>[];
+
+  @override
+  Future<AiProviderModelsCatalog> fetchGoogleModels({String? apiKey}) async {
+    googleKeys.add(apiKey);
+    const recommended = AiProviderModelItem(
+      id: 'gemini-3.5-flash-lite',
+      name: 'Gemini 3.5 Flash-Lite',
+      isFree: true,
+      recommended: true,
+    );
+    final accepted = apiKey?.trim() == goodGoogleKey;
+    return AiProviderModelsCatalog(
+      models: const <AiProviderModelItem>[recommended],
+      isOnline: accepted,
+      errorMessage: accepted ? null : 'O Google não aceitou esta chave.',
+    );
+  }
+
   @override
   Future<AiProviderModelsCatalog> fetchOpenRouterModels() async =>
       const AiProviderModelsCatalog(isOnline: true);

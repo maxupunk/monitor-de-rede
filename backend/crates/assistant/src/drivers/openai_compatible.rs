@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     time::Instant,
 };
 
@@ -11,8 +14,11 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::codec::{BytesCodec, FramedRead};
 
-use super::traits::{
-    AiChatChunk, AiChatOptions, AiChunkStream, AiDriver, AiMessage, AiTool, AiToolCall, AiUsage,
+use super::{
+    fallback::ModelFallback,
+    traits::{
+        AiChatChunk, AiChatOptions, AiChunkStream, AiDriver, AiMessage, AiTool, AiToolCall, AiUsage,
+    },
 };
 use crate::{
     context_window::{
@@ -20,6 +26,7 @@ use crate::{
         sources::{LearnedWindow, WindowLookup},
     },
     dtos::TestConnectionResponse,
+    google,
 };
 use netmonitor_core::shared::{
     errors::{AppError, AppResult},
@@ -41,6 +48,11 @@ pub struct OpenAiCompatibleDriver {
     reasoning_effort: Option<&'static str>,
     /// Piso do `max_tokens` pedido (o raciocínio conta no teto).
     min_output_tokens: Option<u32>,
+    /// Quem responde quando o modelo escolhido não pode.
+    fallback: Option<ModelFallback>,
+    /// A reserva já assumiu: as próximas rodadas da resposta vão direto a ela,
+    /// sem esperar de novo pelo modelo que não respondeu.
+    on_fallback: AtomicBool,
 }
 
 /// Até conectar: provedor fora do ar responde logo.
@@ -100,6 +112,8 @@ impl OpenAiCompatibleDriver {
             num_ctx: None,
             reasoning_effort: None,
             min_output_tokens: None,
+            fallback: None,
+            on_fallback: AtomicBool::new(false),
         }
     }
 
@@ -129,6 +143,90 @@ impl OpenAiCompatibleDriver {
     pub fn with_min_output_tokens(mut self, floor: Option<u32>) -> Self {
         self.min_output_tokens = floor;
         self
+    }
+
+    /// O modelo que assume quando o escolhido não responde.
+    #[must_use]
+    pub fn with_fallback(mut self, fallback: ModelFallback) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    async fn post(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        body: &serde_json::Value,
+    ) -> reqwest::Result<reqwest::Response> {
+        self.client
+            .post(url)
+            .headers(headers.clone())
+            .json(body)
+            .send()
+            .await
+    }
+
+    /// Envia ao modelo escolhido e, se ele não puder responder, ao de reserva.
+    /// Devolve a resposta e o aviso da troca, se houve. Se a reserva também
+    /// recusar, vale a recusa do modelo escolhido.
+    async fn send_with_fallback(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        body: &mut serde_json::Value,
+    ) -> AppResult<(reqwest::Response, Option<String>)> {
+        if let Some(fallback) = self
+            .fallback
+            .filter(|_| self.on_fallback.load(Ordering::Relaxed))
+        {
+            body["model"] = json!(fallback.model);
+            let response = self
+                .post(url, headers, body)
+                .await
+                .map_err(|err| self.send_error(&err))?;
+            return Ok((response, None));
+        }
+        let fallback = self
+            .fallback
+            .filter(|fallback| fallback.model != self.model);
+        let first = self.post(url, headers, body);
+        let refused = match fallback.and_then(|fallback| fallback.patience) {
+            Some(patience) => tokio::time::timeout(patience, first).await.ok(),
+            None => Some(first.await),
+        }
+        .transpose()
+        .map_err(|err| self.send_error(&err))?;
+
+        let failure = refused.as_ref().map(reqwest::Response::status);
+        let fallback = fallback.filter(|fallback| {
+            !failure.is_some_and(|status| status.is_success())
+                && fallback.covers(&self.model, failure)
+        });
+        if let Some(fallback) = fallback {
+            tracing::warn!(
+                provider = self.driver_id,
+                model = %self.model,
+                fallback = fallback.model,
+                status = ?failure,
+                "Modelo não respondeu; tentando o de reserva"
+            );
+            body["model"] = json!(fallback.model);
+            let answer = self.post(url, headers, body).await;
+            if let Ok(response) = answer {
+                if response.status().is_success() {
+                    self.on_fallback.store(true, Ordering::Relaxed);
+                    let notice = fallback.notice(self.display_name, &self.model, failure);
+                    return Ok((response, Some(notice)));
+                }
+            }
+            body["model"] = json!(self.model);
+        }
+        refused.map(|response| (response, None)).ok_or_else(|| {
+            AppError::service_unavailable(format!(
+                "O modelo '{}' demorou demais para responder no {}. Tente de novo em instantes ou escolha outro modelo nas Configurações de IA.",
+                self.model, self.display_name
+            ))
+        })
     }
 
     fn endpoint_url(&self) -> String {
@@ -201,7 +299,11 @@ const MAX_ERROR_CHARS: usize = 300;
 /// `{"error": "..."}` ou o próprio corpo, curto.
 fn error_detail(body: &str) -> String {
     let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
-    let error = parsed.as_ref().and_then(|value| value.get("error"));
+    // O Google embrulha o erro numa lista: `[{"error": {...}}]`.
+    let error = parsed
+        .as_ref()
+        .map(|value| value.get(0).unwrap_or(value))
+        .and_then(|value| value.get("error"));
     let text = error
         .and_then(|error| {
             error["metadata"]["raw"]
@@ -230,6 +332,10 @@ impl ProviderInfo {
             StatusCode::UNAUTHORIZED => format!(
                 "Chave de API inválida ou expirada no {display_name} (HTTP 401). Verifique a chave nas Configurações de IA."
             ),
+            // O Google responde chave inválida com `400`.
+            StatusCode::BAD_REQUEST if detail.to_ascii_lowercase().contains("api key") => format!(
+                "Chave de API inválida ou expirada no {display_name} (HTTP 400). Verifique a chave nas Configurações de IA."
+            ),
             // Moderação, plano, região: só o provedor sabe o motivo.
             StatusCode::FORBIDDEN if detail.is_empty() => format!(
                 "O {display_name} recusou o pedido ao modelo '{model}' (HTTP 403) sem dizer o motivo. Confira se a chave e o plano dão acesso a ele."
@@ -239,6 +345,16 @@ impl ProviderInfo {
             ),
             StatusCode::PAYMENT_REQUIRED => format!(
                 "A conta do {display_name} está sem crédito para o modelo '{model}' (HTTP 402). Recarregue a conta ou escolha um modelo gratuito nas Configurações de IA."
+            ),
+            // Modelo pago pedido com chave gratuita: esperar não resolve.
+            StatusCode::TOO_MANY_REQUESTS if google::needs_billing(body) => format!(
+                "O modelo '{model}' não está no plano gratuito do {display_name}. Ative o faturamento da chave no Google AI Studio ou escolha um modelo com o selo de uso gratuito nas Configurações de IA."
+            ),
+            StatusCode::SERVICE_UNAVAILABLE if *driver_id == "google" => format!(
+                "O modelo '{model}' está sobrecarregado no {display_name} (HTTP 503). Tente de novo em instantes ou escolha outro modelo nas Configurações de IA."
+            ),
+            StatusCode::NOT_FOUND if *driver_id == "google" => format!(
+                "O {display_name} não oferece mais o modelo '{model}' para esta chave (HTTP 404). Escolha outro modelo nas Configurações de IA."
             ),
             _ if status == StatusCode::TOO_MANY_REQUESTS
                 || body.contains("rate-limited upstream") =>
@@ -325,6 +441,7 @@ struct PartialCall {
     id: String,
     name: String,
     arguments: String,
+    extra_content: Option<serde_json::Value>,
 }
 
 impl PartialCall {
@@ -547,6 +664,9 @@ impl SseParser {
                 }
                 call.name.push_str(name);
                 call.arguments.push_str(args);
+                if let Some(extra) = tc.get("extra_content").filter(|extra| !extra.is_null()) {
+                    call.extra_content = Some(extra.clone());
+                }
             }
         }
 
@@ -691,6 +811,9 @@ impl AiDriver for OpenAiCompatibleDriver {
         if needs_cache_breakpoints(self.driver_id, &self.model) {
             with_cache_breakpoints(&mut body["messages"]);
         }
+        if self.driver_id == "google" {
+            google::fill_thought_signatures(&mut body["messages"]);
+        }
         if let Some(max_tokens) = options.max_tokens {
             body["max_tokens"] = json!(max_tokens.max(self.min_output_tokens.unwrap_or(0)));
         }
@@ -698,55 +821,8 @@ impl AiDriver for OpenAiCompatibleDriver {
             body["reasoning_effort"] = json!(effort);
         }
 
-        let mut res = self
-            .client
-            .post(&url)
-            .headers(headers.clone())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| self.send_error(&err))?;
-
+        let (res, fallback_notice) = self.send_with_fallback(&url, &headers, &mut body).await?;
         let mut status = res.status();
-        let mut fallback_notice = None;
-
-        // Se o OpenRouter retornar 429 (rate-limited upstream) ou 404 para um modelo gratuito específico,
-        // tenta o fallback automático para "openrouter/free" para não deixar o usuário sem resposta.
-        if self.driver_id == "openrouter"
-            && (status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || status == reqwest::StatusCode::NOT_FOUND)
-            && self.model != "openrouter/free"
-        {
-            let original_status = status;
-            tracing::warn!(
-                model = %self.model,
-                status = %original_status,
-                "Modelo OpenRouter retornou erro; tentando fallback automático para 'openrouter/free'"
-            );
-            body["model"] = json!("openrouter/free");
-            if let Ok(fallback_res) = self
-                .client
-                .post(&url)
-                .headers(headers.clone())
-                .json(&body)
-                .send()
-                .await
-            {
-                if fallback_res.status().is_success() {
-                    res = fallback_res;
-                    status = res.status();
-                    let motivo = if original_status == reqwest::StatusCode::NOT_FOUND {
-                        "não estava disponível (404)"
-                    } else {
-                        "atingiu o limite de taxa (429)"
-                    };
-                    fallback_notice = Some(format!(
-                        "O modelo '{}' {motivo} no OpenRouter. A resposta foi gerada usando o balanceador dinâmico 'openrouter/free'.",
-                        self.model
-                    ));
-                }
-            }
-        }
 
         if !status.is_success() {
             let mut err_text = res
@@ -857,6 +933,7 @@ fn drain_calls(accumulated: &mut Vec<PartialCall>) -> Vec<AiToolCall> {
                  id,
                  name,
                  arguments,
+                 extra_content,
                  ..
              }| AiToolCall {
                 id: if id.is_empty() {
@@ -866,6 +943,7 @@ fn drain_calls(accumulated: &mut Vec<PartialCall>) -> Vec<AiToolCall> {
                 },
                 name,
                 arguments,
+                extra_content,
             },
         )
         .collect()
@@ -912,6 +990,102 @@ mod tests {
         );
     }
 
+    /// Provedor de mentira: `lotado` responde 503, `mudo` nunca responde e os
+    /// demais respondem.
+    async fn driver_com_reserva(model: &str) -> OpenAiCompatibleDriver {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json};
+
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                match body["model"].as_str().unwrap_or_default() {
+                    "lotado" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    "sem-chave" => StatusCode::UNAUTHORIZED.into_response(),
+                    "mudo" => std::future::pending().await,
+                    model => format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{model}\"}}}}]}}\n\ndata: [DONE]\n\n"
+                    )
+                    .into_response(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        OpenAiCompatibleDriver::new("google", "Google", base, None, model.into(), vec![])
+            .with_fallback(ModelFallback {
+                model: "reserva",
+                label: "o reserva",
+                statuses: &[reqwest::StatusCode::SERVICE_UNAVAILABLE],
+                patience: Some(std::time::Duration::from_millis(300)),
+            })
+    }
+
+    async fn conversa(model: &str) -> AppResult<(String, Option<String>)> {
+        let mut stream = driver_com_reserva(model)
+            .await
+            .chat_stream(&[], &[], AiChatOptions::default())
+            .await?;
+        let (mut text, mut notice) = (String::new(), None);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            text.push_str(chunk.text_delta.as_deref().unwrap_or_default());
+            notice = notice.or(chunk.notice);
+        }
+        Ok((text, notice))
+    }
+
+    #[tokio::test]
+    async fn modelo_lotado_ou_mudo_passa_para_o_de_reserva_com_aviso() {
+        assert_eq!(conversa("bom").await.unwrap(), ("bom".into(), None));
+        for (model, reason) in [("lotado", "sobrecarregado"), ("mudo", "demorou demais")] {
+            let (text, notice) = conversa(model).await.unwrap();
+            assert_eq!(text, "reserva");
+            let notice = notice.expect("a troca é avisada");
+            assert!(notice.contains(reason), "{notice}");
+        }
+        assert!(
+            conversa("sem-chave").await.is_err(),
+            "chave recusada não troca de modelo"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reserva_segue_ate_o_fim_da_resposta_sem_repetir_o_aviso() {
+        let driver = driver_com_reserva("mudo").await;
+        for noticed in [true, false] {
+            let start = Instant::now();
+            let mut stream = driver
+                .chat_stream(&[], &[], AiChatOptions::default())
+                .await
+                .unwrap();
+            let waited = start.elapsed() >= std::time::Duration::from_millis(300);
+            assert_eq!(waited, noticed, "só a primeira rodada espera");
+            let mut notice = None;
+            while let Some(chunk) = stream.next().await {
+                notice = notice.or(chunk.unwrap().notice);
+            }
+            assert_eq!(notice.is_some(), noticed);
+        }
+    }
+
+    #[test]
+    fn google_separa_modelo_pago_de_limite_passageiro() {
+        use reqwest::StatusCode;
+
+        let google = provedor("google");
+        let paid = google.explain(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"[{"error":{"code":429,"message":"Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: m1"}}]"#,
+        );
+        assert!(paid.contains("plano gratuito"), "{paid}");
+        let busy = google.explain(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"[{"error":{"code":429,"message":"Quota exceeded for metric: generate_content_free_tier_requests, limit: 10, model: m1"}}]"#,
+        );
+        assert!(busy.contains("Espere um pouco"), "{busy}");
+    }
+
     fn provedor(driver_id: &'static str) -> ProviderInfo {
         ProviderInfo {
             driver_id,
@@ -947,6 +1121,12 @@ mod tests {
         );
         assert!(recusado.contains("flagged by moderation"), "{recusado}");
         assert!(!recusado.contains("Chave de API"), "{recusado}");
+
+        let google = provedor("google").explain(
+            StatusCode::BAD_REQUEST,
+            r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}]"#,
+        );
+        assert!(google.contains("Verifique a chave"), "{google}");
 
         let pagina = format!("<html>{}</html>", "x".repeat(5_000));
         let curto = provedor("opencode").explain(StatusCode::BAD_GATEWAY, &pagina);
@@ -1003,6 +1183,19 @@ mod tests {
                 ("b".into(), "get_alerts".into(), "{}".into()),
             ]
         );
+    }
+
+    #[test]
+    fn assinatura_do_gemini_volta_com_a_chamada() {
+        let mut parser = SseParser::default();
+        let chunks = parser.push(
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"extra_content\":{\"google\":{\"thought_signature\":\"sig\"}},\"function\":{\"name\":\"get_alerts\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n",
+        );
+        let call = &chunks[0].tool_calls[0];
+        let sent = serde_json::to_value(call).unwrap();
+        assert_eq!(sent["extra_content"]["google"]["thought_signature"], "sig");
+        let back: AiToolCall = serde_json::from_value(sent).unwrap();
+        assert_eq!(&back, call);
     }
 
     #[test]

@@ -169,6 +169,7 @@ impl AiDriver for Pergunta {
                     "options": ["Borda", "MPPT Bateria", "Borda"]
                 })
                 .to_string(),
+                extra_content: None,
             }],
             ..AiChatChunk::default()
         };

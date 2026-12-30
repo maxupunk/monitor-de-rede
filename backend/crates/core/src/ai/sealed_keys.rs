@@ -30,9 +30,10 @@ const DECIDER: &str = "decider";
 const DECIDER_OLD_NAME: &str = "laya";
 
 /// `(objeto que contém a chave, campo)`; `None` é a raiz.
-const KEYS: [(Option<&str>, &str); 3] = [
+const KEYS: [(Option<&str>, &str); 4] = [
     (None, "opencodeApiKey"),
     (None, "openrouterApiKey"),
+    (None, "googleApiKey"),
     (Some(DECIDER), "apiKey"),
 ];
 

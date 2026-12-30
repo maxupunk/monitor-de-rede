@@ -141,6 +141,12 @@ class _AiModelCatalogSheetState extends State<_AiModelCatalogSheet> {
                           tone: SemanticTone.success,
                           compact: true,
                         ),
+                      if (m.isFree && !m.installed)
+                        const SemanticChip(
+                          label: 'Gratuito',
+                          tone: SemanticTone.success,
+                          compact: true,
+                        ),
                       if (m.recommended)
                         const SemanticChip(
                           label: 'Recomendado',

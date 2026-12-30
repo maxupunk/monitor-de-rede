@@ -16,9 +16,12 @@ import 'package:netmonitor_app/core/network/sse_client.dart';
 import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
+import 'package:netmonitor_app/features/ai/pages/mcp_authorize_page.dart';
 import 'package:netmonitor_app/features/ai/widgets/mcp_create_token_sheet.dart';
+import 'package:netmonitor_app/features/ai/widgets/mcp_endpoint_picker.dart';
 import 'package:netmonitor_app/features/ai/widgets/mcp_settings_card.dart';
 import 'package:netmonitor_app/features/ai/widgets/mcp_snippets.dart';
+import 'package:netmonitor_app/features/ai/widgets/mcp_whatsapp_sheet.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
 class _MockHttpAdapter implements HttpClientAdapter {
@@ -938,4 +941,176 @@ void main() {
       },
     );
   });
+
+  group('WhatsApp (Meta Muse)', () {
+    const lan = McpEndpointOption(
+      id: 'lan',
+      label: 'Rede local',
+      endpointUrl: 'http://10.0.0.5:3333/mcp',
+      internal: true,
+    );
+    const domain = McpEndpointOption(
+      id: 'custom',
+      label: 'Domínio',
+      endpointUrl: 'https://rede.exemplo.com/mcp',
+      internal: false,
+    );
+
+    Future<_SeededMcpNotifier> openGuide(
+      WidgetTester tester,
+      List<McpEndpointOption> options,
+    ) async {
+      tester.view.physicalSize = const Size(360, 3000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final seeded = _SeededMcpNotifier(
+        McpState(
+          overview: McpOverview.fromJson(_sampleOverviewJson()),
+          loaded: true,
+          tokensLoaded: true,
+        ),
+      );
+      await tester.pumpWidget(
+        _wrapApp(
+          Builder(
+            builder: (context) => FilledButton(
+              onPressed: () =>
+                  showMcpWhatsAppSheet(context, endpointOptions: options),
+              child: const Text('Abrir guia'),
+            ),
+          ),
+          overrides: <Override>[mcpProvider.overrideWith(() => seeded)],
+        ),
+      );
+      await tester.tap(find.text('Abrir guia'));
+      await tester.pumpAndSettle();
+      return seeded;
+    }
+
+    testWidgets(
+      'sem endereço público diz o que falta e não mostra o conector',
+      (tester) async {
+        await openGuide(tester, const <McpEndpointOption>[lan]);
+        expect(find.text('Pendente'), findsNWidgets(2));
+        expect(find.textContaining('Cloudflare Tunnel'), findsOneWidget);
+        expect(find.textContaining('10.0.0.5'), findsNothing);
+        expect(find.text('Criar token para o Muse'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('liberar conexões externas no próprio guia mostra o endereço', (
+      tester,
+    ) async {
+      final seeded = await openGuide(tester, const <McpEndpointOption>[
+        lan,
+        domain,
+      ]);
+      expect(find.text('Criar token para o Muse'), findsNothing);
+      await tester.tap(find.text('Liberar conexões externas'));
+      await tester.pumpAndSettle();
+      expect(seeded.lastUpdatedSettings?['allowPublicOrigin'], isTrue);
+      expect(find.text('Pronto'), findsNWidgets(2));
+      expect(
+        find.textContaining('MCP "NetMonitor" em ${domain.endpointUrl}'),
+        findsOneWidget,
+      );
+      expect(find.text('Criar token para o Muse'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('McpAuthorizePage', () {
+    const query = <String, String>{'client_id': 'abc', 'state': 'xyz'};
+
+    Future<_ConnectionNotifier> open(
+      WidgetTester tester, {
+      Object? failure,
+    }) async {
+      tester.view.physicalSize = const Size(360, 3000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final notifier = _ConnectionNotifier(
+        McpState(overview: McpOverview.fromJson(_sampleOverviewJson())),
+        failure: failure,
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[mcpProvider.overrideWith(() => notifier)],
+          child: MaterialApp(
+            theme: AppTheme.light(),
+            home: const Scaffold(body: McpAuthorizePage(query: query)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      return notifier;
+    }
+
+    testWidgets(
+      'mostra quem pede e o destino, e só libera leitura por padrão',
+      (tester) async {
+        final notifier = await open(tester);
+        expect(
+          find.text('Meta Muse quer acessar o NetMonitor'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('muse.example'), findsOneWidget);
+        expect(find.text('Recusar'), findsOneWidget);
+
+        await tester.tap(find.text('Liberar acesso'));
+        await tester.pumpAndSettle();
+        expect(notifier.approvedQuery, query);
+        expect(notifier.approved?.name, 'Meta Muse');
+        expect(notifier.approved?.scopes, <String>['read', 'deploys:read']);
+        expect(find.text('Acesso liberado'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('pedido inválido não oferece o botão de liberar', (
+      tester,
+    ) async {
+      await open(
+        tester,
+        failure: const ApiException(
+          statusCode: 422,
+          message: 'Este pedido de conexão não é válido.',
+        ),
+      );
+      expect(find.text('Conexão não concluída'), findsOneWidget);
+      expect(find.textContaining('não é válido'), findsOneWidget);
+      expect(find.text('Liberar acesso'), findsNothing);
+    });
+  });
+}
+
+class _ConnectionNotifier extends _SeededMcpNotifier {
+  _ConnectionNotifier(super.state, {this.failure});
+
+  final Object? failure;
+  Map<String, String>? approvedQuery;
+  McpTokenGrant? approved;
+
+  @override
+  Future<McpConnectionRequest> fetchConnectionRequest(
+    Map<String, String> query,
+  ) async {
+    if (failure != null) throw failure!;
+    return const McpConnectionRequest(
+      clientName: 'Meta Muse',
+      redirectHost: 'muse.example',
+      denyUrl: '',
+    );
+  }
+
+  @override
+  Future<String> approveConnection({
+    required Map<String, String> query,
+    required McpTokenGrant grant,
+  }) async {
+    approvedQuery = query;
+    approved = grant;
+    return '';
+  }
 }

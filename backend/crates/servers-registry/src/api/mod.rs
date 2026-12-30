@@ -21,7 +21,7 @@ use axum::{
 use loco_rs::app::AppContext;
 use serde_json::json;
 
-use netmonitor_core::shared::client_addr;
+use netmonitor_core::shared::{client_addr, request_url};
 
 use crate::{
     auth::{self, Access, Refusal},
@@ -108,24 +108,6 @@ fn action_of(method: &Method) -> Action {
     }
 }
 
-fn safe_host(raw: &str) -> Option<&str> {
-    let host = raw.split(',').next()?.trim();
-    (!host.is_empty()
-        && host.len() <= 255
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')))
-    .then_some(host)
-}
-
-fn safe_scheme(raw: &str) -> Option<&str> {
-    let scheme = raw.split(',').next()?.trim();
-    match scheme {
-        "http" | "https" => Some(scheme),
-        _ => None,
-    }
-}
-
 /// `realm` do desafio: o endereço por onde o cliente chegou.
 /// Cabeçalhos `X-Forwarded-*` só valem quando a origem já foi validada como
 /// interna (ou atrás de proxy confiável) e passam por validação estrita.
@@ -136,7 +118,7 @@ fn realm(headers: &HeaderMap) -> String {
             headers
                 .get("x-forwarded-host")
                 .and_then(|value| value.to_str().ok())
-                .and_then(safe_host)
+                .and_then(request_url::safe_host)
         })
         .flatten();
     let host = forwarded_host
@@ -144,7 +126,7 @@ fn realm(headers: &HeaderMap) -> String {
             headers
                 .get(header::HOST)
                 .and_then(|value| value.to_str().ok())
-                .and_then(safe_host)
+                .and_then(request_url::safe_host)
         })
         .unwrap_or("localhost");
     let scheme = trust_forwarded
@@ -152,7 +134,7 @@ fn realm(headers: &HeaderMap) -> String {
             headers
                 .get("x-forwarded-proto")
                 .and_then(|value| value.to_str().ok())
-                .and_then(safe_scheme)
+                .and_then(request_url::safe_scheme)
         })
         .flatten()
         .unwrap_or("http");

@@ -31,6 +31,7 @@ use netmonitor_core::{
 
 use crate::{
     auth::{self, AuthenticatedMcp},
+    oauth_routes,
     scopes::{self, McpScope},
 };
 
@@ -451,10 +452,11 @@ async fn post_mcp(
         Err(error) => {
             let mut response = error.into_response();
             if response.status() == StatusCode::UNAUTHORIZED {
-                response.headers_mut().insert(
-                    header::WWW_AUTHENTICATE,
-                    HeaderValue::from_static("Bearer realm=\"netmonitor-mcp\""),
-                );
+                if let Ok(challenge) = HeaderValue::from_str(&oauth_routes::challenge(&headers)) {
+                    response
+                        .headers_mut()
+                        .insert(header::WWW_AUTHENTICATE, challenge);
+                }
             }
             return response;
         }
@@ -559,7 +561,9 @@ async fn delete_mcp() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Rotas raiz do servidor MCP (`/mcp`), montadas fora de `/api` e do guarda JWT.
+/// Rotas raiz do servidor MCP (`/mcp` e o OAuth dele), montadas fora de `/api` e do guarda JWT.
 pub fn routes() -> Router<AppContext> {
-    Router::new().route("/mcp", post(post_mcp).get(get_mcp).delete(delete_mcp))
+    Router::new()
+        .route("/mcp", post(post_mcp).get(get_mcp).delete(delete_mcp))
+        .merge(oauth_routes::routes())
 }

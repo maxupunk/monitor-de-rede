@@ -76,6 +76,7 @@ fn chamada(nome: &str, argumentos: serde_json::Value) -> AiChatChunk {
             id: format!("c-{nome}"),
             name: nome.into(),
             arguments: argumentos.to_string(),
+            extra_content: None,
         }],
         ..AiChatChunk::default()
     }
@@ -537,8 +538,7 @@ async fn acao_invalida_devolve_erro_ao_modelo_e_suprime_ask_user_no_mesmo_lote()
                         "cron": "0 9 * * *",
                         "arguments": {}
                     })
-                    .to_string(),
-                },
+                    .to_string(), extra_content: None },
                 AiToolCall {
                     id: "c-premature-ask".into(),
                     name: "ask_user".into(),
@@ -546,8 +546,7 @@ async fn acao_invalida_devolve_erro_ao_modelo_e_suprime_ask_user_no_mesmo_lote()
                         "question": "Qual container Docker você deseja agendar?",
                         "options": ["zabbix-proxy-01", "redis-fila-arnoldo"]
                     })
-                    .to_string(),
-                },
+                    .to_string(), extra_content: None },
             ],
             ..AiChatChunk::default()
         };
@@ -628,8 +627,7 @@ async fn ferramenta_inventada_devolve_erro_sem_cartao_quebrado_e_carrega_grupo()
                 AiToolCall {
                     id: "c-fake-sched".into(),
                     name: "scheduler_add".into(),
-                    arguments: json!({"name": "reminder_link_chat"}).to_string(),
-                },
+                    arguments: json!({"name": "reminder_link_chat"}).to_string(), extra_content: None },
                 AiToolCall {
                     id: "c-fake-ask".into(),
                     name: "ask_user".into(),
@@ -637,8 +635,7 @@ async fn ferramenta_inventada_devolve_erro_sem_cartao_quebrado_e_carrega_grupo()
                         "question": "Qual container Docker está para você parar?",
                         "options": ["nginx-recoisoir", "redis-fila"]
                     })
-                    .to_string(),
-                },
+                    .to_string(), extra_content: None },
             ],
             ..AiChatChunk::default()
         };

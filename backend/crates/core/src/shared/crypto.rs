@@ -137,6 +137,35 @@ pub fn decrypt(cipher_text: &str) -> AppResult<String> {
         .map_err(|e| AppError::Internal(anyhow::anyhow!("texto decifrado não é UTF-8: {e}")))
 }
 
+/// [`encrypt`] num alfabeto que cabe em URL sem escape.
+///
+/// # Errors
+///
+/// Os de [`encrypt`].
+pub fn encrypt_url_safe(plain: &str) -> AppResult<String> {
+    Ok(encrypt(plain)?
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_"))
+}
+
+/// Reverte [`encrypt_url_safe`].
+///
+/// # Errors
+///
+/// Os de [`decrypt`].
+pub fn decrypt_url_safe(cipher_text: &str) -> AppResult<String> {
+    let mut standard = cipher_text.replace('-', "+").replace('_', "/");
+    standard.push_str(&"=".repeat((4 - standard.len() % 4) % 4));
+    decrypt(&standard)
+}
+
+/// SHA-256 em base64url sem preenchimento — o desafio `S256` do PKCE.
+#[must_use]
+pub fn sha256_url_safe(input: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(input.as_bytes()))
+}
+
 /// SHA-256 em hexadecimal minúsculo — o formato gravado em `probes.token_hash`.
 /// Mudar a codificação invalida todo token de probe já emitido, que não é
 /// recuperável: o banco não guarda o token cru.
@@ -278,5 +307,23 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(sha256_hex("abc").len(), 64);
+    }
+
+    #[test]
+    fn cifra_de_url_volta_em_qualquer_tamanho_e_o_pkce_segue_a_rfc() {
+        for size in 0..5 {
+            let plain = "é".repeat(size);
+            let sealed = encrypt_url_safe(&plain).unwrap();
+            assert!(sealed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
+            assert_eq!(decrypt_url_safe(&sealed).unwrap(), plain);
+        }
+        assert!(decrypt_url_safe("adulterado").is_err());
+        // RFC 7636, apêndice B.
+        assert_eq!(
+            sha256_url_safe("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
     }
 }

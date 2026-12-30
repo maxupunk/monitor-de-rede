@@ -57,6 +57,7 @@ const VIEWER_WRITES: &[&str] = &[
     "POST /api/push/test",
     "POST /api/mcp/tokens",
     "DELETE /api/mcp/tokens/{id}",
+    "POST /api/mcp/oauth/approve",
     "POST /api/registry/tokens",
     "DELETE /api/registry/tokens/{id}",
 ];

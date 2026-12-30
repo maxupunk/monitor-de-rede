@@ -1123,3 +1123,210 @@ async fn escopos_de_plugins_controlam_leitura_escrita_e_bloqueiam_inativo() {
     })
     .await;
 }
+
+/// O caminho inteiro de um agente que só aceita OAuth (Meta Muse, ADR 035):
+/// descobre, registra, a pessoa libera e o código vira um token comum — uma vez.
+#[tokio::test]
+#[serial]
+async fn conexao_por_oauth_termina_num_token_mcp_comum() {
+    const CALLBACK: &str = "https://muse.example/callback";
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    const HOST: &str = "rede.exemplo.com";
+
+    request_with_config::<App, _, _>(RequestConfig::default(), |request, ctx| async move {
+        let (admin, admin_auth) = make_user_with_jwt(
+            &ctx,
+            "Admin OAuth",
+            "admin-oauth@test.local",
+            Role::Admin,
+            None,
+        )
+        .await;
+        let (_viewer, viewer_auth) = make_user_with_jwt(
+            &ctx,
+            "Leitor OAuth",
+            "viewer-oauth@test.local",
+            Role::Viewer,
+            None,
+        )
+        .await;
+
+        // Com a borda pública fechada, nem a descoberta responde a quem é de fora.
+        let metadata_path = "/.well-known/oauth-authorization-server";
+        let closed = request
+            .get(metadata_path)
+            .add_header("x-forwarded-for", PUBLIC)
+            .await;
+        assert_eq!(closed.status_code(), 403, "{}", closed.text());
+        request
+            .put("/api/mcp/settings")
+            .add_header("Authorization", admin_auth.clone())
+            .json(&json!({ "enabled": true, "allowPublicOrigin": true }))
+            .await;
+
+        // O 401 do /mcp aponta para a descoberta, no endereço público e em https.
+        let refused = request
+            .post("/mcp")
+            .add_header("host", HOST)
+            .add_header("x-forwarded-for", PUBLIC)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+            .await;
+        assert_eq!(refused.status_code(), 401);
+        let challenge = refused.header("www-authenticate");
+        let resource_url = format!("https://{HOST}/.well-known/oauth-protected-resource/mcp");
+        assert!(
+            challenge.to_str().unwrap().contains(&resource_url),
+            "{challenge:?}"
+        );
+        for path in [
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource",
+        ] {
+            let found = request
+                .get(path)
+                .add_header("host", HOST)
+                .add_header("x-forwarded-for", PUBLIC)
+                .await;
+            let found = body(&found.text());
+            assert_eq!(found["resource"], format!("https://{HOST}/mcp"));
+            assert_eq!(found["authorization_servers"][0], format!("https://{HOST}"));
+        }
+        let server = request
+            .get(metadata_path)
+            .add_header("host", HOST)
+            .add_header("x-forwarded-for", PUBLIC)
+            .await;
+        let server = body(&server.text());
+        assert_eq!(
+            server["authorization_endpoint"],
+            format!("https://{HOST}/mcp/authorize")
+        );
+        assert_eq!(server["code_challenge_methods_supported"], json!(["S256"]));
+
+        // Registro: endereço de volta inseguro não entra.
+        let unsafe_client = request
+            .post("/mcp/oauth/register")
+            .json(&json!({ "redirect_uris": ["http://muse.example/cb"] }))
+            .await;
+        assert_eq!(unsafe_client.status_code(), 400);
+        assert_eq!(body(&unsafe_client.text())["error"], "invalid_redirect_uri");
+        let registered = request
+            .post("/mcp/oauth/register")
+            .json(&json!({ "client_name": "Meta Muse", "redirect_uris": [CALLBACK] }))
+            .await;
+        assert_eq!(registered.status_code(), 201, "{}", registered.text());
+        let client_id = body(&registered.text())["client_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // A tela mostra quem pede e para onde vai; sem sessão, não.
+        let consent_path = format!(
+            "/api/mcp/oauth/request?response_type=code&client_id={client_id}\
+             &redirect_uri=https%3A%2F%2Fmuse.example%2Fcallback&code_challenge={CHALLENGE}\
+             &code_challenge_method=S256&state=xyz&resource=https%3A%2F%2Frede.exemplo.com%2Fmcp"
+        );
+        assert_eq!(request.get(&consent_path).await.status_code(), 401);
+        let consent = request
+            .get(&consent_path)
+            .add_header("Authorization", admin_auth.clone())
+            .await;
+        assert_eq!(consent.status_code(), 200, "{}", consent.text());
+        let consent = body(&consent.text());
+        assert_eq!(consent["clientName"], "Meta Muse");
+        assert_eq!(consent["redirectHost"], "muse.example");
+
+        let approval = json!({
+            "request": {
+                "client_id": client_id, "redirect_uri": CALLBACK, "response_type": "code",
+                "code_challenge": CHALLENGE, "code_challenge_method": "S256", "state": "xyz"
+            },
+            "grant": {
+                "name": "Meta Muse", "scopes": ["read", "docker:write"],
+                "allowedApplicationIds": null, "ttlDays": 90
+            }
+        });
+        // Ninguém libera mais do que o próprio papel.
+        let escalation = request
+            .post("/api/mcp/oauth/approve")
+            .add_header("Authorization", viewer_auth)
+            .json(&approval)
+            .await;
+        assert_eq!(escalation.status_code(), 403, "{}", escalation.text());
+
+        let approved = request
+            .post("/api/mcp/oauth/approve")
+            .add_header("Authorization", admin_auth)
+            .json(&approval)
+            .await;
+        assert_eq!(approved.status_code(), 200, "{}", approved.text());
+        let approved = body(&approved.text());
+        let redirect = approved["redirectUrl"].as_str().unwrap();
+        assert!(redirect.starts_with(&format!("{CALLBACK}?code=")));
+        assert!(redirect.ends_with("&state=xyz"));
+        let code = redirect
+            .split_once("code=")
+            .and_then(|(_, rest)| rest.split_once('&'))
+            .map(|(code, _)| code.to_owned())
+            .unwrap();
+        let count = || async {
+            mcp_tokens::Entity::find()
+                .all(&ctx.db)
+                .await
+                .expect("tokens")
+                .len()
+        };
+        assert_eq!(count().await, 0, "o token só nasce na troca");
+
+        let exchange = |verifier: &'static str, client: String| {
+            request.post("/mcp/oauth/token").form(&json!({
+                "grant_type": "authorization_code", "code": code, "client_id": client,
+                "redirect_uri": CALLBACK, "code_verifier": verifier
+            }))
+        };
+        for (verifier, client) in [
+            ("outro-verificador", client_id.clone()),
+            (VERIFIER, "outro-agente".to_owned()),
+        ] {
+            let denied = exchange(verifier, client).await;
+            assert_eq!(denied.status_code(), 400);
+            assert_eq!(body(&denied.text())["error"], "invalid_grant");
+        }
+        let exchanged = exchange(VERIFIER, client_id.clone()).await;
+        assert_eq!(exchanged.status_code(), 200, "{}", exchanged.text());
+        assert_eq!(exchanged.header("cache-control"), "no-store");
+        let issued = body(&exchanged.text());
+        assert_eq!(issued["token_type"], "Bearer");
+        assert_eq!(issued["scope"], "read docker:write");
+        let secret = issued["access_token"].as_str().unwrap().to_owned();
+
+        // O código não vale duas vezes.
+        let replay = exchange(VERIFIER, client_id.clone()).await;
+        assert_eq!(replay.status_code(), 400, "{}", replay.text());
+        assert_eq!(body(&replay.text())["error"], "invalid_grant");
+        assert_eq!(count().await, 1);
+
+        // É um token MCP como os outros: do dono, auditado, usável e revogável.
+        let row = mcp_tokens::Entity::find()
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((row.user_id, row.name.as_str()), (admin.id, "Meta Muse"));
+        let audited = audit_logs::Entity::find()
+            .filter(audit_logs::Column::ResourceType.eq(ResourceType::McpToken.to_string()))
+            .all(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(audited.len(), 1);
+        let ping = request
+            .post("/mcp")
+            .add_header("Authorization", format!("Bearer {secret}"))
+            .add_header("x-forwarded-for", PUBLIC)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+            .await;
+        assert_eq!(ping.status_code(), 200, "{}", ping.text());
+    })
+    .await;
+}

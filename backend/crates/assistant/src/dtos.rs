@@ -812,7 +812,8 @@ pub struct OpenCodeModelsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../frontend/src/bindings/")]
-pub struct OpenRouterModelItem {
+/// Um modelo do catálogo de um provedor de nuvem (OpenRouter, Google).
+pub struct CloudModelItem {
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -823,13 +824,16 @@ pub struct OpenRouterModelItem {
     pub context_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_tools: Option<bool>,
+    /// Indicado para o Assistente: a tela o oferece primeiro.
+    #[serde(default)]
+    pub recommended: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../frontend/src/bindings/")]
-pub struct OpenRouterModelsResponse {
-    pub models: Vec<OpenRouterModelItem>,
+pub struct CloudModelsResponse {
+    pub models: Vec<CloudModelItem>,
     #[serde(default = "default_true")]
     pub is_online: bool,
     #[serde(default)]
@@ -891,6 +895,16 @@ mod tests {
         assert_eq!(req.messages[0].content, "oi.");
         assert_eq!(req.device_id, None);
     }
+}
+
+/// Corpo de `POST /api/ai/google/models`: a chave ainda não salva, para
+/// conferi-la e listar os modelos antes de gravar. Ausente ou mascarada, vale
+/// a salva.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleModelsInput {
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 /// Corpo de `POST /api/ai/tools/execute`: a chamada que o usuário confirmou.

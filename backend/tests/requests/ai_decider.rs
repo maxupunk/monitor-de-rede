@@ -408,8 +408,7 @@ async fn modelo_treinado_continua_com_a_revisao_das_acoes() {
             tool_calls: vec![AiToolCall {
                 id: "c-1".into(),
                 name: "create_maintenance_window".into(),
-                arguments: json!({ "device": "BORDA", "duration_minutes": 30 }).to_string(),
-            }],
+                arguments: json!({ "device": "BORDA", "duration_minutes": 30 }).to_string(), extra_content: None }],
             ..AiChatChunk::default()
         };
         let eventos: Vec<HarnessEvent> = run_agent_loop(

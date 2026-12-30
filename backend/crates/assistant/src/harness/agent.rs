@@ -614,6 +614,7 @@ fn screen_prefetch(context: &ChatContext, registry: &ToolRegistry) -> Option<AiT
         id: format!("tela-{}", screen.screen.id),
         name: name.to_string(),
         arguments: arguments.to_string(),
+        extra_content: None,
     })
 }
 
@@ -1663,6 +1664,7 @@ mod tests {
             id: id.into(),
             name: "get_alerts".into(),
             arguments: "{}".into(),
+            extra_content: None,
         };
         let mut vistos = HashSet::new();
         let mut primeira = vec![chamada("call_0")];

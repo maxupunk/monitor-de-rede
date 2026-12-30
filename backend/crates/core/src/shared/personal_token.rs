@@ -26,16 +26,23 @@ pub struct Issued {
     pub hint: String,
 }
 
+impl Issued {
+    /// O que gravar de um segredo já sorteado por [`issue`].
+    #[must_use]
+    pub fn from_secret(secret: String) -> Self {
+        let skip = secret.chars().count().saturating_sub(4);
+        Self {
+            hash: sha256_hex(&secret),
+            hint: secret.chars().skip(skip).collect(),
+            secret,
+        }
+    }
+}
+
 /// Emite um segredo `prefix` + 32 bytes aleatórios.
 #[must_use]
 pub fn issue(prefix: &str) -> Issued {
-    let secret = format!("{prefix}{}", random_token());
-    let skip = secret.chars().count().saturating_sub(4);
-    Issued {
-        hash: sha256_hex(&secret),
-        hint: secret.chars().skip(skip).collect(),
-        secret,
-    }
+    Issued::from_secret(format!("{prefix}{}", random_token()))
 }
 
 /// O nome sem espaços nas pontas.

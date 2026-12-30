@@ -121,6 +121,7 @@ async fn conversar(
                 "reason": "ler o título da página para identificar o modelo"
             })
             .to_string(),
+            extra_content: None,
         }],
         ..AiChatChunk::default()
     };

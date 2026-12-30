@@ -152,6 +152,9 @@ class AiDeciderSettings {
   }
 }
 
+/// O modelo do Google que a central assume sem outra escolha.
+const String defaultGoogleModel = 'gemini-3.8-flash';
+
 /// Configurações gerais do Assistente IA (`AiSettings`).
 @immutable
 class AiSettings {
@@ -165,6 +168,9 @@ class AiSettings {
     this.openrouterApiKey,
     this.openrouterApiKeyUnreadable = false,
     this.openrouterModel = 'openrouter/free',
+    this.googleApiKey,
+    this.googleApiKeyUnreadable = false,
+    this.googleModel = defaultGoogleModel,
     this.ollamaBaseUrl = 'http://ollama:11434/v1',
     this.ollamaModel = '',
     this.ollamaNumCtx = 16384,
@@ -181,7 +187,7 @@ class AiSettings {
   });
 
   final bool enabled;
-  final String activeDriver; // 'ollama' | 'openrouter' | 'opencode'
+  final String activeDriver; // 'ollama' | 'google' | 'openrouter' | 'opencode'
   final String? opencodeBaseUrl;
   final String? opencodeApiKey;
 
@@ -191,6 +197,9 @@ class AiSettings {
   final String? openrouterApiKey;
   final bool openrouterApiKeyUnreadable;
   final String? openrouterModel;
+  final String? googleApiKey;
+  final bool googleApiKeyUnreadable;
+  final String? googleModel;
   final String? ollamaBaseUrl;
   final String? ollamaModel;
   final int? ollamaNumCtx;
@@ -208,6 +217,7 @@ class AiSettings {
   String get currentModelLabel {
     return switch (activeDriver) {
       'openrouter' => openrouterModel ?? 'openrouter/free',
+      'google' => googleModel ?? defaultGoogleModel,
       'opencode' => opencodeModel ?? 'muse-spark-1.3-contributor-free',
       _ => ollamaModel?.isNotEmpty == true ? ollamaModel! : 'Ollama',
     };
@@ -228,6 +238,8 @@ class AiSettings {
     String? opencodeModel,
     String? openrouterApiKey,
     String? openrouterModel,
+    String? googleApiKey,
+    String? googleModel,
     String? ollamaBaseUrl,
     String? ollamaModel,
     int? ollamaNumCtx,
@@ -254,6 +266,9 @@ class AiSettings {
       openrouterApiKey: openrouterApiKey ?? this.openrouterApiKey,
       openrouterApiKeyUnreadable: openrouterApiKeyUnreadable,
       openrouterModel: openrouterModel ?? this.openrouterModel,
+      googleApiKey: googleApiKey ?? this.googleApiKey,
+      googleApiKeyUnreadable: googleApiKeyUnreadable,
+      googleModel: googleModel ?? this.googleModel,
       ollamaBaseUrl: ollamaBaseUrl ?? this.ollamaBaseUrl,
       ollamaModel: ollamaModel ?? this.ollamaModel,
       ollamaNumCtx: ollamaNumCtx ?? this.ollamaNumCtx,
@@ -283,6 +298,8 @@ class AiSettings {
     'opencodeModel': opencodeModel,
     'openrouterApiKey': openrouterApiKey,
     'openrouterModel': openrouterModel,
+    'googleApiKey': googleApiKey,
+    'googleModel': googleModel,
     'ollamaBaseUrl': ollamaBaseUrl,
     'ollamaModel': ollamaModel,
     'ollamaNumCtx': ollamaNumCtx,
@@ -316,6 +333,9 @@ class AiSettings {
       openrouterApiKey: json['openrouterApiKey'] as String?,
       openrouterApiKeyUnreadable: parseBool(json['openrouterApiKeyUnreadable']),
       openrouterModel: openrouterModel ?? 'openrouter/free',
+      googleApiKey: json['googleApiKey'] as String?,
+      googleApiKeyUnreadable: parseBool(json['googleApiKeyUnreadable']),
+      googleModel: (json['googleModel'] as String?) ?? defaultGoogleModel,
       ollamaBaseUrl:
           (json['ollamaBaseUrl'] as String?) ?? 'http://ollama:11434/v1',
       ollamaModel: (json['ollamaModel'] as String?) ?? '',

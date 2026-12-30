@@ -265,6 +265,12 @@
      num auxiliar sem rede com só a pasta montada e scripts fixos; não vira
      shell nem limpeza genérica de disco. Serviço com `build:` vivo ou imagem
      compilada no servidor impede.
+   - **Conexão OAuth do MCP** (ADR 035): o OAuth só leva a um token
+     `mcp_tokens` comum — não crie outra credencial nem tabela de clientes ou
+     códigos (são conteúdo cifrado; o uso único vem do índice de `token_hash`).
+     PKCE `S256` e endereço de volta idêntico ao registrado são obrigatórios,
+     a tela abre em somente leitura e todas as rotas passam por
+     `auth::admit_origin`.
    - **Plugins de dispositivo** (ADR 012): o script Rhai roda **só** no sandbox
      da central e **nunca** abre socket — toda E/S passa por
      `plugins::transport::DeviceTransport`, que só alcança o IP cadastrado. O

@@ -4,16 +4,17 @@
 //! [`crate::scopes`], audita e publica `mcp:changed` via SSE.
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use chrono::Utc;
 use loco_rs::prelude::*;
 
 use netmonitor_core::{
     ai::tools::all_handlers,
     areas::{self, Area, AreaSet},
-    audit::{self, authenticated_user, require_admin, AuditAction, ResourceType},
+    audit::{self, authenticated_user, require_admin, AuditAction, AuditActor, ResourceType},
     mcp::deploy_app_catalog,
     roles::{AreaAccess, Role},
     shared::errors::AppResult,
@@ -21,10 +22,11 @@ use netmonitor_core::{
 
 use crate::{
     dtos::{
-        CreateMcpTokenInput, McpOverview, McpScopeDescriptor, McpSettingsView, McpTokenCreated,
-        McpTokenView, UpdateMcpSettingsInput,
+        ApproveConnectionInput, ConnectionApproved, CreateMcpTokenInput, McpOverview,
+        McpScopeDescriptor, McpSettingsView, McpTokenCreated, McpTokenView, UpdateMcpSettingsInput,
     },
     events,
+    oauth::{self, AuthorizationRequest},
     scopes::{self, McpScope},
     settings::{self, McpSettings},
     tokens,
@@ -119,21 +121,11 @@ async fn create_token(
     let access = AreaAccess::of_user(&user)?;
     let (row, secret) = tokens::create(&ctx.db, &user, &access, &input).await?;
 
-    audit::record(
+    tokens::audit_created(
         &ctx.db,
-        &headers,
-        AuditAction::Create,
-        ResourceType::McpToken,
-        (row.id, &row.name),
-        format!(
-            "Token MCP '{}' criado (escopos: {})",
-            row.name,
-            tokens::scopes_of(&row)
-                .into_iter()
-                .map(McpScope::id)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        AuditActor::from_user_id(user.id, &headers),
+        &row,
+        "na tela",
     )
     .await;
     events::publish_changed(&ctx);
@@ -172,6 +164,27 @@ async fn revoke_token(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// `GET /api/mcp/oauth/request` — quem está pedindo acesso, para a tela de
+/// autorização. A query é a que o agente montou.
+async fn show_connection_request(
+    Query(request): Query<AuthorizationRequest>,
+) -> AppResult<Response> {
+    Ok(format::json(oauth::consent_view(&request)?)?)
+}
+
+/// `POST /api/mcp/oauth/approve` — a pessoa liberou o acesso. O token só nasce
+/// quando o agente troca o código.
+async fn approve_connection(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Json(input): Json<ApproveConnectionInput>,
+) -> AppResult<Response> {
+    let user = authenticated_user(&ctx, &headers).await?;
+    let access = AreaAccess::of_user(&user)?;
+    let redirect_url = oauth::approve(&input.request, input.grant, &user, &access, Utc::now())?;
+    Ok(format::json(ConnectionApproved { redirect_url })?)
+}
+
 /// Rotas de gestão sob `/api/mcp/*` (protegidas por `business_auth`).
 pub fn routes() -> Routes {
     Routes::new()
@@ -180,4 +193,6 @@ pub fn routes() -> Routes {
         .add("/settings", put(update_settings))
         .add("/tokens", get(list_tokens).post(create_token))
         .add("/tokens/{id}", delete(revoke_token))
+        .add("/oauth/request", get(show_connection_request))
+        .add("/oauth/approve", post(approve_connection))
 }

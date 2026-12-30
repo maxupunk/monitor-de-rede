@@ -88,6 +88,50 @@ pub fn check_browser_origin(headers: &HeaderMap) -> AppResult<()> {
     }
 }
 
+/// O servidor MCP está ligado e aceita esta origem? Vale para o `/mcp` e para
+/// o OAuth que leva até ele.
+///
+/// # Errors
+///
+/// * `503 ServiceUnavailable` quando `mcp.enabled == false`;
+/// * `403 Forbidden` quando a origem não é interna e `allow_public_origin == false`.
+pub async fn admit_origin(ctx: &AppContext, headers: &HeaderMap) -> AppResult<ClientOrigin> {
+    let config = settings::load(&ctx.db).await?;
+    if !config.enabled {
+        return Err(AppError::service_unavailable(
+            "Servidor MCP desativado nas configurações.",
+        ));
+    }
+    let origin = client_addr::origin(headers);
+    if !origin.is_internal() && !config.allow_public_origin {
+        return Err(AppError::forbidden(
+            "O servidor MCP aceita apenas conexões pela rede interna ou VPN. Habilite conexões externas nas configurações se necessário.",
+        ));
+    }
+    Ok(origin)
+}
+
+/// Conta uma tentativa anônima deste IP em `operation` (registro de agente,
+/// troca de código).
+///
+/// # Errors
+///
+/// `429 RateLimited` acima de [`AUTH_FAILURE_LIMIT`] por minuto.
+pub fn count_attempt(operation: &str, origin: &ClientOrigin) -> AppResult<()> {
+    let ip = origin
+        .ip
+        .map_or_else(|| "desconhecido".to_owned(), |ip| ip.to_string());
+    let decision = auth_failure_limiter().consume(&format!("mcp:{operation}:{ip}"));
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(AppError::rate_limited(
+            "Muitas tentativas de conexão no servidor MCP. Aguarde antes de tentar novamente.",
+            decision.retry_after_seconds,
+        ))
+    }
+}
+
 /// Valida configurações globais, origem de rede, rate limit, token Bearer e
 /// usuário ativo para o endpoint `/mcp`.
 ///
@@ -103,20 +147,7 @@ pub async fn authenticate_request(
     headers: &HeaderMap,
 ) -> AppResult<AuthenticatedMcp> {
     check_browser_origin(headers)?;
-    let config = settings::load(&ctx.db).await?;
-    if !config.enabled {
-        return Err(AppError::service_unavailable(
-            "Servidor MCP desativado nas configurações.",
-        ));
-    }
-
-    let origin = client_addr::origin(headers);
-    if !origin.is_internal() && !config.allow_public_origin {
-        return Err(AppError::forbidden(
-            "O servidor MCP aceita apenas conexões pela rede interna ou VPN. Habilite conexões externas nas configurações se necessário.",
-        ));
-    }
-
+    let origin = admit_origin(ctx, headers).await?;
     let ip_str = origin.ip.map(|ip| ip.to_string());
     let ip_key = format!("mcp:auth:{}", ip_str.as_deref().unwrap_or("desconhecido"));
     // Barra antes de conferir o token: depois do limite, nem o palpite certo

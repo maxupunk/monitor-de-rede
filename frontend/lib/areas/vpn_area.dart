@@ -7,6 +7,7 @@ import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/features/ai/pages/ai_chat_page.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/pages/decider_benchmark_page.dart';
+import 'package:netmonitor_app/features/ai/pages/mcp_authorize_page.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_alert_summary_sheet.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_approval_notice.dart';
@@ -51,7 +52,7 @@ Map<String, SseRoute> _onApprovalSnapshots(void Function() restart) =>
 ///
 /// Preserva estritamente as áreas ADR 017 / ADR 019:
 /// - VPN (`/vpn`, `/vpn/devices`): `ProductArea.vpn`
-/// - Assistente IA (`/ai-chat`, `/ai-benchmark`, aba `ia` de Configurações): `ProductArea.core`
+/// - Assistente IA (`/ai-chat`, `/ai-benchmark`, `/mcp/authorize`, aba `ia` de Configurações): `ProductArea.core`
 /// - Plugins (`/plugins`, `/apps/:id`, aba Plugins do dispositivo): `ProductArea.network`
 final AreaContribution vpnArea = AreaContribution(
   id: ProductArea.vpn,
@@ -80,6 +81,12 @@ final AreaContribution vpnArea = AreaContribution(
           DeciderBenchmarkPage(initialTab: state.uri.queryParameters['tab']),
     ),
     GoRoute(
+      path: '/mcp/authorize',
+      name: 'mcp-authorize',
+      builder: (context, state) =>
+          McpAuthorizePage(query: state.uri.queryParameters),
+    ),
+    GoRoute(
       path: '/plugins',
       name: 'plugins',
       builder: (context, state) => const PluginsPage(),
@@ -104,6 +111,7 @@ final AreaContribution vpnArea = AreaContribution(
     ),
     '/ai-chat': AreaRouteMeta(area: ProductArea.core, fullBleed: true),
     '/ai-benchmark': AreaRouteMeta(area: ProductArea.core),
+    '/mcp/authorize': AreaRouteMeta(area: ProductArea.core),
     '/plugins': AreaRouteMeta(
       area: ProductArea.network,
       requiresAdmin: true,

@@ -247,3 +247,33 @@ servidor MCP **nunca** libera:
 - **Acompanhe a trilha de auditoria:** toda emissão/revogação de token
   (`McpToken`) e toda execução de ferramenta via agente externo (`McpTool`,
   marcador `VIA_MCP`) ficam registradas em **Auditoria** no NetMonitor.
+
+---
+
+## 9. Usar pelo WhatsApp (Meta Muse)
+
+O Meta Muse conversa pelo WhatsApp e pode chamar o NetMonitor por MCP. No
+cartão **Servidor MCP**, o botão **Usar no WhatsApp** mostra este passo a passo
+com o que já está pronto na sua central:
+
+1. **Endereço público com HTTPS.** O Muse chama da nuvem da Meta: publique a
+   central num domínio (Cloudflare Tunnel ou proxy reverso).
+2. **Conexões externas liberadas** (o mesmo interruptor do §3). Se houver
+   Cloudflare Access ou outra tela de login na frente do domínio, libere nela
+   os caminhos `/mcp`, `/mcp/oauth/*` e `/.well-known/oauth-*`.
+3. **Conector no Muse:** Configurações → Conectores → Adicionar conector
+   personalizado, com o endereço `https://seu-dominio/mcp`. Se a opção não
+   aparecer, envie ao Muse a mensagem pronta do guia.
+4. **Liberar o acesso:** o Muse abre `/mcp/authorize` na sua central. Entre,
+   confira o endereço de destino e escolha o perfil — **Somente leitura** (já
+   marcado) ou **Consultar e controlar**, que também permite reconhecer e
+   silenciar alertas, criar monitores e janelas, e iniciar ou parar containers.
+5. **Conversar:** "Quais alertas estão abertos no NetMonitor?"
+
+Se o Muse pedir uma chave de API, crie um token (§4) e cole-o. Para cortar o
+acesso, revogue o token na lista do cartão. Decisão em
+[ADR 035](adr/035-conexao-oauth-do-mcp.md).
+
+> O Muse está sendo liberado por país e por conta, e a Meta pode mudar os nomes
+> dos menus. Esta integração foi testada do lado da central, ainda não com o
+> Muse real.

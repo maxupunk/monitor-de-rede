@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use netmonitor_core::{mcp::McpDeployAppSummary, models::mcp_tokens};
 
 use crate::{
+    oauth::AuthorizationRequest,
     scopes::McpScope,
     settings::{McpSettings, ENDPOINT_PATH},
 };
@@ -58,13 +59,29 @@ pub struct McpOverview {
     pub can_manage_settings: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateMcpTokenInput {
     pub name: String,
     pub scopes: Vec<String>,
     pub allowed_application_ids: Option<Vec<i64>>,
     pub ttl_days: Option<i64>,
+}
+
+/// Corpo de `POST /api/mcp/oauth/approve`: o pedido do agente, como veio na
+/// URL, e o que a pessoa liberou.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveConnectionInput {
+    pub request: AuthorizationRequest,
+    pub grant: CreateMcpTokenInput,
+}
+
+/// Para onde levar a pessoa depois de liberar.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionApproved {
+    pub redirect_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

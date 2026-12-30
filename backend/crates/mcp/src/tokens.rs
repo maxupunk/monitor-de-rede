@@ -12,11 +12,13 @@ use sea_orm::{
 };
 
 use netmonitor_core::{
+    audit::{AuditAction, AuditActor, AuditEntryInput, AuditService, ResourceType},
     models::{_entities::users as users_entity, mcp_tokens, users},
     roles::AreaAccess,
     shared::{
+        db_errors::is_unique_violation,
         errors::{AppError, AppResult},
-        personal_token,
+        personal_token::{self, Issued},
         transaction::begin_write,
     },
 };
@@ -68,19 +70,23 @@ pub fn allowed_application_ids_of(token: &mcp_tokens::Model) -> Option<Vec<i64>>
     })
 }
 
-/// Cria um novo token MCP validando escopos contra o `AreaAccess` ao vivo do
-/// chamador (sem escalação de privilégio).
+/// O que foi pedido para um token, conferido.
+#[derive(Debug)]
+pub struct ValidToken {
+    name: String,
+    ttl_days: i64,
+    scopes: serde_json::Value,
+    allowed_application_ids: Option<serde_json::Value>,
+}
+
+/// Confere o pedido de um token contra o `AreaAccess` ao vivo de quem pede
+/// (sem escalação de privilégio).
 ///
 /// # Errors
 ///
 /// `Validation` para nome/TTL/escopo inválido; `Forbidden` se algum escopo
 /// solicitado exceder o papel do chamador.
-pub async fn create(
-    db: &DatabaseConnection,
-    user: &users::Model,
-    access: &AreaAccess,
-    input: &CreateMcpTokenInput,
-) -> AppResult<(mcp_tokens::Model, String)> {
+pub fn validate(access: &AreaAccess, input: &CreateMcpTokenInput) -> AppResult<ValidToken> {
     let name = personal_token::validate_name(&input.name)?;
     let ttl_days = input.ttl_days.unwrap_or(DEFAULT_TTL_DAYS);
     personal_token::validate_ttl(ttl_days, MAX_TTL_DAYS)?;
@@ -128,19 +134,56 @@ pub async fn create(
         None => None,
     };
 
+    Ok(ValidToken {
+        name: name.to_owned(),
+        ttl_days,
+        scopes: serde_json::to_value(&ordered_scopes)
+            .map_err(|error| AppError::Internal(error.into()))?,
+        allowed_application_ids: allowed_apps_json,
+    })
+}
+
+/// Cria um token MCP com um segredo novo.
+///
+/// # Errors
+///
+/// Os de [`create_issued`].
+pub async fn create(
+    db: &DatabaseConnection,
+    user: &users::Model,
+    access: &AreaAccess,
+    input: &CreateMcpTokenInput,
+) -> AppResult<(mcp_tokens::Model, String)> {
     let issued = personal_token::issue(PREFIX);
+    let secret = issued.secret.clone();
+    let row = create_issued(db, user, access, input, issued).await?;
+    Ok((row, secret))
+}
+
+/// Grava um token MCP com um segredo já sorteado (o código do OAuth o traz).
+///
+/// # Errors
+///
+/// Os de [`validate`]; `Conflict` quando este segredo já foi gravado.
+pub async fn create_issued(
+    db: &DatabaseConnection,
+    user: &users::Model,
+    access: &AreaAccess,
+    input: &CreateMcpTokenInput,
+    issued: Issued,
+) -> AppResult<mcp_tokens::Model> {
+    let valid = validate(access, input)?;
     let now = Utc::now();
 
     let tx = begin_write(db).await?;
     let row = mcp_tokens::ActiveModel {
         user_id: Set(user.id),
-        name: Set(name.to_owned()),
+        name: Set(valid.name),
         token_hash: Set(issued.hash),
         hint: Set(issued.hint),
-        scopes: Set(serde_json::to_value(&ordered_scopes)
-            .map_err(|error| AppError::Internal(error.into()))?),
-        allowed_application_ids: Set(allowed_apps_json),
-        expires_at: Set((now + Duration::days(ttl_days)).into()),
+        scopes: Set(valid.scopes),
+        allowed_application_ids: Set(valid.allowed_application_ids),
+        expires_at: Set((now + Duration::days(valid.ttl_days)).into()),
         last_used_at: Set(None),
         last_used_ip: Set(None),
         revoked_at: Set(None),
@@ -149,10 +192,50 @@ pub async fn create(
         ..Default::default()
     }
     .insert(&tx)
-    .await?;
+    .await
+    .map_err(|error| {
+        if is_unique_violation(&error) {
+            AppError::Conflict("Este token MCP já foi emitido.".into())
+        } else {
+            error.into()
+        }
+    })?;
     tx.commit().await?;
 
-    Ok((row, issued.secret))
+    Ok(row)
+}
+
+/// Registra a criação do token; `how` diz por qual caminho.
+pub async fn audit_created(
+    db: &DatabaseConnection,
+    actor: AuditActor,
+    row: &mcp_tokens::Model,
+    how: &str,
+) {
+    let scopes = scopes_of(row)
+        .into_iter()
+        .map(McpScope::id)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let logged = AuditService::new(db)
+        .log(
+            actor,
+            AuditEntryInput {
+                action: AuditAction::Create,
+                resource_type: ResourceType::McpToken,
+                resource_id: Some(row.id),
+                resource_label: Some(row.name.clone()),
+                description: Some(format!(
+                    "Token MCP '{}' criado {how} (escopos: {scopes})",
+                    row.name
+                )),
+                changes: None,
+            },
+        )
+        .await;
+    if let Err(error) = logged {
+        tracing::error!(%error, token = row.id, "falha ao auditar o token MCP criado");
+    }
 }
 
 /// Lista tokens (todos para admin; apenas os do usuário quando `user_id` é `Some`).

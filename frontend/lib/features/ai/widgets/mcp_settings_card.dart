@@ -9,6 +9,7 @@ import 'package:netmonitor_app/features/ai/providers/mcp_provider.dart';
 import 'package:netmonitor_app/features/ai/widgets/mcp_create_token_sheet.dart';
 import 'package:netmonitor_app/features/ai/widgets/mcp_endpoint_picker.dart';
 import 'package:netmonitor_app/features/ai/widgets/mcp_snippets.dart';
+import 'package:netmonitor_app/features/ai/widgets/mcp_whatsapp_sheet.dart';
 import 'package:netmonitor_app/features/core/providers/settings_provider.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
@@ -109,8 +110,8 @@ class _McpSettingsCardState extends ConsumerState<McpSettingsCard> {
     return SectionCard(
       title: 'Servidor MCP (Agentes externos)',
       subtitle:
-          'Conecte IDEs e agentes externos (Antigravity, Cursor, Claude Code, VS Code) '
-          'direto ao NetMonitor, sem precisar do modelo de IA local.',
+          'WhatsApp (Meta Muse), IDEs e outros agentes operam o NetMonitor, '
+          'sem precisar do modelo de IA local.',
       icon: Icons.hub_outlined,
       iconTone: SemanticTone.ai,
       trailing: Wrap(
@@ -133,6 +134,16 @@ class _McpSettingsCardState extends ConsumerState<McpSettingsCard> {
               compact: true,
             ),
           ],
+          FilledButton.tonalIcon(
+            onPressed: state.loaded
+                ? () => showMcpWhatsAppSheet(
+                    context,
+                    endpointOptions: endpointOptions,
+                  )
+                : null,
+            icon: const Icon(Icons.chat_outlined, size: 16),
+            label: const Text('Usar no WhatsApp'),
+          ),
           OutlinedButton.icon(
             onPressed: () => showMcpHelpSheet(
               context,

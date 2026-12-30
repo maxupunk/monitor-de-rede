@@ -6,6 +6,7 @@ import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/ai/models/ai_models.dart';
 import 'package:netmonitor_app/features/ai/providers/ai_providers.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_installed_models_panel.dart';
+import 'package:netmonitor_app/features/ai/widgets/ai_google_provider_panel.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_model_catalog_sheet.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_model_pull_panel.dart';
 import 'package:netmonitor_app/features/ai/widgets/ai_proactive_settings_section.dart';
@@ -36,6 +37,7 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
   bool _hydrated = false;
   bool _openRouterKeyStored = false;
   bool _openCodeKeyStored = false;
+  bool _googleKeyStored = false;
 
   final _ollamaUrlCtrl = TextEditingController();
   final _ollamaModelCtrl = TextEditingController();
@@ -44,6 +46,7 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
   final _openRouterModelCtrl = TextEditingController();
   final _openCodeKeyCtrl = TextEditingController();
   final _openCodeModelCtrl = TextEditingController();
+  final _googleKeyCtrl = TextEditingController();
   final _customPromptCtrl = TextEditingController();
 
   @override
@@ -64,6 +67,7 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
     _openRouterModelCtrl.dispose();
     _openCodeKeyCtrl.dispose();
     _openCodeModelCtrl.dispose();
+    _googleKeyCtrl.dispose();
     _customPromptCtrl.dispose();
     super.dispose();
   }
@@ -82,6 +86,8 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
     _openCodeKeyStored = loaded.opencodeApiKey?.isNotEmpty ?? false;
     _openCodeModelCtrl.text =
         loaded.opencodeModel ?? 'muse-spark-1.3-contributor-free';
+    _googleKeyCtrl.clear();
+    _googleKeyStored = loaded.googleApiKey?.isNotEmpty ?? false;
     _customPromptCtrl.text = loaded.customSystemPrompt ?? '';
     setState(() => _hydrated = true);
     _loadModelsForDriver(loaded.activeDriver);
@@ -93,6 +99,8 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
       notifier.loadOllamaModels(baseUrl: _ollamaUrlCtrl.text);
     } else if (driver == 'openrouter') {
       notifier.loadOpenRouterModels();
+    } else if (driver == 'google') {
+      notifier.loadGoogleModels();
     } else if (driver == 'opencode') {
       notifier.loadOpenCodeModels(baseUrl: _form.opencodeBaseUrl);
     }
@@ -107,6 +115,7 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
         stored: _openRouterKeyStored,
       ),
       openrouterModel: _openRouterModelCtrl.text.trim(),
+      googleApiKey: secretToSend(_googleKeyCtrl.text, stored: _googleKeyStored),
       opencodeApiKey: secretToSend(
         _openCodeKeyCtrl.text,
         stored: _openCodeKeyStored,
@@ -129,6 +138,8 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
         _ollamaModelCtrl.text = chosen;
         _pullModelCtrl.text = chosen;
         _form = _form.copyWith(clearOllamaNetmonitorTrained: true);
+      } else if (_form.activeDriver == 'google') {
+        _form = _form.copyWith(googleModel: chosen);
       } else if (_form.activeDriver == 'openrouter') {
         _openRouterModelCtrl.text = chosen;
       } else {
@@ -155,12 +166,16 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
           baseUrl: driver == 'ollama'
               ? payload.ollamaBaseUrl
               : (driver == 'opencode' ? payload.opencodeBaseUrl : null),
-          apiKey: driver == 'openrouter'
-              ? payload.openrouterApiKey
-              : (driver == 'opencode' ? payload.opencodeApiKey : null),
+          apiKey: switch (driver) {
+            'openrouter' => payload.openrouterApiKey,
+            'opencode' => payload.opencodeApiKey,
+            'google' => payload.googleApiKey,
+            _ => null,
+          },
           model: switch (driver) {
             'openrouter' => payload.openrouterModel ?? '',
             'opencode' => payload.opencodeModel ?? '',
+            'google' => payload.googleModel ?? '',
             _ => payload.ollamaModel ?? '',
           },
         );
@@ -241,6 +256,7 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
     final catalog = switch (_form.activeDriver) {
       'openrouter' => state.openRouterCatalog,
       'opencode' => state.openCodeCatalog,
+      'google' => state.googleCatalog,
       _ => state.ollamaCatalog,
     };
 
@@ -298,6 +314,13 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
                       ),
                     ),
                     DropdownMenuItem<String>(
+                      value: 'google',
+                      child: Text(
+                        'Google Gemini (Nuvem)',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem<String>(
                       value: 'openrouter',
                       child: Text(
                         'OpenRouter (Nuvem)',
@@ -320,7 +343,9 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
                   },
                 ),
                 const SizedBox(height: 12),
-                if (catalog != null &&
+                // O painel do Google mostra o próprio erro, junto da chave.
+                if (_form.activeDriver != 'google' &&
+                    catalog != null &&
                     !catalog.isOnline &&
                     (catalog.errorMessage?.isNotEmpty ?? false)) ...<Widget>[
                   NestedPanel(
@@ -468,6 +493,20 @@ class _AiSettingsCardState extends ConsumerState<AiSettingsCard> {
                   ),
                   const SizedBox(height: 8),
                   AiInstalledModelsPanel(baseUrl: () => _ollamaUrlCtrl.text),
+                ] else if (_form.activeDriver == 'google') ...<Widget>[
+                  AiGoogleProviderPanel(
+                    keyController: _googleKeyCtrl,
+                    keyStored: _googleKeyStored,
+                    keyUnreadable: _form.googleApiKeyUnreadable,
+                    model: _form.googleModel ?? defaultGoogleModel,
+                    onRemoveKey: () => setState(() => _googleKeyStored = false),
+                    onModelSelected: (model) => setState(
+                      () => _form = _form.copyWith(googleModel: model),
+                    ),
+                    onBrowseAll: () => _openModelSearchDialog(
+                      catalog?.models ?? const <AiProviderModelItem>[],
+                    ),
+                  ),
                 ] else if (_form.activeDriver == 'openrouter') ...<Widget>[
                   AiSecretKeyField(
                     key: const ValueKey<String>('_openRouterKeyCtrl'),

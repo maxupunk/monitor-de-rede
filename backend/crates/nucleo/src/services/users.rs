@@ -105,7 +105,8 @@ pub fn request_is_allowed(role: Role, method: &Method, path: &str) -> bool {
         || path == "/api/ai/ollama"
         || path.starts_with("/api/ai/ollama/")
         || path == "/api/ai/opencode/models"
-        || path == "/api/ai/openrouter/models")
+        || path == "/api/ai/openrouter/models"
+        || path == "/api/ai/google/models")
         && !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
     {
         return role.can_manage_users();
@@ -507,6 +508,7 @@ mod tests {
             (Method::POST, "/api/ai/decider/pull"),
             (Method::POST, "/api/ai/decider/models"),
             (Method::POST, "/api/ai/test-connection"),
+            (Method::POST, "/api/ai/google/models"),
             (Method::POST, "/api/ai/ollama/pull"),
             (Method::DELETE, "/api/ai/ollama/models"),
         ] {
@@ -523,6 +525,7 @@ mod tests {
             "/api/ai/ollama/models",
             "/api/ai/opencode/models",
             "/api/ai/openrouter/models",
+            "/api/ai/google/models",
         ] {
             for role in [Role::Admin, Role::Operator, Role::Viewer] {
                 assert!(request_is_allowed(role, &Method::GET, path), "{path}");

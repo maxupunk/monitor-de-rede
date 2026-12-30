@@ -132,6 +132,39 @@ void main() {
       },
     );
 
+    testWidgets(
+      'Google: a chave é conferida antes de salvar e escolhe o modelo',
+      (tester) async {
+        final repo = FakeAiRepository()
+          ..settings = const AiSettings(enabled: true, activeDriver: 'google');
+        await _pump(tester, _container(repo), const AiSettingsCard());
+        expect(find.text('Criar chave no Google AI Studio'), findsOneWidget);
+        expect(find.textContaining('não aceitou'), findsNothing);
+
+        final key = find.widgetWithText(TextField, 'Chave de API do Google');
+        await tester.enterText(key, 'errada');
+        await tester.pump();
+        await tester.tap(find.text('Conectar'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('não aceitou esta chave'), findsOneWidget);
+        expect(repo.saved, isNull);
+
+        await tester.enterText(key, FakeAiRepository.goodGoogleKey);
+        await tester.pump();
+        await tester.tap(find.text('Conectar'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Chave aceita: 1 modelo'), findsOneWidget);
+        expect(find.text('Tem uso gratuito'), findsOneWidget);
+
+        await tester.tap(find.text('Salvar'));
+        await tester.pumpAndSettle();
+        expect(repo.saved!.googleApiKey, FakeAiRepository.goodGoogleKey);
+        // O modelo padrão não existe nesta conta: vale o que ela tem.
+        expect(repo.saved!.googleModel, 'gemini-3.5-flash-lite');
+        expect(tester.takeException(), isNull);
+      },
+    );
+
     testWidgets('chave que a central não abre pede para digitar de novo', (
       tester,
     ) async {

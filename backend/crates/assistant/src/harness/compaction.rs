@@ -402,6 +402,7 @@ mod tests {
                 id: id.into(),
                 name: name.into(),
                 arguments: arguments.into(),
+                extra_content: None,
             }]),
             tool_call_id: None,
         }

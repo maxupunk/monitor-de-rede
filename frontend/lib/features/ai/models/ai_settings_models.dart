@@ -136,7 +136,7 @@ class ModelPullProgress {
   }
 }
 
-/// Modelo listado em provedores (Ollama / OpenRouter / OpenCode).
+/// Modelo listado em provedores (Ollama / OpenRouter / OpenCode / Google).
 @immutable
 class AiProviderModelItem {
   const AiProviderModelItem({
@@ -217,6 +217,7 @@ class AiProviderModelItem {
           id.endsWith(':free') ||
           id.contains('-free'),
       supportsTools: parseBool(json['supportsTools'], fallback: true),
+      recommended: parseBool(json['recommended']),
       vendor: parts.length > 1 ? parts.first : null,
     );
   }
@@ -233,6 +234,10 @@ class AiProviderModelsCatalog {
   final List<AiProviderModelItem> models;
   final bool isOnline;
   final String? errorMessage;
+
+  /// Os indicados para o Assistente: a tela os oferece primeiro.
+  List<AiProviderModelItem> get recommendedModels =>
+      models.where((m) => m.recommended).toList(growable: false);
 
   /// Os modelos baixados no servidor (sem os só recomendados).
   List<AiProviderModelItem> get installedModels =>

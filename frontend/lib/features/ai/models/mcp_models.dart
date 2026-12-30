@@ -236,3 +236,53 @@ class McpTokenCreated {
     );
   }
 }
+
+/// O que se libera a um agente: num token criado na tela ou numa conexão
+/// autorizada (`CreateMcpTokenInput`).
+@immutable
+class McpTokenGrant {
+  const McpTokenGrant({
+    required this.name,
+    required this.scopes,
+    this.allowedApplicationIds,
+    required this.ttlDays,
+  });
+
+  final String name;
+  final List<String> scopes;
+
+  /// `null` libera todas as aplicações de deploy.
+  final List<int>? allowedApplicationIds;
+  final int ttlDays;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'name': name,
+    'scopes': scopes,
+    'allowedApplicationIds': allowedApplicationIds,
+    'ttlDays': ttlDays,
+  };
+}
+
+/// Quem pede acesso por OAuth (`GET /api/mcp/oauth/request`).
+@immutable
+class McpConnectionRequest {
+  const McpConnectionRequest({
+    required this.clientName,
+    required this.redirectHost,
+    required this.denyUrl,
+  });
+
+  final String clientName;
+
+  /// Para onde o acesso vai: diferente do nome, o agente não o inventa.
+  final String redirectHost;
+  final String denyUrl;
+
+  factory McpConnectionRequest.fromJson(Map<String, dynamic> json) {
+    return McpConnectionRequest(
+      clientName: (json['clientName'] as String?)?.trim() ?? '',
+      redirectHost: (json['redirectHost'] as String?)?.trim() ?? '',
+      denyUrl: (json['denyUrl'] as String?) ?? '',
+    );
+  }
+}

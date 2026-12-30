@@ -1,6 +1,6 @@
 //! O assistente do NetMonitor (ADR 017, Fase 8): o chat com ferramentas
 //! (`harness`), os provedores de LLM (`drivers`, `ollama`, `openrouter`,
-//! `opencode`, `local_server`, `local_models`), o Decisor (`decider`), as
+//! `google`, `opencode`, `local_server`, `local_models`), o Decisor (`decider`), as
 //! rotinas automáticas (`proactive`), as marcações do `@` (`mentions`), a
 //! tela aberta durante a conversa (`screens`), as conversas salvas
 //! (`conversations`) e a exportação delas (`data_export`), a pesquisa na web
@@ -25,6 +25,7 @@ pub mod data_export;
 pub mod decider;
 pub mod drivers;
 pub mod dtos;
+pub mod google;
 pub mod harness;
 pub mod local_models;
 pub mod local_server;

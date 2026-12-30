@@ -12,6 +12,8 @@ class AiSettingsState {
     this.ollamaCatalog,
     this.openRouterCatalog,
     this.openCodeCatalog,
+    this.googleCatalog,
+    this.checkingGoogleKey = false,
     this.loading = false,
     this.saving = false,
     this.testing = false,
@@ -27,6 +29,10 @@ class AiSettingsState {
   final AiProviderModelsCatalog? ollamaCatalog;
   final AiProviderModelsCatalog? openRouterCatalog;
   final AiProviderModelsCatalog? openCodeCatalog;
+  final AiProviderModelsCatalog? googleCatalog;
+
+  /// A central está conferindo a chave do Google e listando os modelos.
+  final bool checkingGoogleKey;
   final bool loading;
   final bool saving;
   final bool testing;
@@ -44,6 +50,8 @@ class AiSettingsState {
     AiProviderModelsCatalog? ollamaCatalog,
     AiProviderModelsCatalog? openRouterCatalog,
     AiProviderModelsCatalog? openCodeCatalog,
+    AiProviderModelsCatalog? googleCatalog,
+    bool? checkingGoogleKey,
     bool? loading,
     bool? saving,
     bool? testing,
@@ -63,6 +71,8 @@ class AiSettingsState {
       ollamaCatalog: ollamaCatalog ?? this.ollamaCatalog,
       openRouterCatalog: openRouterCatalog ?? this.openRouterCatalog,
       openCodeCatalog: openCodeCatalog ?? this.openCodeCatalog,
+      googleCatalog: googleCatalog ?? this.googleCatalog,
+      checkingGoogleKey: checkingGoogleKey ?? this.checkingGoogleKey,
       loading: loading ?? this.loading,
       saving: saving ?? this.saving,
       testing: testing ?? this.testing,
@@ -204,6 +214,26 @@ class AiSettingsNotifier extends Notifier<AiSettingsState> {
         ),
       );
     }
+  }
+
+  /// Lista os modelos do Google pela chave salva ou, com [apiKey], confere a
+  /// que acabou de ser digitada. Devolve o catálogo para a tela escolher.
+  Future<AiProviderModelsCatalog> loadGoogleModels({String? apiKey}) async {
+    state = state.copyWith(checkingGoogleKey: true);
+    AiProviderModelsCatalog catalog;
+    try {
+      catalog = await _repo.fetchGoogleModels(apiKey: apiKey);
+    } catch (err) {
+      catalog = AiProviderModelsCatalog(
+        models: state.googleCatalog?.models ?? const <AiProviderModelItem>[],
+        errorMessage: describeError(
+          err,
+          fallback: 'Falha ao listar os modelos do Google.',
+        ),
+      );
+    }
+    state = state.copyWith(googleCatalog: catalog, checkingGoogleKey: false);
+    return catalog;
   }
 
   Future<bool> pullOllamaModel(String model, {String? baseUrl}) async {

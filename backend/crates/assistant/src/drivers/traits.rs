@@ -11,6 +11,9 @@ pub struct AiToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    /// O que o provedor anexou à chamada e precisa receber de volta igual (a
+    /// assinatura do raciocínio do Gemini, em `extra_content.google`).
+    pub extra_content: Option<serde_json::Value>,
 }
 
 impl Serialize for AiToolCall {
@@ -29,6 +32,8 @@ impl Serialize for AiToolCall {
             id: &'a str,
             r#type: &'static str,
             function: FunctionPayload<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            extra_content: Option<&'a serde_json::Value>,
         }
 
         ToolCallPayload {
@@ -38,6 +43,7 @@ impl Serialize for AiToolCall {
                 name: &self.name,
                 arguments: &self.arguments,
             },
+            extra_content: self.extra_content.as_ref(),
         }
         .serialize(serializer)
     }
@@ -51,6 +57,8 @@ enum AiToolCallHelper {
         #[serde(default, rename = "type")]
         _type: Option<String>,
         function: AiToolCallFunctionHelper,
+        #[serde(default)]
+        extra_content: Option<serde_json::Value>,
     },
     Flat {
         id: String,
@@ -72,10 +80,16 @@ impl<'de> Deserialize<'de> for AiToolCall {
     {
         let helper = AiToolCallHelper::deserialize(deserializer)?;
         match helper {
-            AiToolCallHelper::Standard { id, function, .. } => Ok(Self {
+            AiToolCallHelper::Standard {
+                id,
+                function,
+                extra_content,
+                ..
+            } => Ok(Self {
                 id,
                 name: function.name,
                 arguments: function.arguments,
+                extra_content,
             }),
             AiToolCallHelper::Flat {
                 id,
@@ -85,6 +99,7 @@ impl<'de> Deserialize<'de> for AiToolCall {
                 id,
                 name,
                 arguments,
+                extra_content: None,
             }),
         }
     }
@@ -201,6 +216,7 @@ mod tests {
             id: "call_abc123".into(),
             name: "recent_alerts".into(),
             arguments: "{\"limit\":5}".into(),
+            extra_content: None,
         };
 
         let json_val = serde_json::to_value(&tc).unwrap();
@@ -219,6 +235,7 @@ mod tests {
                 id: "call_456".into(),
                 name: "infrastructure_summary".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             }]),
             tool_call_id: None,
         };

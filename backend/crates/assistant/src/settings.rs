@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::{
-    decider::config::AiDeciderSettings, ollama, proactive::config::AiProactiveSettings,
+    decider::config::AiDeciderSettings, google, ollama, proactive::config::AiProactiveSettings,
     response_style::AiResponseStyle,
 };
 use netmonitor_core::{
@@ -95,6 +95,15 @@ struct AiSettingsHelper {
         deserialize_with = "deserialize_optional_model_id"
     )]
     openrouter_model: Option<String>,
+    #[serde(default)]
+    google_api_key: Option<String>,
+    #[serde(default)]
+    google_api_key_unreadable: bool,
+    #[serde(
+        default = "default_google_model",
+        deserialize_with = "deserialize_optional_model_id"
+    )]
+    google_model: Option<String>,
     #[serde(default = "default_ollama_base_url")]
     ollama_base_url: Option<String>,
     #[serde(
@@ -139,7 +148,7 @@ pub use netmonitor_core::ai::automation::AiAutomationMode;
 pub struct AiSettings {
     pub enabled: bool,
 
-    /// Driver ativo: "opencode" | "openrouter" | "ollama"
+    /// Driver ativo: "opencode" | "openrouter" | "google" | "ollama"
     pub active_driver: String,
 
     pub opencode_base_url: Option<String>,
@@ -158,6 +167,13 @@ pub struct AiSettings {
     pub openrouter_api_key_unreadable: bool,
 
     pub openrouter_model: Option<String>,
+
+    pub google_api_key: Option<String>,
+
+    /// O mesmo que `opencode_api_key_unreadable`, para o Google.
+    pub google_api_key_unreadable: bool,
+
+    pub google_model: Option<String>,
 
     pub ollama_base_url: Option<String>,
 
@@ -222,6 +238,9 @@ impl<'de> Deserialize<'de> for AiSettings {
             openrouter_api_key: h.openrouter_api_key,
             openrouter_api_key_unreadable: h.openrouter_api_key_unreadable,
             openrouter_model: h.openrouter_model,
+            google_api_key: h.google_api_key,
+            google_api_key_unreadable: h.google_api_key_unreadable,
+            google_model: h.google_model,
             ollama_base_url: h.ollama_base_url,
             ollama_model: h.ollama_model,
             ollama_num_ctx: h.ollama_num_ctx,
@@ -259,6 +278,10 @@ fn default_openrouter_model() -> Option<String> {
     Some(DEFAULT_OPENROUTER_MODEL.to_string())
 }
 
+fn default_google_model() -> Option<String> {
+    Some(google::DEFAULT_MODEL.to_string())
+}
+
 fn default_ollama_base_url() -> Option<String> {
     Some(DEFAULT_OLLAMA_BASE_URL.to_string())
 }
@@ -287,6 +310,9 @@ impl Default for AiSettings {
             openrouter_api_key: None,
             openrouter_api_key_unreadable: false,
             openrouter_model: default_openrouter_model(),
+            google_api_key: None,
+            google_api_key_unreadable: false,
+            google_model: default_google_model(),
             ollama_base_url: default_ollama_base_url(),
             ollama_model: default_ollama_model(),
             ollama_num_ctx: Some(DEFAULT_OLLAMA_NUM_CTX),
@@ -328,6 +354,7 @@ impl AiSettings {
             &mut view.openrouter_api_key,
             view.openrouter_api_key_unreadable,
         );
+        mask_secret(&mut view.google_api_key, view.google_api_key_unreadable);
         // O Decisor vem junto: a chave dele também não sai.
         view.decider = masked_decider(view.decider);
         view
@@ -372,6 +399,13 @@ impl AiSettings {
                 &existing.openrouter_api_key,
                 existing.openrouter_api_key_unreadable,
             ),
+        );
+        restore_secret(
+            (
+                &mut self.google_api_key,
+                &mut self.google_api_key_unreadable,
+            ),
+            (&existing.google_api_key, existing.google_api_key_unreadable),
         );
         Ok(())
     }
@@ -469,6 +503,22 @@ pub fn require_key(key: Option<&str>, unreadable: bool, missing: &str) -> AppRes
     }
 }
 
+/// A chave do Google a usar numa consulta: a digitada ou, com a máscara (ou
+/// nada) no lugar, a salva.
+///
+/// # Errors
+///
+/// Validação: chave ilegível ou ausente.
+pub fn resolve_google_key(existing: &AiSettings, typed: Option<String>) -> AppResult<String> {
+    let typed = typed.filter(|key| !key.trim().is_empty() && key != MASKED_KEY);
+    let unreadable = typed.is_none() && existing.google_api_key_unreadable;
+    require_key(
+        typed.or_else(|| existing.google_api_key.clone()).as_deref(),
+        unreadable,
+        "Informe a chave de API do Google Gemini",
+    )
+}
+
 /// Carrega as configurações de IA. Se não existir, retorna os padrões.
 pub async fn load<C: ConnectionTrait>(db: &C) -> AppResult<AiSettings> {
     let mut s: AiSettings = system_settings::Model::get(db, STORAGE_KEY)
@@ -545,6 +595,24 @@ pub async fn save(db: &DatabaseConnection, mut new_settings: AiSettings) -> AppR
                 )?;
             }
         }
+        "google" => {
+            if new_settings
+                .google_model
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            {
+                new_settings.google_model = default_google_model();
+            }
+            if new_settings.enabled {
+                require_key(
+                    new_settings.google_api_key.as_deref(),
+                    new_settings.google_api_key_unreadable,
+                    "Informe a chave de API do Google Gemini",
+                )?;
+            }
+        }
         "ollama" => {
             if new_settings
                 .ollama_model
@@ -571,7 +639,7 @@ pub async fn save(db: &DatabaseConnection, mut new_settings: AiSettings) -> AppR
         }
         outro => {
             return Err(AppError::validation(format!(
-                "Driver desconhecido: '{outro}'. Use 'opencode', 'openrouter' ou 'ollama'."
+                "Driver desconhecido: '{outro}'. Use 'opencode', 'openrouter', 'google' ou 'ollama'."
             )));
         }
     }

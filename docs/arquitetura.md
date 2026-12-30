@@ -802,7 +802,7 @@ um `broadcast` em memória; o que atravessa para os outros processos da central
 - Tokens de probe guardados como `sha256`, revogáveis.
 - Credenciais e chaves privadas cifradas em repouso com `ENCRYPTION_KEY`. Sem
   ela em produção o serviço **não sobe** — é intencional.
-- As chaves de API da IA (OpenCode, OpenRouter e Decisor) moram no JSON
+- As chaves de API da IA (OpenCode, OpenRouter, Google e Decisor) moram no JSON
   `ai.settings` de `system_settings`, cifradas em `<campo>Encrypted`
   (`netmonitor_core::ai::sealed_keys`). Só `settings::load` e `persist` as leem
   e gravam; à tela vai a máscara. Se a `ENCRYPTION_KEY` não abre uma delas, a

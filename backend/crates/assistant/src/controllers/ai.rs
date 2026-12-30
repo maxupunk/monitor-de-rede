@@ -24,9 +24,10 @@ use crate::{
     drivers,
     dtos::{
         AiMentionQuery, ChatStreamRequest, DeciderFormInput, ExecuteToolRequest,
-        ExecuteToolResponse, LogAnalysisInput, OllamaDeleteRequest, OllamaPullRequest,
-        TestConnectionInput, TestConnectionResponse, TestDeciderInput,
+        ExecuteToolResponse, GoogleModelsInput, LogAnalysisInput, OllamaDeleteRequest,
+        OllamaPullRequest, TestConnectionInput, TestConnectionResponse, TestDeciderInput,
     },
+    google,
     harness::{
         agent::{run_agent_loop, AgentRequest},
         confirmation,
@@ -501,6 +502,32 @@ async fn list_openrouter_models(
     Ok(format::json(result)?)
 }
 
+/// `GET /api/ai/google/models` — os modelos do Google que a chave salva alcança.
+async fn list_google_models(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    require_model_listing(&ctx, &headers, false).await?;
+    let settings = settings::load(&ctx.db).await?;
+    let result =
+        google::list_models(google::NATIVE_BASE_URL, settings.google_api_key.as_deref()).await;
+    Ok(format::json(result)?)
+}
+
+/// `POST /api/ai/google/models` — confere uma chave ainda não salva e lista os
+/// modelos dela. No corpo, porque chave em query string fica no log do proxy.
+async fn check_google_key(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Json(input): Json<GoogleModelsInput>,
+) -> AppResult<Response> {
+    require_admin(&ctx, &headers, ADMIN_CONFIG_FORBIDDEN).await?;
+    let settings = settings::load(&ctx.db).await?;
+    let api_key = settings::resolve_google_key(&settings, input.api_key)?;
+    let result = google::list_models(google::NATIVE_BASE_URL, Some(&api_key)).await;
+    Ok(format::json(result)?)
+}
+
 pub fn routes() -> Routes {
     Routes::new()
         .prefix("/ai")
@@ -517,6 +544,10 @@ pub fn routes() -> Routes {
         .add("/log-analysis", post(analyze_log))
         .add("/opencode/models", get(list_opencode_models))
         .add("/openrouter/models", get(list_openrouter_models))
+        .add(
+            "/google/models",
+            get(list_google_models).post(check_google_key),
+        )
         .add(
             "/ollama/models",
             get(list_ollama_models).delete(delete_ollama_model),

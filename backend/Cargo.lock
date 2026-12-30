@@ -3625,6 +3625,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "form_urlencoded",
  "loco-rs",
  "netmonitor-core",
  "sea-orm",

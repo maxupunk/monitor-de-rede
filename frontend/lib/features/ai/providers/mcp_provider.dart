@@ -196,17 +196,39 @@ class McpNotifier extends Notifier<McpState> {
   }) async {
     final raw = await _api.post<Map<String, dynamic>>(
       '/mcp/tokens',
-      data: <String, dynamic>{
-        'name': name,
-        'scopes': scopes,
-        'allowedApplicationIds': allowedApplicationIds,
-        'ttlDays': ttlDays,
-      },
+      data: McpTokenGrant(
+        name: name,
+        scopes: scopes,
+        allowedApplicationIds: allowedApplicationIds,
+        ttlDays: ttlDays,
+      ).toJson(),
     );
     final created = McpTokenCreated.fromJson(raw);
     state = state.copyWith(justCreatedToken: created, clearError: true);
     await fetchTokens();
     return created;
+  }
+
+  /// Quem está pedindo acesso. [query] é a do endereço que o agente abriu.
+  Future<McpConnectionRequest> fetchConnectionRequest(
+    Map<String, String> query,
+  ) async => McpConnectionRequest.fromJson(
+    await _api.get<Map<String, dynamic>>(
+      '/mcp/oauth/request',
+      queryParameters: query,
+    ),
+  );
+
+  /// Libera o acesso e devolve o endereço de volta ao agente.
+  Future<String> approveConnection({
+    required Map<String, String> query,
+    required McpTokenGrant grant,
+  }) async {
+    final raw = await _api.post<Map<String, dynamic>>(
+      '/mcp/oauth/approve',
+      data: <String, dynamic>{'request': query, 'grant': grant.toJson()},
+    );
+    return (raw['redirectUrl'] as String?) ?? '';
   }
 
   void clearJustCreatedToken() {

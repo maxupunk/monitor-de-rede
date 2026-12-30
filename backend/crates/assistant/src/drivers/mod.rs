@@ -1,3 +1,4 @@
+pub mod fallback;
 pub mod openai_compatible;
 pub mod traits;
 
@@ -8,7 +9,8 @@ use futures::StreamExt;
 use crate::{
     context_window::sources::{ModelsDevLookup, OllamaLookup, OpenRouterLookup, MODELS_DEV_URL},
     dtos::TestConnectionInput,
-    ollama,
+    google::{self, GoogleLookup},
+    ollama, openrouter,
     settings::{self, AiSettings, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_MODEL},
 };
 use netmonitor_core::shared::errors::{AppError, AppResult};
@@ -16,6 +18,32 @@ use openai_compatible::OpenAiCompatibleDriver;
 use traits::{AiChatOptions, AiDriver, AiMessage};
 
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+/// O driver do Google Gemini, o mesmo para o chat e para o teste de conexão.
+fn google_driver(api_key: String, model: Option<&str>) -> OpenAiCompatibleDriver {
+    let model = model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or(google::DEFAULT_MODEL);
+    let lookup = Arc::new(GoogleLookup {
+        base_url: google::NATIVE_BASE_URL.to_string(),
+        api_key: api_key.clone(),
+    });
+    OpenAiCompatibleDriver::new(
+        "google",
+        "Google Gemini",
+        google::OPENAI_BASE_URL.to_string(),
+        Some(api_key),
+        model.to_string(),
+        vec![],
+    )
+    .with_reasoning_effort(google::reasoning_effort(model))
+    .with_min_output_tokens(
+        google::reasoning_effort(model).map(|_| ollama::REASONING_MIN_OUTPUT_TOKENS),
+    )
+    .with_window_lookup(lookup)
+    .with_fallback(google::FALLBACK)
+}
 
 /// Monta o driver para `POST /api/ai/test-connection` sem vazar chaves salvas
 /// para URLs diferentes da configurada.
@@ -99,6 +127,10 @@ pub async fn from_test_input(
                     ("X-Title".to_string(), "NetMonitor AI Assistant".to_string()),
                 ],
             ))))
+        }
+        "google" => {
+            let key = settings::resolve_google_key(existing, input.api_key)?;
+            Ok(Some(Box::new(google_driver(key, Some(&input.model)))))
         }
         "ollama" => {
             let configured = input
@@ -232,8 +264,20 @@ pub fn create_driver(settings: &AiSettings) -> AppResult<Box<dyn AiDriver>> {
                         ("X-Title".to_string(), "NetMonitor AI Assistant".to_string()),
                     ],
                 )
-                .with_window_lookup(lookup),
+                .with_window_lookup(lookup)
+                .with_fallback(openrouter::FALLBACK),
             ))
+        }
+        "google" => {
+            let api_key = settings::require_key(
+                settings.google_api_key.as_deref(),
+                settings.google_api_key_unreadable,
+                "Chave de API do Google Gemini não configurada",
+            )?;
+            Ok(Box::new(google_driver(
+                api_key,
+                settings.google_model.as_deref(),
+            )))
         }
         "ollama" => {
             let base_url = settings

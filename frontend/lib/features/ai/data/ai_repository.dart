@@ -85,14 +85,32 @@ class AiRepository {
             : null,
       );
 
+  /// Os modelos do Google. Com [apiKey], confere essa chave antes de salvá-la
+  /// (só administrador); sem ela, vale a chave gravada na central.
+  Future<AiProviderModelsCatalog> fetchGoogleModels({String? apiKey}) async {
+    const path = '/ai/google/models';
+    if (apiKey == null || apiKey.trim().isEmpty) {
+      return _fetchRemoteModels(path);
+    }
+    return _parseRemoteCatalog(
+      await _api.post<Map<String, dynamic>>(
+        path,
+        data: <String, dynamic>{'apiKey': apiKey.trim()},
+      ),
+    );
+  }
+
   Future<AiProviderModelsCatalog> _fetchRemoteModels(
     String path, {
     Map<String, dynamic>? queryParameters,
-  }) async {
-    final json = await _api.get<Map<String, dynamic>>(
+  }) async => _parseRemoteCatalog(
+    await _api.get<Map<String, dynamic>>(
       path,
       queryParameters: queryParameters,
-    );
+    ),
+  );
+
+  AiProviderModelsCatalog _parseRemoteCatalog(Map<String, dynamic> json) {
     return AiProviderModelsCatalog(
       models: asJsonList<AiProviderModelItem>(
         json['models'],
