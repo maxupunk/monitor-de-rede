@@ -559,17 +559,7 @@ class _AddAddressGroupBodyState extends State<_AddAddressGroupBody> {
               onPressed: () {
                 final name = _nameCtrl.text.trim();
                 if (name.isEmpty) return;
-                final entries = _entriesCtrl.text
-                    .split(RegExp(r'[,\n]+'))
-                    .map((e) => e.trim())
-                    .where((e) => e.isNotEmpty)
-                    .map(
-                      (v) => FirewallAddressEntry(
-                        kind: v.contains('/') ? 'cidr' : 'ip',
-                        value: v,
-                      ),
-                    )
-                    .toList(growable: false);
+                final entries = parseFirewallAddressEntries(_entriesCtrl.text);
                 Navigator.of(context).pop(
                   FirewallAddressGroup(
                     id: 'grp-${DateTime.now().microsecondsSinceEpoch}',

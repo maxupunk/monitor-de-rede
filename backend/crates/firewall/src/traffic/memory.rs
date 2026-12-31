@@ -5,7 +5,7 @@
 //! `target_id`/`device_id`/`probe_id` em `truncate` ou restauração de backup.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{Arc, RwLock},
 };
@@ -81,6 +81,14 @@ impl FirewallTrafficMemory {
         let Ok(mut guard) = self.inner.write() else {
             return;
         };
+        // Limpa vínculos reversos antigos deste alvo antes de reinserir (#165),
+        // evitando entradas obsoletas se IP, device ou probe mudar em runtime.
+        guard.device_to_target.retain(|_, tid| *tid != target_id);
+        guard.probe_to_target.retain(|_, tid| *tid != target_id);
+        guard
+            .exporter_ip_to_target
+            .retain(|_, tid| *tid != target_id);
+
         if let Some(did) = device_id {
             guard.device_to_target.insert(did, target_id);
         }
@@ -117,6 +125,31 @@ impl FirewallTrafficMemory {
         guard
             .exporter_ip_to_target
             .retain(|_, tid| *tid != target_id);
+    }
+
+    /// Remove alvos em memória que não fazem mais parte do conjunto ativo no banco.
+    pub fn retain_targets(&self, active_ids: &HashSet<i64>) {
+        let Ok(mut guard) = self.inner.write() else {
+            return;
+        };
+        guard.aggregators.retain(|tid, _| active_ids.contains(tid));
+        guard.indices.retain(|tid, _| active_ids.contains(tid));
+        guard
+            .conntrack_prev
+            .retain(|tid, _| active_ids.contains(tid));
+        guard
+            .mikrotik_prev
+            .retain(|tid, _| active_ids.contains(tid));
+        guard.counter_prev.retain(|tid, _| active_ids.contains(tid));
+        guard
+            .device_to_target
+            .retain(|_, tid| active_ids.contains(tid));
+        guard
+            .probe_to_target
+            .retain(|_, tid| active_ids.contains(tid));
+        guard
+            .exporter_ip_to_target
+            .retain(|_, tid| active_ids.contains(tid));
     }
 
     pub fn replace_inventory(&self, items: HashMap<IpAddr, DeviceHint>) {
@@ -203,28 +236,33 @@ impl FirewallTrafficMemory {
         let Ok(mut guard) = self.inner.write() else {
             return;
         };
-        if let Some(agg) = guard.aggregators.get_mut(&target_id) {
-            if let Some(v) = update.conntrack_accounting {
-                agg.capabilities.conntrack_accounting = v;
-            }
-            if let Some(v) = update.traffic_flow {
-                agg.capabilities.traffic_flow = v;
-            }
-            if let Some(v) = update.fasttrack_active {
-                agg.capabilities.fasttrack_active = v;
-            }
-            if let Some(v) = update.nlbwmon {
-                agg.capabilities.nlbwmon = v;
-            }
-            if update.active_conns.is_some() {
-                agg.active_conns_override = update.active_conns;
-            }
-            if update.conntrack_usage_pct.is_some() {
-                agg.conntrack_usage_pct = update.conntrack_usage_pct;
-            }
-            if update.fallback_allowed_bps.is_some() {
-                agg.fallback_allowed_bps = update.fallback_allowed_bps;
-            }
+        let agg = guard.aggregators.entry(target_id).or_insert_with(|| {
+            TargetTrafficAggregator::new(
+                target_id,
+                format!("Alvo #{target_id}"),
+                DriverKind::DebianNftables,
+            )
+        });
+        if let Some(v) = update.conntrack_accounting {
+            agg.capabilities.conntrack_accounting = v;
+        }
+        if let Some(v) = update.traffic_flow {
+            agg.capabilities.traffic_flow = v;
+        }
+        if let Some(v) = update.fasttrack_active {
+            agg.capabilities.fasttrack_active = v;
+        }
+        if let Some(v) = update.nlbwmon {
+            agg.capabilities.nlbwmon = v;
+        }
+        if update.active_conns.is_some() {
+            agg.active_conns_override = update.active_conns;
+        }
+        if update.conntrack_usage_pct.is_some() {
+            agg.conntrack_usage_pct = update.conntrack_usage_pct;
+        }
+        if update.fallback_allowed_bps.is_some() {
+            agg.fallback_allowed_bps = update.fallback_allowed_bps;
         }
     }
 
@@ -408,5 +446,60 @@ mod tests {
         assert!(mem.has_recent_traffic_flow(10, t0 + Duration::seconds(60), 120));
         assert!(mem.has_recent_traffic_flow(10, t0 + Duration::seconds(120), 120));
         assert!(!mem.has_recent_traffic_flow(10, t0 + Duration::seconds(121), 120));
+    }
+
+    #[test]
+    fn update_target_meta_antes_de_upsert_preserva_metadados_e_upsert_limpa_obsoletos() {
+        let mem = FirewallTrafficMemory::new();
+        // Primeiro poll antes de upsert_target não descarta metadados (BT-03b).
+        mem.update_target_meta(
+            7,
+            TargetMetaUpdate {
+                conntrack_accounting: Some(true),
+                active_conns: Some(42),
+                ..Default::default()
+            },
+        );
+        let (_, frame) = mem
+            .build_sse_payloads(7, Utc::now(), false)
+            .expect("agregador criado em update_target_meta");
+        assert_eq!(frame.totals.active_conns, 42);
+
+        // Alterar IP/device em upsert_target limpa vínculos reversos antigos (#165).
+        mem.upsert_target(
+            7,
+            "gw".into(),
+            DriverKind::OpenwrtFw4,
+            Some(100),
+            Some(10),
+            vec!["192.168.1.1".parse().unwrap()],
+            &CanonicalRuleset::default(),
+        );
+        assert_eq!(mem.target_for_device(100), Some(7));
+        assert_eq!(
+            mem.target_for_exporter_ip("192.168.1.1".parse().unwrap()),
+            Some(7)
+        );
+
+        mem.upsert_target(
+            7,
+            "gw".into(),
+            DriverKind::OpenwrtFw4,
+            Some(200),
+            None,
+            vec!["192.168.2.1".parse().unwrap()],
+            &CanonicalRuleset::default(),
+        );
+        assert_eq!(mem.target_for_device(100), None);
+        assert_eq!(mem.target_for_probe(10), None);
+        assert_eq!(
+            mem.target_for_exporter_ip("192.168.1.1".parse().unwrap()),
+            None
+        );
+        assert_eq!(mem.target_for_device(200), Some(7));
+        assert_eq!(
+            mem.target_for_exporter_ip("192.168.2.1".parse().unwrap()),
+            Some(7)
+        );
     }
 }

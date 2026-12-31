@@ -34,6 +34,7 @@ const BATCH_PAUSE: StdDuration = StdDuration::from_millis(100);
 
 const HOURLY_ROLLUP_CADENCE_SECS: i64 = 15 * 60;
 const GEOIP_SYNC_CADENCE_SECS: i64 = 24 * 60 * 60;
+const TARGET_SYNC_CADENCE_SECS: i64 = 5 * 60;
 
 /// Job de retenção das 3 tabelas de telemetria de tráfego do firewall.
 pub struct FirewallTrafficRetentionJob;
@@ -160,6 +161,18 @@ impl Routine for FirewallTrafficMaintenanceRoutine {
     }
 
     async fn run(&self, ctx: &AppContext, cycle: Cycle) -> AppResult<()> {
+        if cadence::is_due(
+            "firewall_traffic_targets_sync",
+            TARGET_SYNC_CADENCE_SECS,
+            cycle.now,
+        ) {
+            if let Some(service) = super::coordinator::FirewallTrafficService::from_context(ctx) {
+                if let Err(err) = service.sync_targets_from_db(&ctx.db).await {
+                    tracing::warn!(%err, "falha ao sincronizar alvos de tráfego do firewall");
+                }
+            }
+        }
+
         if cadence::is_due(
             "firewall_traffic_hourly_rollup",
             HOURLY_ROLLUP_CADENCE_SECS,

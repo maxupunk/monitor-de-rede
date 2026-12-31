@@ -365,3 +365,191 @@ async fn ponte_flow_window_summary_alimenta_detectores_e_firewall_memory_reset_z
     );
     assert_eq!(st.ports.len(), 1);
 }
+
+#[tokio::test]
+async fn allowlist_nativa_hidrata_do_banco_e_management_guard_marca_origens() {
+    use netmonitor_core::models::_entities::{devices, monitors, probes};
+
+    let db = sqlite_db().await;
+    let now = Utc::now();
+
+    // Dispositivo próprio do NetMonitor + syslog_server_address.
+    let central_dev = devices::ActiveModel {
+        name: Set("NetMonitor Central".into()),
+        r#type: Set("server".into()),
+        ip_address: Set(Some("10.0.0.10".into())),
+        syslog_server_address: Set(Some("10.0.0.11".into())),
+        system_key: Set(Some("netmonitor".into())),
+        is_monitored: Set(true),
+        snmp_enabled: Set(false),
+        created_at: Set(now.into()),
+        updated_at: Set(now.into()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("seed central dev");
+
+    probes::ActiveModel {
+        name: Set("probe-edge".into()),
+        token_hash: Set("hash-probe-edge".into()),
+        status: Set("online".into()),
+        device_id: Set(Some(central_dev.id)),
+        configuration: Set(Some(json!({ "ip": "10.0.0.12" }))),
+        created_at: Set(now.into()),
+        updated_at: Set(now.into()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("seed probe");
+
+    monitors::ActiveModel {
+        name: Set("Ping DNS".into()),
+        r#type: Set("ping".into()),
+        configuration: Set(json!({ "host": "1.1.1.1" })),
+        interval_seconds: Set(60),
+        timeout_seconds: Set(5),
+        retry_count: Set(1),
+        enabled: Set(true),
+        status: Set("up".into()),
+        created_at: Set(now.into()),
+        updated_at: Set(now.into()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("seed monitor");
+
+    let fw_mem = FirewallMemory::new();
+    let engine = DetectionEngine::new(&fw_mem, ReputationStore::new(true));
+    engine.refresh_allowlist_if_stale(&db).await;
+
+    let allow = engine.current_allowlist();
+    assert!(allow.is_netmonitor_origin("10.0.0.10".parse().unwrap()));
+    assert!(allow.is_netmonitor_origin("10.0.0.11".parse().unwrap()));
+    assert!(allow.is_netmonitor_origin("10.0.0.12".parse().unwrap()));
+    assert!(allow
+        .known_monitor_dests
+        .contains(&"1.1.1.1".parse().unwrap()));
+
+    // `convert_flow_window` marca `from_management_zone` a partir de `management_guard_json`.
+    let mut target = seed_target(&db, "gw-mgmt").await;
+    target.management_guard_json = json!({
+        "enabled": true,
+        "preserveManagementCidrs": ["10.99.0.0/24"]
+    });
+    let summary = FlowWindowSummary {
+        target_id: target.id,
+        window_start: now - chrono::Duration::seconds(60),
+        window_end: now,
+        window_secs: 60,
+        source_kind: TrafficSourceKind::Rollup1m,
+        zone_counters: vec![],
+        top_drop_sources: vec![TopDropSource {
+            src_ip: "10.99.0.5".parse().unwrap(),
+            distinct_dst_ports: 20,
+            sample_dst_ports: vec![22, 80],
+            drop_hits: 30,
+            syn_only_count: 30,
+            proto: "tcp".into(),
+            country: None,
+            asn: None,
+            asn_org: None,
+        }],
+        auth_port_bursts: vec![],
+        egress_flows: vec![],
+        inbound_accepted_ports: vec![],
+        dynamic_address_list_hits: vec![],
+        rule_hits: vec![],
+    };
+    let input = convert_flow_window(&summary, &target, 1, 10);
+    assert!(input.top_drop_sources[0].from_management_zone);
+}
+
+#[tokio::test]
+async fn get_firewall_threats_filtra_target_id_antes_do_limit() {
+    use netmonitor_core::{
+        ai::{args::ToolArgs, tools::AiToolHandler},
+        models::_entities::alert_events,
+    };
+
+    let db = sqlite_db().await;
+    let target_a = seed_target(&db, "srv-a").await;
+    let target_b = seed_target(&db, "srv-b").await;
+    let now = Utc::now();
+
+    // Insere 2 alertas abertos mais antigos para o alvo B.
+    for i in 1..=2 {
+        let started = now - chrono::Duration::minutes(60 - i);
+        alert_events::ActiveModel {
+            scope_key: Set(Some(format!(
+                "firewall:port_scan:{}:45.33.9.{i}",
+                target_b.id
+            ))),
+            status: Set("active".into()),
+            severity: Set("warning".into()),
+            started_at: Set(started.into()),
+            message: Set(Some(format!("Scan alvo B #{i}"))),
+            data: Set(Some(json!({
+                "targetId": target_b.id,
+                "targetName": target_b.name,
+                "threatKind": "port_scan",
+            }))),
+            created_at: Set(started.into()),
+            updated_at: Set(started.into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("insert alert B");
+    }
+
+    // Insere 25 alertas abertos MAIS RECENTES para o alvo A (mais que o limite padrão 20).
+    for i in 1..=25 {
+        let started = now - chrono::Duration::seconds(30 - i);
+        alert_events::ActiveModel {
+            scope_key: Set(Some(format!(
+                "firewall:port_scan:{}:45.33.1.{i}",
+                target_a.id
+            ))),
+            status: Set("active".into()),
+            severity: Set("warning".into()),
+            started_at: Set(started.into()),
+            message: Set(Some(format!("Scan alvo A #{i}"))),
+            data: Set(Some(json!({
+                "targetId": target_a.id,
+                "targetName": target_a.name,
+                "threatKind": "port_scan",
+            }))),
+            created_at: Set(started.into()),
+            updated_at: Set(started.into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("insert alert A");
+    }
+
+    let mut ctx = loco_rs::tests_cfg::app::get_app_context().await;
+    ctx.db = db;
+
+    let tool = crate::detection::ai_tools::GetFirewallThreats;
+    let output = tool
+        .execute(
+            &ctx,
+            &ToolArgs::from_value(json!({ "target_id": target_b.id, "limit": 10 })),
+        )
+        .await
+        .expect("execute tool");
+
+    let threats = output.data["threats"].as_array().expect("threats array");
+    assert_eq!(
+        threats.len(),
+        2,
+        "deve devolver os 2 alertas do alvo B mesmo atrás de 25 alertas recentes do alvo A"
+    );
+    assert!(threats
+        .iter()
+        .all(|t| t["targetId"].as_i64() == Some(target_b.id)));
+}

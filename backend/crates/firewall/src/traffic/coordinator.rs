@@ -3,7 +3,7 @@
 //! coletor NetFlow/IPFIX na central (`docs/firewall/monitoramento_trafego.md`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -24,14 +24,20 @@ use netmonitor_core::{
     agents::{command::AgentCommandDispatcher, hub::AgentHub, session::AgentSession},
     areas::Area,
     events::{interest, notice::Notice, EventBus, Interests},
+    models::_entities::{devices, firewall_revisions, firewall_targets, probes},
     routines::{cadence, Cycle, Routine},
     shared::errors::AppResult,
 };
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use tokio_util::sync::CancellationToken;
 
-use crate::memory::FirewallMemory;
+use crate::{
+    memory::FirewallMemory,
+    model::{CanonicalRuleset, DriverKind},
+};
 
 use super::{
+    enrich::DeviceHint,
     flow_collector::{spawn_udp_collector, FlowCollectorConfig},
     geoip::{self, GeoIpEnricher},
     memory::{FirewallTrafficMemory, TargetMetaUpdate},
@@ -73,6 +79,9 @@ pub struct FirewallTrafficService {
     pub consumers: FirewallTrafficConsumers,
     pub in_flight: InFlightGuard,
     live_active: Arc<AtomicBool>,
+    /// Sessões (`probe_id -> connected_at`) já notificadas com `SetFirewallLive > 0`.
+    /// Permite ativar imediatamente agentes que conectam/reconectam com a tela aberta.
+    live_notified_sessions: Arc<Mutex<HashMap<i64, DateTime<Utc>>>>,
 }
 
 impl Default for FirewallTrafficService {
@@ -92,6 +101,7 @@ impl FirewallTrafficService {
             consumers: FirewallTrafficConsumers::new(),
             in_flight: InFlightGuard::default(),
             live_active: Arc::new(AtomicBool::new(false)),
+            live_notified_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -105,6 +115,29 @@ impl FirewallTrafficService {
     #[must_use]
     pub fn from_context(ctx: &AppContext) -> Option<Self> {
         ctx.shared_store.get::<Self>()
+    }
+
+    /// Hidrata `FirewallTrafficMemory` (alvos habilitados, índices de zonas/regras,
+    /// vínculos `probe_id`/`device_id`/`exporter_ip` e inventário de hosts) a partir
+    /// do banco de dados. Deve ser chamado no boot (`FirewallInitializer`) e em
+    /// sincronizações periódicas.
+    pub async fn sync_targets_from_db<C: ConnectionTrait>(&self, db: &C) -> AppResult<usize> {
+        sync_targets_from_db(db, &self.memory).await
+    }
+
+    /// Sincroniza um único alvo em `FirewallTrafficMemory` após criação, edição,
+    /// aplicação ou confirmação de revisão. Remove da memória se ausente ou desabilitado.
+    pub async fn sync_target_from_db<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        target_id: i64,
+    ) -> AppResult<bool> {
+        sync_target_from_db(db, &self.memory, target_id).await
+    }
+
+    /// Remove um alvo de `FirewallTrafficMemory` (ex.: exclusão do alvo).
+    pub fn remove_target(&self, target_id: i64) {
+        self.memory.remove_target(target_id);
     }
 
     /// Cria o `SyslogObserver` deste serviço para registro em `SyslogObservers`.
@@ -236,7 +269,7 @@ impl FirewallTrafficService {
         }
 
         let window_secs = u32::try_from((sample.interval_ms / 1000).max(1)).unwrap_or(2);
-        if let Some(summary) = self.memory.build_detection_summary(
+        if let Some(mut summary) = self.memory.build_detection_summary(
             target_id,
             now,
             window_secs,
@@ -244,6 +277,11 @@ impl FirewallTrafficService {
             rule_hits,
             Vec::new(),
         ) {
+            merge_agent_live_packet_deltas(
+                &mut summary.zone_counters,
+                sample,
+                f64::from(window_secs),
+            );
             self.consumers.dispatch_window(&summary).await;
         }
     }
@@ -412,15 +450,16 @@ impl FirewallTrafficService {
 
                 if anywhere {
                     empty_since = None;
-                    if !currently_on {
-                        service.live_active.store(true, Ordering::Release);
-                        broadcast_set_firewall_live(&ctx, desired_firewall_live_interval(true));
-                    }
+                    service.live_active.store(true, Ordering::Release);
+                    service.sync_live_sessions(&ctx);
                 } else if currently_on {
                     let since = *empty_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= Duration::from_secs(LIVE_GRACE_SECS) {
                         service.live_active.store(false, Ordering::Release);
                         empty_since = None;
+                        if let Ok(mut notified) = service.live_notified_sessions.lock() {
+                            notified.clear();
+                        }
                         broadcast_set_firewall_live(&ctx, desired_firewall_live_interval(false));
                     }
                 }
@@ -575,6 +614,133 @@ impl FirewallTrafficService {
         tracing::info!(%addr, "coletor NetFlow/IPFIX do Firewall escutando em UDP");
         Ok(Some(addr))
     }
+
+    /// Garante que uma sessão de agente conectada/reconectada receba
+    /// `Command::SetFirewallLive` quando há assinante SSE ativo (BT-02).
+    pub fn ensure_session_live(&self, session: &Arc<AgentSession>) {
+        if !session.allows(Permission::FirewallRead) {
+            return;
+        }
+        let probe_id = session.probe_id;
+        let connected_at = session.connected_at;
+        {
+            let mut notified = self
+                .live_notified_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if notified.get(&probe_id) == Some(&connected_at) {
+                return;
+            }
+            notified.insert(probe_id, connected_at);
+        }
+        let session = Arc::clone(session);
+        let notified_map = Arc::clone(&self.live_notified_sessions);
+        tokio::spawn(async move {
+            let interval_ms = desired_firewall_live_interval(true);
+            if session
+                .request(Command::SetFirewallLive { interval_ms }, CONTROL_TIMEOUT)
+                .await
+                .is_err()
+            {
+                // Permite nova tentativa no próximo tick se o pedido falhar.
+                let mut notified = notified_map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if notified.get(&probe_id) == Some(&connected_at) {
+                    notified.remove(&probe_id);
+                }
+            }
+        });
+    }
+
+    /// Sincroniza todas as sessões atualmente conectadas no `AgentHub` enquanto
+    /// há assinantes SSE ativos, reativando imediatamente agentes que reconectaram.
+    fn sync_live_sessions(&self, ctx: &AppContext) {
+        let Ok(hub) = AgentHub::from_context(ctx) else {
+            return;
+        };
+        let sessions = hub.sessions();
+        let active: HashMap<i64, DateTime<Utc>> = sessions
+            .iter()
+            .map(|s| (s.probe_id, s.connected_at))
+            .collect();
+        {
+            let mut notified = self
+                .live_notified_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            notified.retain(|pid, conn_at| active.get(pid) == Some(conn_at));
+        }
+        for session in sessions {
+            self.ensure_session_live(&session);
+        }
+    }
+}
+
+/// Incorpora os deltas de pacotes de controle/bloqueio reportados pelo agente
+/// em `FirewallTrafficLiveSample` ao resumo de zona `_all` dos detectores.
+fn merge_agent_live_packet_deltas(
+    zone_counters: &mut Vec<ZoneCounterSummary>,
+    sample: &FirewallTrafficLiveSample,
+    dt_secs: f64,
+) {
+    let has_any = sample.dropped_packets > 0
+        || sample.rejected_packets > 0
+        || sample.syn_packets > 0
+        || sample.udp_packets > 0
+        || sample.icmp_packets > 0
+        || sample.invalid_packets > 0;
+    if !has_any {
+        return;
+    }
+    let dt = dt_secs.max(1.0);
+    let entry = if let Some(existing) = zone_counters
+        .iter_mut()
+        .find(|z| z.zone_id == "_all" && z.direction == crate::model::RuleDirection::Forward)
+    {
+        existing
+    } else {
+        zone_counters.push(ZoneCounterSummary {
+            zone_id: "_all".to_string(),
+            direction: crate::model::RuleDirection::Forward,
+            allowed_bytes: 0,
+            allowed_packets: 0,
+            allowed_pps: 0.0,
+            dropped_packets: 0,
+            dropped_pps: 0.0,
+            rejected_packets: 0,
+            rejected_pps: 0.0,
+            syn_packets: 0,
+            syn_pps: 0.0,
+            udp_packets: 0,
+            udp_pps: 0.0,
+            icmp_packets: 0,
+            icmp_pps: 0.0,
+            invalid_packets: 0,
+            invalid_pps: 0.0,
+            new_conns: 0,
+            new_conns_per_sec: 0.0,
+            active_conns: u32::try_from(sample.conntrack_count).unwrap_or(u32::MAX),
+            conntrack_usage_pct: if sample.conntrack_max > 0 {
+                ((sample.conntrack_count as f64 / sample.conntrack_max as f64) * 100.0) as f32
+            } else {
+                0.0
+            },
+        });
+        zone_counters.last_mut().expect("acabou de inserir")
+    };
+    entry.dropped_packets = entry.dropped_packets.max(sample.dropped_packets);
+    entry.dropped_pps = (entry.dropped_packets as f64 / dt * 100.0).round() / 100.0;
+    entry.rejected_packets = entry.rejected_packets.max(sample.rejected_packets);
+    entry.rejected_pps = (entry.rejected_packets as f64 / dt * 100.0).round() / 100.0;
+    entry.syn_packets = entry.syn_packets.max(sample.syn_packets);
+    entry.syn_pps = (entry.syn_packets as f64 / dt * 100.0).round() / 100.0;
+    entry.udp_packets = entry.udp_packets.max(sample.udp_packets);
+    entry.udp_pps = (entry.udp_packets as f64 / dt * 100.0).round() / 100.0;
+    entry.icmp_packets = entry.icmp_packets.max(sample.icmp_packets);
+    entry.icmp_pps = (entry.icmp_packets as f64 / dt * 100.0).round() / 100.0;
+    entry.invalid_packets = entry.invalid_packets.max(sample.invalid_packets);
+    entry.invalid_pps = (entry.invalid_packets as f64 / dt * 100.0).round() / 100.0;
 }
 
 fn broadcast_set_firewall_live(ctx: &AppContext, interval_ms: u64) {
@@ -600,7 +766,12 @@ pub struct FirewallAgentTrafficDispatcher {
 
 #[async_trait]
 impl AgentCommandDispatcher for FirewallAgentTrafficDispatcher {
-    async fn dispatch(&self, _ctx: &AppContext, _session: &Arc<AgentSession>) -> AppResult<()> {
+    async fn dispatch(&self, ctx: &AppContext, session: &Arc<AgentSession>) -> AppResult<()> {
+        if self.service.live_active.load(Ordering::Acquire)
+            || Interests::from_context(ctx).is_watched_anywhere(interest::FIREWALL_TRAFFIC)
+        {
+            self.service.ensure_session_live(session);
+        }
         Ok(())
     }
 
@@ -666,6 +837,183 @@ impl Routine for FirewallRemoteBackgroundRoutine {
 pub async fn init_geoip_setting(ctx: &AppContext, service: &FirewallTrafficService) {
     let enabled = geoip::load_enabled_setting(&ctx.db).await;
     service.geoip.set_enabled_in_memory(enabled);
+}
+
+fn parse_driver_kind(raw: &str) -> Option<DriverKind> {
+    match raw {
+        "debian_nftables" => Some(DriverKind::DebianNftables),
+        "openwrt_fw4" => Some(DriverKind::OpenwrtFw4),
+        "mikrotik_routeros" => Some(DriverKind::MikrotikRouterOs),
+        _ => None,
+    }
+}
+
+/// Carrega todos os `firewall_targets` habilitados, revisões efetivas, vínculos
+/// `probe_id`/`device_id`/`exporter_ip` e o inventário de `devices` para
+/// [`FirewallTrafficMemory`].
+pub async fn sync_targets_from_db<C: ConnectionTrait>(
+    db: &C,
+    memory: &FirewallTrafficMemory,
+) -> AppResult<usize> {
+    let all_devices = devices::Entity::find().all(db).await?;
+    let mut inventory = HashMap::with_capacity(all_devices.len());
+    let mut device_ip_by_id: HashMap<i64, IpAddr> = HashMap::with_capacity(all_devices.len());
+    for dev in all_devices {
+        if let Some(ip) = dev
+            .ip_address
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+        {
+            device_ip_by_id.insert(dev.id, ip);
+            inventory.insert(
+                ip,
+                DeviceHint {
+                    device_id: dev.id,
+                    name: dev.name,
+                },
+            );
+        }
+    }
+    memory.replace_inventory(inventory);
+
+    let all_probes = probes::Entity::find().all(db).await?;
+    let probe_device_by_id: HashMap<i64, i64> = all_probes
+        .into_iter()
+        .filter_map(|p| p.device_id.map(|did| (p.id, did)))
+        .collect();
+
+    let all_targets = firewall_targets::Entity::find().all(db).await?;
+    let rev_ids: Vec<i64> = all_targets
+        .iter()
+        .filter(|t| t.enabled)
+        .filter_map(|t| t.applied_revision_id.or(t.desired_revision_id))
+        .collect();
+
+    let revisions_by_id: HashMap<i64, CanonicalRuleset> = if rev_ids.is_empty() {
+        HashMap::new()
+    } else {
+        firewall_revisions::Entity::find()
+            .filter(firewall_revisions::Column::Id.is_in(rev_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .filter_map(|rev| {
+                serde_json::from_value::<CanonicalRuleset>(rev.canonical_json)
+                    .ok()
+                    .map(|rs| (rev.id, rs))
+            })
+            .collect()
+    };
+
+    let mut active_ids = HashSet::new();
+    for target in all_targets {
+        if !target.enabled {
+            continue;
+        }
+        let Some(driver_kind) = parse_driver_kind(&target.driver_kind) else {
+            continue;
+        };
+        let effective_device_id = target.device_id.or_else(|| {
+            target
+                .probe_id
+                .and_then(|pid| probe_device_by_id.get(&pid).copied())
+        });
+        let mut local_ips = Vec::new();
+        if let Some(did) = effective_device_id {
+            if let Some(&ip) = device_ip_by_id.get(&did) {
+                local_ips.push(ip);
+            }
+        }
+        let ruleset = target
+            .applied_revision_id
+            .or(target.desired_revision_id)
+            .and_then(|rid| revisions_by_id.get(&rid))
+            .cloned()
+            .unwrap_or_default();
+
+        memory.upsert_target(
+            target.id,
+            target.name,
+            driver_kind,
+            effective_device_id,
+            target.probe_id,
+            local_ips,
+            &ruleset,
+        );
+        active_ids.insert(target.id);
+    }
+
+    memory.retain_targets(&active_ids);
+    Ok(active_ids.len())
+}
+
+/// Sincroniza um único alvo do banco em [`FirewallTrafficMemory`].
+/// Retorna `Ok(true)` se o alvo ativo foi registrado/atualizado ou `Ok(false)`
+/// se foi removido por não existir ou estar desabilitado.
+pub async fn sync_target_from_db<C: ConnectionTrait>(
+    db: &C,
+    memory: &FirewallTrafficMemory,
+    target_id: i64,
+) -> AppResult<bool> {
+    let Some(target) = firewall_targets::Entity::find_by_id(target_id)
+        .one(db)
+        .await?
+    else {
+        memory.remove_target(target_id);
+        return Ok(false);
+    };
+    if !target.enabled {
+        memory.remove_target(target_id);
+        return Ok(false);
+    }
+    let Some(driver_kind) = parse_driver_kind(&target.driver_kind) else {
+        memory.remove_target(target_id);
+        return Ok(false);
+    };
+
+    let effective_device_id = match target.device_id {
+        Some(did) => Some(did),
+        None => match target.probe_id {
+            Some(pid) => probes::Entity::find_by_id(pid)
+                .one(db)
+                .await?
+                .and_then(|p| p.device_id),
+            None => None,
+        },
+    };
+
+    let mut local_ips = Vec::new();
+    if let Some(did) = effective_device_id {
+        if let Some(dev) = devices::Entity::find_by_id(did).one(db).await? {
+            if let Some(ip) = dev
+                .ip_address
+                .as_deref()
+                .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+            {
+                local_ips.push(ip);
+            }
+        }
+    }
+
+    let ruleset = match target.applied_revision_id.or(target.desired_revision_id) {
+        Some(rev_id) => firewall_revisions::Entity::find_by_id(rev_id)
+            .one(db)
+            .await?
+            .and_then(|rev| serde_json::from_value::<CanonicalRuleset>(rev.canonical_json).ok())
+            .unwrap_or_default(),
+        None => CanonicalRuleset::default(),
+    };
+
+    memory.upsert_target(
+        target.id,
+        target.name,
+        driver_kind,
+        effective_device_id,
+        target.probe_id,
+        local_ips,
+        &ruleset,
+    );
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -901,5 +1249,144 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(deleted, 3);
+    }
+
+    #[tokio::test]
+    async fn sync_targets_from_db_hidrata_indices_inventario_e_remove_desabilitados() {
+        use sea_orm_migration::MigratorTrait;
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        crate::migrations::TestMigrator::up(&db, None)
+            .await
+            .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 30, 21, 0, 0).unwrap();
+
+        let dev = devices::ActiveModel {
+            name: Set("edge-debian".into()),
+            r#type: Set("server".into()),
+            ip_address: Set(Some("198.51.100.10".into())),
+            is_monitored: Set(true),
+            snmp_enabled: Set(false),
+            snmp_poll_interval_seconds: Set(60),
+            status: Set("up".into()),
+            created_at: Set(now.fixed_offset()),
+            updated_at: Set(now.fixed_offset()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let probe = probes::ActiveModel {
+            name: Set("agent-edge".into()),
+            token_hash: Set("hash-edge".into()),
+            status: Set("online".into()),
+            device_id: Set(Some(dev.id)),
+            created_at: Set(now.fixed_offset()),
+            updated_at: Set(now.fixed_offset()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let target = firewall_targets::ActiveModel {
+            name: Set("Firewall Debian".into()),
+            target_kind: Set("linux_agent".into()),
+            driver_kind: Set("debian_nftables".into()),
+            probe_id: Set(Some(probe.id)),
+            device_id: Set(None), // deve herdar device_id pelo probe
+            enabled: Set(true),
+            coexistence_mode: Set("coexist_isolated_table".into()),
+            management_guard_json: Set(serde_json::json!({})),
+            drift_status: Set("in_sync".into()),
+            created_at: Set(now.fixed_offset()),
+            updated_at: Set(now.fixed_offset()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let service = FirewallTrafficService::new();
+        let synced = service.sync_targets_from_db(&db).await.unwrap();
+        assert_eq!(synced, 1);
+        assert_eq!(service.memory.target_for_probe(probe.id), Some(target.id));
+        assert_eq!(service.memory.target_for_device(dev.id), Some(target.id));
+        assert_eq!(
+            service
+                .memory
+                .target_for_exporter_ip("198.51.100.10".parse().unwrap()),
+            Some(target.id)
+        );
+
+        // Desabilitar o alvo e sincronizar unitariamente remove-o da memória.
+        let mut active: firewall_targets::ActiveModel = target.into();
+        let tid = active.id.clone().unwrap();
+        active.enabled = Set(false);
+        active.update(&db).await.unwrap();
+
+        let kept = service.sync_target_from_db(&db, tid).await.unwrap();
+        assert!(!kept);
+        assert_eq!(service.memory.target_for_probe(probe.id), None);
+        assert_eq!(service.memory.target_for_device(dev.id), None);
+    }
+
+    #[tokio::test]
+    async fn ensure_session_live_reenvia_comando_em_reconexao_e_evita_duplicatas() {
+        use agent_protocol::{Body, Capability, Hello, PROTOCOL_VERSION};
+        use tokio::sync::mpsc;
+
+        let service = FirewallTrafficService::new();
+        let make_hello = || Hello {
+            protocol: PROTOCOL_VERSION,
+            agent_version: "test".into(),
+            hostname: "srv-debian".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            in_container: false,
+            policy: vec![Permission::FirewallRead],
+            docker: Capability::default(),
+            compose: Capability::default(),
+        };
+
+        // 1ª conexão: deve enviar SetFirewallLive uma única vez mesmo se chamado 2x.
+        let (tx1, mut rx1) = mpsc::channel(8);
+        let s1 = Arc::new(AgentSession::new(42, "srv-debian", make_hello(), tx1));
+        service.ensure_session_live(&s1);
+        service.ensure_session_live(&s1);
+        let env1 = tokio::time::timeout(Duration::from_secs(1), rx1.recv())
+            .await
+            .expect("timeout env1")
+            .expect("comando enviado");
+        assert!(matches!(
+            env1.body,
+            Body::Request {
+                command: Command::SetFirewallLive {
+                    interval_ms: DEBIAN_LIVE_INTERVAL_MS
+                },
+                ..
+            }
+        ));
+        assert!(rx1.try_recv().is_err(), "não deve duplicar na mesma sessão");
+
+        // 2ª conexão (mesmo probe_id após reconectar com novo connected_at): deve reenviar!
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let s2 = Arc::new(AgentSession::new(42, "srv-debian", make_hello(), tx2));
+        service.ensure_session_live(&s2);
+        let env2 = tokio::time::timeout(Duration::from_secs(1), rx2.recv())
+            .await
+            .expect("timeout env2")
+            .expect("comando reenviado na reconexão");
+        assert!(matches!(
+            env2.body,
+            Body::Request {
+                command: Command::SetFirewallLive {
+                    interval_ms: DEBIAN_LIVE_INTERVAL_MS
+                },
+                ..
+            }
+        ));
     }
 }

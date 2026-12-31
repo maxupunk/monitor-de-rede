@@ -236,7 +236,14 @@ pub fn connections(
                 }
             }
             if let Some(v) = verdict_filter {
-                if !f.verdict.as_str().eq_ignore_ascii_case(v) {
+                let matches_verdict = if v.eq_ignore_ascii_case("blocked") {
+                    f.verdict.is_blocked()
+                } else if v.eq_ignore_ascii_case("allowed") {
+                    !f.verdict.is_blocked()
+                } else {
+                    f.verdict.as_str().eq_ignore_ascii_case(v)
+                };
+                if !matches_verdict {
                     return false;
                 }
             }
@@ -322,4 +329,100 @@ pub async fn rule_hits<C: ConnectionTrait>(
             .then_with(|| b.bytes.cmp(&a.bytes))
     });
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::{CanonicalRuleset, DriverKind},
+        traffic::{
+            geoip::GeoIpEnricher,
+            model::{NormalizedFlowDelta, TrafficVerdict},
+        },
+    };
+
+    #[test]
+    fn connections_filtra_verdict_blocked_para_drop_e_reject() {
+        let now = Utc::now();
+        let mem = FirewallTrafficMemory::new();
+        let geo = GeoIpEnricher::new(std::env::temp_dir(), false);
+        mem.upsert_target(
+            1,
+            "gw".into(),
+            DriverKind::DebianNftables,
+            None,
+            Some(10),
+            vec!["198.51.100.1".parse().unwrap()],
+            &CanonicalRuleset::default(),
+        );
+
+        let mk = |dst_port: u16, verdict: TrafficVerdict| NormalizedFlowDelta {
+            target_id: 1,
+            observed_at: now,
+            src_ip: "203.0.113.5".parse().unwrap(),
+            dst_ip: "198.51.100.1".parse().unwrap(),
+            src_port: Some(40000 + dst_port),
+            dst_port: Some(dst_port),
+            proto: "tcp".into(),
+            in_iface: None,
+            out_iface: None,
+            verdict,
+            nat_target: None,
+            rule_id: None,
+            delta_bytes_out: 1_000,
+            delta_bytes_in: 0,
+            delta_packets_out: 5,
+            delta_packets_in: 0,
+            conns: 1,
+            is_new: true,
+            is_short: false,
+            blocked_hits: if verdict.is_blocked() { 5 } else { 0 },
+            tcp_state: None,
+        };
+
+        mem.record_deltas(
+            1,
+            &[
+                mk(22, TrafficVerdict::Drop),
+                mk(23, TrafficVerdict::Reject),
+                mk(443, TrafficVerdict::Allow),
+                mk(8080, TrafficVerdict::Nat),
+            ],
+            &geo,
+        );
+
+        let blocked = connections(
+            &mem,
+            1,
+            &ConnectionsQuery {
+                verdict: Some("blocked".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(blocked.data.len(), 2);
+        assert!(blocked.data.iter().all(|f| f.verdict.is_blocked()));
+
+        let only_drop = connections(
+            &mem,
+            1,
+            &ConnectionsQuery {
+                verdict: Some("drop".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(only_drop.data.len(), 1);
+        assert_eq!(only_drop.data[0].verdict, TrafficVerdict::Drop);
+
+        let allowed = connections(
+            &mem,
+            1,
+            &ConnectionsQuery {
+                verdict: Some("allowed".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(allowed.data.len(), 2);
+        assert!(allowed.data.iter().all(|f| !f.verdict.is_blocked()));
+    }
 }

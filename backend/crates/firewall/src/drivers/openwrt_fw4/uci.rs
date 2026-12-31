@@ -37,10 +37,11 @@ pub const IPSET_ENTRY_BLOCK_LIMIT: usize = 15_000;
 /// Taxa padrão de log quando a regra liga logging sem especificar `rateLimitPerMin`.
 pub const DEFAULT_LOG_RATE_PER_MIN: u32 = 30;
 
-/// Timeout padrão (24 h) declarado nos 4 IPSets `nm_qb_*` para que o `fw4`
-/// compile os sets `nftables` com `flags timeout`. Cada elemento sobrescreve o
-/// valor no `nft add element` (`timeout <N>s` ou `timeout 0s` para permanente).
-pub const DEFAULT_QUICK_BLOCK_SET_TIMEOUT_SECS: u32 = 86_400;
+/// Timeout `0` declarado nos 4 IPSets `nm_qb_*` para que o `fw4` habilite
+/// `flags timeout` no set `nftables` sem impor expiração padrão global.
+/// Assim, elementos com TTL usam `timeout <N>s` e elementos permanentes
+/// (ou recarregados do `loadfile`) são inseridos sem `timeout` e nunca expiram.
+pub const DEFAULT_QUICK_BLOCK_SET_TIMEOUT_SECS: u32 = 0;
 
 /// Tempo padrão do `commit-confirm` (segundos).
 pub const DEFAULT_CONFIRM_TIMEOUT_SECS: u32 = 60;

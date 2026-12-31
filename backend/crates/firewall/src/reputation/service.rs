@@ -205,12 +205,14 @@ pub async fn set_global_enabled(
     bus: Option<&EventBus>,
     enabled: bool,
 ) -> AppResult<ReputationOverviewDto> {
+    let txn = begin_write(db).await?;
     SystemSetting::set(
-        db,
+        &txn,
         SYSTEM_SETTING_REPUTATION_ENABLED,
         Some(if enabled { "true" } else { "false" }.to_owned()),
     )
     .await?;
+    txn.commit().await?;
     store.set_enabled(enabled);
     if let Some(bus) = bus {
         bus.announce_reputation_reloaded();

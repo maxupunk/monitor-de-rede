@@ -14,7 +14,8 @@ use loco_rs::app::AppContext;
 use netmonitor_core::{
     devices::access::DeviceSshMode,
     models::_entities::{
-        alert_events, devices, firewall_quick_blocks, networks, users, vpn_peers, vpn_servers,
+        alert_events, devices, firewall_quick_blocks, networks, probes, users, vpn_peers,
+        vpn_servers,
     },
     shared::{
         errors::{AppError, AppResult},
@@ -102,17 +103,28 @@ pub async fn create_quick_block(
     let normalized_cidr = normalized.cidr;
     let family = normalized.family;
 
+    if let Some(alert_id) = input.source_alert_id {
+        let exists = alert_events::Entity::find_by_id(alert_id)
+            .one(&ctx.db)
+            .await?;
+        if exists.is_none() {
+            return Err(AppError::not_found(
+                "Alerta de origem (`sourceAlertId`) não encontrado.",
+            ));
+        }
+    }
+
     let direction_str = direction_as_str(input.direction);
     let existing = firewall_quick_blocks::Entity::find()
         .filter(firewall_quick_blocks::Column::TargetId.eq(target.id))
         .filter(firewall_quick_blocks::Column::Cidr.eq(&normalized_cidr))
         .filter(firewall_quick_blocks::Column::Direction.eq(direction_str))
-        .filter(firewall_quick_blocks::Column::Status.eq("active"))
+        .filter(firewall_quick_blocks::Column::Status.is_in(["active", "applying"]))
         .one(&ctx.db)
         .await?;
     if existing.is_some() {
         return Err(AppError::conflict(format!(
-            "Já existe um bloqueio rápido ativo para {normalized_cidr} ({direction_str}) neste alvo."
+            "Já existe um bloqueio rápido ativo ou em aplicação para {normalized_cidr} ({direction_str}) neste alvo."
         )));
     }
 
@@ -341,11 +353,33 @@ async fn collect_protected_addresses(
     let management_cidrs = guard.preserve_management_cidrs;
     let mut infrastructure_cidrs = Vec::new();
 
-    if let Some(device_id) = target.device_id {
+    let mut resolved_device_id = target.device_id;
+    if resolved_device_id.is_none() {
+        if let Some(pid) = target.probe_id {
+            if let Some(probe) = probes::Entity::find_by_id(pid).one(db).await? {
+                resolved_device_id = probe.device_id;
+            }
+        }
+    }
+    if let Some(device_id) = resolved_device_id {
         if let Some(dev) = devices::Entity::find_by_id(device_id).one(db).await? {
             if let Some(ip) = dev.ip_address.filter(|s| !s.trim().is_empty()) {
                 infrastructure_cidrs.push(ip);
             }
+            if let Some(syslog_addr) = dev.syslog_server_address.filter(|s| !s.trim().is_empty()) {
+                infrastructure_cidrs.push(syslog_addr);
+            }
+        }
+    }
+
+    // Protege o(s) dispositivo(s) do próprio sistema NetMonitor (central).
+    for sys_dev in devices::Entity::find()
+        .filter(devices::Column::SystemKey.is_not_null())
+        .all(db)
+        .await?
+    {
+        if let Some(ip) = sys_dev.ip_address.filter(|s| !s.trim().is_empty()) {
+            infrastructure_cidrs.push(ip);
         }
     }
 

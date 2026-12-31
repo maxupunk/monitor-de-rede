@@ -240,7 +240,10 @@ class FirewallRulesetNotifier extends Notifier<FirewallRulesetState> {
   }
 
   /// Importa o estado vivo do equipamento como rascunho canônico (`POST /import`).
-  Future<bool> importObserved(int targetId) async {
+  Future<bool> importObserved(
+    int targetId, {
+    bool rethrowMissingCredential = false,
+  }) async {
     _updateTarget(targetId, (s) => s.copyWith(loading: true, clearError: true));
     try {
       final raw = await _api.post<dynamic>(
@@ -267,6 +270,11 @@ class FirewallRulesetNotifier extends Notifier<FirewallRulesetState> {
         targetId,
         (s) => s.copyWith(loading: false, error: describeError(err)),
       );
+      if (rethrowMissingCredential &&
+          err is ApiException &&
+          err.isMissingCredential) {
+        rethrow;
+      }
       return false;
     }
   }
@@ -305,6 +313,7 @@ class FirewallRulesetNotifier extends Notifier<FirewallRulesetState> {
   Future<FirewallApplyPlan?> planChanges(
     int targetId, {
     bool simulationOnly = false,
+    bool rethrowMissingCredential = false,
   }) async {
     final cur = state.forTarget(targetId);
     _updateTarget(
@@ -337,6 +346,11 @@ class FirewallRulesetNotifier extends Notifier<FirewallRulesetState> {
         targetId,
         (s) => s.copyWith(planning: false, error: describeError(err)),
       );
+      if (rethrowMissingCredential &&
+          err is ApiException &&
+          err.isMissingCredential) {
+        rethrow;
+      }
       return null;
     }
   }
@@ -348,6 +362,8 @@ class FirewallRulesetNotifier extends Notifier<FirewallRulesetState> {
     required bool useCommitConfirm,
     int confirmTimeoutSecs = 60,
     String? changeNote,
+    String? confirmDisableGuardTargetName,
+    bool rethrowMissingCredential = false,
   }) async {
     final cur = state.forTarget(targetId);
     _updateTarget(
@@ -365,6 +381,10 @@ class FirewallRulesetNotifier extends Notifier<FirewallRulesetState> {
           if (useCommitConfirm) 'confirmTimeoutSecs': confirmTimeoutSecs,
           if (changeNote != null && changeNote.trim().isNotEmpty)
             'changeNote': changeNote.trim(),
+          if (confirmDisableGuardTargetName != null &&
+              confirmDisableGuardTargetName.trim().isNotEmpty)
+            'confirmDisableGuardTargetName': confirmDisableGuardTargetName
+                .trim(),
         },
         timeout: _firewallMutationTimeout,
       );
@@ -393,12 +413,21 @@ class FirewallRulesetNotifier extends Notifier<FirewallRulesetState> {
         targetId,
         (s) => s.copyWith(applying: false, error: describeError(err)),
       );
+      if (rethrowMissingCredential &&
+          err is ApiException &&
+          err.isMissingCredential) {
+        rethrow;
+      }
       return null;
     }
   }
 
   /// Confirma transação pendente (desarma watchdog local).
-  Future<bool> confirmTransaction(int targetId, String transactionId) async {
+  Future<bool> confirmTransaction(
+    int targetId,
+    String transactionId, {
+    bool rethrowMissingCredential = false,
+  }) async {
     _updateTarget(
       targetId,
       (s) => s.copyWith(applying: true, clearError: true),
@@ -428,12 +457,21 @@ class FirewallRulesetNotifier extends Notifier<FirewallRulesetState> {
         targetId,
         (s) => s.copyWith(applying: false, error: describeError(err)),
       );
+      if (rethrowMissingCredential &&
+          err is ApiException &&
+          err.isMissingCredential) {
+        rethrow;
+      }
       return false;
     }
   }
 
   /// Reverte imediatamente transação pendente (preserva rascunho local para ajuste).
-  Future<bool> rollbackTransaction(int targetId, String transactionId) async {
+  Future<bool> rollbackTransaction(
+    int targetId,
+    String transactionId, {
+    bool rethrowMissingCredential = false,
+  }) async {
     _updateTarget(
       targetId,
       (s) => s.copyWith(applying: true, clearError: true),
@@ -452,8 +490,31 @@ class FirewallRulesetNotifier extends Notifier<FirewallRulesetState> {
         targetId,
         (s) => s.copyWith(applying: false, error: describeError(err)),
       );
+      if (rethrowMissingCredential &&
+          err is ApiException &&
+          err.isMissingCredential) {
+        rethrow;
+      }
       return false;
     }
+  }
+
+  /// Sincroniza rascunho/revisões quando SSE `firewall:apply_progress` anuncia
+  /// confirmação concluída (inclusive disparada por outra aba/administrador).
+  void onApplyProgressEvent(Map<String, dynamic> data) {
+    final ev = FirewallApplyProgressEvent.fromJson(data);
+    if (ev.targetId <= 0 || ev.stage != 'confirmed') return;
+    if (!state.byTarget.containsKey(ev.targetId)) return;
+    _updateTarget(
+      ev.targetId,
+      (s) => s.copyWith(
+        applying: false,
+        applied: s.effective,
+        clearDraft: true,
+        clearLastPlan: true,
+      ),
+    );
+    fetchRevisions(ev.targetId);
   }
 }
 

@@ -260,6 +260,8 @@ final AreaContribution coreArea = AreaContribution(
         child: FirewallRulesPage(
           initialMode: state.uri.queryParameters['mode'],
           initialWizard: state.uri.queryParameters['wizard'],
+          initialPort: state.uri.queryParameters['port'],
+          initialProto: state.uri.queryParameters['proto'],
           initialAction: state.uri.queryParameters['action'],
         ),
       ),
@@ -738,8 +740,10 @@ final AreaContribution coreArea = AreaContribution(
     ),
     'firewall:apply_progress': SseRoute(
       ephemeral: true,
-      handle: (data, _, _) =>
-          ref.read(firewallTargetsProvider.notifier).applyProgress(data),
+      handle: (data, _, _) {
+        ref.read(firewallTargetsProvider.notifier).applyProgress(data);
+        ref.read(firewallRulesetProvider.notifier).onApplyProgressEvent(data);
+      },
     ),
     'firewall:traffic_snapshot': SseRoute(
       ephemeral: true,

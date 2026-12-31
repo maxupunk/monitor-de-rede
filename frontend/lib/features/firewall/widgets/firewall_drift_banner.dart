@@ -121,7 +121,7 @@ class _FirewallTargetAlertsBannerState
                     '[Service]\nAmbientCapabilities=CAP_NET_ADMIN\nCapabilityBoundingSet=CAP_NET_ADMIN',
                 maxHeight: 110,
               ),
-              if (widget.onProbe != null) ...<Widget>[
+              if (widget.canAdmin && widget.onProbe != null) ...<Widget>[
                 const SizedBox(height: 8),
                 Align(
                   alignment: Alignment.centerRight,
@@ -195,7 +195,7 @@ class _FirewallTargetAlertsBannerState
               ),
               const SizedBox(height: 8),
               AgentAllowLine(line: line),
-              if (widget.onProbe != null) ...<Widget>[
+              if (widget.canAdmin && widget.onProbe != null) ...<Widget>[
                 const SizedBox(height: 6),
                 Align(
                   alignment: Alignment.centerRight,
@@ -300,7 +300,7 @@ class _FirewallTargetAlertsBannerState
                 spacing: 8,
                 runSpacing: 8,
                 children: <Widget>[
-                  if (widget.onInspect != null)
+                  if (widget.canAdmin && widget.onInspect != null)
                     OutlinedButton.icon(
                       onPressed: widget.busy ? null : widget.onInspect,
                       icon: const Icon(Icons.difference_outlined, size: 16),

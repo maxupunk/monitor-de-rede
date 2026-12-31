@@ -542,6 +542,89 @@ void main() {
         expect(payload['expiresAt'], '2026-12-31T12:00:00.000Z');
         expect(payload.containsKey('cidr'), isFalse);
         expect(payload.containsKey('ttlHours'), isFalse);
+
+        // F-08: PaginationMeta usa currentPage/perPage.
+        final connPage = FirewallConnectionsPage.fromJson(<String, dynamic>{
+          'data': const <Map<String, dynamic>>[],
+          'meta': <String, dynamic>{
+            'currentPage': 2,
+            'perPage': 25,
+            'total': 80,
+          },
+        });
+        expect(connPage.page, 2);
+        expect(connPage.limit, 25);
+        expect(connPage.total, 80);
+        expect(connPage.hasMore, isTrue);
+
+        // F-09: ThreatDetectedEventDto envia detectedAt e alertEventId.
+        final notice = FirewallThreatNotice.fromJson(<String, dynamic>{
+          'targetId': 4,
+          'threatKind': 'port_scan',
+          'severity': 'high',
+          'sourceIp': '198.51.100.77',
+          'alertEventId': 99,
+          'detectedAt': '2026-12-31T01:02:03Z',
+        });
+        expect(notice.alertEventId, 99);
+        expect(notice.occurredAt, '2026-12-31T01:02:03Z');
+
+        // F-10: Parser DRY de endereços classifica todos os tipos do backend Rust.
+        final parsed = parseFirewallAddressEntries(
+          'aa:bb:cc:dd:ee:ff, br, 10.8.0.0/24\n10.0.0.10-10.0.0.20, 203.0.113.5, my-vpn.example.com',
+        );
+        expect(
+          parsed.map((e) => (e.kind, e.value)).toList(),
+          <(String, String)>[
+            ('mac', 'aa:bb:cc:dd:ee:ff'),
+            ('country', 'BR'),
+            ('cidr', '10.8.0.0/24'),
+            ('range', '10.0.0.10-10.0.0.20'),
+            ('ip', '203.0.113.5'),
+            ('fqdn', 'my-vpn.example.com'),
+          ],
+        );
+      },
+    );
+
+    test(
+      'F-13: SSE firewall:snapshot e firewall:target_updated não concedem canApply para não-admin',
+      () {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+
+        final notifier = container.read(firewallTargetsProvider.notifier);
+        notifier.applySnapshot(<String, dynamic>{
+          'targets': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': 1,
+              'name': 'srv-debian',
+              'targetKind': 'linux_agent',
+              'driverKind': 'debian_nftables',
+              'status': 'synced',
+              'agentPermission': 'write',
+              'canApply': true,
+            },
+          ],
+        });
+        expect(
+          container.read(firewallTargetsProvider).targetById(1)?.canApply,
+          isFalse,
+        );
+
+        notifier.applyTargetUpdated(<String, dynamic>{
+          'id': 1,
+          'name': 'srv-debian',
+          'targetKind': 'linux_agent',
+          'driverKind': 'debian_nftables',
+          'status': 'synced',
+          'agentPermission': 'write',
+          'canApply': true,
+        });
+        expect(
+          container.read(firewallTargetsProvider).targetById(1)?.canApply,
+          isFalse,
+        );
       },
     );
   });

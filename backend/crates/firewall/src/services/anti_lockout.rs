@@ -5,9 +5,9 @@
 //! ou edição de `ManagementGuard` puder isolar a central, a VPN ou a sessão do
 //! operador.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use netmonitor_core::shared::errors::{AppError, AppResult};
 
 use crate::model::{IpFamily, ManagementGuard};
@@ -71,10 +71,35 @@ pub fn parse_normalized_cidr(raw: &str) -> AppResult<NormalizedQuickBlockTarget>
     })
 }
 
-/// Verifica se duas faixas `IpNet` se intersectam (em qualquer direção).
+/// Converte endereços IPv4-mapeados em IPv6 (`::ffff:a.b.c.d` / `/96..=128`) para
+/// sua forma canônica IPv4 para que comparações e checagens de faixa especial
+/// funcionem corretamente em ambientes dual-stack.
+fn canonicalize_net(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+            if let Some(v4_addr) = v6.network().to_ipv4_mapped() {
+                if let Ok(v4_net) = Ipv4Net::new(v4_addr, v6.prefix_len() - 96) {
+                    return IpNet::V4(v4_net.trunc());
+                }
+            }
+            net
+        }
+        other => other,
+    }
+}
+
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Verifica se duas faixas `IpNet` se intersectam (em qualquer direção),
+/// normalizando endereços IPv4-mapeados em IPv6 (`::ffff:x.x.x.x`).
 #[must_use]
 pub fn nets_overlap(a: IpNet, b: IpNet) -> bool {
-    match (a, b) {
+    match (canonicalize_net(a), canonicalize_net(b)) {
         (IpNet::V4(na), IpNet::V4(nb)) => na.contains(&nb.network()) || nb.contains(&na.network()),
         (IpNet::V6(na), IpNet::V6(nb)) => na.contains(&nb.network()) || nb.contains(&na.network()),
         _ => false,
@@ -86,15 +111,20 @@ fn parse_optional_net(raw: &str) -> Option<IpNet> {
     if trimmed.is_empty() {
         return None;
     }
-    trimmed
-        .parse::<IpNet>()
-        .map(|n| n.trunc())
-        .ok()
-        .or_else(|| trimmed.parse::<IpAddr>().ok().map(IpNet::from))
+    if let Ok(net) = trimmed.parse::<IpNet>() {
+        return Some(canonicalize_net(net.trunc()));
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(IpNet::from(canonicalize_ip(ip)));
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(IpNet::from(canonicalize_ip(sock.ip())));
+    }
+    None
 }
 
 fn is_forbidden_special_range(net: IpNet) -> Option<&'static str> {
-    match net {
+    match canonicalize_net(net) {
         IpNet::V4(v4) => {
             if v4.prefix_len() == 0 {
                 return Some("não é permitido bloquear toda a internet (0.0.0.0/0)");
@@ -171,7 +201,8 @@ pub fn validate_quick_block_safety(
     }
 
     if let Some(req_ip) = protected.requester_ip {
-        if nets_overlap(target.net, IpNet::from(req_ip)) {
+        let req_net = IpNet::from(canonicalize_ip(req_ip));
+        if nets_overlap(target.net, req_net) {
             return Err(AppError::validation(format!(
                 "Bloqueio recusado pela trava anti-lockout: {} atinge o endereço da sua sessão atual ({req_ip}).",
                 target.cidr

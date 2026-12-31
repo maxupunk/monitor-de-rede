@@ -11,11 +11,13 @@ class FirewallApplyConfirmation {
     required this.useCommitConfirm,
     required this.confirmTimeoutSecs,
     this.changeNote,
+    this.confirmDisableGuardTargetName,
   });
 
   final bool useCommitConfirm;
   final int confirmTimeoutSecs;
   final String? changeNote;
+  final String? confirmDisableGuardTargetName;
 }
 
 /// Abre a sheet de Prévia, Diff, Anti-Lockout e Dry-Run (UX §6.2).
@@ -60,6 +62,7 @@ class _FirewallApplyPreviewBodyState extends State<_FirewallApplyPreviewBody> {
   late bool _useCommitConfirm;
   late int _timeoutSecs;
   bool _ackNoGuardRisk = false;
+  final TextEditingController _guardTargetCtrl = TextEditingController();
   final TextEditingController _noteCtrl = TextEditingController();
 
   @override
@@ -74,6 +77,7 @@ class _FirewallApplyPreviewBodyState extends State<_FirewallApplyPreviewBody> {
 
   @override
   void dispose() {
+    _guardTargetCtrl.dispose();
     _noteCtrl.dispose();
     super.dispose();
   }
@@ -84,11 +88,13 @@ class _FirewallApplyPreviewBodyState extends State<_FirewallApplyPreviewBody> {
     final guard = plan.managementGuardSummary;
     final scheme = context.colorScheme;
     final guardDisabled = !guard.enabled;
+    final guardNameMatches =
+        _guardTargetCtrl.text.trim() == widget.target.name.trim();
     final canSubmit =
         widget.canAdminApply &&
         widget.target.canApply &&
         plan.canProceedToApply &&
-        (!guardDisabled || _ackNoGuardRisk);
+        (!guardDisabled || (_ackNoGuardRisk && guardNameMatches));
 
     final added = plan.changes.where((c) => c.kind == 'added').length;
     final modified = plan.changes.where((c) => c.kind == 'modified').length;
@@ -172,15 +178,28 @@ class _FirewallApplyPreviewBodyState extends State<_FirewallApplyPreviewBody> {
                 ),
                 if (widget.canAdminApply && !plan.simulationOnly) ...<Widget>[
                   const SizedBox(height: 8),
-                  CheckboxListTile(
-                    value: _ackNoGuardRisk,
-                    onChanged: (v) =>
-                        setState(() => _ackNoGuardRisk = v ?? false),
-                    contentPadding: EdgeInsets.zero,
-                    dense: true,
-                    controlAffinity: ListTileControlAffinity.leading,
-                    title: const Text(
-                      'Estou ciente do risco de lockout sem ManagementGuard',
+                  Material(
+                    type: MaterialType.transparency,
+                    child: CheckboxListTile(
+                      value: _ackNoGuardRisk,
+                      onChanged: (v) =>
+                          setState(() => _ackNoGuardRisk = v ?? false),
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      title: const Text(
+                        'Estou ciente do risco de lockout sem ManagementGuard',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _guardTargetCtrl,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      labelText:
+                          'Digite "${widget.target.name}" para confirmar aplicação sem Anti-Lockout',
+                      hintText: widget.target.name,
                     ),
                   ),
                 ],
@@ -389,6 +408,9 @@ class _FirewallApplyPreviewBodyState extends State<_FirewallApplyPreviewBody> {
                             changeNote: _noteCtrl.text.trim().isEmpty
                                 ? null
                                 : _noteCtrl.text.trim(),
+                            confirmDisableGuardTargetName: guardDisabled
+                                ? _guardTargetCtrl.text.trim()
+                                : null,
                           ),
                         )
                       : null,

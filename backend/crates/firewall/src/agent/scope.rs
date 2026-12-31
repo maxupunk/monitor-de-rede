@@ -23,6 +23,8 @@ pub enum ScopeViolation {
     NullByte,
     #[error("chaves desbalanceadas no script nftables (linha {line})")]
     UnbalancedBraces { line: usize },
+    #[error("string entre aspas não fechada ou continuação inválida na linha {line}")]
+    UnclosedQuote { line: usize },
     #[error("diretiva proibida '{directive}' na linha {line}")]
     ForbiddenDirective { directive: String, line: usize },
     #[error("instrução fora da tabela isolada 'inet netmonitor_fw' na linha {line}: {statement}")]
@@ -61,9 +63,14 @@ pub fn validate_nft_script_scope(
 
     for (idx, raw_line) in script.lines().enumerate() {
         let line_no = idx + 1;
-        let code = strip_line_comment(raw_line).trim();
+        // Rejeita continuação de linha com `\` fora de comentários/aspas e strings
+        // entre aspas que atravessam linhas (evita dessincronia de profundidade com `nft`).
+        let code = strip_line_comment_checked(raw_line, line_no)?.trim();
         if code.is_empty() {
             continue;
+        }
+        if code.ends_with('\\') {
+            return Err(ScopeViolation::UnclosedQuote { line: line_no });
         }
 
         // Em `depth == 0`, nenhuma linha pode combinar múltiplas instruções por `;`
@@ -165,14 +172,13 @@ fn check_substatement_forbidden(
     }
 
     if !at_root {
-        // Dentro da tabela, nenhuma sub-instrução pode abrir/alterar/apagar outra tabela
-        // nem fazer `flush` arbitrário.
-        if stripped.starts_with("delete table ")
-            || stripped.starts_with("destroy table ")
-            || stripped.starts_with("flush ")
-            || stripped == "flush"
-            || stripped.starts_with("table ")
-        {
+        // Dentro da tabela, nenhuma sub-instrução pode abrir/alterar/apagar/resetar
+        // outra tabela, chain, regra, set, mapa ou executar `flush` arbitrário.
+        const FORBIDDEN_INNER_VERBS: &[&str] = &[
+            "add", "create", "delete", "destroy", "flush", "insert", "replace", "rename", "reset",
+            "list", "monitor", "describe", "import", "export", "table",
+        ];
+        if FORBIDDEN_INNER_VERBS.contains(&first_word) {
             return Err(ScopeViolation::ForbiddenDirective {
                 directive: normalized.to_string(),
                 line: line_no,
@@ -209,7 +215,7 @@ fn split_statements_outside_quotes(code: &str) -> Vec<&str> {
     parts
 }
 
-fn strip_line_comment(line: &str) -> &str {
+fn strip_line_comment_checked(line: &str, line_no: usize) -> Result<&str, ScopeViolation> {
     let mut in_quotes = false;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {
@@ -220,11 +226,14 @@ fn strip_line_comment(line: &str) -> &str {
         match ch {
             '\\' if in_quotes => escaped = true,
             '"' => in_quotes = !in_quotes,
-            '#' if !in_quotes => return &line[..idx],
+            '#' if !in_quotes => return Ok(&line[..idx]),
             _ => {}
         }
     }
-    line
+    if in_quotes || escaped {
+        return Err(ScopeViolation::UnclosedQuote { line: line_no });
+    }
+    Ok(line)
 }
 
 fn collapse_spaces(input: &str) -> String {
@@ -376,6 +385,20 @@ table inet netmonitor_fw {
 } flush ruleset
 "#;
         assert!(validate_nft_script_scope(trailing_after_close, false).is_err());
+
+        // Vetor 5: string multilinhas tentando fechar a tabela fora do parser.
+        let multiline_quote = "table inet netmonitor_fw {\n    chain input {\n        comment \"open\n\" } }\ndelete chain ip filter DOCKER-USER\n}\n";
+        assert!(matches!(
+            validate_nft_script_scope(multiline_quote, false),
+            Err(ScopeViolation::UnclosedQuote { .. })
+        ));
+
+        // Vetor 6: `add table` / `delete chain` / `reset` dentro da tabela.
+        let inner_cmd = "table inet netmonitor_fw {\n    chain input {\n        delete chain ip filter DOCKER-USER\n    }\n}\n";
+        assert!(matches!(
+            validate_nft_script_scope(inner_cmd, false),
+            Err(ScopeViolation::ForbiddenDirective { .. })
+        ));
     }
 
     #[test]

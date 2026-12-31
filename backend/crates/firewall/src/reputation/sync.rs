@@ -12,10 +12,6 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
     time::Duration,
 };
 
@@ -110,6 +106,9 @@ pub async fn sync_all_enabled(
     summary.total_loaded_entries = reload_index_from_db(&ctx.db, store).await?;
     if let Ok(bus) = EventBus::from_context(ctx) {
         bus.announce_reputation_reloaded();
+        store.mark_loaded(bus.reputation_generation());
+    } else {
+        store.mark_loaded(0);
     }
     Ok(summary)
 }
@@ -143,6 +142,9 @@ pub async fn sync_single_feed(
     summary.total_loaded_entries = reload_index_from_db(&ctx.db, store).await?;
     if let Ok(bus) = EventBus::from_context(ctx) {
         bus.announce_reputation_reloaded();
+        store.mark_loaded(bus.reputation_generation());
+    } else {
+        store.mark_loaded(0);
     }
     Ok(summary)
 }
@@ -323,18 +325,17 @@ async fn fetch_and_parse_feed(
 
 /// Rotina periódica (líder) de sincronização de feeds de reputação + recarga
 /// multi-processo via `EventBus::reputation_generation()` (ADR 025).
+///
+/// O estado de geração vista vive em [`ReputationStore`] (compartilhado por
+/// `Arc`), evitando recargas repetidas mesmo quando a rotina é reinstanciada.
 pub struct ReputationSyncRoutine {
     store: ReputationStore,
-    seen_generation: Arc<AtomicU64>,
 }
 
 impl ReputationSyncRoutine {
     #[must_use]
     pub fn new(store: ReputationStore) -> Self {
-        Self {
-            store,
-            seen_generation: Arc::new(AtomicU64::new(0)),
-        }
+        Self { store }
     }
 }
 
@@ -349,15 +350,14 @@ impl Routine for ReputationSyncRoutine {
     }
 
     async fn prepare(&self, ctx: &AppContext, _cycle: Cycle) {
-        // Sincroniza o índice local quando outro processo anunciou Notice::ReputationReloaded
-        // ou no primeiro ciclo se o índice ainda estiver vazio.
+        // Sincroniza o índice local apenas na 1ª carga ou quando outro processo
+        // anunciou `Notice::ReputationReloaded` (BDet-01).
         let current_gen = EventBus::from_context(ctx)
             .map(|bus| bus.reputation_generation())
             .unwrap_or(0);
-        let prev = self.seen_generation.load(Ordering::Acquire);
-        if current_gen != prev || (prev == 0 && self.store.entry_count() == 0) {
+        if self.store.needs_reload(current_gen) {
             if let Ok(loaded) = reload_index_from_db(&ctx.db, &self.store).await {
-                self.seen_generation.store(current_gen, Ordering::Release);
+                self.store.mark_loaded(current_gen);
                 tracing::debug!(
                     loaded,
                     generation = current_gen,

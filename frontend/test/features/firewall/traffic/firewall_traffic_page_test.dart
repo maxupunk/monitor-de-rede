@@ -8,6 +8,7 @@ import 'package:netmonitor_app/core/realtime/sse_service.dart';
 import 'package:netmonitor_app/features/firewall/models/firewall_models.dart';
 import 'package:netmonitor_app/features/firewall/providers/firewall_providers.dart';
 import 'package:netmonitor_app/features/firewall/traffic/firewall_traffic_canvas.dart';
+import 'package:netmonitor_app/features/firewall/traffic/firewall_traffic_layout.dart';
 import 'package:netmonitor_app/features/firewall/traffic/firewall_traffic_page.dart';
 import 'package:netmonitor_app/features/firewall/traffic/firewall_traffic_table.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
@@ -420,6 +421,53 @@ void main() {
       await tester.tap(find.text('Ver conexões completas'));
       await tester.pumpAndSettle();
       expect(traffic.fetchedEndpoints, contains('connections'));
+    },
+  );
+
+  testWidgets(
+    'FT-01: hit-test no FirewallTrafficCanvas funciona após 2x zoom (+) sem dupla transformação',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final snap = _buildSnapshot(geoip: true);
+      TrafficPositionedNode? tappedNode;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light(),
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.all(16),
+              child: FirewallTrafficCanvas(
+                snapshot: snap,
+                visibleFlows: snap.flows,
+                manualReduceMotion: true,
+                onSelectNode: (n) => tappedNode = n,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 2x zoom (+) (scale = 1.44): DMZ fica longe do pivô (x=826 -> ~915), dentro da viewport.
+      final zoomInBtn = find.byTooltip('Aproximar zoom (+)');
+      await tester.tap(zoomInBtn);
+      await tester.pump();
+      await tester.tap(zoomInBtn);
+      await tester.pump();
+
+      final dmzSemantics = find.byWidgetPredicate(
+        (w) => w is Semantics && (w.properties.label?.contains('DMZ') ?? false),
+      );
+      expect(dmzSemantics, findsOneWidget);
+      await tester.tap(dmzSemantics, warnIfMissed: false);
+      await tester.pump();
+
+      expect(tappedNode?.id, 'zone:dmz');
     },
   );
 }

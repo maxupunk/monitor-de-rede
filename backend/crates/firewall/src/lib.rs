@@ -53,3 +53,33 @@ pub fn retention_jobs() -> Vec<Arc<dyn RetentionJob>> {
 pub fn ai_tools() -> Vec<Box<dyn AiToolHandler>> {
     ai::tools()
 }
+
+/// Cards de dashboard do módulo Firewall (`Area::Core`, ADR 036).
+///
+/// Nasce oculto no layout padrão (`DefaultPlacement::Hidden`), disponível a
+/// um clique na edição do Dashboard e no catálogo `GET /api/dashboard/catalog`.
+#[must_use]
+pub fn widgets() -> Vec<netmonitor_core::dashboard::WidgetSpec> {
+    use netmonitor_core::{
+        areas::Area,
+        dashboard::{
+            DashboardWidgetSize::Half, DashboardWidgetType, DefaultPlacement::Hidden,
+            WidgetCategory::Summary, WidgetSpec,
+        },
+    };
+    vec![WidgetSpec {
+        widget_type: DashboardWidgetType::new("firewall_summary"),
+        area: Area::Core,
+        order: 180,
+        title: "Resumo do Firewall",
+        description:
+            "Alvos gerenciados, estado de sincronização, bloqueios rápidos e ameaças em aberto.",
+        category: Summary,
+        icon: "mdi-shield-check-outline",
+        multiple: false,
+        default_size: Half,
+        config_keys: &[],
+        compatible_resources: &[],
+        default_placement: Hidden,
+    }]
+}

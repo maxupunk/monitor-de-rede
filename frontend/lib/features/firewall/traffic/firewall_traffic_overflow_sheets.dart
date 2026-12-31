@@ -434,11 +434,12 @@ class _RuleHitsSheetBodyState extends ConsumerState<_RuleHitsSheetBody> {
   @override
   void initState() {
     super.initState();
-    Future<void>.microtask(
-      () => ref
+    Future<void>.microtask(() {
+      if (!mounted) return;
+      ref
           .read(firewallTrafficProvider.notifier)
-          .fetchRuleHits(widget.targetId, days: 14),
-    );
+          .fetchRuleHits(widget.targetId, days: 14);
+    });
   }
 
   @override

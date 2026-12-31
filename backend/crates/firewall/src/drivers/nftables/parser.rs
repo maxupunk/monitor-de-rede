@@ -417,6 +417,58 @@ pub fn parse_observed_snapshot(raw: &RawObservedSnapshot) -> AppResult<ObservedS
     })
 }
 
+/// Contadores cumulativos de vereditos (`drop`/`reject`/`invalid`) extraídos
+/// da tabela gerenciada `inet netmonitor_fw`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerdictCounters {
+    pub dropped_packets: u64,
+    pub rejected_packets: u64,
+    pub invalid_packets: u64,
+}
+
+/// Extrai contadores cumulativos de `drop`, `reject` e `drop_invalid` na tabela
+/// gerenciada `inet netmonitor_fw`.
+#[must_use]
+pub fn extract_verdict_counters(doc: &ParsedNftDocument) -> VerdictCounters {
+    let mut out = VerdictCounters::default();
+    for rule in &doc.rules {
+        if rule.family != "inet" || rule.table != "netmonitor_fw" {
+            continue;
+        }
+        let mut packets = None;
+        let mut is_drop = false;
+        let mut is_reject = false;
+        for expr in &rule.expr {
+            if let Some(counter) = expr.get("counter").and_then(Value::as_object) {
+                packets = Some(counter.get("packets").and_then(Value::as_u64).unwrap_or(0));
+            }
+            if expr.get("drop").is_some() {
+                is_drop = true;
+            }
+            if expr.get("reject").is_some() {
+                is_reject = true;
+            }
+        }
+        let Some(pkts) = packets else {
+            continue;
+        };
+        if is_reject {
+            out.rejected_packets = out.rejected_packets.saturating_add(pkts);
+        } else if is_drop {
+            out.dropped_packets = out.dropped_packets.saturating_add(pkts);
+            if rule
+                .comment
+                .as_deref()
+                .is_some_and(|c| c.contains("drop_invalid"))
+            {
+                out.invalid_packets = out.invalid_packets.saturating_add(pkts);
+            }
+        }
+    }
+    out
+}
+
 /// Extrai contadores (`packets`, `bytes`) de todas as regras marcadas com `comment "nm:..."`.
 #[must_use]
 pub fn extract_rule_counters(doc: &ParsedNftDocument) -> Vec<RuleCounter> {

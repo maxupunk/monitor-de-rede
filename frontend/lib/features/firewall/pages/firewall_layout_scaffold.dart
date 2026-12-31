@@ -8,6 +8,7 @@ import 'package:netmonitor_app/features/firewall/models/firewall_models.dart';
 import 'package:netmonitor_app/features/firewall/providers/firewall_providers.dart';
 import 'package:netmonitor_app/features/firewall/widgets/firewall_add_target_sheet.dart';
 import 'package:netmonitor_app/features/firewall/widgets/firewall_commit_confirm_banner.dart';
+import 'package:netmonitor_app/shared/device_access/device_access.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -106,7 +107,19 @@ class _FirewallLayoutScaffoldState
         }
         final currentQuery = widget.targetQueryParam;
         if (currentQuery != '${resolved.id}') {
-          context.go('${widget.activeTab.path}?target=${resolved.id}');
+          final router = GoRouter.maybeOf(context);
+          if (router != null) {
+            final currentUri = router.routeInformationProvider.value.uri;
+            final mergedParams = Map<String, String>.of(
+              currentUri.queryParameters,
+            )..['target'] = '${resolved.id}';
+            context.go(
+              Uri(
+                path: widget.activeTab.path,
+                queryParameters: mergedParams,
+              ).toString(),
+            );
+          }
         }
       }
     } else if (requested == null && widget.targetQueryParam == null) {
@@ -149,10 +162,21 @@ class _FirewallLayoutScaffoldState
   Future<void> _confirmTx(FirewallTargetSummary target) async {
     final tx = target.pendingTx;
     if (tx == null) return;
-    final ok = await ref
-        .read(firewallRulesetProvider.notifier)
-        .confirmTransaction(target.id, tx.transactionId);
-    if (!mounted) return;
+    final ok = await withDeviceAccess<bool>(
+      context: context,
+      ref: ref,
+      fallbackDeviceId: target.deviceId,
+      deviceName: target.name,
+      actionLabel: 'Confirmar alterações de firewall',
+      action: () => ref
+          .read(firewallRulesetProvider.notifier)
+          .confirmTransaction(
+            target.id,
+            tx.transactionId,
+            rethrowMissingCredential: true,
+          ),
+    );
+    if (!mounted || ok == null) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -178,10 +202,21 @@ class _FirewallLayoutScaffoldState
       tone: SemanticTone.error,
     );
     if (!mounted || !confirmed) return;
-    final ok = await ref
-        .read(firewallRulesetProvider.notifier)
-        .rollbackTransaction(target.id, tx.transactionId);
-    if (!mounted) return;
+    final ok = await withDeviceAccess<bool>(
+      context: context,
+      ref: ref,
+      fallbackDeviceId: target.deviceId,
+      deviceName: target.name,
+      actionLabel: 'Reverter alterações de firewall',
+      action: () => ref
+          .read(firewallRulesetProvider.notifier)
+          .rollbackTransaction(
+            target.id,
+            tx.transactionId,
+            rethrowMissingCredential: true,
+          ),
+    );
+    if (!mounted || ok == null) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -277,12 +312,7 @@ class _FirewallLayoutScaffoldState
             compact: true,
           );
 
-    final pendingTargets = widget.activeTab.requiresSingleTarget
-        ? <FirewallTargetSummary>[
-            if (targetsState.selectedTarget?.pendingTx != null)
-              targetsState.selectedTarget!,
-          ]
-        : targetsState.pendingConfirmTargets;
+    final pendingTargets = targetsState.pendingConfirmTargets;
 
     final tabs = FirewallTab.values
         .map(
@@ -297,148 +327,153 @@ class _FirewallLayoutScaffoldState
         )
         .toList(growable: false);
 
-    return CustomScrollView(
-      slivers: <Widget>[
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              0,
-              isCompact ? 2 : 4,
-              0,
-              isCompact ? 6 : 8,
-            ),
-            child: isCompact
-                ? Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Row(
-                        children: <Widget>[
-                          Text(
-                            'Firewall',
-                            style: context.textTheme.titleLarge?.copyWith(
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                          const Spacer(),
-                          if (isAdmin)
-                            FilledButton.icon(
-                              onPressed: _openAddTarget,
-                              icon: const Icon(Icons.add, size: 18),
-                              label: const Text('Adicionar'),
-                            ),
-                        ],
-                      ),
-                      if (roleBadge != null) ...<Widget>[
-                        const SizedBox(height: 6),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: roleBadge,
-                        ),
-                      ],
-                      if (targetDropdown != null) ...<Widget>[
-                        const SizedBox(height: 8),
+    return Material(
+      type: MaterialType.transparency,
+      child: CustomScrollView(
+        slivers: <Widget>[
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                0,
+                isCompact ? 2 : 4,
+                0,
+                isCompact ? 6 : 8,
+              ),
+              child: isCompact
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
                         Row(
-                          children: <Widget>[
-                            Expanded(child: targetDropdown),
-                            const SizedBox(width: 8),
-                            IconButton.filledTonal(
-                              tooltip: 'Atualizar',
-                              onPressed: targetsState.loading
-                                  ? null
-                                  : () => ref
-                                        .read(firewallTargetsProvider.notifier)
-                                        .fetchTargets(
-                                          preferredTargetId:
-                                              targetsState.selectedTargetId,
-                                        ),
-                              icon: const Icon(Icons.refresh, size: 20),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ],
-                  )
-                : Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: <Widget>[
-                      Expanded(
-                        child: Wrap(
-                          spacing: 10,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: <Widget>[
                             Text(
                               'Firewall',
-                              style: context.textTheme.headlineSmall?.copyWith(
+                              style: context.textTheme.titleLarge?.copyWith(
                                 fontWeight: FontWeight.w800,
                               ),
                             ),
-                            ?roleBadge,
+                            const Spacer(),
+                            if (isAdmin)
+                              FilledButton.icon(
+                                onPressed: _openAddTarget,
+                                icon: const Icon(Icons.add, size: 18),
+                                label: const Text('Adicionar'),
+                              ),
                           ],
                         ),
-                      ),
-                      if (targetDropdown != null) ...<Widget>[
-                        SizedBox(width: 280, child: targetDropdown),
-                        const SizedBox(width: 8),
+                        if (roleBadge != null) ...<Widget>[
+                          const SizedBox(height: 6),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: roleBadge,
+                          ),
+                        ],
+                        if (targetDropdown != null) ...<Widget>[
+                          const SizedBox(height: 8),
+                          Row(
+                            children: <Widget>[
+                              Expanded(child: targetDropdown),
+                              const SizedBox(width: 8),
+                              IconButton.filledTonal(
+                                tooltip: 'Atualizar',
+                                onPressed: targetsState.loading
+                                    ? null
+                                    : () => ref
+                                          .read(
+                                            firewallTargetsProvider.notifier,
+                                          )
+                                          .fetchTargets(
+                                            preferredTargetId:
+                                                targetsState.selectedTargetId,
+                                          ),
+                                icon: const Icon(Icons.refresh, size: 20),
+                              ),
+                            ],
+                          ),
+                        ],
                       ],
-                      IconButton.filledTonal(
-                        tooltip: 'Atualizar alvos',
-                        onPressed: targetsState.loading
-                            ? null
-                            : () => ref
-                                  .read(firewallTargetsProvider.notifier)
-                                  .fetchTargets(
-                                    preferredTargetId:
-                                        targetsState.selectedTargetId,
-                                  ),
-                        icon: const Icon(Icons.refresh, size: 20),
-                      ),
-                      if (isAdmin) ...<Widget>[
-                        const SizedBox(width: 8),
-                        FilledButton.icon(
-                          onPressed: _openAddTarget,
-                          icon: const Icon(Icons.add, size: 18),
-                          label: const Text('Adicionar alvo'),
+                    )
+                  : Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: <Widget>[
+                        Expanded(
+                          child: Wrap(
+                            spacing: 10,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: <Widget>[
+                              Text(
+                                'Firewall',
+                                style: context.textTheme.headlineSmall
+                                    ?.copyWith(fontWeight: FontWeight.w800),
+                              ),
+                              ?roleBadge,
+                            ],
+                          ),
                         ),
+                        if (targetDropdown != null) ...<Widget>[
+                          SizedBox(width: 280, child: targetDropdown),
+                          const SizedBox(width: 8),
+                        ],
+                        IconButton.filledTonal(
+                          tooltip: 'Atualizar alvos',
+                          onPressed: targetsState.loading
+                              ? null
+                              : () => ref
+                                    .read(firewallTargetsProvider.notifier)
+                                    .fetchTargets(
+                                      preferredTargetId:
+                                          targetsState.selectedTargetId,
+                                    ),
+                          icon: const Icon(Icons.refresh, size: 20),
+                        ),
+                        if (isAdmin) ...<Widget>[
+                          const SizedBox(width: 8),
+                          FilledButton.icon(
+                            onPressed: _openAddTarget,
+                            icon: const Icon(Icons.add, size: 18),
+                            label: const Text('Adicionar alvo'),
+                          ),
+                        ],
                       ],
-                    ],
-                  ),
-          ),
-        ),
-        AppTabBar.pinned(
-          tabs: tabs,
-          selectedIndex: FirewallTab.values.indexOf(widget.activeTab),
-          onSelected: (index) => _navigateTab(FirewallTab.values[index]),
-        ),
-        if (pendingTargets.isNotEmpty)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.only(top: 12),
-              child: Column(
-                children: <Widget>[
-                  for (final pt in pendingTargets) ...<Widget>[
-                    FirewallCommitConfirmBanner(
-                      targetName: pt.name,
-                      pendingTx: pt.pendingTx!,
-                      canManage: isAdmin && pt.canApply,
-                      busy: ref
-                          .watch(firewallRulesetProvider)
-                          .forTarget(pt.id)
-                          .applying,
-                      onConfirm: () => _confirmTx(pt),
-                      onRollback: () => _rollbackTx(pt),
                     ),
-                    const SizedBox(height: 8),
-                  ],
-                ],
-              ),
             ),
           ),
-        SliverPadding(
-          padding: const EdgeInsets.only(top: 14, bottom: 28),
-          sliver: SliverToBoxAdapter(child: widget.child),
-        ),
-      ],
+          AppTabBar.pinned(
+            tabs: tabs,
+            selectedIndex: FirewallTab.values.indexOf(widget.activeTab),
+            onSelected: (index) => _navigateTab(FirewallTab.values[index]),
+          ),
+          if (pendingTargets.isNotEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Column(
+                  children: <Widget>[
+                    for (final pt in pendingTargets) ...<Widget>[
+                      FirewallCommitConfirmBanner(
+                        key: ValueKey<String>(pt.pendingTx!.transactionId),
+                        targetName: pt.name,
+                        pendingTx: pt.pendingTx!,
+                        canManage: isAdmin && pt.canApply,
+                        busy: ref
+                            .watch(firewallRulesetProvider)
+                            .forTarget(pt.id)
+                            .applying,
+                        onConfirm: () => _confirmTx(pt),
+                        onRollback: () => _rollbackTx(pt),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          SliverPadding(
+            padding: const EdgeInsets.only(top: 14, bottom: 28),
+            sliver: SliverToBoxAdapter(child: widget.child),
+          ),
+        ],
+      ),
     );
   }
 }

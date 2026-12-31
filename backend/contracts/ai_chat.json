@@ -2185,7 +2185,8 @@
                           "bandwidth_vs_latency",
                           "cpu_usage",
                           "ram_usage",
-                          "binary_status"
+                          "binary_status",
+                          "firewall_summary"
                         ],
                         "type": "string"
                       }

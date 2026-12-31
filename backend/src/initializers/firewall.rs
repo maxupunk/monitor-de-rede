@@ -56,12 +56,38 @@ impl Initializer for FirewallInitializer {
             tracing::warn!(%error, "não foi possível carregar índice de reputação do firewall");
         }
 
+        // Publica o snapshot inicial dos alvos no barramento global (AGENTS.md §9)
+        // para que novas conexões SSE já recebam `firewall:snapshot` sem depender
+        // de uma mutação prévia.
+        match netmonitor_firewall::services::targets::list_targets(ctx, true, chrono::Utc::now())
+            .await
+        {
+            Ok(all) => netmonitor_firewall::services::sse::publish_snapshot(ctx, all),
+            Err(error) => {
+                tracing::warn!(%error, "não foi possível publicar snapshot inicial do firewall");
+            }
+        }
+
         let Some(traffic_service) = FirewallTrafficService::from_context(ctx) else {
             tracing::warn!(
                 "FirewallTrafficService não instalado; inicialização de tráfego ignorada"
             );
             return Ok(());
         };
+
+        // Hidrata `FirewallTrafficMemory` (alvos, dispositivos, probes, exportadores
+        // NetFlow/syslog e ruleset efetivo) antes de ligar coletores e live SSE.
+        match traffic_service.sync_targets_from_db(&ctx.db).await {
+            Ok(synced) => {
+                tracing::debug!(
+                    targets = synced,
+                    "memória de tráfego do firewall hidratada no boot"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "não foi possível hidratar alvos de tráfego do firewall no boot");
+            }
+        }
 
         // Carrega preferência de GeoIP do banco (ligado por padrão, ADR 036 / #45).
         traffic::init_geoip_setting(ctx, &traffic_service).await;

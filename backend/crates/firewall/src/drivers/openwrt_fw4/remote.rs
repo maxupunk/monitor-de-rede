@@ -4,7 +4,7 @@
 //! `DeviceAccess::exec_ssh(device_id, ...)` (chave dedicada Dropbear + TOFU,
 //! ADR 016); em testes unitários recebe um `FakeSshExecutor`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use chrono::{Duration, Utc};
@@ -26,11 +26,12 @@ use crate::{
 
 use super::{
     parser::{
-        parse_openwrt_release, AUX_FW4_BINARIES, AUX_NET_DUMP, AUX_NFT_FW4, AUX_PENDING_TX,
-        AUX_RELEASE, AUX_UCI_CHANGES, AUX_UCI_NETWORK,
+        parse_openwrt_release, parse_uci_show, AUX_FW4_BINARIES, AUX_NET_DUMP, AUX_NFT_FW4,
+        AUX_PENDING_TX, AUX_RELEASE, AUX_UCI_CHANGES, AUX_UCI_NETWORK,
     },
     uci::{
-        LOADFILE_DIR, NFT_FW4_TABLE, QB_IN_V4, QB_IN_V6, QB_OUT_V4, QB_OUT_V6, SETS_LOADFILE_DIR,
+        compute_managed_state_hash, LOADFILE_DIR, NFT_FW4_TABLE, QB_IN_V4, QB_IN_V6, QB_OUT_V4,
+        QB_OUT_V6, SETS_LOADFILE_DIR,
     },
 };
 
@@ -39,6 +40,14 @@ const SSH_MUTATION_TIMEOUT_MS: u64 = 25_000;
 const PERSISTENT_QUICK_BLOCK_MIN_TTL_SECS: u32 = 86_400; // 24 h
 const UCI_HEREDOC_MARKER: &str = "__NM_UCI_EOF__";
 const LOADFILE_HEREDOC_MARKER: &str = "__NM_LF_EOF__";
+
+/// Coleta leve somente-leitura para validar trava otimista (`base_state_hash`)
+/// e ausência de alterações UCI pendentes imediatamente antes do `apply`.
+const OPENWRT_PREFLIGHT_HASH_COMMAND: &str = concat!(
+    "printf '===UCI_CHANGES===\\n'; uci changes firewall 2>/dev/null; ",
+    "printf '===FILE_HASH===\\n'; sha256sum /etc/config/firewall 2>/dev/null | awk '{print $1}'; ",
+    "printf '===UCI_FIREWALL===\\n'; uci -X show firewall 2>/dev/null"
+);
 
 /// Comando POSIX estritamente somente-leitura para coleta completa em uma chamada SSH.
 pub const OPENWRT_INSPECT_COMMAND: &str = concat!(
@@ -208,12 +217,23 @@ pub async fn apply_remote(
     let ssh = require_ssh(target)?;
     let tx_id = Uuid::new_v4();
 
+    // Trava otimista no roteador: valida `plan.base_state_hash` contra o estado
+    // UCI comitado vivo antes de qualquer mutação para impedir sobrescrita
+    // silenciosa de alterações feitas via LuCI/SSH entre `plan` e `apply`.
+    let expected_file_sha256 = verify_live_base_state_hash(ssh, &plan.base_state_hash).await?;
+
     let (timeout_secs, auto_rollback_armed) = match mode {
         ApplyMode::CommitConfirm { timeout_secs } => (Some(timeout_secs.clamp(15, 300)), true),
         ApplyMode::Immediate => (None, false),
     };
 
-    let cmd = build_apply_command(tx_id, &uci_batch, &loadfiles, timeout_secs)?;
+    let cmd = build_apply_command_with_file_guard(
+        tx_id,
+        &uci_batch,
+        &loadfiles,
+        timeout_secs,
+        expected_file_sha256.as_deref(),
+    )?;
     let out = ssh.exec(&cmd, SSH_MUTATION_TIMEOUT_MS).await?;
 
     if out.stderr.contains("NM_ERR:uncommitted_uci_changes")
@@ -221,6 +241,13 @@ pub async fn apply_remote(
     {
         return Err(AppError::conflict(
             "Alterações UCI não commitadas detectadas no roteador OpenWrt.",
+        ));
+    }
+    if out.stderr.contains("NM_ERR:state_hash_mismatch")
+        || out.stdout.contains("NM_ERR:state_hash_mismatch")
+    {
+        return Err(AppError::conflict(
+            "O arquivo /etc/config/firewall foi alterado no roteador durante o apply. Reinspecione e tente novamente.",
         ));
     }
     if out.exit_code.unwrap_or(0) != 0 {
@@ -461,11 +488,69 @@ pub fn build_dry_run_command(uci_batch: &str) -> AppResult<String> {
     ))
 }
 
+async fn verify_live_base_state_hash(
+    ssh: &dyn SshExecutor,
+    expected_base_hash: &str,
+) -> AppResult<Option<String>> {
+    let trimmed = expected_base_hash.trim();
+    if trimmed.is_empty() || trimmed == "initial" {
+        return Ok(None);
+    }
+
+    let out = ssh
+        .exec(OPENWRT_PREFLIGHT_HASH_COMMAND, SSH_INSPECT_TIMEOUT_MS)
+        .await?;
+    if out.exit_code.unwrap_or(0) != 0 {
+        return Err(AppError::business_rule(format!(
+            "Falha ao verificar estado UCI vivo antes do apply: {}",
+            out.stderr.trim()
+        )));
+    }
+
+    let sections = split_delimited_sections(&out.stdout);
+    if sections
+        .get("UCI_CHANGES")
+        .is_some_and(|changes| !changes.trim().is_empty())
+    {
+        return Err(AppError::conflict(
+            "Alterações UCI não commitadas detectadas no roteador OpenWrt.",
+        ));
+    }
+
+    let live_uci = sections
+        .get("UCI_FIREWALL")
+        .map(String::as_str)
+        .unwrap_or("");
+    let live_doc = parse_uci_show(live_uci);
+    let live_hash = compute_managed_state_hash(&live_doc, &BTreeSet::new());
+    if live_hash != trimmed {
+        return Err(AppError::conflict(format!(
+            "Drift detectado no roteador OpenWrt antes do apply (esperado {trimmed}, observado {live_hash}). Reinspecione e gere um novo plano."
+        )));
+    }
+
+    let file_hash = sections
+        .get("FILE_HASH")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
+    Ok(file_hash)
+}
+
 pub fn build_apply_command(
     tx_id: Uuid,
     uci_batch: &str,
     loadfiles: &[(String, String)],
     confirm_timeout_secs: Option<u32>,
+) -> AppResult<String> {
+    build_apply_command_with_file_guard(tx_id, uci_batch, loadfiles, confirm_timeout_secs, None)
+}
+
+fn build_apply_command_with_file_guard(
+    tx_id: Uuid,
+    uci_batch: &str,
+    loadfiles: &[(String, String)],
+    confirm_timeout_secs: Option<u32>,
+    expected_file_sha256: Option<&str>,
 ) -> AppResult<String> {
     let safe_batch = validate_uci_batch_for_heredoc(uci_batch)?;
     let validated_loadfiles: Vec<(String, String)> = loadfiles
@@ -479,6 +564,16 @@ pub fn build_apply_command(
     script.push_str(
         "[ -z \"$(uci changes firewall)\" ] || { echo 'NM_ERR:uncommitted_uci_changes' >&2; exit 2; }\n",
     );
+    if let Some(file_sha) = expected_file_sha256 {
+        if file_sha.len() == 64 && file_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            script.push_str(&format!(
+                "if command -v sha256sum >/dev/null 2>&1; then \
+                   [ \"$(sha256sum /etc/config/firewall 2>/dev/null | awk '{{print $1}}')\" = '{file_sha}' ] || \
+                   {{ echo 'NM_ERR:state_hash_mismatch' >&2; exit 3; }}; \
+                 fi\n"
+            ));
+        }
+    }
     script.push_str(&format!(
         "mkdir -p {LOADFILE_DIR} {SETS_LOADFILE_DIR} {tx_dir}\n"
     ));
@@ -584,7 +679,7 @@ pub fn build_quick_block_command(
     } else {
         let elem = match timeout_secs {
             Some(secs) => format!("{cidr} timeout {secs}s"),
-            None => format!("{cidr} timeout 0s"),
+            None => cidr.to_owned(),
         };
         lines.push(format!(
             "nft add element {NFT_FW4_TABLE} {set_name} '{{ {elem} }}'"

@@ -574,9 +574,15 @@ FirewallTrafficLayout buildFirewallTrafficLayout({
   };
 
   final positioned = <TrafficPositionedNode>[];
-  final positionedById = <String, TrafficPositionedNode>{};
+  final sourceById = <String, TrafficPositionedNode>{};
+  final zoneById = <String, TrafficPositionedNode>{};
+  final destById = <String, TrafficPositionedNode>{};
 
-  void layoutColumn(TrafficColumnKind col, List<_NodeBucket> items) {
+  void layoutColumn(
+    TrafficColumnKind col,
+    List<_NodeBucket> items,
+    Map<String, TrafficPositionedNode> targetIndex,
+  ) {
     if (items.isEmpty) return;
     final totalH =
         items.length * nodeHeight + math.max(0, items.length - 1) * nodeGapY;
@@ -609,13 +615,13 @@ FirewallTrafficLayout buildFirewallTrafficLayout({
         sourceNode: item.sourceNode,
       );
       positioned.add(node);
-      positionedById[node.id] = node;
+      targetIndex[node.id] = node;
     }
   }
 
-  layoutColumn(TrafficColumnKind.sources, trimmedCol1);
-  layoutColumn(TrafficColumnKind.zones, trimmedCol3);
-  layoutColumn(TrafficColumnKind.destinations, trimmedCol4);
+  layoutColumn(TrafficColumnKind.sources, trimmedCol1, sourceById);
+  layoutColumn(TrafficColumnKind.zones, trimmedCol3, zoneById);
+  layoutColumn(TrafficColumnKind.destinations, trimmedCol4, destById);
 
   // Coluna 2: Borda / Firewall + Barreira de Bloqueio (sempre visível quando há bloqueios).
   final edgeId = edgeSourceNode?.id ?? 'edge:${snapshot.targetId}';
@@ -648,7 +654,6 @@ FirewallTrafficLayout buildFirewallTrafficLayout({
     sourceNode: edgeSourceNode,
   );
   positioned.add(edgeNode);
-  positionedById[edgeNode.id] = edgeNode;
 
   TrafficPositionedNode? barrierNode;
   if (hasBlockedFlow) {
@@ -668,7 +673,6 @@ FirewallTrafficLayout buildFirewallTrafficLayout({
       isBarrier: true,
     );
     positioned.add(barrierNode);
-    positionedById[barrierNode.id] = barrierNode;
   }
 
   // Gera geometria Bézier para cada fluxo visível.
@@ -678,7 +682,7 @@ FirewallTrafficLayout buildFirewallTrafficLayout({
   for (final flow in visibleFlows) {
     final route = flowRouteMap[flow.id];
     if (route == null) continue;
-    final srcNode = positionedById[route.srcId];
+    final srcNode = sourceById[route.srcId];
     if (srcNode == null) continue;
 
     final effectiveFlow =
@@ -738,10 +742,8 @@ FirewallTrafficLayout buildFirewallTrafficLayout({
     final segments = <TrafficBezierSegment>[
       _bezierBetween(srcNode.rightAnchor, edgeNode.leftAnchor),
     ];
-    final zoneNode = route.zoneId != null
-        ? positionedById[route.zoneId!]
-        : null;
-    final dstNode = positionedById[route.dstId];
+    final zoneNode = route.zoneId != null ? zoneById[route.zoneId!] : null;
+    final dstNode = destById[route.dstId];
 
     if (zoneNode != null) {
       segments.add(_bezierBetween(edgeNode.rightAnchor, zoneNode.leftAnchor));
@@ -771,6 +773,34 @@ FirewallTrafficLayout buildFirewallTrafficLayout({
     edges: List<TrafficEdgeGeometry>.unmodifiable(edges),
     barrierNode: barrierNode,
   );
+}
+
+/// Verifica se um fluxo está associado a um nó posicionado no canvas,
+/// cobrindo nós sintéticos `internet:<CC>`, zonas, borda (`edge`) e barreira.
+bool doesFlowMatchTrafficNode(
+  FirewallTrafficFlow flow,
+  TrafficPositionedNode node,
+) {
+  if (node.isBarrier) return flow.isBlocked;
+  if (node.kind == 'edge') return !flow.isBlocked;
+  if (node.kind == 'zone') {
+    final z = node.id.replaceFirst('zone:', '').toLowerCase();
+    return flow.srcZone?.toLowerCase() == z || flow.dstZone?.toLowerCase() == z;
+  }
+  if (node.id.startsWith('internet:')) {
+    final cc = node.id.substring('internet:'.length).toUpperCase();
+    return (flow.srcNodeId == 'internet' || flow.dstNodeId == 'internet') &&
+        flow.country?.toUpperCase() == cc;
+  }
+  if (node.column == TrafficColumnKind.sources) {
+    return flow.srcNodeId == node.id ||
+        (node.ip != null && node.ip!.isNotEmpty && flow.srcIp == node.ip);
+  }
+  if (node.column == TrafficColumnKind.destinations) {
+    return flow.dstNodeId == node.id ||
+        (node.ip != null && node.ip!.isNotEmpty && flow.dstIp == node.ip);
+  }
+  return flow.srcNodeId == node.id || flow.dstNodeId == node.id;
 }
 
 TrafficBezierSegment _bezierBetween(Offset start, Offset end) {

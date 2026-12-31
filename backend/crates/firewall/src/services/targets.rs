@@ -9,7 +9,7 @@ use agent_protocol::firewall::FirewallCall;
 use chrono::{DateTime, Utc};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
-    alerts::contracts::AlertStatus,
+    alerts::contracts::{AlertScopeKey, AlertStatus},
     devices::access::DeviceSshMode,
     models::_entities::{alert_events, devices, probes, sites},
     shared::{
@@ -45,6 +45,7 @@ use crate::{
             build_target_handle, inspect_agent_permission, parse_driver_kind, parse_target_kind,
         },
     },
+    traffic::FirewallTrafficService,
     views::{
         CreateTargetInput, FirewallImportResponse, FirewallInspectResponse, FirewallProbeReport,
         FirewallTargetDetail, FirewallTargetSummary, FirewallUnmanagedWarningView,
@@ -53,6 +54,43 @@ use crate::{
 };
 
 const PROBE_TIMEOUT_MS: u64 = 15_000;
+
+/// Sufixo canônico de escopo usado pelo detector `config_drift` (`firewall:config_drift:{id}:state`).
+pub const CONFIG_DRIFT_SCOPE_SUFFIX: &str = "state";
+
+/// Fecha eventual alerta aberto de `config_drift` para o alvo (DRY entre `apply` e `delete_target`).
+pub async fn close_drift_alert(ctx: &AppContext, target_id: i64, reason: &str) {
+    if let Some(central) = Central::from_context(ctx) {
+        let scope =
+            AlertScopeKey::firewall_threat("config_drift", target_id, CONFIG_DRIFT_SCOPE_SUFFIX);
+        let _ = central
+            .services()
+            .close_alert_scope(ctx, &scope, reason)
+            .await;
+    }
+}
+
+/// Sincroniza um alvo na `FirewallTrafficMemory` delegando ao helper único de
+/// `FirewallTrafficService` (`sync_target_from_db`, DRY com hidratação de boot).
+pub async fn sync_traffic_target(ctx: &AppContext, target: &firewall_targets::Model) {
+    let Some(traffic) = FirewallTrafficService::from_context(ctx) else {
+        return;
+    };
+    if let Err(err) = traffic.sync_target_from_db(&ctx.db, target.id).await {
+        tracing::warn!(
+            target_id = target.id,
+            %err,
+            "falha ao sincronizar alvo de firewall na memória de tráfego"
+        );
+    }
+}
+
+/// Remove um alvo excluído da `FirewallTrafficMemory`.
+pub fn remove_traffic_target(ctx: &AppContext, target_id: i64) {
+    if let Some(traffic) = FirewallTrafficService::from_context(ctx) {
+        traffic.remove_target(target_id);
+    }
+}
 
 /// Valida a compatibilidade entre `TargetKind`, `DriverKind`, `probeId` e `deviceId`.
 fn validate_target_binding(input: &CreateTargetInput) -> AppResult<()> {
@@ -504,6 +542,8 @@ pub async fn create_target(
     .await?;
     txn.commit().await?;
 
+    sync_traffic_target(ctx, &inserted).await;
+
     let summary = build_summary(ctx, &inserted, true, now).await?;
     sse::publish_target_updated(ctx, summary.clone()).await;
     if let Ok(all) = list_targets(ctx, true, now).await {
@@ -562,6 +602,8 @@ pub async fn update_target(
     let updated = active.update(&txn).await?;
     txn.commit().await?;
 
+    sync_traffic_target(ctx, &updated).await;
+
     let summary = build_summary(ctx, &updated, true, now).await?;
     sse::publish_target_updated(ctx, summary.clone()).await;
     Ok(summary)
@@ -586,17 +628,10 @@ pub async fn delete_target(ctx: &AppContext, target_id: i64, now: DateTime<Utc>)
         .await?;
     txn.commit().await?;
 
+    remove_traffic_target(ctx, target_id);
+    crate::services::plan::forget_observed_snapshot(ctx, target_id);
     sse::forget_apply_progress(ctx, target_id);
-    if let Some(central) = Central::from_context(ctx) {
-        let _ = central
-            .services()
-            .close_alert_scope(
-                ctx,
-                &format!("firewall:config_drift:{target_id}:target"),
-                "Alvo de firewall removido",
-            )
-            .await;
-    }
+    close_drift_alert(ctx, target_id, "Alvo de firewall removido").await;
     if let Ok(all) = list_targets(ctx, true, now).await {
         sse::publish_snapshot(ctx, all);
     }
@@ -715,7 +750,11 @@ fn parse_linux_probe_report(
     let nft_available = raw
         .get("nftAvailable")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
+        .unwrap_or_else(|| {
+            raw.get("firewallBackendVersion")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|v| !v.trim().is_empty())
+        });
 
     let detected_managers: Vec<String> = raw
         .get("activeManagers")
@@ -790,26 +829,39 @@ pub async fn inspect_target(
 
     let raw = driver.inspect(&handle).await?;
     let mut observed = driver.parse_observed(&raw)?;
+    crate::services::plan::cache_observed_snapshot(
+        ctx,
+        target.id,
+        observed.clone(),
+        raw.environment.clone(),
+    );
 
     let applied = revisions::load_applied_revision(&ctx.db, &target).await?;
     let (drift_status, expected_info) = match &applied {
         Some((rev, applied_canonical)) => {
+            // Compara contra o hash específico do driver salvo no apply/confirm (`appliedStateHash`),
+            // nunca contra `rev.canonical_hash` (que é SHA-256 do JSON canônico).
+            let expected_state_hash = rev
+                .diff_summary_json
+                .as_ref()
+                .and_then(|v| v.get("appliedStateHash"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| target.observed_state_hash.clone())
+                .unwrap_or_else(|| rev.canonical_hash.clone());
             let diff = compute_drift_diff(
                 applied_canonical,
                 &observed.canonical,
-                &rev.canonical_hash,
+                &expected_state_hash,
                 &observed.state_hash,
             );
-            let drifted = diff.has_drift
-                || target
-                    .observed_state_hash
-                    .as_deref()
-                    .is_some_and(|prev| !prev.is_empty() && prev != observed.state_hash);
+            let drifted = diff.has_drift || expected_state_hash != observed.state_hash;
             observed.drift_diff = diff;
             (
                 if drifted { "drift" } else { "synced" },
                 Some((
-                    rev.canonical_hash.clone(),
+                    expected_state_hash,
                     applied_canonical.defaults.input,
                     applied_canonical.management_guard.enabled,
                 )),
@@ -890,6 +942,12 @@ pub async fn import_target(
 
     let raw = driver.inspect(&handle).await?;
     let observed = driver.parse_observed(&raw)?;
+    crate::services::plan::cache_observed_snapshot(
+        ctx,
+        target.id,
+        observed.clone(),
+        raw.environment.clone(),
+    );
     let guard: ManagementGuard =
         serde_json::from_value(target.management_guard_json.clone()).unwrap_or_default();
 
@@ -961,6 +1019,8 @@ pub async fn import_target(
         now,
     )
     .await;
+
+    sync_traffic_target(ctx, &updated).await;
 
     let summary = build_summary(ctx, &updated, true, now).await?;
     sse::publish_target_updated(ctx, summary).await;

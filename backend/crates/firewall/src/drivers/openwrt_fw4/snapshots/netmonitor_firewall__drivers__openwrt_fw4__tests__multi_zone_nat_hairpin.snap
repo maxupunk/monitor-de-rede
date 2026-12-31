@@ -49,7 +49,7 @@ set firewall.nm_qb_in_v4=ipset
 set firewall.nm_qb_in_v4.family='ipv4'
 set firewall.nm_qb_in_v4.loadfile='/etc/netmonitor/fw-qb-in-v4.txt'
 set firewall.nm_qb_in_v4.name='nm_qb_in_v4'
-set firewall.nm_qb_in_v4.timeout='86400'
+set firewall.nm_qb_in_v4.timeout='0'
 delete firewall.nm_qb_in_v4.match
 add_list firewall.nm_qb_in_v4.match='src_ip'
 
@@ -57,7 +57,7 @@ set firewall.nm_qb_out_v4=ipset
 set firewall.nm_qb_out_v4.family='ipv4'
 set firewall.nm_qb_out_v4.loadfile='/etc/netmonitor/fw-qb-out-v4.txt'
 set firewall.nm_qb_out_v4.name='nm_qb_out_v4'
-set firewall.nm_qb_out_v4.timeout='86400'
+set firewall.nm_qb_out_v4.timeout='0'
 delete firewall.nm_qb_out_v4.match
 add_list firewall.nm_qb_out_v4.match='dest_ip'
 
@@ -65,7 +65,7 @@ set firewall.nm_qb_in_v6=ipset
 set firewall.nm_qb_in_v6.family='ipv6'
 set firewall.nm_qb_in_v6.loadfile='/etc/netmonitor/fw-qb-in-v6.txt'
 set firewall.nm_qb_in_v6.name='nm_qb_in_v6'
-set firewall.nm_qb_in_v6.timeout='86400'
+set firewall.nm_qb_in_v6.timeout='0'
 delete firewall.nm_qb_in_v6.match
 add_list firewall.nm_qb_in_v6.match='src_ip'
 
@@ -73,7 +73,7 @@ set firewall.nm_qb_out_v6=ipset
 set firewall.nm_qb_out_v6.family='ipv6'
 set firewall.nm_qb_out_v6.loadfile='/etc/netmonitor/fw-qb-out-v6.txt'
 set firewall.nm_qb_out_v6.name='nm_qb_out_v6'
-set firewall.nm_qb_out_v6.timeout='86400'
+set firewall.nm_qb_out_v6.timeout='0'
 delete firewall.nm_qb_out_v6.match
 add_list firewall.nm_qb_out_v6.match='dest_ip'
 

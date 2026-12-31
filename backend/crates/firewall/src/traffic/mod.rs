@@ -21,8 +21,8 @@ pub mod syslog_observer;
 pub mod syslog_parser;
 
 pub use coordinator::{
-    desired_firewall_live_interval, init_geoip_setting, FirewallAgentTrafficDispatcher,
-    FirewallRemoteBackgroundRoutine, FirewallTrafficService,
+    desired_firewall_live_interval, init_geoip_setting, sync_target_from_db, sync_targets_from_db,
+    FirewallAgentTrafficDispatcher, FirewallRemoteBackgroundRoutine, FirewallTrafficService,
 };
 pub use geoip::GeoIpEnricher;
 pub use memory::FirewallTrafficMemory;

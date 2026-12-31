@@ -319,6 +319,38 @@ class FirewallAddressEntry {
   }
 }
 
+/// Faz o parse de uma lista textual (separada por vírgula ou quebra de linha)
+/// nos tipos exatos de `AddressEntry` aceitos pelo backend Rust
+/// (`mac`, `country`, `cidr`, `range`, `ip`, `fqdn`).
+List<FirewallAddressEntry> parseFirewallAddressEntries(String raw) {
+  final macRe = RegExp(r'^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$');
+  final countryRe = RegExp(r'^[A-Za-z]{2}$');
+  final rangeRe = RegExp(r'^[0-9a-fA-F:.]+-[0-9a-fA-F:.]+$');
+  final ipRe = RegExp(r'^[0-9a-fA-F:.]+$');
+  final out = <FirewallAddressEntry>[];
+  for (final token in raw.split(RegExp(r'[,\n]+'))) {
+    final v = token.trim();
+    if (v.isEmpty) continue;
+    final isMac = macRe.hasMatch(v);
+    final isCountry = countryRe.hasMatch(v);
+    final kind = isMac
+        ? 'mac'
+        : isCountry
+        ? 'country'
+        : v.contains('/')
+        ? 'cidr'
+        : rangeRe.hasMatch(v)
+        ? 'range'
+        : ipRe.hasMatch(v)
+        ? 'ip'
+        : 'fqdn';
+    out.add(
+      FirewallAddressEntry(kind: kind, value: isCountry ? v.toUpperCase() : v),
+    );
+  }
+  return out;
+}
+
 /// Grupo reutilizável de endereços (`AddressGroup`).
 @immutable
 class FirewallAddressGroup {

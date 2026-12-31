@@ -284,10 +284,16 @@ impl FirewallDriver for MikrotikRouterOsDriver {
         // 3. Executa o bloco :do { ... } on-error={ rollback } no RouterOS.
         let envelope = build_apply_envelope(tx_id, &artifact.content, uses_file_fallback);
         if let Err(err) = Self::exec_checked(ssh, &envelope, SSH_APPLY_TIMEOUT_MS).await {
-            // Melhor esforço para limpar scheduler se o on-error já reverteu.
-            let _ = ssh
-                .exec(&build_confirm_command(tx_id), SSH_QUICK_TIMEOUT_MS)
-                .await;
+            // Nunca destrói o watchdog via `confirm` se o apply falhou!
+            // Tenta rollback explícito (que só remove o scheduler após concluir a reversão);
+            // se o SSH ou o rollback falhar, deixa o watchdog local `nm-fw-wd-*` expirar
+            // e reverter autonomamente no roteador.
+            let _ = Self::exec_checked(
+                ssh,
+                &build_manual_rollback_command(tx_id),
+                SSH_APPLY_TIMEOUT_MS,
+            )
+            .await;
             return Err(err);
         }
 
@@ -297,9 +303,14 @@ impl FirewallDriver for MikrotikRouterOsDriver {
                 Self::exec_checked(ssh, &build_confirm_command(tx_id), SSH_QUICK_TIMEOUT_MS).await;
         }
 
-        // 4. Relê hash observado pós-aplicação.
-        let post_raw = Self::exec_checked(ssh, INSPECT_COMMAND, SSH_INSPECT_TIMEOUT_MS).await?;
-        let post_hash = compute_managed_state_hash(&parse_raw_sections(&post_raw));
+        // 4. Relê hash observado pós-aplicação (best-effort: após o apply ter tido sucesso,
+        // jamais descartar o `ApplyReceipt` com `transaction_id`, evitando deixar o roteador
+        // com watchdog armado sem `pending_tx_id` registrado na central).
+        let post_hash = match Self::exec_checked(ssh, INSPECT_COMMAND, SSH_INSPECT_TIMEOUT_MS).await
+        {
+            Ok(post_raw) => compute_managed_state_hash(&parse_raw_sections(&post_raw)),
+            Err(_) => plan.desired_hash.clone(),
+        };
 
         let now = Utc::now();
         let (confirm_deadline, remaining_secs, auto_rollback_armed) = match confirm_timeout_secs {

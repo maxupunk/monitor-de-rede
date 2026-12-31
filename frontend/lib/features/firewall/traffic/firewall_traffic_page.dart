@@ -74,6 +74,7 @@ class _FirewallTrafficPageState extends ConsumerState<FirewallTrafficPage> {
 
   String? _selectedFlowId;
   TrafficPositionedNode? _selectedNode;
+  int? _activeTargetId;
   int? _lastLoadedHistoryTargetId;
 
   @override
@@ -252,14 +253,7 @@ class _FirewallTrafficPageState extends ConsumerState<FirewallTrafficPage> {
     List<FirewallTrafficFlow> allFlows,
   ) {
     final related = allFlows
-        .where(
-          (f) =>
-              f.srcNodeId == node.id ||
-              f.dstNodeId == node.id ||
-              (node.isBarrier && f.isBlocked) ||
-              (f.srcZone != null && 'zone:${f.srcZone}' == node.id) ||
-              (f.dstZone != null && 'zone:${f.dstZone}' == node.id),
-        )
+        .where((f) => doesFlowMatchTrafficNode(f, node))
         .toList(growable: false);
 
     final isWide = MediaQuery.sizeOf(context).width >= 1100;
@@ -314,6 +308,15 @@ class _FirewallTrafficPageState extends ConsumerState<FirewallTrafficPage> {
           label: const Text('Ir para Visão Geral'),
         ),
       );
+    }
+
+    // Limpa seleção de nó/fluxo ao trocar de alvo para não exibir detalhe do alvo anterior.
+    final targetChanged =
+        _activeTargetId != null && _activeTargetId != target.id;
+    _activeTargetId = target.id;
+    if (targetChanged && (_selectedFlowId != null || _selectedNode != null)) {
+      _selectedFlowId = null;
+      _selectedNode = null;
     }
 
     // Recarrega histórico se o alvo mudou enquanto o usuário estava em janela histórica.
@@ -732,11 +735,10 @@ class _FirewallTrafficPageState extends ConsumerState<FirewallTrafficPage> {
                             ? const <FirewallTrafficFlow>[]
                             : filteredFlows
                                   .where(
-                                    (f) =>
-                                        f.srcNodeId == _selectedNode!.id ||
-                                        f.dstNodeId == _selectedNode!.id ||
-                                        (_selectedNode!.isBarrier &&
-                                            f.isBlocked),
+                                    (f) => doesFlowMatchTrafficNode(
+                                      f,
+                                      _selectedNode!,
+                                    ),
                                   )
                                   .toList(growable: false),
                         onClose: () => setState(() {

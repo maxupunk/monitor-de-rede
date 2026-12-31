@@ -330,6 +330,66 @@ impl GeoIpEnricher {
         info
     }
 
+    /// Retorna todos os prefixos CIDR (`IpNet`) pertencentes a um código ISO-2
+    /// de país (ex.: `"BR"`, `"CN"`) a partir da base DB-IP Lite carregada em RAM.
+    /// Útil para compilar regras `AddressEntry::Country` sem duplicar leitura de CSV.
+    #[must_use]
+    pub fn cidrs_for_country(&self, country_code: &str) -> Vec<ipnet::IpNet> {
+        let code = country_code.trim();
+        if code.len() != 2 {
+            return Vec::new();
+        }
+        let bytes = code.as_bytes();
+        let needle = [bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()];
+        let Ok(state) = self.inner.read() else {
+            return Vec::new();
+        };
+        if !state.enabled || !state.tables.is_loaded() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for range in &state.tables.countries_v4 {
+            if range.code == needle && range.start <= range.end {
+                push_v4_range_cidrs(range.start, range.end, &mut out);
+            }
+        }
+        for range in &state.tables.countries_v6 {
+            if range.code == needle && range.start <= range.end {
+                push_v6_range_cidrs(range.start, range.end, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Retorna os prefixos IPv4/IPv6 de um país (`iso2`) no formato
+    /// [`crate::driver::ResolvedCountryPrefixes`] esperado por `CompileContext::resolved_geoip`.
+    /// Devolve `None` quando o GeoIP está desabilitado ou sem base carregada em memória.
+    #[must_use]
+    pub fn prefixes_for_country(
+        &self,
+        iso2: &str,
+    ) -> Option<crate::driver::ResolvedCountryPrefixes> {
+        let code = iso2.trim();
+        if code.len() != 2 || !self.is_available() {
+            return None;
+        }
+        const MAX_PREFIXES_PER_FAMILY: usize = 100_000;
+        let mut ipv4 = Vec::new();
+        let mut ipv6 = Vec::new();
+        for net in self.cidrs_for_country(code) {
+            match net {
+                ipnet::IpNet::V4(v4) if ipv4.len() < MAX_PREFIXES_PER_FAMILY => {
+                    ipv4.push(v4.to_string());
+                }
+                ipnet::IpNet::V6(v6) if ipv6.len() < MAX_PREFIXES_PER_FAMILY => {
+                    ipv6.push(v6.to_string());
+                }
+                _ => {}
+            }
+        }
+        Some(crate::driver::ResolvedCountryPrefixes { ipv4, ipv6 })
+    }
+
     /// Sincroniza DB-IP Lite Country e ASN no líder (fail-open offline, anti-SSRF).
     pub async fn sync_now(&self, now: DateTime<Utc>) -> GeoIpStatusDto {
         if !self.is_enabled() {
@@ -776,6 +836,52 @@ fn sort_tables(tables: &mut GeoTables) {
     tables.asns_v6.sort_unstable_by_key(|r| r.start);
 }
 
+fn push_v4_range_cidrs(mut start: u32, end: u32, out: &mut Vec<ipnet::IpNet>) {
+    while start <= end {
+        let tz = start.trailing_zeros();
+        let remaining = u64::from(end) - u64::from(start) + 1;
+        let max_bits = 63 - remaining.leading_zeros();
+        let host_bits = tz.min(max_bits).min(32);
+        let prefix_len = (32 - host_bits) as u8;
+        if let Ok(net) = ipnet::Ipv4Net::new(Ipv4Addr::from(start), prefix_len) {
+            out.push(ipnet::IpNet::V4(net));
+        }
+        if host_bits == 32 {
+            break;
+        }
+        let step = 1_u32 << host_bits;
+        match start.checked_add(step) {
+            Some(next) => start = next,
+            None => break,
+        }
+    }
+}
+
+fn push_v6_range_cidrs(mut start: u128, end: u128, out: &mut Vec<ipnet::IpNet>) {
+    while start <= end {
+        let tz = start.trailing_zeros();
+        let max_bits = if start == 0 && end == u128::MAX {
+            128
+        } else {
+            let remaining = (end - start).saturating_add(1);
+            127 - remaining.leading_zeros()
+        };
+        let host_bits = tz.min(max_bits).min(128);
+        let prefix_len = (128 - host_bits) as u8;
+        if let Ok(net) = ipnet::Ipv6Net::new(Ipv6Addr::from(start), prefix_len) {
+            out.push(ipnet::IpNet::V6(net));
+        }
+        if host_bits == 128 {
+            break;
+        }
+        let step = 1_u128 << host_bits;
+        match start.checked_add(step) {
+            Some(next) => start = next,
+            None => break,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -878,5 +984,33 @@ mod tests {
             .expect("ip publico valido");
         assert_eq!(host, "1.1.1.1");
         assert_eq!(addrs.len(), 1);
+    }
+
+    #[test]
+    fn cidrs_for_country_converte_faixas_v4_e_v6_em_prefixos() {
+        let country_csv =
+            b"200.160.0.0,200.160.1.255,BR\n2801:80::,2801:80:ffff:ffff:ffff:ffff:ffff:ffff,BR\n";
+        let enricher = GeoIpEnricher::new(std::env::temp_dir(), true);
+        enricher
+            .load_csv_bytes(Some(country_csv), None)
+            .expect("carrega");
+        let cidrs = enricher.cidrs_for_country("br");
+        assert_eq!(
+            cidrs,
+            vec![
+                "200.160.0.0/23".parse::<ipnet::IpNet>().unwrap(),
+                "2801:80::/32".parse::<ipnet::IpNet>().unwrap(),
+            ]
+        );
+        assert!(enricher.cidrs_for_country("US").is_empty());
+
+        let resolved = enricher
+            .prefixes_for_country("BR")
+            .expect("geoip carregado");
+        assert_eq!(resolved.ipv4, vec!["200.160.0.0/23"]);
+        assert_eq!(resolved.ipv6, vec!["2801:80::/32"]);
+
+        enricher.set_enabled_in_memory(false);
+        assert!(enricher.prefixes_for_country("BR").is_none());
     }
 }

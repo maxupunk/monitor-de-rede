@@ -261,6 +261,7 @@ async fn poll_openwrt_one(
     let dt = if live { 5.0 } else { 60.0 };
     let fallback_bps = (fallback_bytes > 0).then(|| (fallback_bytes as f64 * 8.0) / dt);
 
+    memory.record_deltas(target_id, &deltas, geoip);
     memory.update_target_meta(
         target_id,
         TargetMetaUpdate {
@@ -271,7 +272,6 @@ async fn poll_openwrt_one(
             ..Default::default()
         },
     );
-    memory.record_deltas(target_id, &deltas, geoip);
 
     Ok(RemotePollOutcome {
         target_id,

@@ -51,12 +51,13 @@ class FirewallTargetCard extends StatelessWidget {
         tone: target.openThreatsCount > 0 ? SemanticTone.error : null,
         onPressed: onOpenAlerts,
       ),
-      ActionBarItem(
-        id: 'inspect',
-        label: 'Inspecionar agora',
-        icon: Icons.refresh,
-        onPressed: (target.isOnline && !busy) ? onInspect : null,
-      ),
+      if (canAdmin)
+        ActionBarItem(
+          id: 'inspect',
+          label: 'Inspecionar agora',
+          icon: Icons.refresh,
+          onPressed: (target.isOnline && !busy) ? onInspect : null,
+        ),
       if (canAdmin &&
           (target.status == FirewallTargetStatus.unmanaged ||
               target.status == FirewallTargetStatus.drift))
@@ -215,11 +216,7 @@ class FirewallTargetCard extends StatelessWidget {
           ] else if (target.unmanagedWarning != null) ...<Widget>[
             const SizedBox(height: 10),
             NestedPanel(
-              tone: target.unmanagedWarning!.severity == 'error'
-                  ? SemanticTone.error
-                  : target.unmanagedWarning!.severity == 'info'
-                  ? SemanticTone.info
-                  : SemanticTone.warning,
+              tone: diagnosticTone(target.unmanagedWarning!.severity),
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               child: Text(
                 target.unmanagedWarning!.message.isNotEmpty

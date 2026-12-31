@@ -1349,3 +1349,104 @@ fn revisao_nat_allowed_src_ipv6_fwd_nat_mgmt_socket_addr_e_negacao_sem_porta() {
     assert!(script.contains("protocol=!icmp action=drop"));
     assert!(script.contains("protocol=tcp dst-port=\"!22\" action=drop"));
 }
+
+#[tokio::test]
+async fn apply_em_falha_nao_destroi_watchdog_com_confirm_e_dispara_rollback_antes_de_limpar() {
+    let driver = MikrotikRouterOsDriver;
+    let ssh = FakeSshExecutor::new(vec![
+        // 1) inspect pré
+        FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6,
+        // 2) arm watchdog
+        "",
+        // 3) apply envelope falha com erro de sintaxe RouterOS
+        "syntax error (line 3 column 12)",
+        // 4) rollback explícito executado em resposta ao erro
+        "",
+    ]);
+    let target = handle_with_ssh(ssh.clone());
+
+    let raw = RawObservedSnapshot {
+        captured_at: fixed_now(),
+        driver: DriverKind::MikrotikRouterOs,
+        payload: FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6.to_owned(),
+        auxiliary: BTreeMap::new(),
+        environment: TargetEnvironmentMeta::default(),
+    };
+    let observed = driver.parse_observed(&raw).expect("parse");
+    let mut ctx = base_ctx(false);
+    ctx.observed = Some(observed);
+    let plan = driver
+        .compile(&sample_minimal_ruleset(), &ctx)
+        .expect("compile");
+
+    let err = driver
+        .apply(
+            &target,
+            &plan,
+            ApplyMode::CommitConfirm { timeout_secs: 60 },
+        )
+        .await
+        .expect_err("apply deve falhar com erro RouterOS");
+    assert!(
+        err.to_string().contains("syntax error"),
+        "erro inesperado: {err}"
+    );
+
+    let cmds = ssh.commands();
+    assert_eq!(cmds.len(), 4);
+    let recovery_cmd = &cmds[3];
+    // Deve tentar rollback (executando o script ANTES de remover o scheduler), nunca confirm puro.
+    let run_pos = recovery_cmd
+        .find("/system/script/run")
+        .expect("deve disparar /system/script/run no rollback");
+    let sched_rm_pos = recovery_cmd
+        .find("/system/scheduler/remove")
+        .expect("scheduler só removido após rollback");
+    assert!(
+        run_pos < sched_rm_pos,
+        "scheduler só pode ser removido após executar o rollback: {recovery_cmd}"
+    );
+}
+
+#[tokio::test]
+async fn apply_preserva_receipt_e_watchdog_quando_inspect_pos_apply_falha() {
+    let driver = MikrotikRouterOsDriver;
+    let ssh = FakeSshExecutor::new(vec![
+        // 1) inspect pré
+        FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6,
+        // 2) arm watchdog
+        "",
+        // 3) apply envelope bem-sucedido
+        "",
+        // 4) inspect pós-apply falha (fila vazia -> FakeSshExecutor retorna Err)
+    ]);
+    let target = handle_with_ssh(ssh);
+
+    let raw = RawObservedSnapshot {
+        captured_at: fixed_now(),
+        driver: DriverKind::MikrotikRouterOs,
+        payload: FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6.to_owned(),
+        auxiliary: BTreeMap::new(),
+        environment: TargetEnvironmentMeta::default(),
+    };
+    let observed = driver.parse_observed(&raw).expect("parse");
+    let mut ctx = base_ctx(false);
+    ctx.observed = Some(observed);
+    let plan = driver
+        .compile(&sample_minimal_ruleset(), &ctx)
+        .expect("compile");
+
+    let receipt = driver
+        .apply(
+            &target,
+            &plan,
+            ApplyMode::CommitConfirm { timeout_secs: 60 },
+        )
+        .await
+        .expect(
+            "apply bem-sucedido não pode descartar ApplyReceipt por falha no inspect pós-apply",
+        );
+    assert!(receipt.auto_rollback_armed);
+    assert!(receipt.confirm_deadline.is_some());
+    assert_eq!(receipt.state_hash, plan.desired_hash);
+}

@@ -57,9 +57,22 @@ impl Routine for FirewallReconcileRoutine {
     }
 }
 
-/// Ponte leve que resolve `DetectionEngine::from_context(ctx)` em tempo de
-/// execução (evitando `static` global) e executa as rotinas de detecção e
-/// sincronização de feeds de reputação.
+#[derive(Clone)]
+struct CachedDetectionRoutines(Arc<Vec<Arc<dyn Routine>>>);
+
+fn resolve_detection_routines(ctx: &AppContext) -> Arc<Vec<Arc<dyn Routine>>> {
+    if let Some(cached) = ctx.shared_store.get::<CachedDetectionRoutines>() {
+        return cached.0;
+    }
+    let engine = DetectionEngine::from_context(ctx);
+    let routines = Arc::new(detection_routines(engine));
+    ctx.shared_store
+        .insert(CachedDetectionRoutines(routines.clone()));
+    routines
+}
+
+/// Ponte leve que resolve e memoriza no `shared_store` as rotinas de detecção e
+/// reputação (sem `static` global e preservando `seen_generation` entre ciclos).
 pub struct FirewallDetectionBridgeRoutine;
 
 #[async_trait]
@@ -73,15 +86,13 @@ impl Routine for FirewallDetectionBridgeRoutine {
     }
 
     async fn prepare(&self, ctx: &AppContext, cycle: Cycle) {
-        let engine = DetectionEngine::from_context(ctx);
-        for routine in detection_routines(engine) {
+        for routine in resolve_detection_routines(ctx).iter() {
             routine.prepare(ctx, cycle).await;
         }
     }
 
     async fn run(&self, ctx: &AppContext, cycle: Cycle) -> AppResult<()> {
-        let engine = DetectionEngine::from_context(ctx);
-        for routine in detection_routines(engine) {
+        for routine in resolve_detection_routines(ctx).iter() {
             if let Err(err) = routine.run(ctx, cycle).await {
                 tracing::warn!(routine = routine.name(), %err, "rotina de detecção de firewall falhou");
             }

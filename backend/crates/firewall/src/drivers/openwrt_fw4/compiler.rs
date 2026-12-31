@@ -20,7 +20,7 @@ use crate::{
     model::{
         AddressEntry, AddressGroup, AddressMatch, AddressMatchKind, CanonicalRuleset, FirewallRule,
         IpFamily, NatKind, NatRule, PolicyAction, PortSpec, Protocol, RuleAction, RuleDirection,
-        ServiceEntry, ServiceMatchKind, TimeUnit, Weekday,
+        ServiceEntry, ServiceMatchKind, TimeUnit, Weekday, ZoneRole,
     },
 };
 
@@ -80,6 +80,7 @@ pub fn compile_openwrt_plan(
 
     // 4. Zonas (`nm_z_<slug>`).
     let zone_name_by_id = emit_zones(desired, &mut emitted_sections, &mut warnings);
+    let wan_zone_name = resolve_wan_zone_name(desired, &zone_name_by_id);
 
     // 5. Forwardings (`nm_f_<hash8>`).
     emit_forwardings(desired, &zone_name_by_id, &mut emitted_sections);
@@ -98,10 +99,20 @@ pub fn compile_openwrt_plan(
     );
 
     // 8. ManagementGuard anti-lockout (`nm_g_*`) — sempre ANTES dos quick-blocks e drops.
-    let guard_summary = emit_management_guard(desired, ctx, &mut emitted_sections, &mut warnings);
+    let guard_summary = emit_management_guard(
+        desired,
+        ctx,
+        &wan_zone_name,
+        &mut emitted_sections,
+        &mut warnings,
+    );
 
     // 9. Regras de quick-block (ingress + egress) logo após `nm_g_*`.
-    emit_quick_block_rules(desired.defaults.ipv6_enabled, &mut emitted_sections);
+    emit_quick_block_rules(
+        desired.defaults.ipv6_enabled,
+        &wan_zone_name,
+        &mut emitted_sections,
+    );
 
     // 10. Regras de filtro ordenadas por `(priority ASC, id ASC)`.
     emit_rules(
@@ -118,21 +129,21 @@ pub fn compile_openwrt_plan(
     emit_nat_rules(
         desired,
         &zone_name_by_id,
+        &compiled_groups,
         &mut emitted_sections,
         &mut warnings,
         &mut blockers,
     );
 
-    // Limpeza cirúrgica: remove apenas seções `nm_*` que existiam antes e não estão mais no plano.
-    let new_managed_ids: BTreeSet<String> = emitted_sections.iter().map(|s| s.id.clone()).collect();
-    let mut obsolete_ids: Vec<String> = existing_managed
-        .difference(&new_managed_ids)
-        .cloned()
-        .collect();
-    obsolete_ids.sort();
-    if !obsolete_ids.is_empty() {
-        lines.push("# Limpeza cirurgica apenas de secoes nm_* obsoletas".to_owned());
-        for sec_id in &obsolete_ids {
+    // Limpeza cirúrgica: remove seções `nm_*` previamente existentes (obsoletas ou
+    // editadas) antes de recriá-las em ordem determinística, evitando opções/listas
+    // órfãs em seções modificadas e preservando a ordem de prioridade sem tocar em
+    // seções externas (`vpn_netmonitor`, `include`, etc.).
+    let mut existing_ids: Vec<String> = existing_managed.iter().cloned().collect();
+    existing_ids.sort();
+    if !existing_ids.is_empty() {
+        lines.push("# Limpeza cirurgica apenas de secoes nm_* existentes".to_owned());
+        for sec_id in &existing_ids {
             lines.push(format!("delete firewall.{sec_id}"));
         }
         lines.push(String::new());
@@ -577,17 +588,72 @@ fn push_ipset_section(
     out.push(sec);
 }
 
+fn resolve_wan_zone_name(
+    desired: &CanonicalRuleset,
+    zone_name_by_id: &BTreeMap<String, String>,
+) -> String {
+    if let Some(wan) = desired.zones.iter().find(|z| z.role == ZoneRole::Wan) {
+        if let Some(mapped) = zone_name_by_id.get(&wan.id) {
+            return mapped.clone();
+        }
+    }
+    if let Some(mapped) = zone_name_by_id.get("wan") {
+        return mapped.clone();
+    }
+    "wan".to_owned()
+}
+
+/// Normaliza entradas de `ManagementGuard` / `management_endpoints` aceitando
+/// CIDR, IP puro, `SocketAddr` (`10.8.0.1:3333` / `[2001:db8::1]:3333`) ou URL
+/// `http(s)://ip[:port]`, removendo a porta para não quebrar `fw4 check`.
+fn normalize_management_cidr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(net) = trimmed.parse::<ipnet::IpNet>() {
+        return Some(net.to_string());
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(sock.ip().to_string());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let host_port = rest.split('/').next().unwrap_or_default();
+        if let Ok(sock) = host_port.parse::<std::net::SocketAddr>() {
+            return Some(sock.ip().to_string());
+        }
+        let host = host_port.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Some(ip.to_string());
+        }
+    }
+    None
+}
+
 fn emit_management_guard(
     desired: &CanonicalRuleset,
     ctx: &CompileContext,
+    wan_zone_name: &str,
     out: &mut Vec<UciSection>,
     warnings: &mut Vec<DriverDiagnostic>,
 ) -> ManagementGuardSummary {
     let guard = &desired.management_guard;
-    let mut cidrs = guard.preserve_management_cidrs.clone();
-    for ep in &ctx.target_meta.management_endpoints {
-        if !cidrs.contains(ep) {
-            cidrs.push(ep.clone());
+    let mut cidrs = Vec::new();
+    for raw in guard
+        .preserve_management_cidrs
+        .iter()
+        .chain(ctx.target_meta.management_endpoints.iter())
+    {
+        if let Some(normalized) = normalize_management_cidr(raw) {
+            if !cidrs.contains(&normalized) {
+                cidrs.push(normalized);
+            }
         }
     }
 
@@ -626,7 +692,9 @@ fn emit_management_guard(
             );
             out_sec.options.insert("enabled".to_owned(), "1".to_owned());
             out_sec.options.insert("src".to_owned(), "*".to_owned());
-            out_sec.options.insert("dest".to_owned(), "wan".to_owned());
+            out_sec
+                .options
+                .insert("dest".to_owned(), wan_zone_name.to_owned());
             out_sec.lists.insert("dest_ip".to_owned(), cidrs.clone());
             out_sec
                 .options
@@ -667,13 +735,13 @@ fn emit_management_guard(
     }
 }
 
-fn emit_quick_block_rules(ipv6_enabled: bool, out: &mut Vec<UciSection>) {
+fn emit_quick_block_rules(ipv6_enabled: bool, wan_zone_name: &str, out: &mut Vec<UciSection>) {
     let mut specs = vec![
         (
             "nm_r_qblock_in_v4",
             "nm:qblock00 Bloqueio rapido entrada IPv4",
             "ipv4",
-            "wan",
+            wan_zone_name,
             None,
             format!("{QB_IN_V4} src"),
         ),
@@ -682,7 +750,7 @@ fn emit_quick_block_rules(ipv6_enabled: bool, out: &mut Vec<UciSection>) {
             "nm:qblock00 Bloqueio rapido saida IPv4",
             "ipv4",
             "*",
-            Some("wan"),
+            Some(wan_zone_name),
             format!("{QB_OUT_V4} dest"),
         ),
     ];
@@ -691,7 +759,7 @@ fn emit_quick_block_rules(ipv6_enabled: bool, out: &mut Vec<UciSection>) {
             "nm_r_qblock_in_v6",
             "nm:qblock00 Bloqueio rapido entrada IPv6",
             "ipv6",
-            "wan",
+            wan_zone_name,
             None,
             format!("{QB_IN_V6} src"),
         ));
@@ -700,7 +768,7 @@ fn emit_quick_block_rules(ipv6_enabled: bool, out: &mut Vec<UciSection>) {
             "nm:qblock00 Bloqueio rapido saida IPv6",
             "ipv6",
             "*",
-            Some("wan"),
+            Some(wan_zone_name),
             format!("{QB_OUT_V6} dest"),
         ));
     }
@@ -785,8 +853,21 @@ fn emit_rules(
             continue;
         }
 
-        // Expande `ServiceMatch` (pode gerar múltiplas seções UCI se o ServiceGroup tiver vários protocolos).
-        let service_slices = resolve_service_entries(rule, &svc_group_map);
+        // Expande `ServiceMatch` (fail-closed se GroupRef inexistente ou vazio).
+        let service_slices = match resolve_service_entries(rule, &svc_group_map) {
+            Ok(slices) => slices,
+            Err(msg) => {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ServiceGroupExpanded,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some("service".to_owned()),
+                    message: msg,
+                    fallback_behavior: None,
+                });
+                continue;
+            }
+        };
         if service_slices.len() > 1 {
             warnings.push(DriverDiagnostic {
                 code: DriverDiagnosticCode::ServiceGroupExpanded,
@@ -802,9 +883,25 @@ fn emit_rules(
             });
         }
 
-        // Resolve sets de origem/destino (se grupo misto v4+v6, gera variante por família).
-        let family_variants =
-            resolve_rule_family_variants(rule, compiled_groups, desired.defaults.ipv6_enabled);
+        // Resolve sets de origem/destino (fail-closed se GroupRef inexistente, vazio ou incompatível).
+        let family_variants = match resolve_rule_family_variants(
+            rule,
+            compiled_groups,
+            desired.defaults.ipv6_enabled,
+        ) {
+            Ok(variants) => variants,
+            Err((field, msg)) => {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::IpsetMixedFamilySplit,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some(field),
+                    message: msg,
+                    fallback_behavior: None,
+                });
+                continue;
+            }
+        };
 
         let rule8 = rule_short_id(rule.id);
         let mut variant_idx = 0usize;
@@ -1096,6 +1193,7 @@ fn apply_address_match_to_uci(
 fn emit_nat_rules(
     desired: &CanonicalRuleset,
     zone_name_by_id: &BTreeMap<String, String>,
+    compiled_groups: &BTreeMap<String, CompiledGroupInfo>,
     out: &mut Vec<UciSection>,
     warnings: &mut Vec<DriverDiagnostic>,
     blockers: &mut Vec<DriverDiagnostic>,
@@ -1108,6 +1206,36 @@ fn emit_nat_rules(
             .get(z)
             .cloned()
             .unwrap_or_else(|| sanitize_slug(z, 15))
+    };
+
+    let resolve_nat_src_set = |addr_match: &AddressMatch,
+                               nat_id: uuid::Uuid,
+                               nat_name: &str,
+                               field: &str,
+                               blockers: &mut Vec<DriverDiagnostic>|
+     -> Result<Option<String>, ()> {
+        let AddressMatchKind::GroupRef { group_id } = &addr_match.match_kind else {
+            return Ok(None);
+        };
+        let resolved = compiled_groups
+            .get(group_id)
+            .and_then(|g| g.v4_set.clone().or_else(|| g.v6_set.clone()));
+        if let Some(set_name) = resolved {
+            Ok(Some(set_name))
+        } else {
+            blockers.push(DriverDiagnostic {
+                code: DriverDiagnosticCode::IpsetMixedFamilySplit,
+                severity: DiagnosticSeverity::Blocker,
+                item_id: Some(nat_id.to_string()),
+                field: Some(field.to_owned()),
+                message: format!(
+                    "Regra NAT '{}' referencia grupo '{}' inexistente ou sem entradas compatíveis (bloqueado para evitar fail-open).",
+                    nat_name, group_id
+                ),
+                fallback_behavior: None,
+            });
+            Err(())
+        }
     };
 
     for nat in sorted_nats {
@@ -1138,6 +1266,11 @@ fn emit_nat_rules(
                         ),
                         fallback_behavior: None,
                     });
+                    continue;
+                };
+                let Ok(src_set) =
+                    resolve_nat_src_set(allowed_src, nat.id, &nat.name, "allowedSrc", blockers)
+                else {
                     continue;
                 };
 
@@ -1171,7 +1304,7 @@ fn emit_nat_rules(
                 }
                 apply_address_match_to_uci(
                     allowed_src,
-                    None,
+                    src_set.as_deref(),
                     "src_ip",
                     None,
                     "src",
@@ -1183,6 +1316,10 @@ fn emit_nat_rules(
                 out.push(sec);
             }
             NatKind::Masquerade { out_zone, src } => {
+                let Ok(src_set) = resolve_nat_src_set(src, nat.id, &nat.name, "src", blockers)
+                else {
+                    continue;
+                };
                 let mut sec = UciSection::new(format!("nm_n_{rule8}"), "nat", false);
                 sec.options
                     .insert("name".to_owned(), format!("nm:{rule8} {label}"));
@@ -1193,7 +1330,7 @@ fn emit_nat_rules(
                 sec.options.insert("src".to_owned(), map_zone(out_zone));
                 apply_address_match_to_uci(
                     src,
-                    None,
+                    src_set.as_deref(),
                     "src_ip",
                     None,
                     "src",
@@ -1209,6 +1346,10 @@ fn emit_nat_rules(
                 src,
                 to_ip,
             } => {
+                let Ok(src_set) = resolve_nat_src_set(src, nat.id, &nat.name, "src", blockers)
+                else {
+                    continue;
+                };
                 let mut sec = UciSection::new(format!("nm_n_{rule8}"), "nat", false);
                 sec.options
                     .insert("name".to_owned(), format!("nm:{rule8} {label}"));
@@ -1219,7 +1360,7 @@ fn emit_nat_rules(
                 sec.options.insert("snat_ip".to_owned(), to_ip.to_string());
                 apply_address_match_to_uci(
                     src,
-                    None,
+                    src_set.as_deref(),
                     "src_ip",
                     None,
                     "src",
@@ -1259,35 +1400,63 @@ fn render_uci_section(sec: &UciSection, out: &mut Vec<String>) {
 fn resolve_service_entries(
     rule: &FirewallRule,
     svc_group_map: &BTreeMap<&str, &[ServiceEntry]>,
-) -> Vec<Option<ServiceEntry>> {
+) -> Result<Vec<Option<ServiceEntry>>, String> {
     match &rule.service.match_kind {
-        ServiceMatchKind::Any => vec![None],
-        ServiceMatchKind::Inline { entries } if entries.is_empty() => vec![None],
-        ServiceMatchKind::Inline { entries } => entries.iter().cloned().map(Some).collect(),
-        ServiceMatchKind::GroupRef { group_id } => svc_group_map
-            .get(group_id.as_str())
-            .filter(|entries| !entries.is_empty())
-            .map(|entries| entries.iter().cloned().map(Some).collect())
-            .unwrap_or_else(|| vec![None]),
+        ServiceMatchKind::Any => Ok(vec![None]),
+        ServiceMatchKind::Inline { entries } if entries.is_empty() => Ok(vec![None]),
+        ServiceMatchKind::Inline { entries } => Ok(entries.iter().cloned().map(Some).collect()),
+        ServiceMatchKind::GroupRef { group_id } => match svc_group_map.get(group_id.as_str()) {
+            Some(entries) if !entries.is_empty() => {
+                Ok(entries.iter().cloned().map(Some).collect())
+            }
+            _ => Err(format!(
+                "Regra '{}' referencia grupo de serviços '{}' inexistente ou vazio (bloqueado para evitar fail-open).",
+                rule.name, group_id
+            )),
+        },
     }
 }
+
+type RuleFamilyVariant = (IpFamily, Option<String>, Option<String>);
 
 fn resolve_rule_family_variants(
     rule: &FirewallRule,
     compiled_groups: &BTreeMap<String, CompiledGroupInfo>,
     ipv6_enabled: bool,
-) -> Vec<(IpFamily, Option<String>, Option<String>)> {
+) -> Result<Vec<RuleFamilyVariant>, (String, String)> {
     let src_group = match &rule.src.match_kind {
-        AddressMatchKind::GroupRef { group_id } => compiled_groups.get(group_id),
+        AddressMatchKind::GroupRef { group_id } => match compiled_groups.get(group_id) {
+            Some(info) => Some(info),
+            None => {
+                return Err((
+                    "src".to_owned(),
+                    format!(
+                        "Regra '{}' referencia grupo de endereços de origem '{}' inexistente ou vazio (bloqueado para evitar fail-open).",
+                        rule.name, group_id
+                    ),
+                ));
+            }
+        },
         _ => None,
     };
     let dest_group = match &rule.dest.match_kind {
-        AddressMatchKind::GroupRef { group_id } => compiled_groups.get(group_id),
+        AddressMatchKind::GroupRef { group_id } => match compiled_groups.get(group_id) {
+            Some(info) => Some(info),
+            None => {
+                return Err((
+                    "dest".to_owned(),
+                    format!(
+                        "Regra '{}' referencia grupo de endereços de destino '{}' inexistente ou vazio (bloqueado para evitar fail-open).",
+                        rule.name, group_id
+                    ),
+                ));
+            }
+        },
         _ => None,
     };
 
     if src_group.is_none() && dest_group.is_none() {
-        return vec![(rule.family, None, None)];
+        return Ok(vec![(rule.family, None, None)]);
     }
 
     let mut variants = Vec::new();
@@ -1310,9 +1479,15 @@ fn resolve_rule_family_variants(
     }
 
     if variants.is_empty() {
-        variants.push((rule.family, None, None));
+        return Err((
+            if src_group.is_some() { "src" } else { "dest" }.to_owned(),
+            format!(
+                "Regra '{}' referencia grupo(s) sem entradas compatíveis com a família {:?} (bloqueado para evitar fail-open).",
+                rule.name, rule.family
+            ),
+        ));
     }
-    variants
+    Ok(variants)
 }
 
 fn address_match_has_mac(addr_match: &AddressMatch, groups: &[AddressGroup]) -> bool {

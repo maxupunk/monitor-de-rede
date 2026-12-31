@@ -81,7 +81,7 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     // 3. Pré-processa grupos de serviço (`nm_svc_<slug>_{tcp,udp}`).
     let mut compiled_svc_groups: BTreeMap<String, CompiledServiceGroup> = BTreeMap::new();
     for group in &desired.service_groups {
-        let compiled = compile_service_group(group, &mut set_blocks);
+        let compiled = compile_service_group(group, &mut set_blocks, &mut blockers);
         compiled_svc_groups.insert(group.id.clone(), compiled);
     }
 
@@ -149,6 +149,7 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
 
     // 6. Compila regras por destino (subchain de zona ou base chain) + subchains auxiliares de log.
     let mut log_chains = Vec::<String>::new();
+    let mut used_log_chains = BTreeSet::<String>::new();
     let mut zone_in_rules: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut zone_fwd_rules: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut zone_out_rules: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -164,6 +165,7 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
             &compiled_svc_groups,
             ctx,
             &mut log_chains,
+            &mut used_log_chains,
             &mut warnings,
             &mut blockers,
         );
@@ -732,6 +734,18 @@ fn compile_address_group(
                             v6_elems.insert(n.to_string());
                         }
                     }
+                } else {
+                    blockers.push(DriverDiagnostic {
+                        code: DriverDiagnosticCode::ManagementGuardViolation,
+                        severity: DiagnosticSeverity::Blocker,
+                        item_id: Some(group.id.clone()),
+                        field: Some("entries".into()),
+                        message: format!(
+                            "CIDR inválido '{cidr}' no grupo de endereços '{}'.",
+                            group.name
+                        ),
+                        fallback_behavior: None,
+                    });
                 }
             }
             AddressEntry::Range { start, end } => match (start, end) {
@@ -741,10 +755,37 @@ fn compile_address_group(
                 (IpAddr::V6(a), IpAddr::V6(b)) => {
                     v6_elems.insert(format!("{a}-{b}"));
                 }
-                _ => {}
+                _ => {
+                    blockers.push(DriverDiagnostic {
+                        code: DriverDiagnosticCode::ManagementGuardViolation,
+                        severity: DiagnosticSeverity::Blocker,
+                        item_id: Some(group.id.clone()),
+                        field: Some("entries".into()),
+                        message: format!(
+                            "Faixa de IPs com famílias mistas ({start} - {end}) no grupo '{}'.",
+                            group.name
+                        ),
+                        fallback_behavior: None,
+                    });
+                }
             },
             AddressEntry::Mac { mac } => {
-                mac_elems.insert(mac.to_ascii_lowercase());
+                if is_valid_mac(mac) {
+                    mac_elems.insert(mac.trim().to_ascii_lowercase());
+                } else {
+                    blockers.push(DriverDiagnostic {
+                        code: DriverDiagnosticCode::UnsupportedMacInOutput,
+                        severity: DiagnosticSeverity::Blocker,
+                        item_id: Some(group.id.clone()),
+                        field: Some("entries".into()),
+                        message: format!(
+                            "Endereço MAC inválido '{}' no grupo '{}'. Esperado formato xx:xx:xx:xx:xx:xx.",
+                            sanitize_nft_comment(mac),
+                            group.name
+                        ),
+                        fallback_behavior: None,
+                    });
+                }
             }
             AddressEntry::Country { code } => {
                 let iso = code.trim().to_ascii_uppercase();
@@ -860,6 +901,7 @@ fn render_static_set(
 fn compile_service_group(
     group: &ServiceGroup,
     set_blocks: &mut Vec<String>,
+    blockers: &mut Vec<DriverDiagnostic>,
 ) -> CompiledServiceGroup {
     let slug = sanitize_slug(&group.id, 24);
     let mut tcp_ports = BTreeSet::<String>::new();
@@ -867,6 +909,21 @@ fn compile_service_group(
     let mut extra_entries = Vec::new();
 
     for entry in &group.entries {
+        if let Some(bad_icmp) = entry.icmp_types.iter().find(|t| !is_valid_icmp_type(t)) {
+            blockers.push(DriverDiagnostic {
+                code: DriverDiagnosticCode::ManagementGuardViolation,
+                severity: DiagnosticSeverity::Blocker,
+                item_id: Some(group.id.clone()),
+                field: Some("entries.icmpTypes".into()),
+                message: format!(
+                    "Tipo ICMP inválido '{}' no grupo de serviços '{}'.",
+                    sanitize_nft_comment(bad_icmp),
+                    group.name
+                ),
+                fallback_behavior: None,
+            });
+            continue;
+        }
         match entry.protocol {
             Protocol::Tcp if !entry.ports.is_empty() => {
                 for p in &entry.ports {
@@ -1147,10 +1204,11 @@ fn compile_rule_statements(
     zones_by_id: &BTreeMap<String, (&FirewallZone, String, Vec<String>)>,
     addr_groups: &BTreeMap<String, CompiledAddressGroup>,
     svc_groups: &BTreeMap<String, CompiledServiceGroup>,
-    _ctx: &CompileContext,
+    ctx: &CompileContext,
     log_chains: &mut Vec<String>,
+    used_log_chains: &mut BTreeSet<String>,
     warnings: &mut Vec<DriverDiagnostic>,
-    _blockers: &mut Vec<DriverDiagnostic>,
+    blockers: &mut Vec<DriverDiagnostic>,
 ) -> Vec<String> {
     let dest_iface_clause = if rule.direction == RuleDirection::Forward {
         rule.dest_zone
@@ -1162,9 +1220,21 @@ fn compile_rule_statements(
         None
     };
 
-    let src_clauses = expand_address_match(&rule.src, true, addr_groups, warnings, rule);
-    let dst_clauses = expand_address_match(&rule.dest, false, addr_groups, warnings, rule);
-    let svc_clauses = expand_service_match(&rule.service, svc_groups);
+    let src_clauses =
+        expand_address_match(&rule.src, true, addr_groups, ctx, warnings, blockers, rule);
+    let dst_clauses = expand_address_match(
+        &rule.dest,
+        false,
+        addr_groups,
+        ctx,
+        warnings,
+        blockers,
+        rule,
+    );
+    let svc_clauses = expand_service_match(&rule.service, svc_groups, blockers, rule);
+    if src_clauses.is_empty() || dst_clauses.is_empty() || svc_clauses.is_empty() {
+        return Vec::new();
+    }
     let sched_clause = rule.schedule.as_ref().map(format_schedule_expr);
     let rate_clause = rule.rate_limit.as_ref().map(format_rate_limit_expr);
 
@@ -1176,7 +1246,13 @@ fn compile_rule_statements(
             RuleAction::Drop => "drop",
             RuleAction::Reject { .. } => "reject",
         };
-        let chain_name = format!("log_{verdict_tag}_{short}");
+        let base_name = format!("log_{verdict_tag}_{short}");
+        let mut chain_name = base_name.clone();
+        let mut suffix = 2u32;
+        while !used_log_chains.insert(chain_name.clone()) {
+            chain_name = format!("{base_name}_{suffix}");
+            suffix += 1;
+        }
         let prefix = rule
             .log
             .prefix
@@ -1256,21 +1332,36 @@ fn compile_rule_statements(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_address_match(
     m: &AddressMatch,
     is_src: bool,
     groups: &BTreeMap<String, CompiledAddressGroup>,
+    ctx: &CompileContext,
     warnings: &mut Vec<DriverDiagnostic>,
+    blockers: &mut Vec<DriverDiagnostic>,
     rule: &FirewallRule,
 ) -> Vec<(IpFamily, Option<String>)> {
     let field = if is_src { "saddr" } else { "daddr" };
+    let field_name = if is_src { "src" } else { "dest" };
     let op = if m.negate { "!= " } else { "" };
 
     match &m.match_kind {
         AddressMatchKind::Any => vec![(IpFamily::Any, None)],
         AddressMatchKind::GroupRef { group_id } => {
             let Some(group) = groups.get(group_id) else {
-                return vec![(IpFamily::Any, None)];
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ManagementGuardViolation,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some(field_name.into()),
+                    message: format!(
+                        "Regra '{}' referencia o grupo de endereços '{group_id}', que não existe.",
+                        rule.name
+                    ),
+                    fallback_behavior: None,
+                });
+                return Vec::new();
             };
             let mut res = Vec::new();
             if let Some(v4) = &group.v4_set {
@@ -1285,14 +1376,28 @@ fn expand_address_match(
                 }
             }
             if res.is_empty() {
-                res.push((IpFamily::Any, None));
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ManagementGuardViolation,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some(field_name.into()),
+                    message: format!(
+                        "Regra '{}' referencia o grupo de endereços '{group_id}', sem nenhuma entrada válida para '{field_name}'.",
+                        rule.name
+                    ),
+                    fallback_behavior: None,
+                });
             }
             res
         }
         AddressMatchKind::Inline { entries } => {
+            if entries.is_empty() {
+                return vec![(IpFamily::Any, None)];
+            }
             let mut v4 = Vec::new();
             let mut v6 = Vec::new();
             let mut macs = Vec::new();
+            let mut had_invalid = false;
             for entry in entries {
                 match entry {
                     AddressEntry::Ip { ip: IpAddr::V4(a) } => v4.push(a.to_string()),
@@ -1303,6 +1408,20 @@ fn expand_address_match(
                                 ipnet::IpNet::V4(n) => v4.push(n.to_string()),
                                 ipnet::IpNet::V6(n) => v6.push(n.to_string()),
                             }
+                        } else {
+                            had_invalid = true;
+                            blockers.push(DriverDiagnostic {
+                                code: DriverDiagnosticCode::ManagementGuardViolation,
+                                severity: DiagnosticSeverity::Blocker,
+                                item_id: Some(rule.id.to_string()),
+                                field: Some(field_name.into()),
+                                message: format!(
+                                    "CIDR inválido '{}' na regra '{}'.",
+                                    sanitize_nft_comment(cidr),
+                                    rule.name
+                                ),
+                                fallback_behavior: None,
+                            });
                         }
                     }
                     AddressEntry::Range {
@@ -1313,13 +1432,83 @@ fn expand_address_match(
                         start: IpAddr::V6(a),
                         end: IpAddr::V6(b),
                     } => v6.push(format!("{a}-{b}")),
-                    AddressEntry::Mac { mac } if is_src => macs.push(mac.to_ascii_lowercase()),
+                    AddressEntry::Range { start, end } => {
+                        had_invalid = true;
+                        blockers.push(DriverDiagnostic {
+                            code: DriverDiagnosticCode::ManagementGuardViolation,
+                            severity: DiagnosticSeverity::Blocker,
+                            item_id: Some(rule.id.to_string()),
+                            field: Some(field_name.into()),
+                            message: format!(
+                                "Faixa de IPs com famílias mistas ({start} - {end}) na regra '{}'.",
+                                rule.name
+                            ),
+                            fallback_behavior: None,
+                        });
+                    }
+                    AddressEntry::Mac { mac } => {
+                        if !is_src {
+                            had_invalid = true;
+                            blockers.push(DriverDiagnostic {
+                                code: DriverDiagnosticCode::UnsupportedMacInOutput,
+                                severity: DiagnosticSeverity::Blocker,
+                                item_id: Some(rule.id.to_string()),
+                                field: Some(field_name.into()),
+                                message: format!(
+                                    "Endereço MAC não é suportado como destino na regra '{}'.",
+                                    rule.name
+                                ),
+                                fallback_behavior: None,
+                            });
+                        } else if !is_valid_mac(mac) {
+                            had_invalid = true;
+                            blockers.push(DriverDiagnostic {
+                                code: DriverDiagnosticCode::UnsupportedMacInOutput,
+                                severity: DiagnosticSeverity::Blocker,
+                                item_id: Some(rule.id.to_string()),
+                                field: Some(field_name.into()),
+                                message: format!(
+                                    "Endereço MAC inválido '{}' na regra '{}'. Esperado formato xx:xx:xx:xx:xx:xx.",
+                                    sanitize_nft_comment(mac),
+                                    rule.name
+                                ),
+                                fallback_behavior: None,
+                            });
+                        } else {
+                            macs.push(mac.trim().to_ascii_lowercase());
+                        }
+                    }
+                    AddressEntry::Country { code } => {
+                        let iso = code.trim().to_ascii_uppercase();
+                        match ctx.resolved_geoip.get(&iso) {
+                            Some(prefixes)
+                                if !prefixes.ipv4.is_empty() || !prefixes.ipv6.is_empty() =>
+                            {
+                                v4.extend(prefixes.ipv4.iter().cloned());
+                                v6.extend(prefixes.ipv6.iter().cloned());
+                            }
+                            _ => {
+                                had_invalid = true;
+                                blockers.push(DriverDiagnostic {
+                                    code: DriverDiagnosticCode::UnsupportedGeoipDatabase,
+                                    severity: DiagnosticSeverity::Blocker,
+                                    item_id: Some(rule.id.to_string()),
+                                    field: Some(field_name.into()),
+                                    message: format!(
+                                        "Regra '{}' referencia o país '{iso}', mas a base GeoIP não possui prefixos carregados.",
+                                        rule.name
+                                    ),
+                                    fallback_behavior: None,
+                                });
+                            }
+                        }
+                    }
                     AddressEntry::Fqdn { hostname } => {
                         warnings.push(DriverDiagnostic {
                             code: DriverDiagnosticCode::UnsupportedFqdnStaticOnly,
                             severity: DiagnosticSeverity::Warning,
                             item_id: Some(rule.id.to_string()),
-                            field: Some(if is_src { "src" } else { "dest" }.into()),
+                            field: Some(field_name.into()),
                             message: format!(
                                 "FQDN '{hostname}' na regra '{}' requer resolução prévia para IP.",
                                 rule.name
@@ -1327,7 +1516,6 @@ fn expand_address_match(
                             fallback_behavior: None,
                         });
                     }
-                    _ => {}
                 }
             }
             let mut res = Vec::new();
@@ -1349,8 +1537,18 @@ fn expand_address_match(
                     Some(format!("ether saddr {op}{}", format_raw_set(&macs))),
                 ));
             }
-            if res.is_empty() {
-                res.push((IpFamily::Any, None));
+            if res.is_empty() && !had_invalid {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ManagementGuardViolation,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some(field_name.into()),
+                    message: format!(
+                        "Regra '{}' definiu filtro '{field_name}' sem nenhum endereço aplicável no nftables (evitando regra aberta).",
+                        rule.name
+                    ),
+                    fallback_behavior: None,
+                });
             }
             res
         }
@@ -1360,13 +1558,26 @@ fn expand_address_match(
 fn expand_service_match(
     m: &ServiceMatch,
     groups: &BTreeMap<String, CompiledServiceGroup>,
+    blockers: &mut Vec<DriverDiagnostic>,
+    rule: &FirewallRule,
 ) -> Vec<Option<String>> {
     let op = if m.negate { "!= " } else { "" };
     match &m.match_kind {
         ServiceMatchKind::Any => vec![None],
         ServiceMatchKind::GroupRef { group_id } => {
             let Some(group) = groups.get(group_id) else {
-                return vec![None];
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ManagementGuardViolation,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some("service".into()),
+                    message: format!(
+                        "Regra '{}' referencia o grupo de serviços '{group_id}', que não existe.",
+                        rule.name
+                    ),
+                    fallback_behavior: None,
+                });
+                return Vec::new();
             };
             let mut res = Vec::new();
             if let Some(tcp) = &group.tcp_set {
@@ -1379,7 +1590,17 @@ fn expand_service_match(
                 res.push(format_service_entry(extra, op));
             }
             if res.is_empty() {
-                res.push(None);
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ManagementGuardViolation,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some("service".into()),
+                    message: format!(
+                        "Regra '{}' referencia o grupo de serviços '{group_id}', que está vazio.",
+                        rule.name
+                    ),
+                    fallback_behavior: None,
+                });
             }
             res
         }
@@ -1387,12 +1608,51 @@ fn expand_service_match(
             if entries.is_empty() {
                 return vec![None];
             }
-            entries
-                .iter()
-                .map(|e| format_service_entry(e, op))
-                .collect()
+            let mut res = Vec::new();
+            for entry in entries {
+                if let Some(bad_icmp) = entry.icmp_types.iter().find(|t| !is_valid_icmp_type(t)) {
+                    blockers.push(DriverDiagnostic {
+                        code: DriverDiagnosticCode::ManagementGuardViolation,
+                        severity: DiagnosticSeverity::Blocker,
+                        item_id: Some(rule.id.to_string()),
+                        field: Some("service.icmpTypes".into()),
+                        message: format!(
+                            "Tipo ICMP inválido '{}' na regra '{}'.",
+                            sanitize_nft_comment(bad_icmp),
+                            rule.name
+                        ),
+                        fallback_behavior: None,
+                    });
+                    continue;
+                }
+                res.push(format_service_entry(entry, op));
+            }
+            res
         }
     }
+}
+
+fn is_valid_mac(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let mut count = 0usize;
+    for part in trimmed.split(':') {
+        count += 1;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    count == 6
+}
+
+fn is_valid_icmp_type(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 40
+        && !trimmed.starts_with('-')
+        && !trimmed.ends_with('-')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn format_service_entry(entry: &ServiceEntry, op: &str) -> Option<String> {
@@ -1583,8 +1843,14 @@ fn compile_nat_rule(
                 .unwrap_or_default();
             let proto_expr = format_proto_dport(*proto, external_port);
             let target = match internal_port {
-                Some(PortSpec::Single { port }) => format!("{internal_ip}:{port}"),
-                _ => internal_ip.to_string(),
+                Some(port_spec) => {
+                    let p = format_port_spec(port_spec);
+                    match internal_ip {
+                        IpAddr::V4(v4) => format!("{v4}:{p}"),
+                        IpAddr::V6(v6) => format!("[{v6}]:{p}"),
+                    }
+                }
+                None => internal_ip.to_string(),
             };
             let counter_kw = if nat.counter_enabled { "counter " } else { "" };
             for src_clause in expand_nat_src_match(allowed_src, Some(ip_fam), addr_groups) {

@@ -640,6 +640,7 @@ pub fn dashboard_widgets() -> Vec<netmonitor_core::dashboard::WidgetSpec> {
         netmonitor_nucleo::services::dashboard::catalog::core_widgets(),
         netmonitor_network::widgets::widgets(),
         netmonitor_servers::widgets::widgets(),
+        netmonitor_firewall::widgets(),
     ]
     .concat()
 }
@@ -827,6 +828,7 @@ mod tests {
                 ("cpu_usage", Area::Core),
                 ("ram_usage", Area::Core),
                 ("binary_status", Area::Core),
+                ("firewall_summary", Area::Core),
             ]
         );
     }

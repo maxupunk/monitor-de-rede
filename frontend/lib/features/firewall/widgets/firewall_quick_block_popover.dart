@@ -83,6 +83,15 @@ class _QuickBlockSheetBodyState extends ConsumerState<_QuickBlockSheetBody> {
     _reasonCtrl = TextEditingController(text: widget.initialReason);
     _direction = widget.initialDirection;
     _selectedTtlSecs = widget.defaultTtlSecs;
+    if (widget.allowFleetApply) {
+      Future<void>.microtask(() {
+        if (!mounted) return;
+        final st = ref.read(firewallTargetsProvider);
+        if (!st.loaded && !st.loading) {
+          ref.read(firewallTargetsProvider.notifier).fetchTargets();
+        }
+      });
+    }
   }
 
   @override
@@ -248,25 +257,28 @@ class _QuickBlockSheetBodyState extends ConsumerState<_QuickBlockSheetBody> {
           NestedPanel(
             tone: SemanticTone.info,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: CheckboxListTile(
-              value: _applyToFleet,
-              onChanged: (v) => setState(() => _applyToFleet = v ?? false),
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              title: Text(
-                'Aplicar em todos os alvos elegíveis (${eligible.length})',
-                style: context.textTheme.labelLarge?.copyWith(
-                  fontWeight: FontWeight.w700,
+            child: Material(
+              type: MaterialType.transparency,
+              child: CheckboxListTile(
+                value: _applyToFleet,
+                onChanged: (v) => setState(() => _applyToFleet = v ?? false),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: Text(
+                  'Aplicar em todos os alvos elegíveis (${eligible.length})',
+                  style: context.textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
+                subtitle: skippedCount > 0
+                    ? Text(
+                        '$skippedCount alvo(s) serão ignorados por estarem offline ou sem permissão de escrita.',
+                      )
+                    : const Text(
+                        'Ideal para bloquear varredura horizontal em toda a frota.',
+                      ),
               ),
-              subtitle: skippedCount > 0
-                  ? Text(
-                      '$skippedCount alvo(s) serão ignorados por estarem offline ou sem permissão de escrita.',
-                    )
-                  : const Text(
-                      'Ideal para bloquear varredura horizontal em toda a frota.',
-                    ),
             ),
           ),
         ],

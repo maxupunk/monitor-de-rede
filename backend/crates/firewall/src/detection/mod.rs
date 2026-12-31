@@ -21,12 +21,22 @@ pub mod types;
 #[cfg(test)]
 mod integration_tests;
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use loco_rs::app::AppContext;
-use netmonitor_core::{events::EventBus, shared::errors::AppResult};
-use serde_json::{json, Map};
+use netmonitor_core::{
+    events::EventBus,
+    models::_entities::{devices, monitors, probes, vpn_peers, vpn_servers},
+    shared::errors::AppResult,
+};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use serde_json::{json, Map, Value};
 
 use crate::{
     central::Central, driver::ExposedPort, memory::FirewallMemory, reputation::ReputationStore,
@@ -65,14 +75,20 @@ pub use types::{
 /// para feedback visual imediato na tela e mapa animado (nunca grava no outbox).
 pub const SSE_THREAT_DETECTED: &str = "firewall:threat_detected";
 
+/// TTL de hidratação da allowlist nativa do NetMonitor a partir do banco (60 s).
+const ALLOWLIST_REFRESH_TTL: Duration = Duration::from_secs(60);
+
 /// Orquestrador da detecção de ameaças do módulo Firewall.
 ///
 /// Sem `static` de domínio: carrega [`ThreatDetectionMemory`] (acoplada na
-/// [`FirewallMemory`]) e [`ReputationStore`].
+/// [`FirewallMemory`]), [`ReputationStore`] e a [`NativeAllowlist`] compartilhada
+/// entre o consumidor de tráfego e o observador de syslog (BDet-03).
 #[derive(Clone)]
 pub struct DetectionEngine {
     memory: ThreatDetectionMemory,
     reputation: ReputationStore,
+    allowlist: Arc<RwLock<NativeAllowlist>>,
+    allowlist_hydrated_at: Arc<Mutex<Option<Instant>>>,
 }
 
 impl DetectionEngine {
@@ -80,12 +96,67 @@ impl DetectionEngine {
     pub fn new(firewall_memory: &FirewallMemory, reputation: ReputationStore) -> Self {
         let memory = ThreatDetectionMemory::new();
         firewall_memory.attach(Arc::new(memory.clone()));
-        Self { memory, reputation }
+        Self {
+            memory,
+            reputation,
+            allowlist: Arc::new(RwLock::new(NativeAllowlist::default())),
+            allowlist_hydrated_at: Arc::new(Mutex::new(None)),
+        }
     }
 
     #[must_use]
     pub fn from_parts(memory: ThreatDetectionMemory, reputation: ReputationStore) -> Self {
-        Self { memory, reputation }
+        Self {
+            memory,
+            reputation,
+            allowlist: Arc::new(RwLock::new(NativeAllowlist::default())),
+            allowlist_hydrated_at: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Retorna snapshot atual da allowlist nativa compartilhada.
+    #[must_use]
+    pub fn current_allowlist(&self) -> NativeAllowlist {
+        self.allowlist.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Atualiza manualmente a allowlist nativa (e marca o timestamp de hidratação).
+    pub fn update_allowlist(&self, next: NativeAllowlist) {
+        if let Ok(mut guard) = self.allowlist.write() {
+            *guard = next;
+        }
+        if let Ok(mut ts) = self.allowlist_hydrated_at.lock() {
+            *ts = Some(Instant::now());
+        }
+    }
+
+    /// Hidrata a [`NativeAllowlist`] compartilhada a partir do banco (`probes`,
+    /// `devices`, `monitors`, `vpn_servers`, `vpn_peers`) no máximo a cada 60 s.
+    ///
+    /// Resiliente à ausência de tabelas opcionais (ex.: testes isolados sem área VPN).
+    pub async fn refresh_allowlist_if_stale(&self, db: &sea_orm::DatabaseConnection) {
+        let now = Instant::now();
+        let stale = self
+            .allowlist_hydrated_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= ALLOWLIST_REFRESH_TTL);
+        if !stale {
+            return;
+        }
+
+        let hydrated = load_native_allowlist_from_db(db).await;
+        if let Ok(mut guard) = self.allowlist.write() {
+            // Preserva eventuais `watched_countries` configurados manualmente.
+            let watched = guard.watched_countries.clone();
+            let mut merged = hydrated;
+            merged.watched_countries.extend(watched);
+            *guard = merged;
+        }
+        if let Ok(mut ts) = self.allowlist_hydrated_at.lock() {
+            *ts = Some(now);
+        }
     }
 
     /// Instala [`DetectionEngine`] e [`ReputationStore`] no `shared_store` e
@@ -281,6 +352,156 @@ impl DetectionEngine {
         }
         Ok(())
     }
+}
+
+/// Constrói a [`NativeAllowlist`] a partir do inventário vivo no banco
+/// (`devices`, `probes`, `monitors`, `vpn_servers`, `vpn_peers`).
+pub async fn load_native_allowlist_from_db(db: &sea_orm::DatabaseConnection) -> NativeAllowlist {
+    let mut allow = NativeAllowlist::default();
+
+    // 1. Dispositivo próprio do sistema (`system_key = "netmonitor"`) e
+    // endereços de servidor syslog configurados nos equipamentos.
+    let mut device_ip_by_id: std::collections::HashMap<i64, IpAddr> =
+        std::collections::HashMap::new();
+    if let Ok(all_devices) = devices::Entity::find().all(db).await {
+        for dev in all_devices {
+            let parsed_ip = dev.ip_address.as_deref().and_then(parse_ip_or_socket_host);
+            if let Some(ip) = parsed_ip {
+                device_ip_by_id.insert(dev.id, ip);
+                if dev.system_key.as_deref() == Some("netmonitor") {
+                    allow.netmonitor_ips.insert(ip);
+                }
+            }
+            if let Some(syslog_ip) = dev
+                .syslog_server_address
+                .as_deref()
+                .and_then(parse_ip_or_socket_host)
+            {
+                allow.netmonitor_ips.insert(syslog_ip);
+            }
+        }
+    }
+
+    // 2. Probes / agentes ativos (não revogados).
+    if let Ok(active_probes) = probes::Entity::find()
+        .filter(probes::Column::RevokedAt.is_null())
+        .all(db)
+        .await
+    {
+        for probe in active_probes {
+            if let Some(dev_id) = probe.device_id {
+                if let Some(&ip) = device_ip_by_id.get(&dev_id) {
+                    allow.netmonitor_ips.insert(ip);
+                }
+            }
+            if let Some(cfg) = probe.configuration.as_ref() {
+                for key in ["ip", "host", "address", "bindAddress", "publicIp"] {
+                    if let Some(ip) = cfg
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .and_then(parse_ip_or_socket_host)
+                    {
+                        allow.netmonitor_ips.insert(ip);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Monitores ativos: destinos externos consultados periodicamente pelo NetMonitor.
+    if let Ok(active_monitors) = monitors::Entity::find()
+        .filter(monitors::Column::Enabled.eq(true))
+        .all(db)
+        .await
+    {
+        for mon in active_monitors {
+            if let Some(dev_id) = mon.device_id {
+                if let Some(&ip) = device_ip_by_id.get(&dev_id) {
+                    allow.known_monitor_dests.insert(ip);
+                }
+            }
+            for key in ["host", "ip", "target", "address", "url"] {
+                if let Some(ip) = mon
+                    .configuration
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .and_then(parse_ip_or_socket_host)
+                {
+                    allow.known_monitor_dests.insert(ip);
+                }
+            }
+        }
+    }
+
+    // 4. Servidores VPN (tabela opcional): portas WireGuard, endpoint público e DNS.
+    if let Ok(servers) = vpn_servers::Entity::find()
+        .filter(vpn_servers::Column::Active.eq(true))
+        .all(db)
+        .await
+    {
+        for srv in servers {
+            if let Ok(port) = u16::try_from(srv.listen_port) {
+                if port > 0 {
+                    allow.wireguard_ports.insert(port);
+                }
+            }
+            if let Some(ip) = srv
+                .public_endpoint
+                .as_deref()
+                .and_then(parse_ip_or_socket_host)
+            {
+                allow.netmonitor_ips.insert(ip);
+            }
+            if let Some(dns_list) = srv.dns_servers.as_deref() {
+                for raw in dns_list.split([',', ';', ' ']) {
+                    if let Some(ip) = parse_ip_or_socket_host(raw) {
+                        allow.known_monitor_dests.insert(ip);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Peers VPN ativos (tabela opcional): IPs dos equipamentos na malha WireGuard.
+    if let Ok(peers) = vpn_peers::Entity::find()
+        .filter(vpn_peers::Column::Enabled.eq(true))
+        .all(db)
+        .await
+    {
+        for peer in peers {
+            if let Some(&ip) = device_ip_by_id.get(&peer.device_id) {
+                allow.netmonitor_ips.insert(ip);
+            }
+        }
+    }
+
+    allow
+}
+
+/// Extrai um `IpAddr` de literal IP, `ip:porta`, `[ipv6]:porta`, CIDR `/32` ou URL.
+pub(crate) fn parse_ip_or_socket_host(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    if let Ok(net) = trimmed.parse::<ipnet::IpNet>() {
+        return Some(net.addr());
+    }
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = url.host_str() {
+            let clean = host.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = clean.parse::<IpAddr>() {
+                return Some(ip);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

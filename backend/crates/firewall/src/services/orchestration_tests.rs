@@ -11,10 +11,12 @@ use chrono::{Duration, TimeZone, Utc};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
     ai::{args::ToolArgs, tools::run_handler},
+    alerts::contracts::AlertEvaluationContext,
     audit::{AuditActor, AUTHENTICATED_USER_HEADER},
     devices::access::DeviceSshMode,
     events::EventBus,
     models::_entities::{audit_logs, devices, probes, users},
+    notifications::NotificationMessage,
     shared::{
         client_addr::{CLIENT_EDGE_HEADER, CLIENT_IP_HEADER},
         errors::{AppError, AppResult},
@@ -29,6 +31,7 @@ use uuid::Uuid;
 
 use crate::{
     ai::ApplyFirewallQuickBlockTool,
+    central::{Central, CentralServices},
     controllers,
     driver::{FirewallAgentCaller, TargetEnvironmentMeta, TargetHandle},
     entities::{firewall_quick_blocks, firewall_revisions, firewall_targets},
@@ -38,6 +41,7 @@ use crate::{
         QuickBlockStatus, TargetKind,
     },
     services::{apply, plan, quick_blocks, revisions, sse, targets, transport::TestHandleOverride},
+    traffic::FirewallTrafficService,
     views::{
         ApplyChangesInput, CreateQuickBlockInput, CreateTargetInput, ImportTargetInput,
         PlanChangesInput, SaveDraftInput, UpdateTargetInput,
@@ -680,9 +684,11 @@ async fn fluxo_f2_completo_commit_confirm_trava_otimista_e_reconciliacao() {
         .expect("db")
         .expect("target");
     assert!(target_after.pending_tx_id.is_none());
+    // BOQ-03(c): reconciliação pós-timeout re-inspeciona o alvo e atualiza `observed_state_hash`
+    // com o estado real restaurado no host (mantendo o `ManagementGuard` anterior intacto).
     assert_eq!(
         target_after.observed_state_hash.as_deref(),
-        Some("hash-aplicado-v3")
+        Some(observed_hash.as_str())
     );
     let persisted_guard: ManagementGuard =
         serde_json::from_value(target_after.management_guard_json).expect("guard json");
@@ -1216,4 +1222,506 @@ async fn ai_tool_quick_block_respeita_anti_lockout_e_auditoria() {
         .expect("blocks");
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].cidr, "198.51.100.88/32");
+}
+
+#[derive(Default)]
+struct RecordingCentral {
+    closed_scopes: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl CentralServices for RecordingCentral {
+    async fn evaluate_alert(
+        &self,
+        _ctx: &AppContext,
+        _context: &AlertEvaluationContext,
+    ) -> AppResult<()> {
+        Ok(())
+    }
+
+    async fn close_alert_scope(
+        &self,
+        _ctx: &AppContext,
+        scope_key: &str,
+        _reason: &str,
+    ) -> AppResult<usize> {
+        self.closed_scopes
+            .lock()
+            .expect("lock")
+            .push(scope_key.to_owned());
+        Ok(1)
+    }
+
+    async fn ensure_firewall_alert_defaults(
+        &self,
+        _db: &sea_orm::DatabaseConnection,
+    ) -> AppResult<()> {
+        Ok(())
+    }
+
+    async fn notify(&self, _ctx: &AppContext, _message: &NotificationMessage) {}
+}
+
+#[tokio::test]
+async fn f05_f06_fecha_alerta_drift_com_scope_state_e_sincroniza_traffic_memory() {
+    let ctx = test_ctx().await;
+    let central = Arc::new(RecordingCentral::default());
+    Central::install(&ctx, central.clone());
+    let traffic = FirewallTrafficService::new();
+    FirewallTrafficService::install(&ctx, traffic.clone());
+
+    let admin = seed_user(&ctx, "admin-sync@test.local", "admin").await;
+    let probe = seed_probe(&ctx, "debian-sync").await;
+    let dev = devices::ActiveModel {
+        name: Set("Edge Sync Host".into()),
+        ip_address: Set(Some("10.20.30.40".into())),
+        r#type: Set("server".into()),
+        status: Set("online".into()),
+        ..Default::default()
+    }
+    .insert(&ctx.db)
+    .await
+    .expect("device");
+    let now = Utc.with_ymd_and_hms(2026, 12, 31, 1, 0, 0).unwrap();
+
+    // 1. create_target popula FirewallTrafficMemory imediatamente
+    let created = targets::create_target(
+        &ctx,
+        CreateTargetInput {
+            name: "Edge Sync".into(),
+            target_kind: TargetKind::LinuxAgent,
+            driver_kind: DriverKind::DebianNftables,
+            probe_id: Some(probe.id),
+            device_id: Some(dev.id),
+            site_id: None,
+            coexistence_mode: None,
+            management_guard: Some(ManagementGuard::default()),
+        },
+        now,
+    )
+    .await
+    .expect("create target");
+
+    let dev_ip: std::net::IpAddr = "10.20.30.40".parse().unwrap();
+    assert_eq!(traffic.memory.target_for_probe(probe.id), Some(created.id));
+    assert_eq!(traffic.memory.target_for_device(dev.id), Some(created.id));
+    assert_eq!(
+        traffic.memory.target_for_exporter_ip(dev_ip),
+        Some(created.id)
+    );
+
+    // 2. update_target(enabled=false) remove da FirewallTrafficMemory; reativar restaura
+    targets::update_target(
+        &ctx,
+        created.id,
+        UpdateTargetInput {
+            name: None,
+            enabled: Some(false),
+            coexistence_mode: None,
+            management_guard: None,
+            confirm_disable_guard_target_name: None,
+        },
+        now,
+    )
+    .await
+    .expect("disable target");
+    assert_eq!(traffic.memory.target_for_probe(probe.id), None);
+    assert_eq!(traffic.memory.target_for_exporter_ip(dev_ip), None);
+
+    targets::update_target(
+        &ctx,
+        created.id,
+        UpdateTargetInput {
+            name: Some("Edge Sync Renamed".into()),
+            enabled: Some(true),
+            coexistence_mode: None,
+            management_guard: None,
+            confirm_disable_guard_target_name: None,
+        },
+        now,
+    )
+    .await
+    .expect("re-enable target");
+    assert_eq!(traffic.memory.target_for_probe(probe.id), Some(created.id));
+    assert_eq!(
+        traffic.memory.target_for_exporter_ip(dev_ip),
+        Some(created.id)
+    );
+
+    // 3. apply + confirm fecha alerta de drift no escopo exato `firewall:config_drift:{id}:state`
+    let fake = FakeLinuxAgent::new("hash-sync-1");
+    attach_fake_agent(&ctx, created.id, probe.id, fake);
+    let draft = revisions::save_draft(
+        &ctx.db,
+        created.id,
+        SaveDraftInput {
+            canonical: Some(CanonicalRuleset::default()),
+            from_revision_id: None,
+            change_note: Some("Inicial".into()),
+        },
+        Some(admin.id),
+        now,
+    )
+    .await
+    .expect("draft");
+
+    let applied = apply::apply_changes(
+        &ctx,
+        created.id,
+        ApplyChangesInput {
+            canonical: None,
+            revision_id: Some(draft.revision_id),
+            base_state_hash: String::new(),
+            mode: Some("commit_confirm".into()),
+            confirm_timeout_secs: Some(60),
+            change_note: None,
+            confirm_disable_guard_target_name: None,
+        },
+        Some(admin.id),
+        now,
+    )
+    .await
+    .expect("apply");
+
+    apply::confirm_transaction(
+        &ctx,
+        created.id,
+        applied.receipt.transaction_id,
+        now + Duration::seconds(5),
+    )
+    .await
+    .expect("confirm");
+
+    let expected_scope = format!("firewall:config_drift:{}:state", created.id);
+    assert_eq!(
+        central.closed_scopes.lock().expect("lock").as_slice(),
+        std::slice::from_ref(&expected_scope)
+    );
+
+    // 4. delete_target limpa FirewallTrafficMemory e fecha o mesmo escopo `:state`
+    targets::delete_target(&ctx, created.id, now + Duration::seconds(10))
+        .await
+        .expect("delete target");
+    assert_eq!(traffic.memory.target_for_probe(probe.id), None);
+    assert_eq!(traffic.memory.target_for_device(dev.id), None);
+    assert_eq!(traffic.memory.target_for_exporter_ip(dev_ip), None);
+    assert_eq!(
+        central.closed_scopes.lock().expect("lock").as_slice(),
+        &[expected_scope.clone(), expected_scope]
+    );
+}
+
+#[tokio::test]
+async fn boq01_boq04_boq05_regressao_drift_hash_source_alert_e_probe_sem_nft() {
+    let ctx = test_ctx().await;
+    let admin = seed_user(&ctx, "admin-boq@test.local", "admin").await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 31, 2, 0, 0).unwrap();
+
+    // Dispositivo central do sistema (system_key = "netmonitor") + dispositivo do probe
+    let _central_dev = devices::ActiveModel {
+        name: Set("Central NetMonitor".into()),
+        ip_address: Set(Some("10.99.0.1".into())),
+        system_key: Set(Some("netmonitor".into())),
+        r#type: Set("server".into()),
+        status: Set("online".into()),
+        ..Default::default()
+    }
+    .insert(&ctx.db)
+    .await
+    .expect("central dev");
+
+    let probe_dev = devices::ActiveModel {
+        name: Set("Agente Host".into()),
+        ip_address: Set(Some("10.99.0.50".into())),
+        r#type: Set("server".into()),
+        status: Set("online".into()),
+        ..Default::default()
+    }
+    .insert(&ctx.db)
+    .await
+    .expect("probe dev");
+
+    let probe = probes::ActiveModel {
+        name: Set("debian-boq".into()),
+        token_hash: Set("hash-debian-boq".into()),
+        status: Set("online".into()),
+        device_id: Set(Some(probe_dev.id)),
+        configuration: Set(Some(json!({ "role": "agent" }))),
+        ..Default::default()
+    }
+    .insert(&ctx.db)
+    .await
+    .expect("probe");
+
+    // Cria alvo sem passar device_id explícito (herda do probe + protege central)
+    let target = targets::create_target(
+        &ctx,
+        CreateTargetInput {
+            name: "BOQ Edge".into(),
+            target_kind: TargetKind::LinuxAgent,
+            driver_kind: DriverKind::DebianNftables,
+            probe_id: Some(probe.id),
+            device_id: None,
+            site_id: None,
+            coexistence_mode: None,
+            management_guard: Some(ManagementGuard::default()),
+        },
+        now,
+    )
+    .await
+    .expect("target");
+
+    let fake = FakeLinuxAgent::new("hash-boq-init");
+    attach_fake_agent(&ctx, target.id, probe.id, fake.clone());
+
+    // BOQ-01: inspect → apply → confirm com o mesmo state_hash do driver → novo inspect NÃO acusa drift!
+    let first_inspect =
+        targets::inspect_target(&ctx, target.id, DeviceSshMode::Interactive, true, now)
+            .await
+            .expect("first inspect");
+    let live_hash = first_inspect.observed.state_hash.clone();
+    fake.set_applied_hash(&live_hash);
+
+    let draft = revisions::save_draft(
+        &ctx.db,
+        target.id,
+        SaveDraftInput {
+            canonical: Some(CanonicalRuleset::default()),
+            from_revision_id: None,
+            change_note: Some("BOQ-01".into()),
+        },
+        Some(admin.id),
+        now,
+    )
+    .await
+    .expect("draft");
+
+    let applied = apply::apply_changes(
+        &ctx,
+        target.id,
+        ApplyChangesInput {
+            canonical: None,
+            revision_id: Some(draft.revision_id),
+            base_state_hash: live_hash.clone(),
+            mode: Some("commit_confirm".into()),
+            confirm_timeout_secs: Some(60),
+            change_note: None,
+            confirm_disable_guard_target_name: None,
+        },
+        Some(admin.id),
+        now,
+    )
+    .await
+    .expect("apply");
+
+    apply::confirm_transaction(&ctx, target.id, applied.receipt.transaction_id, now)
+        .await
+        .expect("confirm");
+
+    let post_inspect = targets::inspect_target(
+        &ctx,
+        target.id,
+        DeviceSshMode::Interactive,
+        true,
+        now + Duration::seconds(5),
+    )
+    .await
+    .expect("post inspect");
+    let post_row = firewall_targets::Entity::find_by_id(target.id)
+        .one(&ctx.db)
+        .await
+        .expect("db")
+        .expect("target row");
+    assert_eq!(
+        post_row.drift_status, "synced",
+        "inspect pós-apply com o mesmo state_hash do driver não pode gerar falso drift"
+    );
+    assert!(!post_inspect.observed.drift_diff.has_drift);
+
+    // BOQ-05: parse_linux_probe_report sem `firewallBackendVersion` reporta `ready == false` e `nft_missing`
+    struct NoNftAgent;
+    #[async_trait]
+    impl FirewallAgentCaller for NoNftAgent {
+        async fn call(&self, _call: FirewallCall, _timeout_ms: u64) -> AppResult<Value> {
+            Ok(serde_json::to_value(TargetEnvironmentMeta {
+                target_id: 99,
+                target_name: "no-nft".into(),
+                firewall_backend_version: None,
+                has_cap_net_admin: true,
+                isolated_netns: false,
+                ..Default::default()
+            })
+            .unwrap())
+        }
+    }
+    TestHandleOverride::install(
+        &ctx,
+        TestHandleOverride::new(move |t| {
+            (t.id == target.id).then(|| TargetHandle {
+                target_id: t.id,
+                target_kind: TargetKind::LinuxAgent,
+                driver_kind: DriverKind::DebianNftables,
+                probe_id: t.probe_id,
+                device_id: None,
+                ssh: None,
+                agent: Some(Arc::new(NoNftAgent)),
+            })
+        }),
+    );
+    let no_nft_probe = targets::probe_target(&ctx, target.id, now)
+        .await
+        .expect("probe no nft");
+    assert!(!no_nft_probe.ready);
+    assert!(no_nft_probe
+        .diagnostics
+        .contains(&"nft_missing".to_string()));
+    // Restaura dublê principal para as validações seguintes
+    attach_fake_agent(&ctx, target.id, probe.id, fake);
+
+    // BOQ-04(c): protege IP do dispositivo do sistema (central) e do probe
+    for protected_ip in ["10.99.0.1", "10.99.0.50"] {
+        let err = quick_blocks::create_quick_block(
+            &ctx,
+            target.id,
+            CreateQuickBlockInput {
+                cidr: protected_ip.into(),
+                direction: QuickBlockDirection::Ingress,
+                ttl_secs: Some(300),
+                reason: None,
+                source_alert_id: None,
+            },
+            None,
+            Some(admin.id),
+            now,
+        )
+        .await;
+        assert!(
+            matches!(err, Err(AppError::Validation(_))),
+            "{protected_ip} deve ser protegido pela trava anti-lockout"
+        );
+    }
+
+    // BOQ-04(d): source_alert_id inexistente retorna 404 NotFound (não 500 FK)
+    let bad_alert = quick_blocks::create_quick_block(
+        &ctx,
+        target.id,
+        CreateQuickBlockInput {
+            cidr: "198.51.100.200".into(),
+            direction: QuickBlockDirection::Ingress,
+            ttl_secs: Some(300),
+            reason: None,
+            source_alert_id: Some(999_999),
+        },
+        None,
+        Some(admin.id),
+        now,
+    )
+    .await;
+    assert!(matches!(bad_alert, Err(AppError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn boq02_plan_propaga_geoip_por_pais_e_observed_cache() {
+    use crate::model::{
+        AddressEntry, AddressMatch, AddressMatchKind, FirewallRule, IpFamily, LogOptions,
+        RuleAction, RuleDirection, RuleOrigin, ServiceMatch,
+    };
+
+    let ctx = test_ctx().await;
+    let fw_memory = crate::memory::FirewallMemory::new();
+    crate::memory::FirewallMemory::install(&ctx, fw_memory.clone());
+    let traffic = FirewallTrafficService::new();
+    traffic
+        .geoip
+        .load_csv_bytes(Some(b"200.160.0.0,200.160.0.255,BR\n"), None)
+        .expect("load geoip csv");
+    traffic.geoip.set_enabled_in_memory(true);
+    FirewallTrafficService::install(&ctx, traffic);
+
+    let probe = seed_probe(&ctx, "debian-geo").await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 31, 2, 30, 0).unwrap();
+
+    let target = targets::create_target(
+        &ctx,
+        CreateTargetInput {
+            name: "Geo Edge".into(),
+            target_kind: TargetKind::LinuxAgent,
+            driver_kind: DriverKind::DebianNftables,
+            probe_id: Some(probe.id),
+            device_id: None,
+            site_id: None,
+            coexistence_mode: None,
+            management_guard: Some(ManagementGuard::default()),
+        },
+        now,
+    )
+    .await
+    .expect("target");
+    attach_fake_agent(&ctx, target.id, probe.id, FakeLinuxAgent::new("hash-geo"));
+
+    let mut canonical = CanonicalRuleset::default();
+    canonical.rules.push(FirewallRule {
+        id: Uuid::from_u128(0xABCD_0001_0000_4000_8000_0000_0000_0001),
+        name: "Permitir Brasil".into(),
+        description: None,
+        enabled: true,
+        priority: 100,
+        direction: RuleDirection::Input,
+        family: IpFamily::Ipv4,
+        src_zone: None,
+        dest_zone: None,
+        src: AddressMatch {
+            match_kind: AddressMatchKind::Inline {
+                entries: vec![AddressEntry::Country { code: "BR".into() }],
+            },
+            negate: false,
+        },
+        dest: AddressMatch::default(),
+        service: ServiceMatch::default(),
+        action: RuleAction::Accept,
+        rate_limit: None,
+        log: LogOptions::default(),
+        schedule: None,
+        expires_at: None,
+        origin: RuleOrigin::Manual,
+        counter_enabled: true,
+    });
+
+    let planned = plan::plan_changes(
+        &ctx,
+        target.id,
+        PlanChangesInput {
+            canonical: Some(canonical),
+            revision_id: None,
+            simulation_only: false,
+            skip_remote_dry_run: false,
+        },
+        true,
+        now,
+    )
+    .await
+    .expect("plan with geoip country");
+
+    assert!(
+        !planned.plan.has_blockers(),
+        "regra por país com GeoIP carregado não deve gerar blocker: {:?}",
+        planned.plan.blockers
+    );
+    assert!(
+        planned.plan.rendered_artifacts[0]
+            .content
+            .contains("200.160.0.0/24"),
+        "artefato nft deve conter o prefixo resolvido do país BR"
+    );
+    assert!(
+        plan::get_cached_observed_snapshot(&ctx, target.id).is_some(),
+        "plan remoto deve hidratar o cache de ObservedState/TargetEnvironmentMeta"
+    );
+
+    // ADR 028: `FirewallMemory::reset()` deve invalidar `ObservedSnapshotCache`
+    netmonitor_core::memory::IdKeyedMemory::reset(&fw_memory);
+    assert!(
+        plan::get_cached_observed_snapshot(&ctx, target.id).is_none(),
+        "FirewallMemory::reset() deve limpar ObservedSnapshotCache (ADR 028)"
+    );
 }

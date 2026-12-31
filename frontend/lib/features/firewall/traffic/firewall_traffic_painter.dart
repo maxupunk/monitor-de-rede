@@ -45,13 +45,13 @@ class FirewallTrafficPainter extends CustomPainter {
   bool _isEdgeEmphasized(TrafficEdgeGeometry edge) {
     if (selectedFlowId != null) return edge.flow.id == selectedFlowId;
     if (selectedNodeId != null) {
+      final node = layout.nodeById(selectedNodeId!);
+      if (node != null) {
+        return doesFlowMatchTrafficNode(edge.flow, node);
+      }
       return edge.flow.srcNodeId == selectedNodeId ||
           edge.flow.dstNodeId == selectedNodeId ||
-          (edge.stopsAtBarrier && selectedNodeId == kFirewallBarrierNodeId) ||
-          (edge.flow.srcZone != null &&
-              'zone:${edge.flow.srcZone}' == selectedNodeId) ||
-          (edge.flow.dstZone != null &&
-              'zone:${edge.flow.dstZone}' == selectedNodeId);
+          (edge.stopsAtBarrier && selectedNodeId == kFirewallBarrierNodeId);
     }
     return false;
   }

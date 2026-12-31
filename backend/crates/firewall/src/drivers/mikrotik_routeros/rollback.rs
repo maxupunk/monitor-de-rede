@@ -70,7 +70,9 @@ pub fn build_rollback_script_from_parsed(
         "/ip/firewall/filter/remove [find comment~\"^nm:\"]".to_owned(),
         "/ip/firewall/nat/remove [find comment~\"^nm:\"]".to_owned(),
         "/ip/firewall/mangle/remove [find comment~\"^nm:\"]".to_owned(),
-        "/ip/firewall/address-list/remove [find comment~\"^nm:\"]".to_owned(),
+        format!(
+            "/ip/firewall/address-list/remove [find comment~\"^nm:\" list!=\"{QUICK_BLOCK_INGRESS_LIST}\" list!=\"{QUICK_BLOCK_EGRESS_LIST}\"]"
+        ),
     ];
 
     if parsed.ipv6_enabled {
@@ -83,7 +85,9 @@ pub fn build_rollback_script_from_parsed(
             "/ipv6/firewall/filter/remove [find comment~\"^nm:\"]".to_owned(),
             "/ipv6/firewall/nat/remove [find comment~\"^nm:\"]".to_owned(),
             "/ipv6/firewall/mangle/remove [find comment~\"^nm:\"]".to_owned(),
-            "/ipv6/firewall/address-list/remove [find comment~\"^nm:\"]".to_owned(),
+            format!(
+                "/ipv6/firewall/address-list/remove [find comment~\"^nm:\" list!=\"{QUICK_BLOCK_INGRESS_LIST}\" list!=\"{QUICK_BLOCK_EGRESS_LIST}\"]"
+            ),
         ]);
     }
 
@@ -275,16 +279,15 @@ pub fn build_confirm_command(tx_id: Uuid) -> String {
 }
 
 /// Executa reversão imediata (`rollback`) suportando tanto `/system/script` quanto fallback `/file`.
+///
+/// O watchdog (`/system/scheduler`) só é removido **após** a execução bem-sucedida do
+/// script/arquivo de rollback, garantindo que uma falha no meio nunca destrua a proteção.
 #[must_use]
 pub fn build_manual_rollback_command(tx_id: Uuid) -> String {
     let tx_short = short_uuid(tx_id);
-    [
-        format!("/system/scheduler/remove [find name=\"nm-fw-wd-{tx_short}\"]"),
-        format!(
-            ":if ([:len [/system/script/find name=\"nm-fw-rb-{tx_short}\"]] > 0) do={{ /system/script/run \"nm-fw-rb-{tx_short}\"; /system/script/remove [find name=\"nm-fw-rb-{tx_short}\"]; }} else={{ :if ([:len [/file/find name=\"nm-fw-rb-{tx_short}.rsc\"]] > 0) do={{ /import file-name=\"nm-fw-rb-{tx_short}.rsc\"; /file/remove [find name=\"nm-fw-rb-{tx_short}.rsc\"]; }} else={{ :error \"failure: rollback snapshot not found\"; }} }}"
-        ),
-    ]
-    .join("; ")
+    format!(
+        ":if ([:len [/system/script/find name=\"nm-fw-rb-{tx_short}\"]] > 0) do={{ /system/script/run \"nm-fw-rb-{tx_short}\"; /system/script/remove [find name=\"nm-fw-rb-{tx_short}\"]; /system/scheduler/remove [find name=\"nm-fw-wd-{tx_short}\"]; }} else={{ :if ([:len [/file/find name=\"nm-fw-rb-{tx_short}.rsc\"]] > 0) do={{ /import file-name=\"nm-fw-rb-{tx_short}.rsc\"; /file/remove [find name=\"nm-fw-rb-{tx_short}.rsc\"]; /system/scheduler/remove [find name=\"nm-fw-wd-{tx_short}\"]; }} else={{ :error \"failure: rollback snapshot not found\"; }} }}"
+    )
 }
 
 /// Valida e normaliza um IP ou CIDR antes de interpolá-lo em comandos `address-list`.

@@ -3,63 +3,244 @@
 //! O operador (`Role::Operator`) pode simular mudanças livremente (`simulation_only = true`),
 //! mas somente o administrador (`Role::Admin`) recebe `can_apply = true`.
 
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, RwLock},
+};
+
 use chrono::{DateTime, Utc};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
-    devices::access::DeviceSshMode, models::_entities::firewall_targets, shared::errors::AppResult,
+    devices::access::DeviceSshMode, memory::IdKeyedMemory, models::_entities::firewall_targets,
+    shared::errors::AppResult,
 };
 
 use crate::{
     driver::{
-        registry::driver_for, CompileContext, DiagnosticSeverity, ObservedState, RenderedArtifact,
-        TargetEnvironmentMeta,
+        registry::driver_for, CompileContext, DiagnosticSeverity, FirewallDriver, ObservedState,
+        RenderedArtifact, ResolvedCountryPrefixes, TargetEnvironmentMeta, TargetHandle,
     },
-    model::{CanonicalRuleset, CoexistenceMode, ManagementGuard},
+    memory::FirewallMemory,
+    model::{
+        AddressEntry, AddressMatch, AddressMatchKind, CanonicalRuleset, CoexistenceMode,
+        ManagementGuard, NatKind,
+    },
     services::{
         revisions,
         targets::{self, parse_coexistence_mode},
         transport::{build_target_handle, parse_driver_kind},
     },
+    traffic::FirewallTrafficService,
     views::{PlanChangesInput, PlanChangesResponse, PlanDryRunView},
 };
 
-/// Monta o [`CompileContext`] determinístico a partir do alvo e do estado anterior.
+/// Cache leve em memória (escopo de `AppContext`, sem `static`) do último
+/// `(ObservedState, TargetEnvironmentMeta)` observado por alvo.
+///
+/// Garante que simulações offline (`skip_remote_dry_run = true`) preservem o
+/// contexto real de ambiente (Docker, WireGuard, `existing_managed` do OpenWrt,
+/// regras manuais do MikroTik) mesmo sem nova chamada remota.
+#[derive(Clone, Default)]
+struct ObservedSnapshotCache {
+    inner: Arc<RwLock<HashMap<i64, (ObservedState, TargetEnvironmentMeta)>>>,
+}
+
+impl ObservedSnapshotCache {
+    fn from_context(ctx: &AppContext) -> Self {
+        if let Some(existing) = ctx.shared_store.get::<Self>() {
+            return existing;
+        }
+        let created = Self::default();
+        FirewallMemory::from_context(ctx).attach(Arc::new(created.clone()));
+        ctx.shared_store.insert(created.clone());
+        created
+    }
+}
+
+impl IdKeyedMemory for ObservedSnapshotCache {
+    fn name(&self) -> &'static str {
+        "firewall_observed_cache"
+    }
+
+    fn reset(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.clear();
+        };
+    }
+}
+
+/// Armazena em cache o último snapshot observado para um alvo.
+pub fn cache_observed_snapshot(
+    ctx: &AppContext,
+    target_id: i64,
+    observed: ObservedState,
+    environment: TargetEnvironmentMeta,
+) {
+    let cache = ObservedSnapshotCache::from_context(ctx);
+    if let Ok(mut guard) = cache.inner.write() {
+        guard.insert(target_id, (observed, environment));
+    };
+}
+
+/// Recupera o último snapshot observado em cache para um alvo, se houver.
 #[must_use]
+pub fn get_cached_observed_snapshot(
+    ctx: &AppContext,
+    target_id: i64,
+) -> Option<(ObservedState, TargetEnvironmentMeta)> {
+    let cache = ObservedSnapshotCache::from_context(ctx);
+    cache
+        .inner
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(&target_id).cloned())
+}
+
+/// Remove o snapshot em cache ao excluir um alvo.
+pub fn forget_observed_snapshot(ctx: &AppContext, target_id: i64) {
+    let cache = ObservedSnapshotCache::from_context(ctx);
+    if let Ok(mut guard) = cache.inner.write() {
+        guard.remove(&target_id);
+    };
+}
+
+/// Coleta `(ObservedState, TargetEnvironmentMeta)` vivo via `driver.inspect`
+/// (atualizando o cache) ou faz fallback para o último snapshot em cache quando
+/// `allow_remote == false` ou a coleta falhar em simulação.
+pub async fn collect_observed_and_meta(
+    ctx: &AppContext,
+    target: &firewall_targets::Model,
+    driver: &dyn FirewallDriver,
+    handle: Option<&TargetHandle>,
+) -> (Option<ObservedState>, Option<TargetEnvironmentMeta>) {
+    if let Some(h) = handle {
+        if let Ok(raw) = driver.inspect(h).await {
+            if let Ok(observed) = driver.parse_observed(&raw) {
+                cache_observed_snapshot(ctx, target.id, observed.clone(), raw.environment.clone());
+                return (Some(observed), Some(raw.environment));
+            }
+        }
+    }
+    match get_cached_observed_snapshot(ctx, target.id) {
+        Some((obs, env)) => (Some(obs), Some(env)),
+        None => (None, None),
+    }
+}
+
+/// Coleta códigos ISO-2 de país referenciados nas regras, grupos e NAT do ruleset.
+#[must_use]
+pub fn collect_referenced_countries(desired: &CanonicalRuleset) -> BTreeSet<String> {
+    fn push_entries(out: &mut BTreeSet<String>, entries: &[AddressEntry]) {
+        for entry in entries {
+            if let AddressEntry::Country { code } = entry {
+                let normalized = code.trim().to_ascii_uppercase();
+                if normalized.len() == 2 {
+                    out.insert(normalized);
+                }
+            }
+        }
+    }
+    fn push_match(out: &mut BTreeSet<String>, m: &AddressMatch) {
+        if let AddressMatchKind::Inline { entries } = &m.match_kind {
+            push_entries(out, entries);
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    for group in &desired.address_groups {
+        push_entries(&mut out, &group.entries);
+    }
+    for rule in &desired.rules {
+        push_match(&mut out, &rule.src);
+        push_match(&mut out, &rule.dest);
+    }
+    for nat in &desired.nat_rules {
+        match &nat.nat {
+            NatKind::PortForward { allowed_src, .. } => push_match(&mut out, allowed_src),
+            NatKind::Masquerade { src, .. } | NatKind::Snat { src, .. } => {
+                push_match(&mut out, src);
+            }
+        }
+    }
+    out
+}
+
+/// Resolve prefixos GeoIP de países referenciados usando o `GeoIpEnricher` em memória.
+#[must_use]
+pub fn resolve_country_prefixes(
+    ctx: &AppContext,
+    desired: &CanonicalRuleset,
+) -> BTreeMap<String, ResolvedCountryPrefixes> {
+    let countries = collect_referenced_countries(desired);
+    if countries.is_empty() {
+        return BTreeMap::new();
+    }
+    let Some(traffic) = FirewallTrafficService::from_context(ctx) else {
+        return BTreeMap::new();
+    };
+    let mut resolved = BTreeMap::new();
+    for code in countries {
+        if let Some(prefixes) = traffic.geoip.prefixes_for_country(&code) {
+            resolved.insert(code, prefixes);
+        }
+    }
+    resolved
+}
+
+/// Monta o [`CompileContext`] determinístico a partir do alvo, ambiente real
+/// observado, artefato anterior e prefixos GeoIP resolvidos.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn build_compile_context(
     target: &firewall_targets::Model,
     previous_rendered: Option<String>,
     observed: Option<ObservedState>,
+    environment: Option<TargetEnvironmentMeta>,
     extra_management_cidrs: Vec<String>,
+    resolved_geoip: BTreeMap<String, ResolvedCountryPrefixes>,
     now: DateTime<Utc>,
 ) -> CompileContext {
     let guard: ManagementGuard =
         serde_json::from_value(target.management_guard_json.clone()).unwrap_or_default();
-    let mut management_endpoints = guard.preserve_management_cidrs;
-    for cidr in extra_management_cidrs {
-        if !management_endpoints.contains(&cidr) {
-            management_endpoints.push(cidr);
+
+    let mut target_meta = environment.unwrap_or_else(|| TargetEnvironmentMeta {
+        target_id: target.id,
+        target_name: target.name.clone(),
+        ipv6_enabled: true,
+        has_cap_net_admin: true,
+        ..Default::default()
+    });
+    target_meta.target_id = target.id;
+    target_meta.target_name = target.name.clone();
+
+    for cidr in guard
+        .preserve_management_cidrs
+        .into_iter()
+        .chain(extra_management_cidrs)
+    {
+        if !target_meta.management_endpoints.contains(&cidr) {
+            target_meta.management_endpoints.push(cidr);
         }
     }
 
-    let mut target_meta = TargetEnvironmentMeta {
-        target_id: target.id,
-        target_name: target.name.clone(),
-        management_endpoints,
-        ipv6_enabled: true,
-        ..Default::default()
-    };
-
     if let Some(obs) = &observed {
-        target_meta.active_managers = obs
+        for mgr in obs
             .unmanaged_detected
             .iter()
             .filter(|u| u.active)
             .map(|u| u.manager.clone())
-            .collect();
-        target_meta.docker_detected = target_meta
+        {
+            if !target_meta.active_managers.contains(&mgr) {
+                target_meta.active_managers.push(mgr);
+            }
+        }
+        if target_meta
             .active_managers
             .iter()
-            .any(|m| m.eq_ignore_ascii_case("docker"));
+            .any(|m| m.eq_ignore_ascii_case("docker"))
+        {
+            target_meta.docker_detected = true;
+        }
     }
 
     let coexistence_mode: CoexistenceMode = parse_coexistence_mode(&target.coexistence_mode);
@@ -70,7 +251,7 @@ pub fn build_compile_context(
         observed,
         previous_rendered,
         coexistence_mode,
-        resolved_geoip: std::collections::BTreeMap::new(),
+        resolved_geoip,
     }
 }
 
@@ -130,24 +311,35 @@ pub async fn plan_changes(
         .await?
         .and_then(|(rev, _)| extract_primary_rendered(rev.rendered_artifacts_json.as_ref()));
 
-    let compile_ctx = build_compile_context(&target, previous_rendered, None, Vec::new(), now);
+    let handle = if input.skip_remote_dry_run {
+        None
+    } else {
+        Some(build_target_handle(
+            ctx,
+            &target,
+            DeviceSshMode::Interactive,
+        )?)
+    };
+    let (observed, environment) =
+        collect_observed_and_meta(ctx, &target, driver, handle.as_ref()).await;
+    let resolved_geoip = resolve_country_prefixes(ctx, &desired);
+
+    let compile_ctx = build_compile_context(
+        &target,
+        previous_rendered,
+        observed,
+        environment,
+        Vec::new(),
+        resolved_geoip,
+        now,
+    );
     let mut plan = driver.compile(&desired, &compile_ctx)?;
     if plan.base_state_hash.is_empty() {
         plan.base_state_hash = target.observed_state_hash.clone().unwrap_or_default();
     }
 
-    let dry_run = if input.skip_remote_dry_run {
-        let errors: Vec<String> = plan.blockers.iter().map(|d| d.message.clone()).collect();
-        PlanDryRunView {
-            ok: errors.is_empty(),
-            native_validated: false,
-            output: None,
-            errors,
-            diagnostics: Vec::new(),
-        }
-    } else {
-        let handle = build_target_handle(ctx, &target, DeviceSshMode::Interactive)?;
-        let result = driver.dry_run(&handle, &plan).await?;
+    let dry_run = if let Some(h) = handle.as_ref() {
+        let result = driver.dry_run(h, &plan).await?;
         for diag in &result.diagnostics {
             if diag.severity == DiagnosticSeverity::Blocker {
                 plan.blockers.push(diag.clone());
@@ -158,6 +350,15 @@ pub async fn plan_changes(
         plan.rendered_artifacts
             .extend(result.extra_artifacts.clone());
         PlanDryRunView::from(result)
+    } else {
+        let errors: Vec<String> = plan.blockers.iter().map(|d| d.message.clone()).collect();
+        PlanDryRunView {
+            ok: errors.is_empty(),
+            native_validated: false,
+            output: None,
+            errors,
+            diagnostics: Vec::new(),
+        }
     };
 
     let simulation_only = !is_admin || input.simulation_only;

@@ -54,6 +54,8 @@ pub const MAX_HOST_NODES: usize = 12;
 pub const SERIES_RING_CAPACITY: usize = 30;
 /// Teto máximo de payload JSON para `firewall:traffic_frame` (ADR 025 `pg_notify` < 7.900 B).
 pub const MAX_FRAME_JSON_BYTES: usize = 6_000;
+/// Teto máximo de payload JSON para `firewall:traffic_snapshot` inline no `pg_notify` (< 7.900 B).
+pub const MAX_SNAPSHOT_JSON_BYTES: usize = 7_500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FlowAggKey {
@@ -522,7 +524,7 @@ impl TargetTrafficAggregator {
         let snapshot = if should_publish_snapshot {
             self.last_snapshot_at = Some(now);
             self.last_snapshot_caps = Some(self.capabilities);
-            Some(TrafficSnapshotDto {
+            let mut snap = TrafficSnapshotDto {
                 target_id: self.target_id,
                 target_name: self.target_name.clone(),
                 driver_kind: self.driver_kind,
@@ -531,12 +533,14 @@ impl TargetTrafficAggregator {
                 window_ms: (ANIMATION_WINDOW_SECS * 1000) as u32,
                 capabilities: self.capabilities,
                 totals,
-                nodes: raw_nodes,
+                nodes: frame.nodes.clone(),
                 flows: frame.flows.clone(),
                 overflow: frame.overflow.clone(),
                 series: self.series.iter().cloned().collect(),
                 seq: self.seq,
-            })
+            };
+            enforce_snapshot_size_budget(&mut snap);
+            Some(snap)
         } else {
             None
         };
@@ -1156,13 +1160,62 @@ fn select_top_flows_with_overflow(
     (selected, overflow)
 }
 
+fn trim_nodes_for_budget(nodes: &mut Vec<TrafficNodeDto>, max_hosts: usize, max_zones: usize) {
+    let mut keep = Vec::with_capacity(nodes.len());
+    let mut zones = Vec::new();
+    let mut hosts = Vec::new();
+    for node in nodes.drain(..) {
+        match node.kind {
+            TrafficNodeKind::Edge | TrafficNodeKind::Internet => keep.push(node),
+            TrafficNodeKind::Zone => zones.push(node),
+            TrafficNodeKind::Host => hosts.push(node),
+        }
+    }
+    let sort_desc = |list: &mut Vec<TrafficNodeDto>| {
+        list.sort_by(|a, b| {
+            (b.in_bps + b.out_bps)
+                .total_cmp(&(a.in_bps + a.out_bps))
+                .then_with(|| b.blocked_pps.total_cmp(&a.blocked_pps))
+        });
+    };
+    sort_desc(&mut zones);
+    zones.truncate(max_zones);
+    sort_desc(&mut hosts);
+    hosts.truncate(max_hosts);
+    keep.extend(zones);
+    keep.extend(hosts);
+    *nodes = keep;
+}
+
+fn reduce_flows_preserving_blocked(
+    flows: &mut Vec<TrafficFlowDto>,
+    overflow: &mut TrafficOverflowDto,
+    limit: usize,
+) {
+    if flows.len() <= limit {
+        return;
+    }
+    let reserved = (limit * SSE_RESERVED_BLOCKED).div_ceil(SSE_TOP_FLOWS);
+    let (kept, next_overflow) = select_top_flows_with_overflow(
+        std::mem::take(flows),
+        limit,
+        reserved,
+        overflow.other_flows_count,
+        overflow.other_allowed_bps,
+        overflow.other_blocked_pps,
+    );
+    *flows = kept;
+    *overflow = next_overflow;
+}
+
 /// Garante teto rígido de `<= 6_000` bytes no JSON do `firewall:traffic_frame`
 /// (ADR 025: `pg_notify` inline < 7.900 B sem tocar em `event_outbox`).
 ///
 /// Passo 1: omite `asnOrg` nos itens `flows[]`.
-/// Passo 2: reduz progressivamente `flows` (25, 15, 10, 5, 0) preservando
-/// proporcionalmente a reserva de fluxos bloqueados e somando os removidos
-/// em `overflow`.
+/// Passo 2: reduz `flows` (25, 15, 10) preservando a reserva de bloqueios.
+/// Passo 3: reduz `nodes` (hosts primeiro, depois zonas menos ativas) antes de
+/// zerar `flows`, preservando sempre `edge` e `internet`.
+/// Passo 4: fallback final de `flows` (5, 2, 0).
 pub fn enforce_frame_size_budget(frame: &mut TrafficFrameDto) {
     let encoded_len = |f: &TrafficFrameDto| serde_json::to_vec(f).map_or(usize::MAX, |v| v.len());
     if encoded_len(frame) <= MAX_FRAME_JSON_BYTES {
@@ -1174,21 +1227,65 @@ pub fn enforce_frame_size_budget(frame: &mut TrafficFrameDto) {
     if encoded_len(frame) <= MAX_FRAME_JSON_BYTES {
         return;
     }
-    for limit in [25usize, 15, 10, 5, 0] {
-        if frame.flows.len() > limit {
-            let reserved = (limit * SSE_RESERVED_BLOCKED).div_ceil(SSE_TOP_FLOWS);
-            let (kept, next_overflow) = select_top_flows_with_overflow(
-                std::mem::take(&mut frame.flows),
-                limit,
-                reserved,
-                frame.overflow.other_flows_count,
-                frame.overflow.other_allowed_bps,
-                frame.overflow.other_blocked_pps,
-            );
-            frame.flows = kept;
-            frame.overflow = next_overflow;
-        }
+    for limit in [25usize, 15, 10] {
+        reduce_flows_preserving_blocked(&mut frame.flows, &mut frame.overflow, limit);
         if encoded_len(frame) <= MAX_FRAME_JSON_BYTES {
+            return;
+        }
+    }
+    for (max_hosts, max_zones) in [(6usize, 12usize), (3, 12), (0, 12), (0, 6), (0, 3), (0, 0)] {
+        trim_nodes_for_budget(&mut frame.nodes, max_hosts, max_zones);
+        if encoded_len(frame) <= MAX_FRAME_JSON_BYTES {
+            return;
+        }
+    }
+    for limit in [5usize, 2, 0] {
+        reduce_flows_preserving_blocked(&mut frame.flows, &mut frame.overflow, limit);
+        if encoded_len(frame) <= MAX_FRAME_JSON_BYTES {
+            return;
+        }
+    }
+}
+
+/// Garante teto rígido de `<= 7_500` bytes no JSON do `firewall:traffic_snapshot`
+/// para trafegar inline no `pg_notify` (< 7.900 B, ADR 025) sem vazar para o
+/// `event_outbox` a cada 10 s.
+pub fn enforce_snapshot_size_budget(snapshot: &mut TrafficSnapshotDto) {
+    let encoded_len =
+        |s: &TrafficSnapshotDto| serde_json::to_vec(s).map_or(usize::MAX, |v| v.len());
+    if encoded_len(snapshot) <= MAX_SNAPSHOT_JSON_BYTES {
+        return;
+    }
+    for flow in &mut snapshot.flows {
+        flow.asn_org = None;
+    }
+    if encoded_len(snapshot) <= MAX_SNAPSHOT_JSON_BYTES {
+        return;
+    }
+    for limit in [20usize, 12, 6] {
+        reduce_flows_preserving_blocked(&mut snapshot.flows, &mut snapshot.overflow, limit);
+        if encoded_len(snapshot) <= MAX_SNAPSHOT_JSON_BYTES {
+            return;
+        }
+    }
+    for (max_hosts, max_zones) in [(6usize, 12usize), (0, 12), (0, 6), (0, 3), (0, 0)] {
+        trim_nodes_for_budget(&mut snapshot.nodes, max_hosts, max_zones);
+        if encoded_len(snapshot) <= MAX_SNAPSHOT_JSON_BYTES {
+            return;
+        }
+    }
+    for keep_series in [15usize, 8, 4, 1, 0] {
+        if snapshot.series.len() > keep_series {
+            let drop_n = snapshot.series.len() - keep_series;
+            snapshot.series.drain(..drop_n);
+        }
+        if encoded_len(snapshot) <= MAX_SNAPSHOT_JSON_BYTES {
+            return;
+        }
+    }
+    for limit in [3usize, 0] {
+        reduce_flows_preserving_blocked(&mut snapshot.flows, &mut snapshot.overflow, limit);
+        if encoded_len(snapshot) <= MAX_SNAPSHOT_JSON_BYTES {
             return;
         }
     }

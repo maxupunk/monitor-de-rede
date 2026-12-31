@@ -15,14 +15,13 @@ pub mod watchdog;
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
 };
 
 use agent_protocol::{
     firewall::{
-        AgentFlowSample, AgentRuleCounterSample, FirewallCall, FirewallIpFamily,
-        FirewallTrafficLiveSample, FirewallTrafficRollupPayload, QuickBlockAction,
-        QuickBlockDirection as WireQuickBlockDir,
+        FirewallCall, FirewallIpFamily, FirewallTrafficLiveSample, FirewallTrafficRollupPayload,
+        QuickBlockAction, QuickBlockDirection as WireQuickBlockDir,
     },
     Command, ErrorCode, RemoteError,
 };
@@ -37,7 +36,7 @@ use uuid::Uuid;
 use crate::{
     agent::{
         nft_runner::{NftRunner, SystemNftRunner},
-        traffic_sampler::{collect_local_sample, AgentFirewallTrafficSample},
+        traffic_sampler::{collect_local_sample, AgentFirewallTrafficSample, TrafficDeltaTracker},
         watchdog::CommitConfirmManager,
     },
     drivers::nftables::parser::{extract_rule_counters, parse_nft_json},
@@ -62,6 +61,8 @@ pub fn agent_components(state_dir: &Path) -> (Arc<dyn AgentCommandHandler>, Arc<
 pub struct FirewallAgentRuntime {
     runner: Arc<dyn NftRunner>,
     manager: CommitConfirmManager,
+    live_deltas: StdMutex<TrafficDeltaTracker>,
+    rollup_deltas: StdMutex<TrafficDeltaTracker>,
 }
 
 impl FirewallAgentRuntime {
@@ -83,7 +84,12 @@ impl FirewallAgentRuntime {
         persist_path: Option<PathBuf>,
     ) -> Self {
         let manager = CommitConfirmManager::new(runner.clone(), state_dir, persist_path);
-        Self { runner, manager }
+        Self {
+            runner,
+            manager,
+            live_deltas: StdMutex::new(TrafficDeltaTracker::new()),
+            rollup_deltas: StdMutex::new(TrafficDeltaTracker::new()),
+        }
     }
 
     /// Chamado no boot do agente para reverter qualquer `pending.json` órfão.
@@ -205,32 +211,37 @@ impl FirewallAgentRuntime {
         collect_local_sample(self.runner.as_ref()).await
     }
 
-    /// Converte uma amostra local para [`FirewallTrafficLiveSample`] do protocolo 15.
+    /// Converte uma amostra local para [`FirewallTrafficLiveSample`] do protocolo 15,
+    /// emitindo deltas reais desde a última amostra ao vivo.
     pub async fn live_traffic_sample(&self, interval_ms: u64) -> Option<FirewallTrafficLiveSample> {
         let sample = self.sample_traffic().await;
         if sample.entries.is_empty() && sample.rule_counters.is_empty() {
             return None;
         }
-        let flows = to_agent_flows(&sample, 200);
-        let rule_counters = to_agent_counters(&sample);
+        let delta = self
+            .live_deltas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .compute_delta(&sample, 200);
         Some(FirewallTrafficLiveSample {
             collected_at: Utc::now(),
             interval_ms,
             conntrack_accounting: sample.conntrack_accounting,
             conntrack_count: u64::from(sample.active_conns),
             conntrack_max: u64::from(sample.conntrack_max.unwrap_or(65_536)),
-            flows,
-            rule_counters,
-            dropped_packets: 0,
-            rejected_packets: 0,
-            syn_packets: count_state(&sample, "SYN_SENT") + count_state(&sample, "SYN_RECV"),
-            udp_packets: count_proto(&sample, "udp"),
-            icmp_packets: count_proto(&sample, "icmp") + count_proto(&sample, "icmpv6"),
-            invalid_packets: 0,
+            flows: delta.flows,
+            rule_counters: delta.rule_counters,
+            dropped_packets: delta.dropped_packets,
+            rejected_packets: delta.rejected_packets,
+            syn_packets: delta.syn_packets,
+            udp_packets: delta.udp_packets,
+            icmp_packets: delta.icmp_packets,
+            invalid_packets: delta.invalid_packets,
         })
     }
 
-    /// Gera um [`FirewallTrafficRollupPayload`] para entrega confirmada no `Sampler`.
+    /// Gera um [`FirewallTrafficRollupPayload`] para entrega confirmada no `Sampler`,
+    /// usando seu próprio rastreador de deltas de 1 minuto (independente do live stream).
     pub async fn traffic_rollup_payload(&self) -> Option<FirewallTrafficRollupPayload> {
         let sample = self.sample_traffic().await;
         if sample.entries.is_empty() && sample.rule_counters.is_empty() {
@@ -238,33 +249,28 @@ impl FirewallAgentRuntime {
         }
         let max_ct = sample.conntrack_max.unwrap_or(65_536).max(1);
         let usage_pct = (sample.active_conns as f32 / max_ct as f32) * 100.0;
-        let allowed_bytes: u64 = sample
-            .entries
-            .iter()
-            .map(|e| e.bytes_orig.unwrap_or(0) + e.bytes_reply.unwrap_or(0))
-            .sum();
-        let allowed_packets: u64 = sample
-            .entries
-            .iter()
-            .map(|e| e.packets_orig.unwrap_or(0) + e.packets_reply.unwrap_or(0))
-            .sum();
+        let delta = self
+            .rollup_deltas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .compute_delta(&sample, 40);
 
         Some(FirewallTrafficRollupPayload {
             bucket_at: Utc::now(),
             conntrack_accounting: sample.conntrack_accounting,
             conntrack_usage_pct: usage_pct,
-            allowed_bytes,
-            allowed_packets,
-            blocked_packets: 0,
-            rejected_packets: 0,
-            new_conns: sample.active_conns,
+            allowed_bytes: delta.allowed_bytes,
+            allowed_packets: delta.allowed_packets,
+            blocked_packets: delta.dropped_packets,
+            rejected_packets: delta.rejected_packets,
+            new_conns: delta.new_conns,
             active_conns_max: sample.active_conns,
-            syn_packets: count_state(&sample, "SYN_SENT") + count_state(&sample, "SYN_RECV"),
-            udp_packets: count_proto(&sample, "udp"),
-            icmp_packets: count_proto(&sample, "icmp") + count_proto(&sample, "icmpv6"),
-            invalid_packets: 0,
-            rule_counters: to_agent_counters(&sample),
-            top_flows: to_agent_flows(&sample, 40),
+            syn_packets: delta.syn_packets,
+            udp_packets: delta.udp_packets,
+            icmp_packets: delta.icmp_packets,
+            invalid_packets: delta.invalid_packets,
+            rule_counters: delta.rule_counters,
+            top_flows: delta.flows,
         })
     }
 }
@@ -393,74 +399,8 @@ impl HostFirewall for LocalHostFirewall {
     }
 }
 
-fn to_agent_flows(sample: &AgentFirewallTrafficSample, limit: usize) -> Vec<AgentFlowSample> {
-    let mut flows: Vec<AgentFlowSample> = sample
-        .entries
-        .iter()
-        .map(|e| {
-            let nat_target = match (&e.reply_src_ip, e.reply_src_port) {
-                (Some(rip), Some(rport)) if rip != &e.dst_ip || Some(rport) != e.dst_port => {
-                    Some(format!("{rip}:{rport}"))
-                }
-                _ => None,
-            };
-            AgentFlowSample {
-                src_ip: e.src_ip.clone(),
-                dst_ip: e.dst_ip.clone(),
-                src_port: e.src_port.unwrap_or(0),
-                dst_port: e.dst_port.unwrap_or(0),
-                proto: e.proto.clone(),
-                tcp_state: e.state.clone(),
-                nat_target,
-                bytes_out: e.bytes_orig.unwrap_or(0),
-                bytes_in: e.bytes_reply.unwrap_or(0),
-                packets_out: e.packets_orig.unwrap_or(0),
-                packets_in: e.packets_reply.unwrap_or(0),
-                conns: 1,
-            }
-        })
-        .collect();
-    flows.sort_by(|a, b| {
-        (b.bytes_in + b.bytes_out)
-            .cmp(&(a.bytes_in + a.bytes_out))
-            .then_with(|| (b.packets_in + b.packets_out).cmp(&(a.packets_in + a.packets_out)))
-    });
-    flows.truncate(limit);
-    flows
-}
-
-fn to_agent_counters(sample: &AgentFirewallTrafficSample) -> Vec<AgentRuleCounterSample> {
-    sample
-        .rule_counters
-        .iter()
-        .map(|c| AgentRuleCounterSample {
-            rule_id: c.rule_id.clone(),
-            packets: c.packets,
-            bytes: c.bytes,
-        })
-        .collect()
-}
-
-fn count_state(sample: &AgentFirewallTrafficSample, target_state: &str) -> u64 {
-    sample
-        .entries
-        .iter()
-        .filter(|e| e.state.as_deref() == Some(target_state))
-        .count() as u64
-}
-
-fn count_proto(sample: &AgentFirewallTrafficSample, proto: &str) -> u64 {
-    sample
-        .entries
-        .iter()
-        .filter(|e| e.proto.eq_ignore_ascii_case(proto))
-        .count() as u64
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex as StdMutex;
-
     use super::*;
     use crate::driver::TargetEnvironmentMeta;
 
@@ -634,7 +574,7 @@ mod tests {
             &["Ipv4:Egress:198.51.100.77/32:Some(600):rm=false"]
         );
 
-        // HostFirewall starting/live_traffic/traffic_rollup
+        // HostFirewall starting/live_traffic/traffic_rollup (deltas reais e independentes)
         let host_fw = LocalHostFirewall::new(runtime);
         host_fw.starting().await;
         *runner.table_json.lock().expect("lock") = serde_json::json!({
@@ -644,14 +584,67 @@ mod tests {
                     "family": "inet", "table": "netmonitor_fw", "chain": "input",
                     "comment": "nm:11111111-0000-4000-8000-000000000001",
                     "expr": [{"counter": {"packets": 5, "bytes": 500}}, {"accept": null}]
+                }},
+                {"rule": {
+                    "family": "inet", "table": "netmonitor_fw", "chain": "input",
+                    "comment": "nm:default:drop_invalid",
+                    "expr": [{"counter": {"packets": 2, "bytes": 120}}, {"drop": null}]
+                }},
+                {"rule": {
+                    "family": "inet", "table": "netmonitor_fw", "chain": "input",
+                    "comment": "nm:default:input_policy",
+                    "expr": [{"counter": {"packets": 10, "bytes": 600}}, {"reject": {"type": "icmpx"}}]
                 }}
             ]
         })
         .to_string();
-        let live = host_fw.live_traffic(2_000).await.expect("live");
-        assert_eq!(live.rule_counters.len(), 1);
-        assert_eq!(live.rule_counters[0].packets, 5);
-        let rollup = host_fw.traffic_rollup().await.expect("rollup");
-        assert_eq!(rollup.rule_counters.len(), 1);
+        // 1º tick (baseline): não dispara pico histórico
+        let live1 = host_fw.live_traffic(2_000).await.expect("live1");
+        assert!(live1.rule_counters.is_empty());
+        assert_eq!(live1.dropped_packets, 0);
+        let rollup1 = host_fw.traffic_rollup().await.expect("rollup1");
+        assert!(rollup1.rule_counters.is_empty());
+
+        // 2º tick: incrementa contadores e valida delta exato tanto no live quanto no rollup
+        *runner.table_json.lock().expect("lock") = serde_json::json!({
+            "nftables": [
+                {"table": {"family": "inet", "name": "netmonitor_fw"}},
+                {"rule": {
+                    "family": "inet", "table": "netmonitor_fw", "chain": "input",
+                    "comment": "nm:11111111-0000-4000-8000-000000000001",
+                    "expr": [{"counter": {"packets": 12, "bytes": 1200}}, {"accept": null}]
+                }},
+                {"rule": {
+                    "family": "inet", "table": "netmonitor_fw", "chain": "input",
+                    "comment": "nm:default:drop_invalid",
+                    "expr": [{"counter": {"packets": 5, "bytes": 300}}, {"drop": null}]
+                }},
+                {"rule": {
+                    "family": "inet", "table": "netmonitor_fw", "chain": "input",
+                    "comment": "nm:default:input_policy",
+                    "expr": [{"counter": {"packets": 14, "bytes": 840}}, {"reject": {"type": "icmpx"}}]
+                }}
+            ]
+        })
+        .to_string();
+        let live2 = host_fw.live_traffic(2_000).await.expect("live2");
+        assert_eq!(live2.rule_counters.len(), 3);
+        assert_eq!(
+            live2
+                .rule_counters
+                .iter()
+                .find(|c| c.rule_id == "11111111-0000-4000-8000-000000000001")
+                .expect("rule")
+                .packets,
+            7
+        );
+        assert_eq!(live2.dropped_packets, 3);
+        assert_eq!(live2.invalid_packets, 3);
+        assert_eq!(live2.rejected_packets, 4);
+
+        let rollup2 = host_fw.traffic_rollup().await.expect("rollup2");
+        assert_eq!(rollup2.blocked_packets, 3);
+        assert_eq!(rollup2.invalid_packets, 3);
+        assert_eq!(rollup2.rejected_packets, 4);
     }
 }

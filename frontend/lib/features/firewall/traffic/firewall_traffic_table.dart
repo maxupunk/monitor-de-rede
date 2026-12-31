@@ -373,9 +373,11 @@ class _CompactFlowCard extends StatelessWidget {
     final dstLabel = flow.dstPort != null
         ? '${flow.dstIp}:${flow.dstPort}/${flow.proto.toUpperCase()}'
         : '${flow.dstIp} (${flow.proto.toUpperCase()})';
-    final rateLabel = (!estimatedBytes && !flow.isBlocked && flow.bps > 0)
+    final rateLabel = flow.isBlocked
+        ? '${formatPps(flow.pps, fractionDigits: 1)} · ${formatCompactCount(flow.blockedHits)} bloqueios'
+        : (!estimatedBytes && flow.bps > 0)
         ? '${formatBps(flow.bps, fractionDigits: 1)} · ${formatPps(flow.pps, fractionDigits: 0)}'
-        : '${formatPps(flow.pps, fractionDigits: 1)} · ${formatCompactCount(flow.blockedHits)} bloqueios';
+        : '${formatPps(flow.pps, fractionDigits: 1)} · ${formatCompactCount(flow.conns)} con.';
 
     return Material(
       color: selected

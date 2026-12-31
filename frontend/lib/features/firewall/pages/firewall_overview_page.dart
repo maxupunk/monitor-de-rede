@@ -7,6 +7,7 @@ import 'package:netmonitor_app/features/firewall/models/firewall_models.dart';
 import 'package:netmonitor_app/features/firewall/providers/firewall_providers.dart';
 import 'package:netmonitor_app/features/firewall/widgets/firewall_add_target_sheet.dart';
 import 'package:netmonitor_app/features/firewall/widgets/firewall_target_card.dart';
+import 'package:netmonitor_app/shared/device_access/device_access.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -115,10 +116,17 @@ class _FirewallOverviewPageState extends ConsumerState<FirewallOverviewPage> {
   }
 
   Future<void> _inspectTarget(FirewallTargetSummary target) async {
-    final ok = await ref
-        .read(firewallTargetsProvider.notifier)
-        .inspectTarget(target.id);
-    if (!mounted) return;
+    final ok = await withDeviceAccess<bool>(
+      context: context,
+      ref: ref,
+      fallbackDeviceId: target.deviceId,
+      deviceName: target.name,
+      actionLabel: 'Inspecionar firewall',
+      action: () => ref
+          .read(firewallTargetsProvider.notifier)
+          .inspectTarget(target.id, rethrowMissingCredential: true),
+    );
+    if (!mounted || ok == null) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -132,10 +140,17 @@ class _FirewallOverviewPageState extends ConsumerState<FirewallOverviewPage> {
   }
 
   Future<void> _importTarget(FirewallTargetSummary target) async {
-    final ok = await ref
-        .read(firewallRulesetProvider.notifier)
-        .importObserved(target.id);
-    if (!mounted) return;
+    final ok = await withDeviceAccess<bool>(
+      context: context,
+      ref: ref,
+      fallbackDeviceId: target.deviceId,
+      deviceName: target.name,
+      actionLabel: 'Importar regras do equipamento',
+      action: () => ref
+          .read(firewallRulesetProvider.notifier)
+          .importObserved(target.id, rethrowMissingCredential: true),
+    );
+    if (!mounted || ok == null) return;
     if (ok) {
       context.go('/firewall/rules?target=${target.id}');
     } else {

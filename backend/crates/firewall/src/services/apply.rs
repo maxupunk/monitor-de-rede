@@ -2,10 +2,14 @@
 //! anti-lockout duplo, confirmação, reversão e reconciliação de transações expiradas
 //! (F2 — ADR 036).
 
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
 use chrono::{DateTime, Duration, Utc};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
-    alerts::contracts::AlertScopeKey,
     devices::access::DeviceSshMode,
     models::_entities::{firewall_revisions, firewall_targets},
     shared::{
@@ -14,15 +18,18 @@ use netmonitor_core::{
     },
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::{
-    central::Central,
     driver::{registry::driver_for, ApplyMode, DiagnosticSeverity, PlanChangeKind},
     model::{AgentFirewallPermission, CanonicalRuleset, RevisionStatus, TargetKind},
     services::{
         anti_lockout,
-        plan::{build_compile_context, extract_primary_rendered, resolve_desired_canonical},
+        plan::{
+            build_compile_context, collect_observed_and_meta, extract_primary_rendered,
+            resolve_country_prefixes, resolve_desired_canonical,
+        },
         revisions, sse, targets,
         transport::{
             build_target_handle, has_test_handle_override, inspect_agent_permission,
@@ -34,6 +41,41 @@ use crate::{
         RollbackResponse,
     },
 };
+
+/// Locks assíncronos por `target_id` armazenados no `shared_store` (sem `static`
+/// global) para serializar `apply`, `confirm`, `rollback` e `reconcile` e evitar
+/// corridas TOCTOU sobre o mesmo alvo.
+#[derive(Clone, Default)]
+struct TargetApplyLocks {
+    inner: Arc<Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>>,
+}
+
+impl TargetApplyLocks {
+    fn from_context(ctx: &AppContext) -> Self {
+        if let Some(existing) = ctx.shared_store.get::<Self>() {
+            return existing;
+        }
+        let created = Self::default();
+        ctx.shared_store.insert(created.clone());
+        created
+    }
+
+    fn mutex_for(&self, target_id: i64) -> Arc<AsyncMutex<()>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(target_id)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn try_lock_target(&self, target_id: i64) -> Option<OwnedMutexGuard<()>> {
+        self.mutex_for(target_id).try_lock_owned().ok()
+    }
+
+    async fn lock_target(&self, target_id: i64) -> OwnedMutexGuard<()> {
+        self.mutex_for(target_id).lock_owned().await
+    }
+}
 
 /// Timeout padrão de *commit-confirm* (2 minutos).
 pub const DEFAULT_COMMIT_CONFIRM_SECS: u32 = 120;
@@ -60,6 +102,14 @@ pub async fn apply_changes(
     user_id: Option<i64>,
     now: DateTime<Utc>,
 ) -> AppResult<ApplyChangesResponse> {
+    let _target_lock = TargetApplyLocks::from_context(ctx)
+        .try_lock_target(target_id)
+        .ok_or_else(|| {
+            AppError::conflict(
+                "Já existe uma aplicação ou operação de firewall em andamento para este alvo.",
+            )
+        })?;
+
     let target = targets::find_target(&ctx.db, target_id).await?;
     if !target.enabled {
         return Err(AppError::validation(
@@ -143,10 +193,23 @@ pub async fn apply_changes(
         confirm_disable.as_deref(),
     )?;
 
+    let handle = build_target_handle(ctx, &target, DeviceSshMode::Interactive)?;
+    let (observed, environment) =
+        collect_observed_and_meta(ctx, &target, driver, Some(&handle)).await;
+    let resolved_geoip = resolve_country_prefixes(ctx, &desired);
+
     let previous_rendered = revisions::load_applied_revision(&ctx.db, &target)
         .await?
         .and_then(|(rev, _)| extract_primary_rendered(rev.rendered_artifacts_json.as_ref()));
-    let compile_ctx = build_compile_context(&target, previous_rendered, None, Vec::new(), now);
+    let compile_ctx = build_compile_context(
+        &target,
+        previous_rendered,
+        observed,
+        environment,
+        Vec::new(),
+        resolved_geoip,
+        now,
+    );
     let mut plan = driver.compile(&desired, &compile_ctx)?;
     plan.base_state_hash = target
         .observed_state_hash
@@ -161,7 +224,6 @@ pub async fn apply_changes(
         )));
     }
 
-    let handle = build_target_handle(ctx, &target, DeviceSshMode::Interactive)?;
     let provisional_tx = Uuid::new_v4();
     sse::publish_apply_progress(
         ctx,
@@ -359,7 +421,13 @@ pub async fn apply_changes(
     };
 
     if !receipt.auto_rollback_armed {
-        close_drift_alert(ctx, updated_target.id).await;
+        targets::close_drift_alert(
+            ctx,
+            updated_target.id,
+            "Regras aplicadas pelo administrador",
+        )
+        .await;
+        targets::sync_traffic_target(ctx, &updated_target).await;
     }
 
     if receipt.auto_rollback_armed {
@@ -412,11 +480,16 @@ pub async fn confirm_transaction(
     tx_id: Uuid,
     now: DateTime<Utc>,
 ) -> AppResult<ConfirmResponse> {
+    let _target_lock = TargetApplyLocks::from_context(ctx)
+        .lock_target(target_id)
+        .await;
+    let tx_id_str = tx_id.to_string();
+
     let target = targets::find_target(&ctx.db, target_id).await?;
     let expected = target.pending_tx_id.as_deref().ok_or_else(|| {
         AppError::conflict("Não há transação pendente de confirmação neste alvo.")
     })?;
-    if expected != tx_id.to_string() {
+    if expected != tx_id_str {
         return Err(AppError::conflict(
             "transactionId não corresponde à transação pendente atual deste alvo.",
         ));
@@ -432,6 +505,11 @@ pub async fn confirm_transaction(
     let updated_target = {
         let txn = begin_write(&ctx.db).await?;
         let row = targets::find_target(&txn, target.id).await?;
+        if row.pending_tx_id.as_deref() != Some(tx_id_str.as_str()) {
+            return Err(AppError::conflict(
+                "A transação pendente expirou ou foi alterada antes da confirmação.",
+            ));
+        }
         let prev_applied_id = row.applied_revision_id;
         let pending_rev_id = row.pending_revision_id;
 
@@ -497,7 +575,13 @@ pub async fn confirm_transaction(
         saved
     };
 
-    close_drift_alert(ctx, updated_target.id).await;
+    targets::close_drift_alert(
+        ctx,
+        updated_target.id,
+        "Regras aplicadas e confirmadas pelo administrador",
+    )
+    .await;
+    targets::sync_traffic_target(ctx, &updated_target).await;
 
     sse::publish_apply_progress(
         ctx,
@@ -532,12 +616,17 @@ pub async fn rollback_transaction(
     tx_id: Uuid,
     now: DateTime<Utc>,
 ) -> AppResult<RollbackResponse> {
+    let _target_lock = TargetApplyLocks::from_context(ctx)
+        .lock_target(target_id)
+        .await;
+    let tx_id_str = tx_id.to_string();
+
     let target = targets::find_target(&ctx.db, target_id).await?;
     let expected = target
         .pending_tx_id
         .as_deref()
         .ok_or_else(|| AppError::conflict("Não há transação pendente para reverter neste alvo."))?;
-    if expected != tx_id.to_string() {
+    if expected != tx_id_str {
         return Err(AppError::conflict(
             "transactionId não corresponde à transação pendente atual deste alvo.",
         ));
@@ -553,6 +642,11 @@ pub async fn rollback_transaction(
     let updated_target = {
         let txn = begin_write(&ctx.db).await?;
         let row = targets::find_target(&txn, target.id).await?;
+        if row.pending_tx_id.as_deref() != Some(tx_id_str.as_str()) {
+            return Err(AppError::conflict(
+                "A transação pendente já foi encerrada ou alterada.",
+            ));
+        }
         let pending_rev_id = row.pending_revision_id;
 
         if let Some(rev_id) = pending_rev_id {
@@ -619,12 +713,15 @@ pub async fn reconcile_expired_transactions(
         .await?;
 
     let mut count = 0usize;
+    let locks = TargetApplyLocks::from_context(ctx);
     for target in expired {
-        let tx_uuid = target
-            .pending_tx_id
-            .as_deref()
-            .and_then(|raw| Uuid::parse_str(raw).ok())
-            .unwrap_or_else(Uuid::nil);
+        let Some(_target_lock) = locks.try_lock_target(target.id) else {
+            continue;
+        };
+        let Some(expected_tx) = target.pending_tx_id.clone() else {
+            continue;
+        };
+        let tx_uuid = Uuid::parse_str(&expected_tx).unwrap_or_else(|_| Uuid::nil());
         let rolled_rev_id = target.pending_revision_id;
         let updated = {
             let txn = begin_write(&ctx.db).await?;
@@ -634,6 +731,9 @@ pub async fn reconcile_expired_transactions(
             else {
                 continue;
             };
+            if row.pending_tx_id.as_deref() != Some(expected_tx.as_str()) {
+                continue;
+            }
             if let Some(rev_id) = row.pending_revision_id {
                 if let Some(rev) = firewall_revisions::Entity::find_by_id(rev_id)
                     .one(&txn)
@@ -666,8 +766,13 @@ pub async fn reconcile_expired_transactions(
             Some("Tempo de confirmação esgotado: rollback automático assumido.".into()),
         );
         sse::forget_apply_progress(ctx, updated.id);
-        if let Ok(summary) = targets::build_summary(ctx, &updated, true, now).await {
-            sse::publish_target_updated(ctx, summary).await;
+        if targets::inspect_target(ctx, updated.id, DeviceSshMode::BackgroundKeyOnly, true, now)
+            .await
+            .is_err()
+        {
+            if let Ok(summary) = targets::build_summary(ctx, &updated, true, now).await {
+                sse::publish_target_updated(ctx, summary).await;
+            }
         }
         count += 1;
     }
@@ -686,15 +791,5 @@ async fn mark_revision_failed(db: &sea_orm::DatabaseConnection, revision_id: i64
             let _ = active.update(&txn).await;
             let _ = txn.commit().await;
         }
-    }
-}
-
-async fn close_drift_alert(ctx: &AppContext, target_id: i64) {
-    if let Some(central) = Central::from_context(ctx) {
-        let scope = AlertScopeKey::firewall_threat("config_drift", target_id, "hash");
-        let _ = central
-            .services()
-            .close_alert_scope(ctx, &scope, "Regras aplicadas pelo administrador")
-            .await;
     }
 }

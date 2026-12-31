@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:netmonitor_app/core/auth/auth_state.dart';
 import 'package:netmonitor_app/core/network/api_client.dart';
 import 'package:netmonitor_app/core/realtime/stream_resync.dart';
 import 'package:netmonitor_app/core/utils/error_utils.dart';
@@ -227,7 +228,10 @@ class FirewallTargetsNotifier extends Notifier<FirewallTargetsState> {
     }
   }
 
-  Future<FirewallProbeReport?> probeTarget(int targetId) async {
+  Future<FirewallProbeReport?> probeTarget(
+    int targetId, {
+    bool rethrowMissingCredential = false,
+  }) async {
     state = state.copyWith(actionLoading: true, clearError: true);
     try {
       final raw = await _api.post<dynamic>(
@@ -240,11 +244,19 @@ class FirewallTargetsNotifier extends Notifier<FirewallTargetsState> {
       return report;
     } catch (err) {
       state = state.copyWith(actionLoading: false, error: describeError(err));
+      if (rethrowMissingCredential &&
+          err is ApiException &&
+          err.isMissingCredential) {
+        rethrow;
+      }
       return null;
     }
   }
 
-  Future<bool> inspectTarget(int targetId) async {
+  Future<bool> inspectTarget(
+    int targetId, {
+    bool rethrowMissingCredential = false,
+  }) async {
     state = state.copyWith(actionLoading: true, clearError: true);
     try {
       final raw = await _api.post<dynamic>(
@@ -262,6 +274,11 @@ class FirewallTargetsNotifier extends Notifier<FirewallTargetsState> {
       return true;
     } catch (err) {
       state = state.copyWith(actionLoading: false, error: describeError(err));
+      if (rethrowMissingCredential &&
+          err is ApiException &&
+          err.isMissingCredential) {
+        rethrow;
+      }
       return false;
     }
   }
@@ -302,7 +319,9 @@ class FirewallTargetsNotifier extends Notifier<FirewallTargetsState> {
 
   /// Aplica snapshot SSE `firewall:snapshot`.
   void applySnapshot(Map<String, dynamic> data) {
-    final list = _extractTargetList(data);
+    final list = _extractTargetList(
+      data,
+    ).map(_applyRoleToTarget).toList(growable: false);
     final nextSelected = _resolvePreferredSelection(
       list,
       state.selectedTargetId,
@@ -321,7 +340,16 @@ class FirewallTargetsNotifier extends Notifier<FirewallTargetsState> {
   void applyTargetUpdated(Map<String, dynamic> data) {
     final targetMap = data['target'] is Map ? asJsonMap(data['target']) : data;
     if (parseIntOrNull(targetMap['id']) == null) return;
-    _upsertTarget(FirewallTargetSummary.fromJson(targetMap));
+    _upsertTarget(
+      _applyRoleToTarget(FirewallTargetSummary.fromJson(targetMap)),
+    );
+  }
+
+  FirewallTargetSummary _applyRoleToTarget(FirewallTargetSummary target) {
+    if (!ref.read(authProvider).isAdmin && target.canApply) {
+      return target.copyWith(canApply: false);
+    }
+    return target;
   }
 
   /// Aplica evento SSE `firewall:apply_progress` (inclui `remainingSecs` e `serverNow`).

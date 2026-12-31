@@ -49,6 +49,9 @@ pub struct CommitConfirmManager {
     runner: Arc<dyn NftRunner>,
     firewall_dir: PathBuf,
     persist_path: Option<PathBuf>,
+    /// Serializa `apply`, `confirm`, `rollback`, `recover_on_startup` e o auto-rollback
+    /// do watchdog para evitar corridas TOCTOU em `pending.json` e no kernel.
+    tx_lock: Arc<Mutex<()>>,
     active: Arc<Mutex<Option<ActiveWatchdog>>>,
     /// Permite reduzir o prazo em testes unitários sem `sleep` de 60 s.
     timeout_override: Option<Duration>,
@@ -65,6 +68,7 @@ impl CommitConfirmManager {
             runner,
             firewall_dir: state_dir.join("firewall"),
             persist_path,
+            tx_lock: Arc::new(Mutex::new(())),
             active: Arc::new(Mutex::new(None)),
             timeout_override: None,
         }
@@ -85,6 +89,7 @@ impl CommitConfirmManager {
     /// `pending.json` deixado por um crash/restart durante `commit-confirm`,
     /// restaura o backup imediatamente e limpa os arquivos temporários.
     pub async fn recover_on_startup(&self) {
+        let _tx_guard = self.tx_lock.lock().await;
         let path = self.pending_path();
         let Ok(raw) = tokio::fs::read_to_string(&path).await else {
             return;
@@ -131,7 +136,10 @@ impl CommitConfirmManager {
         // 1. Validação estrutural local de escopo (§7).
         validate_nft_script_scope(script, false).map_err(|e| e.to_string())?;
 
-        // 2. Recusa se já houver outra transação `commit-confirm` pendente.
+        // Serializa toda a seção crítica (`apply` vs `apply`, `confirm`, `rollback` e watchdog).
+        let _tx_guard = self.tx_lock.lock().await;
+
+        // 2. Recusa se já houver outra transação `commit-confirm` pendente (memória ou disco).
         {
             let guard = self.active.lock().await;
             if let Some(existing) = guard.as_ref() {
@@ -140,6 +148,10 @@ impl CommitConfirmManager {
                     existing.tx_id
                 ));
             }
+        }
+        let pending_path = self.pending_path();
+        if tokio::fs::try_exists(&pending_path).await.unwrap_or(false) {
+            return Err("já existe pending.json de transação commit-confirm pendente".into());
         }
 
         // 3. Confere `base_hash` contra o estado vivo atual da tabela gerenciada.
@@ -187,7 +199,6 @@ impl CommitConfirmManager {
             staged_script_path,
             had_previous_table,
         };
-        let pending_path = self.pending_path();
         let encoded = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
         tokio::fs::write(&pending_path, encoded.as_bytes())
             .await
@@ -199,55 +210,114 @@ impl CommitConfirmManager {
             return Err(err);
         }
 
-        // 7. Calcula novo state_hash pós-aplicação.
-        let after_json = self.runner.list_ruleset_json().await?;
-        let after_doc = parse_nft_json(&after_json).map_err(|e| e.to_string())?;
-        let new_hash = compute_managed_state_hash(&after_doc);
-
-        // 8. Arma watchdog local ou persiste imediatamente se Immediate.
-        if let Some(secs) = confirm_timeout_secs {
-            let cancel = CancellationToken::new();
-            {
-                let mut guard = self.active.lock().await;
-                *guard = Some(ActiveWatchdog {
-                    tx_id,
-                    cancel: cancel.clone(),
-                });
-            }
-            let wait = self
-                .timeout_override
-                .unwrap_or_else(|| Duration::from_secs(u64::from(secs.max(1))));
-            let runner = self.runner.clone();
-            let active = self.active.clone();
-            let pending_path_bg = pending_path.clone();
-            let record_bg = record.clone();
-
-            tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {}
-                    () = tokio::time::sleep(wait) => {
-                        tracing::warn!(
-                            tx_id = %record_bg.tx_id,
-                            "prazo commit-confirm expirado no agente; executando auto-rollback local"
+        // 7. Calcula novo state_hash pós-aplicação. Se a leitura pós-apply falhar
+        // com regras novas já no kernel, executa rollback imediato (ou arma o
+        // watchdog caso até o rollback falhe) para nunca deixar o host sem proteção.
+        let new_hash = match self
+            .runner
+            .list_ruleset_json()
+            .await
+            .and_then(|after_json| {
+                parse_nft_json(&after_json)
+                    .map(|doc| compute_managed_state_hash(&doc))
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(hash) => hash,
+            Err(inspect_err) => {
+                tracing::error!(
+                    tx_id = %tx_id,
+                    %inspect_err,
+                    "falha ao inspecionar tabela pós-apply; revertendo imediatamente para o backup"
+                );
+                match Self::restore_record(self.runner.as_ref(), &record).await {
+                    Ok(()) => {
+                        Self::cleanup_record(&pending_path, &record).await;
+                    }
+                    Err(restore_err) => {
+                        tracing::error!(
+                            tx_id = %tx_id,
+                            %restore_err,
+                            "rollback imediato pós-apply falhou; mantendo pending.json e armando watchdog"
                         );
-                        if let Err(err) = Self::restore_record(runner.as_ref(), &record_bg).await {
-                            tracing::error!(tx_id = %record_bg.tx_id, %err, "auto-rollback falhou");
-                        }
-                        Self::cleanup_record(&pending_path_bg, &record_bg).await;
-                        let mut guard = active.lock().await;
-                        if guard.as_ref().is_some_and(|w| w.tx_id == record_bg.tx_id) {
-                            *guard = None;
+                        if let Some(secs) = confirm_timeout_secs {
+                            self.spawn_watchdog(tx_id, secs, pending_path.clone(), record.clone())
+                                .await;
                         }
                     }
                 }
-            });
+                return Err(format!(
+                    "falha ao ler estado pós-apply (rollback acionado): {inspect_err}"
+                ));
+            }
+        };
+
+        // 8. Arma watchdog local ou persiste imediatamente se Immediate.
+        if let Some(secs) = confirm_timeout_secs {
+            self.spawn_watchdog(tx_id, secs, pending_path, record).await;
         } else {
-            self.persist_script(script).await?;
+            let persist_res = self.persist_script(script).await;
             Self::cleanup_record(&pending_path, &record).await;
+            persist_res?;
         }
 
         Ok(new_hash)
+    }
+
+    async fn spawn_watchdog(
+        &self,
+        tx_id: Uuid,
+        secs: u32,
+        pending_path: PathBuf,
+        record: PendingTxRecord,
+    ) {
+        let cancel = CancellationToken::new();
+        {
+            let mut guard = self.active.lock().await;
+            *guard = Some(ActiveWatchdog {
+                tx_id,
+                cancel: cancel.clone(),
+            });
+        }
+        let wait = self
+            .timeout_override
+            .unwrap_or_else(|| Duration::from_secs(u64::from(secs.max(1))));
+        let runner = self.runner.clone();
+        let tx_lock = self.tx_lock.clone();
+        let active = self.active.clone();
+
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                () = tokio::time::sleep(wait) => {
+                    // Adquire o lock de transação e reconfere cancelamento para
+                    // impedir corrida com `confirm()`/`rollback()` concorrentes.
+                    let _tx_guard = tx_lock.lock().await;
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let is_still_active = {
+                        let guard = active.lock().await;
+                        guard.as_ref().is_some_and(|w| w.tx_id == record.tx_id)
+                    };
+                    if !is_still_active {
+                        return;
+                    }
+                    tracing::warn!(
+                        tx_id = %record.tx_id,
+                        "prazo commit-confirm expirado no agente; executando auto-rollback local"
+                    );
+                    if let Err(err) = Self::restore_record(runner.as_ref(), &record).await {
+                        tracing::error!(tx_id = %record.tx_id, %err, "auto-rollback falhou");
+                    }
+                    Self::cleanup_record(&pending_path, &record).await;
+                    let mut guard = active.lock().await;
+                    if guard.as_ref().is_some_and(|w| w.tx_id == record.tx_id) {
+                        *guard = None;
+                    }
+                }
+            }
+        });
     }
 
     /// Confirma a transação, desarma o watchdog e persiste o script em disco.
@@ -256,6 +326,7 @@ impl CommitConfirmManager {
     ///
     /// Transação inexistente ou falha de escrita no caminho persistente.
     pub async fn confirm(&self, tx_id: Uuid) -> Result<bool, String> {
+        let _tx_guard = self.tx_lock.lock().await;
         let pending_path = self.pending_path();
         let raw = tokio::fs::read_to_string(&pending_path)
             .await
@@ -289,6 +360,7 @@ impl CommitConfirmManager {
     ///
     /// Transação inexistente ou erro ao reaplicar o backup.
     pub async fn rollback(&self, tx_id: Uuid) -> Result<Option<String>, String> {
+        let _tx_guard = self.tx_lock.lock().await;
         let pending_path = self.pending_path();
         let raw = tokio::fs::read_to_string(&pending_path)
             .await
@@ -507,5 +579,104 @@ mod tests {
             .await
             .expect_err("drift");
         assert!(err_drift.contains("drift_detected"));
+    }
+
+    #[derive(Default)]
+    struct FlakyPostInspectNft {
+        applied: StdMutex<Vec<String>>,
+        current_text: StdMutex<Option<String>>,
+        fail_next_list_json: StdMutex<bool>,
+        apply_delay_ms: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl NftRunner for FlakyPostInspectNft {
+        async fn probe_environment(&self) -> TargetEnvironmentMeta {
+            TargetEnvironmentMeta::default()
+        }
+        async fn list_ruleset_json(&self) -> Result<String, String> {
+            let mut fail = self.fail_next_list_json.lock().expect("lock");
+            if *fail {
+                *fail = false;
+                return Err("falha simulada pós-apply".into());
+            }
+            Ok("{\"nftables\":[]}".into())
+        }
+        async fn list_managed_table_json(&self) -> Result<String, String> {
+            Ok("{\"nftables\":[]}".into())
+        }
+        async fn list_managed_table_text(&self) -> Result<Option<String>, String> {
+            Ok(self.current_text.lock().expect("lock").clone())
+        }
+        async fn check_script(&self, _script: &str) -> Result<(), String> {
+            if self.apply_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.apply_delay_ms)).await;
+            }
+            Ok(())
+        }
+        async fn apply_script(&self, script: &str) -> Result<(), String> {
+            self.applied.lock().expect("lock").push(script.to_string());
+            *self.current_text.lock().expect("lock") = Some(script.to_string());
+            Ok(())
+        }
+        async fn mutate_quick_block(
+            &self,
+            _family: IpFamily,
+            _direction: QuickBlockDirection,
+            _element: &str,
+            _timeout_secs: Option<u32>,
+            _remove: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn falha_pos_apply_reverte_imediatamente_e_applies_concorrentes_serializam() {
+        // 1. Se `list_ruleset_json` falhar após `apply_script`, o backup é restaurado.
+        let dir = tempfile::tempdir().expect("tmp");
+        let flaky = Arc::new(FlakyPostInspectNft {
+            applied: StdMutex::new(Vec::new()),
+            current_text: StdMutex::new(Some(
+                "table inet netmonitor_fw {\n    # anterior\n}".into(),
+            )),
+            fail_next_list_json: StdMutex::new(true),
+            apply_delay_ms: 0,
+        });
+        let mgr = CommitConfirmManager::new(flaky.clone(), dir.path(), None);
+        let err = mgr
+            .apply(Uuid::new_v4(), GOOD_NFT, "", Some(60))
+            .await
+            .expect_err("falha pós-apply");
+        assert!(err.contains("rollback acionado"));
+        let applied = flaky.applied.lock().expect("lock").clone();
+        assert_eq!(applied.len(), 2, "deve aplicar e reverter imediatamente");
+        assert!(applied[1].contains("# anterior"));
+        assert!(!dir.path().join("firewall").join(PENDING_FILE).exists());
+
+        // 2. Dois `apply` concorrentes: exatamente um vence, o segundo falha sem sobrescrever `pending.json`.
+        let dir2 = tempfile::tempdir().expect("tmp2");
+        let slow = Arc::new(FlakyPostInspectNft {
+            applied: StdMutex::new(Vec::new()),
+            current_text: StdMutex::new(None),
+            fail_next_list_json: StdMutex::new(false),
+            apply_delay_ms: 35,
+        });
+        let mgr2 = Arc::new(
+            CommitConfirmManager::new(slow, dir2.path(), None)
+                .with_timeout_override(Duration::from_secs(10)),
+        );
+        let tx1 = Uuid::new_v4();
+        let tx2 = Uuid::new_v4();
+        let (r1, r2) = tokio::join!(
+            mgr2.apply(tx1, GOOD_NFT, "", Some(60)),
+            mgr2.apply(tx2, GOOD_NFT, "", Some(60))
+        );
+        assert!(
+            r1.is_ok() ^ r2.is_ok(),
+            "exatamente um apply concorrente deve vencer: r1={r1:?}, r2={r2:?}"
+        );
+        let winner = if r1.is_ok() { tx1 } else { tx2 };
+        mgr2.rollback(winner).await.expect("rollback winner");
     }
 }

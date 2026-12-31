@@ -13,6 +13,7 @@ import 'package:netmonitor_app/features/firewall/widgets/firewall_drift_banner.d
 import 'package:netmonitor_app/features/firewall/widgets/firewall_quick_block_popover.dart';
 import 'package:netmonitor_app/features/firewall/widgets/firewall_rule_form_sheet.dart';
 import 'package:netmonitor_app/features/firewall/widgets/firewall_ruleset_diff_viewer.dart';
+import 'package:netmonitor_app/shared/device_access/device_access.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
@@ -22,11 +23,15 @@ class FirewallRulesPage extends ConsumerStatefulWidget {
     super.key,
     this.initialMode,
     this.initialWizard,
+    this.initialPort,
+    this.initialProto,
     this.initialAction,
   });
 
   final String? initialMode;
   final String? initialWizard;
+  final String? initialPort;
+  final String? initialProto;
   final String? initialAction;
 
   @override
@@ -75,6 +80,8 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
           await _runAllowPortWizard(
             target,
             presetService: widget.initialWizard,
+            initialPort: widget.initialPort,
+            initialProto: widget.initialProto,
           );
         }
       }
@@ -99,31 +106,36 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
   Future<void> _runAllowPortWizard(
     FirewallTargetSummary target, {
     String? presetService,
+    String? initialPort,
+    String? initialProto,
   }) async {
     final isAdmin = ref.read(authProvider).isAdmin;
-    final cur = ref
+    final zones = ref
+        .read(firewallRulesetProvider)
+        .forTarget(target.id)
+        .effective
+        .zones;
+    final rule = await showAllowPortWizardSheet(
+      context: context,
+      zones: zones,
+      presetService: presetService,
+      initialPort: initialPort,
+      initialProto: initialProto,
+    );
+    if (!mounted || rule == null) return;
+    final latest = ref
         .read(firewallRulesetProvider)
         .forTarget(target.id)
         .effective;
-    final rule = await showAllowPortWizardSheet(
-      context: context,
-      zones: cur.zones,
-      presetService: presetService,
-    );
-    if (!mounted || rule == null) return;
     _commitDraft(
       target,
-      cur.copyWith(rules: <FirewallRule>[...cur.rules, rule]),
+      latest.copyWith(rules: <FirewallRule>[...latest.rules, rule]),
       isAdmin: isAdmin,
     );
   }
 
   Future<void> _runBlockWizard(FirewallTargetSummary target) async {
     final isAdmin = ref.read(authProvider).isAdmin;
-    final cur = ref
-        .read(firewallRulesetProvider)
-        .forTarget(target.id)
-        .effective;
     final outcome = await showBlockIpOrCountryWizardSheet(
       context: context,
       capabilities: target.capabilities,
@@ -159,9 +171,15 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
       return;
     }
     if (outcome.draftRule != null) {
+      final latest = ref
+          .read(firewallRulesetProvider)
+          .forTarget(target.id)
+          .effective;
       _commitDraft(
         target,
-        cur.copyWith(rules: <FirewallRule>[outcome.draftRule!, ...cur.rules]),
+        latest.copyWith(
+          rules: <FirewallRule>[outcome.draftRule!, ...latest.rules],
+        ),
         isAdmin: isAdmin,
       );
     }
@@ -169,42 +187,49 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
 
   Future<void> _runPortForwardWizard(FirewallTargetSummary target) async {
     final isAdmin = ref.read(authProvider).isAdmin;
-    final cur = ref
+    final zones = ref
         .read(firewallRulesetProvider)
         .forTarget(target.id)
-        .effective;
+        .effective
+        .zones;
     final nat = await showPortForwardWizardSheet(
       context: context,
       capabilities: target.capabilities,
-      zones: cur.zones,
+      zones: zones,
     );
     if (!mounted || nat == null) return;
+    final latest = ref
+        .read(firewallRulesetProvider)
+        .forTarget(target.id)
+        .effective;
     _commitDraft(
       target,
-      cur.copyWith(natRules: <FirewallNatRule>[...cur.natRules, nat]),
+      latest.copyWith(natRules: <FirewallNatRule>[...latest.natRules, nat]),
       isAdmin: isAdmin,
     );
   }
 
   Future<void> _runPresets(FirewallTargetSummary target) async {
     final isAdmin = ref.read(authProvider).isAdmin;
-    final rulesetState = ref.read(firewallRulesetProvider);
     final preset = await showFirewallPresetsSheet(
       context: context,
-      presets: rulesetState.presets,
+      presets: ref.read(firewallRulesetProvider).presets,
       driverKind: target.driverKind,
     );
     if (!mounted || preset == null) return;
-    final cur = rulesetState.forTarget(target.id).effective;
-    final existingIds = cur.rules.map((r) => r.id).toSet();
+    final latest = ref
+        .read(firewallRulesetProvider)
+        .forTarget(target.id)
+        .effective;
+    final existingIds = latest.rules.map((r) => r.id).toSet();
     final newRules = preset.rules
         .where((r) => !existingIds.contains(r.id))
         .toList(growable: false);
     _commitDraft(
       target,
-      cur.copyWith(
-        defaults: preset.defaultsOverride ?? cur.defaults,
-        rules: <FirewallRule>[...cur.rules, ...newRules],
+      latest.copyWith(
+        defaults: preset.defaultsOverride ?? latest.defaults,
+        rules: <FirewallRule>[...latest.rules, ...newRules],
       ),
       isAdmin: isAdmin,
     );
@@ -222,23 +247,28 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
     FirewallRule? existing,
   }) async {
     final isAdmin = ref.read(authProvider).isAdmin;
-    final cur = ref
+    final zones = ref
         .read(firewallRulesetProvider)
         .forTarget(target.id)
-        .effective;
+        .effective
+        .zones;
     final edited = await showFirewallRuleFormSheet(
       context: context,
       initial: existing,
-      zones: cur.zones,
+      zones: zones,
       capabilities: target.capabilities,
     );
     if (!mounted || edited == null) return;
+    final latest = ref
+        .read(firewallRulesetProvider)
+        .forTarget(target.id)
+        .effective;
     final nextRules = existing == null
-        ? <FirewallRule>[...cur.rules, edited]
-        : cur.rules
+        ? <FirewallRule>[...latest.rules, edited]
+        : latest.rules
               .map((r) => r.id == existing.id ? edited : r)
               .toList(growable: false);
-    _commitDraft(target, cur.copyWith(rules: nextRules), isAdmin: isAdmin);
+    _commitDraft(target, latest.copyWith(rules: nextRules), isAdmin: isAdmin);
   }
 
   Future<void> _deleteRule(
@@ -269,16 +299,23 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
 
   void _moveRulePriority(
     FirewallTargetSummary target,
-    List<FirewallRule> sortedRules,
-    int index,
+    List<FirewallRule> allSortedRules,
+    List<FirewallRule> visibleRules,
+    int visibleIndex,
     int delta,
   ) {
-    final nextIndex = index + delta;
-    if (nextIndex < 0 || nextIndex >= sortedRules.length) return;
+    final nextVisibleIndex = visibleIndex + delta;
+    if (nextVisibleIndex < 0 || nextVisibleIndex >= visibleRules.length) return;
+    final movingId = visibleRules[visibleIndex].id;
+    final neighborId = visibleRules[nextVisibleIndex].id;
+    final fromIdx = allSortedRules.indexWhere((r) => r.id == movingId);
+    final toIdx = allSortedRules.indexWhere((r) => r.id == neighborId);
+    if (fromIdx < 0 || toIdx < 0) return;
+
     final isAdmin = ref.read(authProvider).isAdmin;
-    final reordered = List<FirewallRule>.of(sortedRules);
-    final moved = reordered.removeAt(index);
-    reordered.insert(nextIndex, moved);
+    final reordered = List<FirewallRule>.of(allSortedRules);
+    final moved = reordered.removeAt(fromIdx);
+    reordered.insert(toIdx, moved);
     final normalized = <FirewallRule>[
       for (var i = 0; i < reordered.length; i++)
         reordered[i].isSystemGuard
@@ -357,16 +394,26 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
   Future<void> _reviewAndApply(FirewallTargetSummary target) async {
     final isAdmin = ref.read(authProvider).isAdmin;
     final notifier = ref.read(firewallRulesetProvider.notifier);
-    final plan = await notifier.planChanges(
-      target.id,
-      simulationOnly: !isAdmin,
+    final plan = await withDeviceAccess<FirewallApplyPlan?>(
+      context: context,
+      ref: ref,
+      fallbackDeviceId: target.deviceId,
+      deviceName: target.name,
+      actionLabel: 'Gerar prévia e dry-run',
+      action: () => notifier.planChanges(
+        target.id,
+        simulationOnly: !isAdmin,
+        rethrowMissingCredential: true,
+      ),
     );
     if (!mounted) return;
     if (plan == null) {
-      final err =
-          ref.read(firewallRulesetProvider).forTarget(target.id).error ??
-          'Erro ao gerar prévia e dry-run.';
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+      final err = ref.read(firewallRulesetProvider).forTarget(target.id).error;
+      if (err != null && err.isNotEmpty) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(err)));
+      }
       return;
     }
 
@@ -378,19 +425,30 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
     );
     if (!mounted || confirm == null) return;
 
-    final receipt = await notifier.applyChanges(
-      target.id,
-      plan: plan,
-      useCommitConfirm: confirm.useCommitConfirm,
-      confirmTimeoutSecs: confirm.confirmTimeoutSecs,
-      changeNote: confirm.changeNote,
+    final receipt = await withDeviceAccess<FirewallApplyReceipt?>(
+      context: context,
+      ref: ref,
+      fallbackDeviceId: target.deviceId,
+      deviceName: target.name,
+      actionLabel: 'Aplicar alterações de firewall',
+      action: () => notifier.applyChanges(
+        target.id,
+        plan: plan,
+        useCommitConfirm: confirm.useCommitConfirm,
+        confirmTimeoutSecs: confirm.confirmTimeoutSecs,
+        changeNote: confirm.changeNote,
+        confirmDisableGuardTargetName: confirm.confirmDisableGuardTargetName,
+        rethrowMissingCredential: true,
+      ),
     );
     if (!mounted) return;
     if (receipt == null) {
-      final err =
-          ref.read(firewallRulesetProvider).forTarget(target.id).error ??
-          'Falha ao aplicar alterações.';
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+      final err = ref.read(firewallRulesetProvider).forTarget(target.id).error;
+      if (err != null && err.isNotEmpty) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(err)));
+      }
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -458,15 +516,37 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
           target: target,
           canAdmin: isAdmin,
           busy: targetsState.actionLoading || rulesetState.planning,
-          onInspect: () => ref
-              .read(firewallTargetsProvider.notifier)
-              .inspectTarget(target.id),
-          onImport: () => ref
-              .read(firewallRulesetProvider.notifier)
-              .importObserved(target.id),
+          onInspect: () => withDeviceAccess<bool>(
+            context: context,
+            ref: ref,
+            fallbackDeviceId: target.deviceId,
+            deviceName: target.name,
+            actionLabel: 'Inspecionar firewall',
+            action: () => ref
+                .read(firewallTargetsProvider.notifier)
+                .inspectTarget(target.id, rethrowMissingCredential: true),
+          ),
+          onImport: () => withDeviceAccess<bool>(
+            context: context,
+            ref: ref,
+            fallbackDeviceId: target.deviceId,
+            deviceName: target.name,
+            actionLabel: 'Importar regras do equipamento',
+            action: () => ref
+                .read(firewallRulesetProvider.notifier)
+                .importObserved(target.id, rethrowMissingCredential: true),
+          ),
           onReapply: () => _reviewAndApply(target),
-          onProbe: () =>
-              ref.read(firewallTargetsProvider.notifier).probeTarget(target.id),
+          onProbe: () => withDeviceAccess<FirewallProbeReport?>(
+            context: context,
+            ref: ref,
+            fallbackDeviceId: target.deviceId,
+            deviceName: target.name,
+            actionLabel: 'Verificar ambiente do alvo',
+            action: () => ref
+                .read(firewallTargetsProvider.notifier)
+                .probeTarget(target.id, rethrowMissingCredential: true),
+          ),
           onOpenDeviceAccess: target.deviceId != null
               ? () => context.go('/devices/${target.deviceId}?tab=overview')
               : null,
@@ -597,6 +677,7 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
             context,
             target: target,
             canonical: canonical,
+            allSortedRules: sortedRules,
             rules: visibleRules,
             rulesetState: rulesetState,
             trafficState: trafficState,
@@ -714,6 +795,7 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
     BuildContext context, {
     required FirewallTargetSummary target,
     required CanonicalRuleset canonical,
+    required List<FirewallRule> allSortedRules,
     required List<FirewallRule> rules,
     required FirewallTargetRulesetState rulesetState,
     required FirewallTrafficTargetState trafficState,
@@ -749,6 +831,7 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
           _buildAdvancedRulesList(
             context,
             target: target,
+            allSortedRules: allSortedRules,
             rules: rules,
             trafficState: trafficState,
             canEditOrSim: canEditOrSim,
@@ -804,6 +887,7 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
   Widget _buildAdvancedRulesList(
     BuildContext context, {
     required FirewallTargetSummary target,
+    required List<FirewallRule> allSortedRules,
     required List<FirewallRule> rules,
     required FirewallTrafficTargetState trafficState,
     required bool canEditOrSim,
@@ -841,8 +925,10 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
                     canMoveUp: i > 0 && !rules[i].isSystemGuard,
                     canMoveDown:
                         i < rules.length - 1 && !rules[i].isSystemGuard,
-                    onMoveUp: () => _moveRulePriority(target, rules, i, -1),
-                    onMoveDown: () => _moveRulePriority(target, rules, i, 1),
+                    onMoveUp: () =>
+                        _moveRulePriority(target, allSortedRules, rules, i, -1),
+                    onMoveDown: () =>
+                        _moveRulePriority(target, allSortedRules, rules, i, 1),
                     onEdit: () => _openRuleForm(target, existing: rules[i]),
                     onDelete: () => _deleteRule(target, rules[i]),
                   ),

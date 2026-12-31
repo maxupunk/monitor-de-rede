@@ -1,5 +1,6 @@
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:netmonitor_app/core/utils/formatters.dart';
 import 'package:netmonitor_app/features/vpn/models/vpn_models.dart';
 import 'package:netmonitor_app/features/vpn/providers/vpn_provider.dart';
@@ -192,6 +193,10 @@ mixin VpnPeerActions<T extends ConsumerStatefulWidget> on ConsumerState<T> {
       context: context,
       deviceName: peer.displayName,
       rulesContent: rules,
+      onOpenFirewallWizard: () {
+        if (!mounted) return;
+        context.go('/firewall/rules?wizard=allow-vpn-icmp');
+      },
     );
   }
 }

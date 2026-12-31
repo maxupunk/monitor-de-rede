@@ -11,12 +11,25 @@ Future<FirewallRule?> showFirewallRuleFormSheet({
   required List<FirewallZone> zones,
   required DriverCapabilities capabilities,
 }) {
+  final formKey = GlobalKey<_FirewallRuleFormBodyState>();
   return showAdaptiveFormSheet<FirewallRule>(
     context: context,
     title: initial == null ? 'Nova regra de firewall' : 'Editar regra',
     subtitle: 'Modelo canônico traduzido automaticamente pelo driver do alvo.',
     maxWidth: 720,
+    actions: <Widget>[
+      TextButton(
+        onPressed: () => Navigator.of(context).pop(),
+        child: const Text('Cancelar'),
+      ),
+      FilledButton.icon(
+        onPressed: () => formKey.currentState?._save(),
+        icon: const Icon(Icons.check, size: 18),
+        label: const Text('Salvar no rascunho'),
+      ),
+    ],
     builder: (_) => _FirewallRuleFormBody(
+      key: formKey,
       initial: initial,
       zones: zones,
       capabilities: capabilities,
@@ -26,6 +39,7 @@ Future<FirewallRule?> showFirewallRuleFormSheet({
 
 class _FirewallRuleFormBody extends StatefulWidget {
   const _FirewallRuleFormBody({
+    super.key,
     this.initial,
     required this.zones,
     required this.capabilities,
@@ -78,10 +92,11 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
     _rateCtrl = TextEditingController(
       text: r?.rateLimit != null ? '${r!.rateLimit!.rate}' : '',
     );
-    _direction = r?.direction ?? 'input';
+    _direction = _normalizeDirection(r?.direction);
     _family = r?.family ?? 'any';
-    _action = r?.action ?? 'accept';
-    _proto = r?.service.proto ?? 'tcp';
+    _action = _normalizeAction(r?.action);
+    _proto = (r?.service.proto ?? 'tcp').trim().toLowerCase();
+    if (_proto.isEmpty) _proto = 'tcp';
     _srcZone = r?.srcZone;
     _destZone = r?.destZone;
     _srcNegate = r?.src.negate ?? false;
@@ -102,30 +117,19 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
     super.dispose();
   }
 
-  List<FirewallAddressEntry> _parseEntries(String raw) {
-    final out = <FirewallAddressEntry>[];
-    for (final token in raw.split(',')) {
-      final v = token.trim();
-      if (v.isEmpty) continue;
-      final isMac = RegExp(r'^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$').hasMatch(v);
-      final isCountry = RegExp(r'^[A-Za-z]{2}$').hasMatch(v);
-      final kind = isMac
-          ? 'mac'
-          : isCountry
-          ? 'country'
-          : v.contains('/')
-          ? 'cidr'
-          : v.contains('-')
-          ? 'range'
-          : 'ip';
-      out.add(
-        FirewallAddressEntry(
-          kind: kind,
-          value: isCountry ? v.toUpperCase() : v,
-        ),
-      );
-    }
-    return out;
+  static String _normalizeDirection(String? raw) {
+    final v = raw?.trim().toLowerCase() ?? 'input';
+    return const <String>{'input', 'forward', 'output'}.contains(v)
+        ? v
+        : 'input';
+  }
+
+  static String _normalizeAction(String? raw) {
+    final v = raw?.trim().toLowerCase() ?? 'accept';
+    if (v == 'allow') return 'accept';
+    return const <String>{'accept', 'drop', 'reject'}.contains(v)
+        ? v
+        : 'accept';
   }
 
   void _save() {
@@ -134,8 +138,8 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
       setState(() => _validationError = 'Informe um nome para a regra.');
       return;
     }
-    final srcEntries = _parseEntries(_srcCtrl.text);
-    final destEntries = _parseEntries(_destCtrl.text);
+    final srcEntries = parseFirewallAddressEntries(_srcCtrl.text);
+    final destEntries = parseFirewallAddressEntries(_destCtrl.text);
     if (_direction == 'output' &&
         (srcEntries.any((e) => e.kind == 'mac') ||
             destEntries.any((e) => e.kind == 'mac'))) {
@@ -164,9 +168,10 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
         .where((p) => p.isNotEmpty)
         .toList(growable: false);
     final rateNum = parseIntOrNull(_rateCtrl.text);
+    final initial = widget.initial;
 
     final result = FirewallRule(
-      id: widget.initial?.id ?? generateFirewallUuidV4(),
+      id: initial?.id ?? generateFirewallUuidV4(),
       name: name,
       enabled: _enabled,
       priority: parseIntOrNull(_priorityCtrl.text) ?? 100,
@@ -174,19 +179,44 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
       family: _family,
       srcZone: _srcZone,
       destZone: _destZone,
-      src: FirewallAddressMatch(negate: _srcNegate, entries: srcEntries),
-      dest: FirewallAddressMatch(negate: _destNegate, entries: destEntries),
+      src: FirewallAddressMatch(
+        negate: _srcNegate,
+        groupIds: initial?.src.groupIds ?? const <String>[],
+        entries: srcEntries,
+      ),
+      dest: FirewallAddressMatch(
+        negate: _destNegate,
+        groupIds: initial?.dest.groupIds ?? const <String>[],
+        entries: destEntries,
+      ),
       service: FirewallServiceMatch(
+        groupIds: initial?.service.groupIds ?? const <String>[],
         proto: _proto,
         ports: ports,
         icmpTypes: icmpTypes,
       ),
       action: _action,
+      rejectWith: _action == 'reject' ? initial?.rejectWith : null,
       rateLimit: rateNum != null && rateNum > 0
-          ? FirewallRateLimit(rate: rateNum, unit: 'minute')
+          ? FirewallRateLimit(
+              rate: rateNum,
+              unit: initial?.rateLimit?.unit ?? 'minute',
+              burst: initial?.rateLimit?.burst,
+            )
           : null,
-      log: FirewallRuleLogConfig(enabled: _logEnabled, rateLimitPerMin: 30),
-      origin: widget.initial?.origin ?? 'manual',
+      log: FirewallRuleLogConfig(
+        enabled: _logEnabled,
+        prefix: initial?.log.prefix,
+        rateLimitPerMin: initial?.log.rateLimitPerMin ?? 30,
+      ),
+      schedule: initial?.schedule,
+      expiresAt: initial?.expiresAt,
+      origin: initial?.origin ?? 'manual',
+      wizardTemplate: initial?.wizardTemplate,
+      originAlertId: initial?.originAlertId,
+      comment: initial?.comment,
+      hits: initial?.hits ?? 0,
+      bytes: initial?.bytes ?? 0,
     );
     Navigator.of(context).pop(result);
   }
@@ -227,8 +257,8 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
         ResponsiveFieldRow(
           children: <Widget>[
             AppDropdownFormField<String>(
-              key: ValueKey<String>(_direction),
-              initialValue: _direction,
+              key: ValueKey<String>(_normalizeDirection(_direction)),
+              initialValue: _normalizeDirection(_direction),
               decoration: const InputDecoration(labelText: 'Direção'),
               items: const <DropdownMenuItem<String>>[
                 DropdownMenuItem(
@@ -249,8 +279,8 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
               },
             ),
             AppDropdownFormField<String>(
-              key: ValueKey<String>(_action),
-              initialValue: _action,
+              key: ValueKey<String>(_normalizeAction(_action)),
+              initialValue: _normalizeAction(_action),
               decoration: const InputDecoration(labelText: 'Ação'),
               items: const <DropdownMenuItem<String>>[
                 DropdownMenuItem(
@@ -392,20 +422,49 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
         const SizedBox(height: 10),
         ResponsiveFieldRow(
           children: <Widget>[
-            AppDropdownFormField<String>(
-              key: ValueKey<String>(_proto),
-              initialValue: _proto,
-              decoration: const InputDecoration(labelText: 'Protocolo'),
-              items: const <DropdownMenuItem<String>>[
-                DropdownMenuItem(value: 'any', child: Text('Qualquer')),
-                DropdownMenuItem(value: 'tcp', child: Text('TCP')),
-                DropdownMenuItem(value: 'udp', child: Text('UDP')),
-                DropdownMenuItem(value: 'tcp_udp', child: Text('TCP + UDP')),
-                DropdownMenuItem(value: 'icmp', child: Text('ICMP')),
-                DropdownMenuItem(value: 'icmpv6', child: Text('ICMPv6')),
-              ],
-              onChanged: (v) {
-                if (v != null) setState(() => _proto = v);
+            Builder(
+              builder: (context) {
+                const knownProtos = <String>[
+                  'any',
+                  'tcp',
+                  'udp',
+                  'tcp_udp',
+                  'icmp',
+                  'icmpv6',
+                ];
+                final currentProto = _proto.trim().toLowerCase();
+                final safeProto = currentProto.isEmpty ? 'any' : currentProto;
+                final isCustomProto = !knownProtos.contains(safeProto);
+                return AppDropdownFormField<String>(
+                  key: ValueKey<String>(safeProto),
+                  initialValue: safeProto,
+                  decoration: const InputDecoration(labelText: 'Protocolo'),
+                  items: <DropdownMenuItem<String>>[
+                    const DropdownMenuItem(
+                      value: 'any',
+                      child: Text('Qualquer'),
+                    ),
+                    const DropdownMenuItem(value: 'tcp', child: Text('TCP')),
+                    const DropdownMenuItem(value: 'udp', child: Text('UDP')),
+                    const DropdownMenuItem(
+                      value: 'tcp_udp',
+                      child: Text('TCP + UDP'),
+                    ),
+                    const DropdownMenuItem(value: 'icmp', child: Text('ICMP')),
+                    const DropdownMenuItem(
+                      value: 'icmpv6',
+                      child: Text('ICMPv6'),
+                    ),
+                    if (isCustomProto)
+                      DropdownMenuItem(
+                        value: safeProto,
+                        child: Text(safeProto.toUpperCase()),
+                      ),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _proto = v);
+                  },
+                );
               },
             ),
             TextField(
@@ -435,22 +494,6 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
             ),
           ),
         ],
-        const SizedBox(height: 16),
-        Wrap(
-          alignment: WrapAlignment.end,
-          spacing: 8,
-          children: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancelar'),
-            ),
-            FilledButton.icon(
-              onPressed: _save,
-              icon: const Icon(Icons.check, size: 18),
-              label: const Text('Salvar no rascunho'),
-            ),
-          ],
-        ),
       ],
     );
   }

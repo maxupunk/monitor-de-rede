@@ -65,15 +65,7 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
     final data = alert.data ?? const <String, dynamic>{};
     final targetId = parseIntOrNull(data['targetId']) ?? 0;
     final targetName = data['targetName']?.toString() ?? 'Alvo #$targetId';
-    final threatKind = data['threatKind']?.toString() ?? '';
-    final isEgress =
-        threatKind == 'unusual_destination' ||
-        threatKind == 'suspicious_egress_beacon';
-    final ip =
-        (isEgress ? data['destIp'] : data['sourceIp'])?.toString() ??
-        data['sourceIp']?.toString() ??
-        data['destIp']?.toString() ??
-        '';
+    final ip = firewallAlertBlockableIp(data) ?? '';
     if (targetId <= 0 || ip.isEmpty) return;
 
     final threatsNotifier = ref.read(firewallThreatsProvider.notifier);
@@ -82,7 +74,7 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
       targetId: targetId,
       targetName: targetName,
       initialCidr: ip,
-      initialDirection: isEgress ? 'egress' : 'ingress',
+      initialDirection: firewallAlertBlockDirection(data),
       initialReason: alert.title,
       sourceAlertId: alert.id,
       allowFleetApply: alertAllowFleetApply(data),
@@ -102,7 +94,10 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
             : SnackBarAction(
                 label: 'Desfazer',
                 onPressed: () {
-                  threatsNotifier.revokeQuickBlock(targetId, created.id);
+                  threatsNotifier.revokeQuickBlock(
+                    created.targetId > 0 ? created.targetId : targetId,
+                    created.id,
+                  );
                 },
               ),
       ),
@@ -237,7 +232,7 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
             onViewTraffic: () {
               final data = alert.data ?? const <String, dynamic>{};
               final tid = parseIntOrNull(data['targetId']);
-              final ip = (data['sourceIp'] ?? data['destIp'])?.toString();
+              final ip = firewallAlertBlockableIp(data);
               final qs = <String>[
                 if (tid != null) 'target=$tid',
                 if (ip != null && ip.isNotEmpty)
@@ -395,7 +390,7 @@ class _FirewallThreatAlertCard extends StatelessWidget {
     final threatKind = data['threatKind']?.toString() ?? 'unknown';
     final meta = threatKindMeta(threatKind);
     final sevTone = alertSeverityTone(alert.severity);
-    final ip = (data['sourceIp'] ?? data['destIp'])?.toString();
+    final ip = firewallAlertBlockableIp(data);
     final country = data['country']?.toString();
     final asn = parseIntOrNull(data['asn']);
     final asnOrg = (data['asnOrg'] ?? data['asOrg'])?.toString();

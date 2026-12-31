@@ -11,6 +11,8 @@ Future<FirewallRule?> showAllowPortWizardSheet({
   required BuildContext context,
   required List<FirewallZone> zones,
   String? presetService,
+  String? initialPort,
+  String? initialProto,
 }) {
   return showAdaptiveFormSheet<FirewallRule>(
     context: context,
@@ -18,16 +20,27 @@ Future<FirewallRule?> showAllowPortWizardSheet({
     subtitle:
         'Cria uma regra legível no rascunho — nada muda até você aplicar.',
     maxWidth: 600,
-    builder: (_) =>
-        _AllowPortWizardBody(zones: zones, presetService: presetService),
+    builder: (_) => _AllowPortWizardBody(
+      zones: zones,
+      presetService: presetService,
+      initialPort: initialPort,
+      initialProto: initialProto,
+    ),
   );
 }
 
 class _AllowPortWizardBody extends StatefulWidget {
-  const _AllowPortWizardBody({required this.zones, this.presetService});
+  const _AllowPortWizardBody({
+    required this.zones,
+    this.presetService,
+    this.initialPort,
+    this.initialProto,
+  });
 
   final List<FirewallZone> zones;
   final String? presetService;
+  final String? initialPort;
+  final String? initialProto;
 
   @override
   State<_AllowPortWizardBody> createState() => _AllowPortWizardBodyState();
@@ -63,6 +76,32 @@ class _AllowPortWizardBodyState extends State<_AllowPortWizardBody> {
       _proto = 'icmp';
       _portsCtrl.text = '';
       _sourceScope = 'vpn';
+      return;
+    }
+    final rawPort = widget.initialPort?.trim() ?? '';
+    final rawProto = widget.initialProto?.trim().toLowerCase() ?? '';
+    if (rawPort.isNotEmpty ||
+        rawProto.isNotEmpty ||
+        widget.presetService == 'allow-port') {
+      final normalizedProto =
+          const <String>{'tcp', 'udp', 'tcp_udp', 'icmp'}.contains(rawProto)
+          ? rawProto
+          : 'tcp';
+      final matched = _commonServices
+          .where(
+            (s) =>
+                s.$1 != 'custom' && s.$3 == normalizedProto && s.$4 == rawPort,
+          )
+          .firstOrNull;
+      if (matched != null) {
+        _serviceKey = matched.$1;
+        _proto = matched.$3;
+        _portsCtrl.text = matched.$4;
+      } else {
+        _serviceKey = 'custom';
+        _proto = normalizedProto;
+        _portsCtrl.text = normalizedProto == 'icmp' ? '' : rawPort;
+      }
     }
   }
 
@@ -581,6 +620,7 @@ class _PortForwardWizardBodyState extends State<_PortForwardWizardBody> {
   String _proto = 'tcp';
   String _destZone = 'lan';
   bool _reflection = false;
+  bool _intPortManuallyEdited = false;
 
   @override
   void initState() {
@@ -631,7 +671,7 @@ class _PortForwardWizardBodyState extends State<_PortForwardWizardBody> {
             TextField(
               controller: _extPortCtrl,
               onChanged: (v) {
-                if (_intPortCtrl.text.isEmpty) _intPortCtrl.text = v;
+                if (!_intPortManuallyEdited) _intPortCtrl.text = v;
                 setState(() {});
               },
               decoration: const InputDecoration(
@@ -667,6 +707,9 @@ class _PortForwardWizardBodyState extends State<_PortForwardWizardBody> {
             ),
             TextField(
               controller: _intPortCtrl,
+              onChanged: (v) {
+                _intPortManuallyEdited = v.trim().isNotEmpty;
+              },
               decoration: const InputDecoration(
                 labelText: 'Porta interna',
                 hintText: 'Ex.: 8443',

@@ -119,8 +119,12 @@ pub fn import_from_observed(
             continue;
         }
 
-        // UUID determinístico baseado na posição para snapshots/importações reprodutíveis.
-        let det_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001u128 + idx as u128);
+        // UUIDv5 determinístico (prefixos de 8 hex distintos, sem colisão em `log_*`).
+        let det_seed = format!(
+            "netmonitor-nft-import:{}:{}:{}:{}",
+            rule.family, rule.table, rule.chain, idx
+        );
+        let det_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, det_seed.as_bytes());
         match translate_nft_rule_to_canonical(rule, det_id, next_priority) {
             Some(mut translated) => {
                 next_priority += 10;

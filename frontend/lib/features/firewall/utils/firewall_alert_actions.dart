@@ -13,25 +13,33 @@ bool isFirewallThreatAlert(AlertActionTarget target) {
   return eventType == 'firewall_threat' || target.data?['threatKind'] != null;
 }
 
-String? _blockableIpOf(AlertActionTarget target) {
-  final threatKind = target.data?['threatKind']?.toString() ?? '';
+/// Resolve o IP alvo para bloqueio rápido em um alerta de ameaça do Firewall (DRY).
+/// Para ameaças de saída (`unusual_destination`, `suspicious_egress_beacon`),
+/// prioriza `destIp` (destino externo) em vez de `sourceIp` (host interno na LAN).
+String? firewallAlertBlockableIp(Map<String, dynamic>? data) {
+  final threatKind = data?['threatKind']?.toString() ?? '';
   if (threatKind == 'unusual_destination' ||
       threatKind == 'suspicious_egress_beacon') {
-    return target.data?['destIp']?.toString() ??
-        target.data?['sourceIp']?.toString();
+    return data?['destIp']?.toString() ?? data?['sourceIp']?.toString();
   }
-  return target.data?['sourceIp']?.toString() ??
-      target.data?['destIp']?.toString();
+  return data?['sourceIp']?.toString() ?? data?['destIp']?.toString();
 }
 
-String _directionOf(AlertActionTarget target) {
-  final threatKind = target.data?['threatKind']?.toString() ?? '';
+/// Resolve a direção (`ingress` | `egress`) do bloqueio rápido para um alerta (DRY).
+String firewallAlertBlockDirection(Map<String, dynamic>? data) {
+  final threatKind = data?['threatKind']?.toString() ?? '';
   if (threatKind == 'unusual_destination' ||
       threatKind == 'suspicious_egress_beacon') {
     return 'egress';
   }
   return 'ingress';
 }
+
+String? _blockableIpOf(AlertActionTarget target) =>
+    firewallAlertBlockableIp(target.data);
+
+String _directionOf(AlertActionTarget target) =>
+    firewallAlertBlockDirection(target.data);
 
 /// Resolve se o alerta sugere aplicação em toda a frota (`allowFleetApply`) — DRY.
 bool alertAllowFleetApply(Map<String, dynamic>? data) {
@@ -107,7 +115,10 @@ List<AlertActionContribution> buildFirewallAlertActions() =>
                   : SnackBarAction(
                       label: 'Desfazer',
                       onPressed: () {
-                        threatsNotifier.revokeQuickBlock(targetId, created.id);
+                        threatsNotifier.revokeQuickBlock(
+                          created.targetId > 0 ? created.targetId : targetId,
+                          created.id,
+                        );
                       },
                     ),
             ),

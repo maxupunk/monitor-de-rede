@@ -1081,8 +1081,11 @@ firewall.cfg01.input='REJECT'
         !qb_calls[0].contains("fw-qb-in-v4.txt"),
         "TTL < 24h não grava flash"
     );
-    assert!(qb_calls[1]
-        .contains("nft add element inet fw4 nm_qb_out_v6 '{ 2001:db8:bad::/48 timeout 0s }'"));
+    assert!(qb_calls[1].contains("nft add element inet fw4 nm_qb_out_v6 '{ 2001:db8:bad::/48 }'"));
+    assert!(
+        !qb_calls[1].contains("timeout 0s"),
+        "bloqueio permanente não deve emitir timeout 0s"
+    );
     assert!(
         qb_calls[1].contains("/etc/netmonitor/fw-qb-out-v6.txt"),
         "bloqueio permanente persiste em loadfile"
@@ -1128,8 +1131,8 @@ fn quick_block_ipsets_declaram_timeout_e_guard_egress_precede_qblock_out() {
 
     for set in ["nm_qb_in_v4", "nm_qb_out_v4", "nm_qb_in_v6", "nm_qb_out_v6"] {
         assert!(
-            uci.contains(&format!("set firewall.{set}.timeout='86400'")),
-            "ipset {set} precisa declarar option timeout para habilitar flags timeout no fw4"
+            uci.contains(&format!("set firewall.{set}.timeout='0'")),
+            "ipset {set} precisa declarar option timeout '0' para habilitar flags timeout sem expirar entradas permanentes"
         );
     }
 
@@ -1275,4 +1278,124 @@ fn validacao_heredoc_e_caminhos_loadfile_bloqueia_injecao() {
     .expect("loadfile valido");
     assert!(ok_cmd.contains("1.2.3.4\n__NM_LF_EOF__\n"));
     assert!(ok_cmd.contains("set firewall.a=b\n__NM_UCI_EOF__\n"));
+}
+
+#[test]
+fn zona_wan_customizada_e_management_endpoints_com_porta_sao_normalizados() {
+    let mut ctx = base_ctx();
+    ctx.target_meta.management_endpoints = vec![
+        "10.8.0.1:3333".to_owned(),
+        "[2001:db8::1]:8443".to_owned(),
+        "https://192.168.10.2:443/api".to_owned(),
+    ];
+    let ruleset = CanonicalRuleset {
+        zones: vec![FirewallZone {
+            id: "fibra".to_owned(),
+            name: "Internet Fibra".to_owned(),
+            interfaces: Vec::new(),
+            logical_networks: vec!["wan_fibra".to_owned()],
+            subnets: Vec::new(),
+            input: PolicyAction::Drop,
+            output: PolicyAction::Accept,
+            forward: PolicyAction::Drop,
+            masquerade: true,
+            mss_clamping: true,
+            role: ZoneRole::Wan,
+        }],
+        ..CanonicalRuleset::default()
+    };
+
+    let plan = OpenwrtFw4Driver.compile(&ruleset, &ctx).expect("compile");
+    let uci = main_uci_artifact(&plan);
+    assert!(!uci.contains(":3333"));
+    assert!(!uci.contains(":8443"));
+    assert!(uci.contains("add_list firewall.nm_g_ssh.src_ip='10.8.0.1'"));
+    assert!(uci.contains("add_list firewall.nm_g_ssh.src_ip='2001:db8::1'"));
+    assert!(uci.contains("add_list firewall.nm_g_ssh.src_ip='192.168.10.2'"));
+    assert!(uci.contains("set firewall.nm_g_mgmt_out.dest='fibra'"));
+    assert!(uci.contains("set firewall.nm_r_qblock_in_v4.src='fibra'"));
+    assert!(uci.contains("set firewall.nm_r_qblock_out_v4.dest='fibra'"));
+}
+
+#[tokio::test]
+async fn apply_remote_rejeita_drift_via_base_state_hash_com_conflict() {
+    let raw_before = "\
+firewall.nm_r_a1b2c3d4=rule
+firewall.nm_r_a1b2c3d4.name='nm:a1b2c3d4 HTTPS'
+firewall.nm_r_a1b2c3d4.dest_port='443'
+firewall.nm_r_a1b2c3d4.target='ACCEPT'
+";
+    let obs = OpenwrtFw4Driver
+        .parse_observed(&RawObservedSnapshot {
+            captured_at: fixed_now(),
+            driver: DriverKind::OpenwrtFw4,
+            payload: raw_before.to_owned(),
+            auxiliary: BTreeMap::new(),
+            environment: TargetEnvironmentMeta::default(),
+        })
+        .expect("parse observed");
+
+    let mut ctx = base_ctx();
+    ctx.observed = Some(obs);
+    let plan = OpenwrtFw4Driver
+        .compile(&CanonicalRuleset::default(), &ctx)
+        .expect("compile");
+    assert!(!plan.base_state_hash.is_empty());
+
+    // Simula alteração comitada no roteador via LuCI/SSH entre `plan` e `apply`
+    let drifted_uci = raw_before.replace("dest_port='443'", "dest_port='8443'");
+    let ssh_drifted = FakeSsh::with_responses(vec![SshExecOutput {
+        stdout: format!(
+            "===UCI_CHANGES===\n===FILE_HASH===\n{}\n===UCI_FIREWALL===\n{drifted_uci}",
+            "a".repeat(64)
+        ),
+        stderr: String::new(),
+        exit_code: Some(0),
+    }]);
+    let err = OpenwrtFw4Driver
+        .apply(
+            &make_target(ssh_drifted.clone()),
+            &plan,
+            ApplyMode::CommitConfirm { timeout_secs: 60 },
+        )
+        .await
+        .expect_err("drift antes do apply deve retornar Conflict");
+    assert!(
+        err.to_string().contains("Drift detectado"),
+        "esperava erro de drift, obtido: {err}"
+    );
+    assert_eq!(
+        ssh_drifted.recorded_calls().len(),
+        1,
+        "não deve executar comando de escrita quando preflight detecta drift"
+    );
+
+    // Quando o estado vivo bate com `base_state_hash`, o apply prossegue com guarda de sha256
+    let file_sha = "b".repeat(64);
+    let ssh_ok = FakeSsh::with_responses(vec![
+        SshExecOutput {
+            stdout: format!(
+                "===UCI_CHANGES===\n===FILE_HASH===\n{file_sha}\n===UCI_FIREWALL===\n{raw_before}"
+            ),
+            stderr: String::new(),
+            exit_code: Some(0),
+        },
+        SshExecOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: Some(0),
+        },
+    ]);
+    OpenwrtFw4Driver
+        .apply(
+            &make_target(ssh_ok.clone()),
+            &plan,
+            ApplyMode::CommitConfirm { timeout_secs: 60 },
+        )
+        .await
+        .expect("apply com base_state_hash compatível deve suceder");
+    let calls = ssh_ok.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].contains(&file_sha));
+    assert!(calls[1].contains("NM_ERR:state_hash_mismatch"));
 }

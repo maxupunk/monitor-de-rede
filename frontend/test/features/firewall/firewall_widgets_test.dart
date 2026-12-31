@@ -7,6 +7,7 @@ import 'package:netmonitor_app/features/firewall/models/firewall_models.dart';
 import 'package:netmonitor_app/features/firewall/pages/firewall_overview_page.dart';
 import 'package:netmonitor_app/features/firewall/providers/firewall_providers.dart';
 import 'package:netmonitor_app/features/firewall/widgets/firewall_apply_preview_sheet.dart';
+import 'package:netmonitor_app/features/firewall/widgets/firewall_basic_wizards.dart';
 import 'package:netmonitor_app/features/firewall/widgets/firewall_commit_confirm_banner.dart';
 import 'package:netmonitor_app/features/firewall/widgets/firewall_drift_banner.dart';
 import 'package:netmonitor_app/features/firewall/widgets/firewall_reputation_feeds_card.dart';
@@ -285,6 +286,142 @@ void main() {
       expect(find.text('Servidor Linux (Debian)'), findsOneWidget);
       expect(find.text('Roteador OpenWrt (fw4)'), findsOneWidget);
       expect(find.text('Roteador MikroTik (RouterOS)'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'F-07: FirewallApplyPreviewSheet exige digitar nome do alvo quando ManagementGuard está desativado',
+    (tester) async {
+      const target = FirewallTargetSummary(
+        id: 1,
+        name: 'srv-prod',
+        targetKind: FirewallTargetKind.linuxAgent,
+        driverKind: FirewallDriverKind.debianNftables,
+        status: FirewallTargetStatus.synced,
+        agentPermission: FirewallAgentPermission.write,
+        canApply: true,
+        managementGuardEnabled: false,
+      );
+      const plan = FirewallApplyPlan(
+        targetId: 1,
+        baseStateHash: 'abc',
+        desiredHash: 'def',
+        managementGuardSummary: ManagementGuardSummary(enabled: false),
+        dryRun: FirewallDryRunResult(ok: true, nativeValidated: true),
+      );
+
+      FirewallApplyConfirmation? result;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light(),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () async {
+                  result = await showFirewallApplyPreviewSheet(
+                    context: context,
+                    target: target,
+                    plan: plan,
+                    canAdminApply: true,
+                  );
+                },
+                child: const Text('Abrir'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir'));
+      await tester.pumpAndSettle();
+
+      // Sem marcar checkbox e digitar o nome do alvo, o botão fica desabilitado.
+      final applyBtnFinder = find.widgetWithText(
+        FilledButton,
+        'Aplicar com segurança (60s)',
+      );
+      expect(tester.widget<FilledButton>(applyBtnFinder).onPressed, isNull);
+
+      await tester.tap(find.byType(CheckboxListTile));
+      await tester.pump();
+      expect(tester.widget<FilledButton>(applyBtnFinder).onPressed, isNull);
+
+      await tester.enterText(find.byType(TextField).first, 'srv-prod');
+      await tester.pump();
+      expect(tester.widget<FilledButton>(applyBtnFinder).onPressed, isNotNull);
+
+      await tester.ensureVisible(applyBtnFinder);
+      await tester.tap(applyBtnFinder);
+      await tester.pumpAndSettle();
+
+      expect(result?.confirmDisableGuardTargetName, 'srv-prod');
+    },
+  );
+
+  testWidgets(
+    'F-12: showAllowPortWizardSheet preenche porta e protocolo recebidos da URL',
+    (tester) async {
+      FirewallRule? created;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light(),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () async {
+                  created = await showAllowPortWizardSheet(
+                    context: context,
+                    zones: const <FirewallZone>[],
+                    presetService: 'allow-port',
+                    initialPort: '8080',
+                    initialProto: 'udp',
+                  );
+                },
+                child: const Text('Abrir'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('8080'), findsWidgets);
+      final addBtn = find.widgetWithText(FilledButton, 'Adicionar ao rascunho');
+      await tester.ensureVisible(addBtn);
+      await tester.tap(addBtn);
+      await tester.pumpAndSettle();
+
+      expect(created?.service.proto, 'udp');
+      expect(created?.service.ports, <String>['8080']);
+    },
+  );
+
+  testWidgets(
+    'F-13: FirewallTargetAlertsBanner oculta probe/inspect para não-admin',
+    (tester) async {
+      const driftTarget = FirewallTargetSummary(
+        id: 5,
+        name: 'gw-openwrt',
+        targetKind: FirewallTargetKind.openwrtDevice,
+        driverKind: FirewallDriverKind.openwrtFw4,
+        status: FirewallTargetStatus.drift,
+      );
+
+      await tester.pumpWidget(
+        _wrapApp(
+          FirewallTargetAlertsBanner(
+            target: driftTarget,
+            canAdmin: false,
+            busy: false,
+            onInspect: () {},
+            onProbe: () {},
+          ),
+        ),
+      );
+      expect(find.text('Inspecionar agora'), findsNothing);
+      expect(find.text('Verificar novamente'), findsNothing);
     },
   );
 }

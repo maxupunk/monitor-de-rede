@@ -471,8 +471,22 @@ class FirewallConnectionsPage {
         json['data'] ?? json['items'],
         FirewallTrafficFlow.fromJson,
       ),
-      page: parseIntOrNull(meta['page'] ?? json['page']) ?? 1,
-      limit: parseIntOrNull(meta['limit'] ?? json['limit']) ?? 50,
+      page:
+          parseIntOrNull(
+            meta['currentPage'] ??
+                meta['page'] ??
+                json['currentPage'] ??
+                json['page'],
+          ) ??
+          1,
+      limit:
+          parseIntOrNull(
+            meta['perPage'] ??
+                meta['limit'] ??
+                json['perPage'] ??
+                json['limit'],
+          ) ??
+          50,
       total: parseIntOrNull(meta['total'] ?? json['total']) ?? 0,
     );
   }
@@ -515,6 +529,7 @@ class FirewallThreatNotice {
     this.sourceIp,
     this.destIp,
     this.destPort,
+    this.alertEventId,
     this.title,
     this.occurredAt,
     this.country,
@@ -528,6 +543,7 @@ class FirewallThreatNotice {
   final String? sourceIp;
   final String? destIp;
   final int? destPort;
+  final int? alertEventId;
   final String? title;
   final String? occurredAt;
   final String? country;
@@ -542,8 +558,9 @@ class FirewallThreatNotice {
       sourceIp: json['sourceIp']?.toString(),
       destIp: json['destIp']?.toString(),
       destPort: parseIntOrNull(json['destPort']),
+      alertEventId: parseIntOrNull(json['alertEventId']),
       title: json['title']?.toString(),
-      occurredAt: json['occurredAt']?.toString(),
+      occurredAt: (json['detectedAt'] ?? json['occurredAt'])?.toString(),
       country: json['country']?.toString(),
       asn: parseIntOrNull(json['asn']),
       asnOrg: (json['asnOrg'] ?? json['asOrg'])?.toString(),

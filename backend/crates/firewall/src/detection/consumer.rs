@@ -12,15 +12,19 @@
 
 use std::{
     collections::HashMap,
-    net::IpAddr,
-    sync::{Arc, RwLock, Weak},
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ipnet::IpNet;
 use loco_rs::app::{AppContext, SharedStore};
-use netmonitor_core::syslog::{SyslogObservation, SyslogObserver};
+use netmonitor_core::{
+    models::_entities::link_tests,
+    syslog::{SyslogObservation, SyslogObserver},
+};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use crate::{
@@ -35,7 +39,7 @@ use crate::{
         DetectionEngine, NativeAllowlist, SuppressionRule,
     },
     entities::firewall_targets,
-    model::Protocol,
+    model::{ManagementGuard, Protocol},
     traffic::{FirewallDropEvent, FirewallTrafficConsumer, FlowWindowSummary},
 };
 
@@ -49,6 +53,7 @@ struct CachedDropTargetContext {
     enabled: bool,
     total_targets_in_fleet: usize,
     suppressions: Vec<SuppressionRule>,
+    mgmt_cidrs: Vec<IpNet>,
     fetched_at: Instant,
 }
 
@@ -105,7 +110,6 @@ impl WeakAppContext {
 pub struct DetectionTrafficConsumer {
     ctx: WeakAppContext,
     engine: DetectionEngine,
-    allowlist: Arc<RwLock<NativeAllowlist>>,
     drop_tx: tokio::sync::mpsc::Sender<FirewallDropEvent>,
 }
 
@@ -113,15 +117,13 @@ impl DetectionTrafficConsumer {
     #[must_use]
     pub fn new(ctx: AppContext, engine: DetectionEngine) -> Self {
         let weak_ctx = WeakAppContext::from_context(&ctx);
-        let allowlist = Arc::new(RwLock::new(NativeAllowlist::default()));
         let (drop_tx, mut drop_rx) = tokio::sync::mpsc::channel::<FirewallDropEvent>(1024);
         let worker_ctx = weak_ctx.clone();
         let worker_engine = engine.clone();
-        let worker_allowlist = Arc::clone(&allowlist);
 
         // Worker dedicado para drops em tempo real: O(1) no produtor (`try_send`),
-        // consulta metadados reais do alvo, total da frota e supressões ativas
-        // com cache de 30 s por alvo (sem martelar o banco sob flood).
+        // consulta metadados reais do alvo, total da frota, ManagementGuard e
+        // supressões ativas com cache de 30 s por alvo (sem martelar o banco sob flood).
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let mut cache: HashMap<i64, CachedDropTargetContext> = HashMap::new();
@@ -129,6 +131,7 @@ impl DetectionTrafficConsumer {
                     let Some(live_ctx) = worker_ctx.upgrade() else {
                         break;
                     };
+                    worker_engine.refresh_allowlist_if_stale(&live_ctx.db).await;
                     let now_mono = Instant::now();
                     let need_refresh = cache
                         .get(&event.target_id)
@@ -164,11 +167,9 @@ impl DetectionTrafficConsumer {
                     if signal.device_id.is_none() {
                         signal.device_id = meta.device_id;
                     }
+                    signal.from_management_zone = ip_in_cidrs(event.src_ip, &meta.mgmt_cidrs);
 
-                    let current_allowlist = worker_allowlist
-                        .read()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
+                    let current_allowlist = worker_engine.current_allowlist();
                     let finding = port_scan::evaluate_drop_event(
                         &signal,
                         meta.total_targets_in_fleet,
@@ -194,19 +195,16 @@ impl DetectionTrafficConsumer {
         Self {
             ctx: weak_ctx,
             engine,
-            allowlist,
             drop_tx,
         }
     }
 
     pub fn update_allowlist(&self, next: NativeAllowlist) {
-        if let Ok(mut guard) = self.allowlist.write() {
-            *guard = next;
-        }
+        self.engine.update_allowlist(next);
     }
 
     fn current_allowlist(&self) -> NativeAllowlist {
-        self.allowlist.read().map(|g| g.clone()).unwrap_or_default()
+        self.engine.current_allowlist()
     }
 }
 
@@ -227,6 +225,7 @@ async fn load_drop_target_context(
     let suppressions = suppressions_service::load_active_rules(&ctx.db, target.id, now)
         .await
         .unwrap_or_default();
+    let mgmt_cidrs = extract_management_cidrs(&target);
     Some(CachedDropTargetContext {
         target_name: target.name,
         site_id: target.site_id,
@@ -234,6 +233,7 @@ async fn load_drop_target_context(
         enabled: target.enabled,
         total_targets_in_fleet,
         suppressions,
+        mgmt_cidrs,
         fetched_at: Instant::now(),
     })
 }
@@ -293,8 +293,15 @@ impl FirewallTrafficConsumer for DetectionTrafficConsumer {
             .map(|e| e.asns.clone())
             .unwrap_or_default();
 
-        let input = convert_flow_window(summary, &target, total_targets, history_days);
+        self.engine.refresh_allowlist_if_stale(&ctx.db).await;
         let allowlist = self.current_allowlist();
+        let mut input = convert_flow_window(summary, &target, total_targets, history_days);
+        input.active_link_test = has_active_link_test(&ctx.db, target.device_id).await;
+        for burst in &mut input.auth_port_bursts {
+            if allowlist.is_netmonitor_origin(burst.src_ip) {
+                burst.from_management_or_vpn = true;
+            }
+        }
         let findings = self.engine.evaluate_window_pure(
             &input,
             &known_countries,
@@ -369,6 +376,7 @@ pub fn convert_flow_window(
     total_targets_in_fleet: usize,
     target_history_days: u32,
 ) -> DetectionWindowInput {
+    let mgmt_cidrs = extract_management_cidrs(target);
     let geoip_available = summary
         .egress_flows
         .iter()
@@ -422,7 +430,7 @@ pub fn convert_flow_window(
                 country: s.country.clone(),
                 asn: s.asn,
                 asn_org: s.asn_org.clone(),
-                from_management_zone: false,
+                from_management_zone: ip_in_cidrs(s.src_ip, &mgmt_cidrs),
             })
             .collect(),
         auth_port_bursts: summary
@@ -437,7 +445,7 @@ pub fn convert_flow_window(
                 drop_hits: b.drop_hits,
                 country: b.country.clone(),
                 asn: b.asn,
-                from_management_or_vpn: false,
+                from_management_or_vpn: ip_in_cidrs(b.src_ip, &mgmt_cidrs),
             })
             .collect(),
         egress_flows: summary
@@ -528,11 +536,12 @@ impl DetectionSyslogObserver {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<PendingAuthLog>(512);
         let worker_engine = engine.clone();
         tokio::spawn(async move {
-            let allowlist = NativeAllowlist::default();
             while let Some(item) = rx.recv().await {
                 let Some(live_ctx) = weak_ctx.upgrade() else {
                     break;
                 };
+                worker_engine.refresh_allowlist_if_stale(&live_ctx.db).await;
+                let allowlist = worker_engine.current_allowlist();
                 let Ok(Some(target)) = firewall_targets::Entity::find()
                     .filter(firewall_targets::Column::DeviceId.eq(item.device_id))
                     .filter(firewall_targets::Column::Enabled.eq(true))
@@ -541,6 +550,9 @@ impl DetectionSyslogObserver {
                 else {
                     continue;
                 };
+                let mgmt_cidrs = extract_management_cidrs(&target);
+                let from_management_or_vpn = ip_in_cidrs(item.event.src_ip, &mgmt_cidrs)
+                    || allowlist.is_netmonitor_origin(item.event.src_ip);
                 let suppressions = suppressions_service::load_active_rules(
                     &live_ctx.db,
                     target.id,
@@ -554,7 +566,7 @@ impl DetectionSyslogObserver {
                     target.site_id,
                     target.device_id,
                     &item.event,
-                    false,
+                    from_management_or_vpn,
                     worker_engine.memory(),
                     worker_engine.reputation(),
                     &allowlist,
@@ -573,6 +585,56 @@ impl DetectionSyslogObserver {
         });
         Self { engine, tx }
     }
+}
+
+fn extract_management_cidrs(target: &firewall_targets::Model) -> Vec<IpNet> {
+    let Ok(guard) = serde_json::from_value::<ManagementGuard>(target.management_guard_json.clone())
+    else {
+        return Vec::new();
+    };
+    guard
+        .preserve_management_cidrs
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if let Ok(net) = trimmed.parse::<IpNet>() {
+                return Some(net);
+            }
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                return Some(IpNet::from(ip));
+            }
+            if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+                return Some(IpNet::from(sock.ip()));
+            }
+            None
+        })
+        .collect()
+}
+
+fn ip_in_cidrs(ip: IpAddr, cidrs: &[IpNet]) -> bool {
+    cidrs.iter().any(|net| net.contains(&ip))
+}
+
+async fn has_active_link_test(db: &sea_orm::DatabaseConnection, device_id: Option<i64>) -> bool {
+    let Some(dev_id) = device_id else {
+        return false;
+    };
+    let Ok(rows) = link_tests::Entity::find()
+        .filter(link_tests::Column::Status.is_in(["running", "in_progress"]))
+        .all(db)
+        .await
+    else {
+        return false;
+    };
+    let dev_token = dev_id.to_string();
+    rows.iter().any(|lt| {
+        lt.source_device_id == Some(dev_id)
+            || lt.target_device_id == Some(dev_id)
+            || lt
+                .device_ids
+                .split(|c: char| !c.is_ascii_digit())
+                .any(|tok| tok == dev_token)
+    })
 }
 
 impl SyslogObserver for DetectionSyslogObserver {

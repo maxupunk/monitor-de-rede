@@ -11,7 +11,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock,
     },
 };
@@ -248,11 +248,15 @@ impl ReputationIndex {
 
 /// Armazenamento compartilhado do índice de reputação no `shared_store`.
 ///
-/// Sem `static` de domínio (ADR 028): `Clone` compartilha o mesmo `Arc`.
+/// Sem `static` de domínio (ADR 028): `Clone` compartilha o mesmo `Arc`,
+/// incluindo `seen_generation` e `loaded_once` para evitar recargas redundantes
+/// quando uma rotina é recriada a cada ciclo (BDet-01).
 #[derive(Clone)]
 pub struct ReputationStore {
     enabled: Arc<AtomicBool>,
     index: Arc<RwLock<Arc<ReputationIndex>>>,
+    seen_generation: Arc<AtomicU64>,
+    loaded_once: Arc<AtomicBool>,
 }
 
 impl Default for ReputationStore {
@@ -267,6 +271,8 @@ impl ReputationStore {
         Self {
             enabled: Arc::new(AtomicBool::new(enabled)),
             index: Arc::new(RwLock::new(Arc::new(ReputationIndex::default()))),
+            seen_generation: Arc::new(AtomicU64::new(0)),
+            loaded_once: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -299,6 +305,20 @@ impl ReputationStore {
     #[must_use]
     pub fn entry_count(&self) -> usize {
         self.index.read().map_or(0, |guard| guard.len())
+    }
+
+    /// Indica se o índice precisa ser carregado do banco: na 1ª execução ou
+    /// quando `EventBus::reputation_generation()` avançou em outro processo.
+    #[must_use]
+    pub fn needs_reload(&self, current_generation: u64) -> bool {
+        !self.loaded_once.load(Ordering::Acquire)
+            || self.seen_generation.load(Ordering::Acquire) != current_generation
+    }
+
+    /// Registra que o índice foi sincronizado com a geração informada.
+    pub fn mark_loaded(&self, generation: u64) {
+        self.seen_generation.store(generation, Ordering::Release);
+        self.loaded_once.store(true, Ordering::Release);
     }
 
     #[must_use]
@@ -395,5 +415,22 @@ mod tests {
 
         store.set_enabled(true);
         assert!(store.lookup(ip).is_some());
+    }
+
+    #[test]
+    fn geracao_compartilhada_entre_clones_evita_reload_repetido() {
+        let store = ReputationStore::new(true);
+        assert!(store.needs_reload(0));
+
+        store.mark_loaded(0);
+        assert!(!store.needs_reload(0));
+
+        // Mesmo recriando a rotina com um clone da store, geração 0 não recarrega de novo.
+        let cloned = store.clone();
+        assert!(!cloned.needs_reload(0));
+        // Só recarrega quando Notice::ReputationReloaded avança a geração.
+        assert!(cloned.needs_reload(1));
+        cloned.mark_loaded(1);
+        assert!(!store.needs_reload(1));
     }
 }

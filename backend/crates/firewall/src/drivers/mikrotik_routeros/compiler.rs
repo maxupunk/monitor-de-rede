@@ -1026,7 +1026,14 @@ fn emit_canonical_rule(
     };
 
     // Resolve serviços (ServiceGroup ou inline) expandindo TcpUdp em TCP + UDP.
-    let expanded_services = expand_services(&rule.service, svc_groups);
+    // Fail-closed: ServiceGroup ausente/vazio ou Inline vazio gera blocker e não emite regra.
+    let expanded_services = match expand_services(&rule.service, svc_groups, rule.id, &rule.name) {
+        Ok(svcs) => svcs,
+        Err(diag) => {
+            blockers.push(diag);
+            return;
+        }
+    };
     if expanded_services.len() > 1 {
         warnings.push(DriverDiagnostic {
             code: DriverDiagnosticCode::ServiceGroupExpanded,
@@ -1042,7 +1049,7 @@ fn emit_canonical_rule(
         });
     }
 
-    // Resolve janelas de horário (split automático se cruzar meia-noite).
+    // Resolve janelas de horário (split automático se cruzar meia-noite) com validação estrita `HH:MM[:SS]`.
     let time_clauses = if let Some(sched) = &rule.schedule {
         if sched.utc {
             warnings.push(DriverDiagnostic {
@@ -1057,7 +1064,20 @@ fn emit_canonical_rule(
                 fallback_behavior: Some("Aplicado no fuso horário configurado em /system/clock.".to_owned()),
             });
         }
-        expand_schedule_clauses(sched)
+        match expand_schedule_clauses(sched) {
+            Ok(clauses) => clauses,
+            Err(err_msg) => {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::UnsupportedScheduleTimezone,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some("schedule".to_owned()),
+                    message: format!("Regra '{}': {err_msg}", rule.name),
+                    fallback_behavior: None,
+                });
+                return;
+            }
+        }
     } else {
         vec![None]
     };
@@ -1531,8 +1551,18 @@ fn resolve_addr_clauses(
             } else if addr_groups.contains_key(group_id.as_str()) {
                 Vec::new()
             } else {
-                let slug = sanitize_slug(group_id);
-                vec![format!(" {side}-address-list=\"{bang}nm-grp-{slug}\"")]
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::IpsetEntryLimitExceeded,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule_id.to_string()),
+                    field: Some(side.to_owned()),
+                    message: format!(
+                        "Grupo de endereços '{}' referenciado em '{side}' não existe (bloqueado para evitar fail-open).",
+                        group_id
+                    ),
+                    fallback_behavior: None,
+                });
+                Vec::new()
             }
         }
         AddressMatchKind::Inline { entries } => {
@@ -1574,10 +1604,17 @@ fn resolve_addr_clauses(
                         }
                     }
                     AddressEntry::Fqdn { hostname } => {
-                        clauses.push(format!(
-                            " {side}-address=\"{bang}{}\"",
-                            escape_routeros(hostname)
-                        ));
+                        blockers.push(DriverDiagnostic {
+                            code: DriverDiagnosticCode::UnsupportedFqdnStaticOnly,
+                            severity: DiagnosticSeverity::Blocker,
+                            item_id: Some(rule_id.to_string()),
+                            field: Some(side.to_owned()),
+                            message: format!(
+                                "FQDN '{}' inline não é aceito em `{side}-address` no RouterOS; cadastre-o em um AddressGroup para resolução nativa via address-list.",
+                                hostname
+                            ),
+                            fallback_behavior: None,
+                        });
                     }
                     AddressEntry::Country { code } => {
                         blockers.push(DriverDiagnostic {
@@ -1602,20 +1639,47 @@ fn resolve_addr_clauses(
 fn expand_services(
     sm: &ServiceMatch,
     svc_groups: &BTreeMap<&str, &ServiceGroup>,
-) -> Vec<ServiceEntry> {
+    rule_id: uuid::Uuid,
+    rule_name: &str,
+) -> Result<Vec<ServiceEntry>, DriverDiagnostic> {
     let raw: Vec<ServiceEntry> = match &sm.match_kind {
         ServiceMatchKind::Any => {
-            return vec![ServiceEntry {
+            return Ok(vec![ServiceEntry {
                 protocol: Protocol::Any,
                 ports: Vec::new(),
                 icmp_types: Vec::new(),
-            }];
+            }]);
         }
-        ServiceMatchKind::Inline { entries } => entries.clone(),
-        ServiceMatchKind::GroupRef { group_id } => svc_groups
-            .get(group_id.as_str())
-            .map(|g| g.entries.clone())
-            .unwrap_or_default(),
+        ServiceMatchKind::Inline { entries } => {
+            if entries.is_empty() {
+                return Err(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ServiceGroupExpanded,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule_id.to_string()),
+                    field: Some("service".to_owned()),
+                    message: format!(
+                        "Regra '{rule_name}': lista inline de serviços vazia (bloqueado para evitar fail-open)."
+                    ),
+                    fallback_behavior: None,
+                });
+            }
+            entries.clone()
+        }
+        ServiceMatchKind::GroupRef { group_id } => match svc_groups.get(group_id.as_str()) {
+            Some(group) if !group.entries.is_empty() => group.entries.clone(),
+            _ => {
+                return Err(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ServiceGroupExpanded,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule_id.to_string()),
+                    field: Some("service".to_owned()),
+                    message: format!(
+                        "Regra '{rule_name}': grupo de serviço '{group_id}' inexistente ou vazio (bloqueado para evitar fail-open)."
+                    ),
+                    fallback_behavior: None,
+                });
+            }
+        },
     };
 
     let mut out = Vec::new();
@@ -1635,14 +1699,7 @@ fn expand_services(
             out.push(entry);
         }
     }
-    if out.is_empty() {
-        out.push(ServiceEntry {
-            protocol: Protocol::Any,
-            ports: Vec::new(),
-            icmp_types: Vec::new(),
-        });
-    }
-    out
+    Ok(out)
 }
 
 fn build_service_clause(svc: &ServiceEntry, negate: bool) -> String {
@@ -1709,9 +1766,22 @@ fn policy_action_routeros(action: PolicyAction) -> &'static str {
 }
 
 /// Converte [`RuleSchedule`] em 1 ou 2 cláusulas `time=` (split automático se cruzar meia-noite).
-fn expand_schedule_clauses(sched: &RuleSchedule) -> Vec<Option<String>> {
-    let start = normalize_hhmmss(&sched.start_time);
-    let stop = normalize_hhmmss(&sched.stop_time);
+///
+/// Valida estritamente `start_time` e `stop_time` no formato `HH:MM` ou `HH:MM:SS`
+/// (`00..=23`, `00..=59`, `00..=59`) para impedir injeção de comandos RouterOS.
+fn expand_schedule_clauses(sched: &RuleSchedule) -> Result<Vec<Option<String>>, String> {
+    let start = parse_strict_hhmmss(&sched.start_time).ok_or_else(|| {
+        format!(
+            "horário inicial inválido em schedule (`startTime`): esperado HH:MM (00:00..23:59), recebido '{}'.",
+            escape_routeros(&sched.start_time)
+        )
+    })?;
+    let stop = parse_strict_hhmmss(&sched.stop_time).ok_or_else(|| {
+        format!(
+            "horário final inválido em schedule (`stopTime`): esperado HH:MM (00:00..23:59), recebido '{}'.",
+            escape_routeros(&sched.stop_time)
+        )
+    })?;
     let days = if sched.weekdays.is_empty() {
         "sun,mon,tue,wed,thu,fri,sat".to_owned()
     } else {
@@ -1731,22 +1801,38 @@ fn expand_schedule_clauses(sched: &RuleSchedule) -> Vec<Option<String>> {
             .join(",")
     };
     if start <= stop {
-        vec![Some(format!("{start}-{stop},{days}"))]
+        Ok(vec![Some(format!("{start}-{stop},{days}"))])
     } else {
-        vec![
+        Ok(vec![
             Some(format!("{start}-23:59:59,{days}")),
             Some(format!("00:00:00-{stop},{days}")),
-        ]
+        ])
     }
 }
 
-fn normalize_hhmmss(raw: &str) -> String {
+fn parse_strict_hhmmss(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.matches(':').count() == 1 {
-        format!("{trimmed}:00")
-    } else {
-        trimmed.to_owned()
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
     }
+    if parts
+        .iter()
+        .any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let hh: u8 = parts[0].parse().ok()?;
+    let mm: u8 = parts[1].parse().ok()?;
+    let ss: u8 = if parts.len() == 3 {
+        parts[2].parse().ok()?
+    } else {
+        0
+    };
+    if hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    Some(format!("{hh:02}:{mm:02}:{ss:02}"))
 }
 
 fn normalize_mgmt_endpoint(raw: &str) -> Option<String> {

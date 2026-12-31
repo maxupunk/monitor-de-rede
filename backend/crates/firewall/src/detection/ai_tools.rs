@@ -19,7 +19,7 @@ use netmonitor_core::{
     models::_entities::alert_events,
     shared::errors::AppResult,
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde_json::{json, Value};
 
 use crate::{
@@ -103,15 +103,31 @@ impl AiToolHandler for GetFirewallThreats {
 
         let mut alert_query = alert_events::Entity::find()
             .filter(alert_events::Column::ScopeKey.starts_with("firewall:"))
-            .order_by_desc(alert_events::Column::StartedAt)
-            .limit(limit);
+            .order_by_desc(alert_events::Column::StartedAt);
         if !include_resolved {
             alert_query = alert_query.filter(alert_events::Column::Status.is_in(AlertStatus::OPEN));
+        }
+        if let Some(tid) = target_id {
+            // Filtra no SQL por alvo antes do `.limit(...)` para não perder
+            // ameaças do alvo `tid` atrás de alertas recentes de outros alvos (BDet-04).
+            let target_segment = format!(":{tid}:");
+            alert_query = alert_query
+                .filter(
+                    Condition::any()
+                        .add(alert_events::Column::ScopeKey.contains(target_segment))
+                        .add(alert_events::Column::ScopeKey.starts_with("firewall:fleet_scan:")),
+                )
+                .limit(limit.saturating_mul(10).max(200));
+        } else {
+            alert_query = alert_query.limit(limit);
         }
         let alerts = alert_query.all(&ctx.db).await?;
 
         let mut threat_rows = Vec::new();
         for ev in alerts {
+            if threat_rows.len() >= limit as usize {
+                break;
+            }
             let data = ev.data.as_ref();
             let ev_target = data.and_then(|d| d.get("targetId")).and_then(Value::as_i64);
             if let Some(tid) = target_id {

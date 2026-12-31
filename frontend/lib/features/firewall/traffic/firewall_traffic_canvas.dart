@@ -236,7 +236,9 @@ class FirewallTrafficCanvasState extends State<FirewallTrafficCanvas>
 
   void _handleTapUp(TapUpDetails details, FirewallTrafficLayout layout) {
     _focusNode.requestFocus();
-    final worldPoint = _transformCtrl.toScene(details.localPosition);
+    // GestureDetector já é descendente de InteractiveViewer: localPosition está
+    // em coordenadas da cena/mundo (chamar toScene aplicaria a inversa 2x).
+    final worldPoint = details.localPosition;
     final node = layout.hitTestNode(worldPoint);
     if (node != null) {
       widget.onSelectNode?.call(node);
