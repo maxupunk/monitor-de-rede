@@ -13,7 +13,10 @@ use crate::{
 };
 
 use super::{
-    parser::{is_quick_block_rule_section, parse_uci_show, uci_doc_to_canonical},
+    parser::{
+        is_quick_block_rule_section, parse_protocol_list_strict, parse_uci_show,
+        uci_doc_to_canonical,
+    },
     uci::{is_quick_block_section, UciSection},
 };
 
@@ -29,6 +32,24 @@ pub fn import_openwrt_ruleset(
         &BTreeMap::new(),
         options.include_unmanaged_rules || options.preserve_existing_zones,
     );
+
+    // A zona `vpn_netmonitor` (e regras/encaminhamentos vinculados a ela) pertencem
+    // à área VPN e são preservados externamente — nunca adotados em `nm_z_*`.
+    canonical
+        .zones
+        .retain(|z| !z.id.eq_ignore_ascii_case("vpn_netmonitor"));
+    canonical.zone_forwardings.retain(|f| {
+        !f.src_zone.eq_ignore_ascii_case("vpn_netmonitor")
+            && !f.dest_zone.eq_ignore_ascii_case("vpn_netmonitor")
+    });
+    canonical.rules.retain(|r| {
+        r.src_zone
+            .as_deref()
+            .is_none_or(|z| !z.eq_ignore_ascii_case("vpn_netmonitor"))
+            && r.dest_zone
+                .as_deref()
+                .is_none_or(|z| !z.eq_ignore_ascii_case("vpn_netmonitor"))
+    });
 
     if !options.management_guard_cidrs.is_empty() {
         canonical.management_guard = ManagementGuard {
@@ -85,15 +106,28 @@ fn classify_section(sec: &UciSection) -> ImportItem {
                 }
             }
         }
-        "forwarding" => ImportItem {
-            label: format!(
-                "{} -> {}",
-                sec.option("src").unwrap_or("*"),
-                sec.option("dest").unwrap_or("*")
-            ),
-            section: PlanSection::Forwarding,
-            fidelity: ImportFidelity::Exact,
-        },
+        "forwarding" => {
+            let src = sec.option("src").unwrap_or("*");
+            let dest = sec.option("dest").unwrap_or("*");
+            if src.eq_ignore_ascii_case("vpn_netmonitor")
+                || dest.eq_ignore_ascii_case("vpn_netmonitor")
+            {
+                return ImportItem {
+                    label: format!("{src} -> {dest}"),
+                    section: PlanSection::Forwarding,
+                    fidelity: ImportFidelity::PreservedExternal {
+                        owner: "netmonitor_vpn".to_owned(),
+                        table_or_section: format!("firewall.{}", sec.id),
+                        rules_count: 1,
+                    },
+                };
+            }
+            ImportItem {
+                label: format!("{src} -> {dest}"),
+                section: PlanSection::Forwarding,
+                fidelity: ImportFidelity::Exact,
+            }
+        }
         "ipset" => {
             let fidelity = if let Some(loadfile) = sec.option("loadfile") {
                 if loadfile.starts_with("/etc/netmonitor/") {
@@ -115,6 +149,23 @@ fn classify_section(sec: &UciSection) -> ImportItem {
             }
         }
         "rule" => {
+            if sec
+                .option("src")
+                .is_some_and(|z| z.eq_ignore_ascii_case("vpn_netmonitor"))
+                || sec
+                    .option("dest")
+                    .is_some_and(|z| z.eq_ignore_ascii_case("vpn_netmonitor"))
+            {
+                return ImportItem {
+                    label,
+                    section: PlanSection::Rule,
+                    fidelity: ImportFidelity::PreservedExternal {
+                        owner: "netmonitor_vpn".to_owned(),
+                        table_or_section: format!("firewall.{}", sec.id),
+                        rules_count: 1,
+                    },
+                };
+            }
             let target = sec
                 .option("target")
                 .unwrap_or("ACCEPT")
@@ -127,6 +178,19 @@ fn classify_section(sec: &UciSection) -> ImportItem {
                         raw_snippet: format_section_snippet(sec),
                         reason: format!(
                             "Alvo UCI '{target}' (ex.: MARK/NOTRACK/HELPER) não possui equivalente direto no modelo canônico."
+                        ),
+                    },
+                };
+            }
+            if let Err(unsupported_protos) = parse_protocol_list_strict(&sec.list_values("proto")) {
+                return ImportItem {
+                    label,
+                    section: PlanSection::Rule,
+                    fidelity: ImportFidelity::UnsupportedRaw {
+                        raw_snippet: format_section_snippet(sec),
+                        reason: format!(
+                            "Protocolo(s) UCI '{}' não modelado(s) no modelo canônico; regra preservada no roteador para evitar abertura indevida (fail-open).",
+                            unsupported_protos.join(", ")
                         ),
                     },
                 };
@@ -155,6 +219,19 @@ fn classify_section(sec: &UciSection) -> ImportItem {
                     fidelity: ImportFidelity::UnsupportedRaw {
                         raw_snippet: format_section_snippet(sec),
                         reason: format!("Redirect com target '{target}' não é DNAT canônico."),
+                    },
+                };
+            }
+            if let Err(unsupported_protos) = parse_protocol_list_strict(&sec.list_values("proto")) {
+                return ImportItem {
+                    label,
+                    section: PlanSection::Nat,
+                    fidelity: ImportFidelity::UnsupportedRaw {
+                        raw_snippet: format_section_snippet(sec),
+                        reason: format!(
+                            "Protocolo(s) UCI '{}' em redirect não modelado(s) no modelo canônico; seção preservada no roteador para evitar fail-open.",
+                            unsupported_protos.join(", ")
+                        ),
                     },
                 };
             }

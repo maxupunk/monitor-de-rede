@@ -25,10 +25,10 @@ use crate::{
 };
 
 use super::{
-    parser::parse_uci_show,
+    parser::{parse_family, parse_uci_show},
     uci::{
-        compute_managed_state_hash, sanitize_label, UciDocument, UciSection,
-        DEFAULT_CONFIRM_TIMEOUT_SECS, DEFAULT_LOG_RATE_PER_MIN,
+        compute_managed_state_hash, deterministic_uuid, is_managed_section, sanitize_label,
+        UciDocument, UciSection, DEFAULT_CONFIRM_TIMEOUT_SECS, DEFAULT_LOG_RATE_PER_MIN,
         DEFAULT_QUICK_BLOCK_SET_TIMEOUT_SECS, IPSET_ENTRY_BLOCK_LIMIT, IPSET_ENTRY_WARN_LIMIT,
         IPSET_LOADFILE_THRESHOLD, LOADFILE_DIR, QB_IN_V4, QB_IN_V6, QB_OUT_V4, QB_OUT_V6,
         SETS_LOADFILE_DIR,
@@ -60,17 +60,26 @@ pub fn compile_openwrt_plan(
     // 1. Pré-condições de ambiente observadas (`fw3` legado e `uci changes` pendentes).
     check_environment_blockers(ctx, &mut blockers);
 
-    // 2. Coleta seções `nm_*` previamente existentes para limpeza cirúrgica apenas de obsoletas.
-    let existing_managed: BTreeSet<String> = ctx
+    // 2. Parseia o snapshot UCI observado (se houver) para limpeza cirúrgica de `nm_*`
+    // e conciliação segura de seções de fábrica conflitantes/adotadas.
+    let observed_doc: Option<UciDocument> = ctx
         .observed
         .as_ref()
-        .map(|obs| {
-            parse_uci_show(&obs.raw_snapshot)
-                .managed_section_ids()
-                .into_iter()
-                .collect()
-        })
+        .map(|obs| parse_uci_show(&obs.raw_snapshot));
+    let existing_managed: BTreeSet<String> = observed_doc
+        .as_ref()
+        .map(|doc| doc.managed_section_ids().into_iter().collect())
         .unwrap_or_default();
+    let has_external_vpn_zone = observed_doc.as_ref().is_some_and(|doc| {
+        doc.sections.iter().any(|sec| {
+            !is_managed_section(&sec.id)
+                && sec.section_type == "zone"
+                && (sec.id.eq_ignore_ascii_case("vpn_netmonitor")
+                    || sec
+                        .option("name")
+                        .is_some_and(|n| n.eq_ignore_ascii_case("vpn_netmonitor")))
+        })
+    });
 
     let mut emitted_sections = Vec::<UciSection>::new();
     let mut loadfile_blocks = Vec::<(String, Vec<String>)>::new();
@@ -79,7 +88,12 @@ pub fn compile_openwrt_plan(
     emit_defaults(desired, &mut emitted_sections, &mut warnings);
 
     // 4. Zonas (`nm_z_<slug>`).
-    let zone_name_by_id = emit_zones(desired, &mut emitted_sections, &mut warnings);
+    let zone_name_by_id = emit_zones(
+        desired,
+        has_external_vpn_zone,
+        &mut emitted_sections,
+        &mut warnings,
+    );
     let wan_zone_name = resolve_wan_zone_name(desired, &zone_name_by_id);
 
     // 5. Forwardings (`nm_f_<hash8>`).
@@ -144,6 +158,22 @@ pub fn compile_openwrt_plan(
     if !existing_ids.is_empty() {
         lines.push("# Limpeza cirurgica apenas de secoes nm_* existentes".to_owned());
         for sec_id in &existing_ids {
+            lines.push(format!("delete firewall.{sec_id}"));
+        }
+        lines.push(String::new());
+    }
+
+    // Conciliação de seções de fábrica conflitantes (`defaults`, zonas de mesmo nome)
+    // ou explicitamente adotadas na importação (`forwarding`/`rule`/`redirect`/`nat`),
+    // preservando integralmente seções externas (`vpn_netmonitor`, `include`, regras
+    // `UnsupportedRaw` como `Allow-IGMP`/`Allow-IPSec-ESP`/`MARK`).
+    let reconciled_factory_ids = observed_doc
+        .as_ref()
+        .map(|doc| collect_reconciled_factory_sections(doc, desired, &emitted_sections))
+        .unwrap_or_default();
+    if !reconciled_factory_ids.is_empty() {
+        lines.push("# Conciliacao de secoes de fabrica adotadas ou conflitantes".to_owned());
+        for sec_id in &reconciled_factory_ids {
             lines.push(format!("delete firewall.{sec_id}"));
         }
         lines.push(String::new());
@@ -280,15 +310,12 @@ fn emit_defaults(
         "drop_invalid".to_owned(),
         bool_uci(d.drop_invalid).to_owned(),
     );
-    sec.options.insert(
-        "disable_ipv6".to_owned(),
-        bool_uci(!d.ipv6_enabled).to_owned(),
-    );
     out.push(sec);
 }
 
 fn emit_zones(
     desired: &CanonicalRuleset,
+    has_external_vpn_zone: bool,
     out: &mut Vec<UciSection>,
     warnings: &mut Vec<DriverDiagnostic>,
 ) -> BTreeMap<String, String> {
@@ -296,8 +323,15 @@ fn emit_zones(
     for zone in &desired.zones {
         // Nome da zona no fw4 precisa ser curto (<= 15 chars) e seguro.
         let zone_name = sanitize_slug(&zone.id, 15);
-        let sec_id = format!("nm_z_{zone_name}");
         name_by_id.insert(zone.id.clone(), zone_name.clone());
+
+        // Se a zona externa `vpn_netmonitor` já existe no roteador, preserva-a sem
+        // emitir `nm_z_vpn_netmonitor` duplicada (evita redefinição de símbolo no fw4).
+        if has_external_vpn_zone && zone_name.eq_ignore_ascii_case("vpn_netmonitor") {
+            continue;
+        }
+
+        let sec_id = format!("nm_z_{zone_name}");
 
         let mut sec = UciSection::new(sec_id, "zone", false);
         sec.options.insert("name".to_owned(), zone_name.clone());
@@ -383,13 +417,13 @@ fn emit_quick_block_ipsets(ipv6_enabled: bool, out: &mut Vec<UciSection>) {
         (
             QB_IN_V4,
             "ipv4",
-            "src_ip",
+            "src_net",
             format!("{LOADFILE_DIR}/fw-qb-in-v4.txt"),
         ),
         (
             QB_OUT_V4,
             "ipv4",
-            "dest_ip",
+            "dest_net",
             format!("{LOADFILE_DIR}/fw-qb-out-v4.txt"),
         ),
     ];
@@ -397,13 +431,13 @@ fn emit_quick_block_ipsets(ipv6_enabled: bool, out: &mut Vec<UciSection>) {
         specs.push((
             QB_IN_V6,
             "ipv6",
-            "src_ip",
+            "src_net",
             format!("{LOADFILE_DIR}/fw-qb-in-v6.txt"),
         ));
         specs.push((
             QB_OUT_V6,
             "ipv6",
-            "dest_ip",
+            "dest_net",
             format!("{LOADFILE_DIR}/fw-qb-out-v6.txt"),
         ));
     }
@@ -783,9 +817,12 @@ fn emit_quick_block_rules(ipv6_enabled: bool, wan_zone_name: &str, out: &mut Vec
             sec.options.insert("dest".to_owned(), d.to_owned());
         }
         sec.options.insert("ipset".to_owned(), ipset_expr);
-        sec.options.insert("log".to_owned(), "1".to_owned());
+        // `proto='all'` garante que o `fw4` bloqueie todos os protocolos (incluindo
+        // ICMP/ICMPv6), e não apenas o default `tcp udp`.
+        sec.lists.insert("proto".to_owned(), vec!["all".to_owned()]);
+        // No `fw4`, `option log` aceita string direta como prefixo (`log_prefix` não existe).
         sec.options.insert(
-            "log_prefix".to_owned(),
+            "log".to_owned(),
             format_system_log_prefix("qblock00", "drop"),
         );
         sec.options.insert(
@@ -1104,8 +1141,8 @@ fn build_uci_rule_section(
             .rate_limit_per_min
             .unwrap_or(DEFAULT_LOG_RATE_PER_MIN)
             .max(1);
-        sec.options.insert("log".to_owned(), "1".to_owned());
-        sec.options.insert("log_prefix".to_owned(), prefix);
+        // No `fw4`, `option log` aceita string direta como prefixo (`log_prefix` não existe).
+        sec.options.insert("log".to_owned(), prefix);
         sec.options
             .insert("log_limit".to_owned(), format!("{rate}/minute"));
     }
@@ -1113,6 +1150,70 @@ fn build_uci_rule_section(
     sec.options
         .insert("target".to_owned(), target_str.to_owned());
     sec
+}
+
+/// Extrai endereços IP/CIDR/faixa inline compatíveis com `family`, retornando
+/// `(entradas_sem_negacao, entradas_com_eventual_negacao)` e MACs opcionais.
+fn collect_inline_address_values(
+    entries: &[AddressEntry],
+    family: IpFamily,
+    negate: bool,
+    collect_macs: bool,
+    ip_field: &str,
+    rule_id: &str,
+    warnings: &mut Vec<DriverDiagnostic>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let neg_prefix = if negate { "!" } else { "" };
+    let mut raw_ips = Vec::new();
+    let mut prefixed_ips = Vec::new();
+    let mut macs = Vec::new();
+
+    for entry in entries {
+        match entry {
+            AddressEntry::Ip { ip } => {
+                if family_allows_ip(family, *ip) {
+                    let s = ip.to_string();
+                    prefixed_ips.push(format!("{neg_prefix}{s}"));
+                    raw_ips.push(s);
+                }
+            }
+            AddressEntry::Cidr { cidr } => {
+                let is_v6 = cidr.contains(':');
+                if (family == IpFamily::Ipv4 && is_v6) || (family == IpFamily::Ipv6 && !is_v6) {
+                    continue;
+                }
+                prefixed_ips.push(format!("{neg_prefix}{cidr}"));
+                raw_ips.push(cidr.clone());
+            }
+            AddressEntry::Range { start, end } => {
+                if family_allows_ip(family, *start) {
+                    let s = format!("{start}-{end}");
+                    prefixed_ips.push(format!("{neg_prefix}{s}"));
+                    raw_ips.push(s);
+                }
+            }
+            AddressEntry::Mac { mac } => {
+                if collect_macs {
+                    macs.push(mac.to_ascii_lowercase());
+                }
+            }
+            AddressEntry::Fqdn { hostname } => {
+                warnings.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::UnsupportedFqdnStaticOnly,
+                    severity: DiagnosticSeverity::Warning,
+                    item_id: Some(rule_id.to_owned()),
+                    field: Some(ip_field.to_owned()),
+                    message: format!(
+                        "FQDN '{hostname}' em regra inline não é resolvido dinamicamente no fw4."
+                    ),
+                    fallback_behavior: Some("Omitido na regra UCI; use IP/CIDR.".to_owned()),
+                });
+            }
+            AddressEntry::Country { .. } => {}
+        }
+    }
+
+    (raw_ips, prefixed_ips, macs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1130,55 +1231,23 @@ fn apply_address_match_to_uci(
     let neg_prefix = if addr_match.negate { "!" } else { "" };
 
     if let Some(set_name) = set_override {
-        sec.lists
-            .entry("ipset".to_owned())
-            .or_default()
-            .push(format!("{neg_prefix}{set_name} {dir_tag}"));
+        sec.options.insert(
+            "ipset".to_owned(),
+            format!("{neg_prefix}{set_name} {dir_tag}"),
+        );
         return;
     }
 
     if let AddressMatchKind::Inline { entries } = &addr_match.match_kind {
-        let mut ips = Vec::new();
-        let mut macs = Vec::new();
-        for entry in entries {
-            match entry {
-                AddressEntry::Ip { ip } => {
-                    if family_allows_ip(family, *ip) {
-                        ips.push(format!("{neg_prefix}{ip}"));
-                    }
-                }
-                AddressEntry::Cidr { cidr } => {
-                    let is_v6 = cidr.contains(':');
-                    if (family == IpFamily::Ipv4 && is_v6) || (family == IpFamily::Ipv6 && !is_v6) {
-                        continue;
-                    }
-                    ips.push(format!("{neg_prefix}{cidr}"));
-                }
-                AddressEntry::Range { start, end } => {
-                    if family_allows_ip(family, *start) {
-                        ips.push(format!("{neg_prefix}{start}-{end}"));
-                    }
-                }
-                AddressEntry::Mac { mac } => {
-                    if mac_list_key.is_some() {
-                        macs.push(mac.to_ascii_lowercase());
-                    }
-                }
-                AddressEntry::Fqdn { hostname } => {
-                    warnings.push(DriverDiagnostic {
-                        code: DriverDiagnosticCode::UnsupportedFqdnStaticOnly,
-                        severity: DiagnosticSeverity::Warning,
-                        item_id: Some(rule_id.to_owned()),
-                        field: Some(ip_list_key.to_owned()),
-                        message: format!(
-                            "FQDN '{hostname}' em regra inline não é resolvido dinamicamente no fw4."
-                        ),
-                        fallback_behavior: Some("Omitido na regra UCI; use IP/CIDR.".to_owned()),
-                    });
-                }
-                AddressEntry::Country { .. } => {}
-            }
-        }
+        let (_, ips, macs) = collect_inline_address_values(
+            entries,
+            family,
+            addr_match.negate,
+            mac_list_key.is_some(),
+            ip_list_key,
+            rule_id,
+            warnings,
+        );
         if !ips.is_empty() {
             sec.lists.insert(ip_list_key.to_owned(), ips);
         }
@@ -1302,17 +1371,47 @@ fn emit_nat_rules(
                 if nat.log {
                     sec.options.insert("log".to_owned(), "1".to_owned());
                 }
-                apply_address_match_to_uci(
-                    allowed_src,
-                    src_set.as_deref(),
-                    "src_ip",
-                    None,
-                    "src",
-                    IpFamily::Any,
-                    &mut sec,
-                    warnings,
-                    &nat.id.to_string(),
-                );
+
+                // No `fw4`, `redirect.src_ip` é escalar (`[ "network" ]`, não lista):
+                // 1 entrada vai em `option src_ip`; múltiplas entradas usam um `ipset` dedicado.
+                let neg_prefix = if allowed_src.negate { "!" } else { "" };
+                if let Some(set_name) = src_set {
+                    sec.options
+                        .insert("ipset".to_owned(), format!("{neg_prefix}{set_name} src"));
+                } else if let AddressMatchKind::Inline { entries } = &allowed_src.match_kind {
+                    let target_family = if internal_ip.is_ipv6() {
+                        IpFamily::Ipv6
+                    } else {
+                        IpFamily::Ipv4
+                    };
+                    let (raw_ips, prefixed_ips, _) = collect_inline_address_values(
+                        entries,
+                        target_family,
+                        allowed_src.negate,
+                        false,
+                        "src_ip",
+                        &nat.id.to_string(),
+                        warnings,
+                    );
+                    if prefixed_ips.len() == 1 {
+                        sec.options
+                            .insert("src_ip".to_owned(), prefixed_ips[0].clone());
+                    } else if raw_ips.len() > 1 {
+                        let set_name = format!("nm_s_nat_{rule8}");
+                        let mut ipset = UciSection::new(&set_name, "ipset", false);
+                        ipset.options.insert("name".to_owned(), set_name.clone());
+                        ipset
+                            .options
+                            .insert("family".to_owned(), family_str(target_family).to_owned());
+                        ipset
+                            .lists
+                            .insert("match".to_owned(), vec!["net".to_owned()]);
+                        ipset.lists.insert("entry".to_owned(), raw_ips);
+                        out.push(ipset);
+                        sec.options
+                            .insert("ipset".to_owned(), format!("{neg_prefix}{set_name} src"));
+                    }
+                }
                 out.push(sec);
             }
             NatKind::Masquerade { out_zone, src } => {
@@ -1320,26 +1419,19 @@ fn emit_nat_rules(
                 else {
                     continue;
                 };
-                let mut sec = UciSection::new(format!("nm_n_{rule8}"), "nat", false);
-                sec.options
-                    .insert("name".to_owned(), format!("nm:{rule8} {label}"));
-                sec.options
-                    .insert("enabled".to_owned(), bool_uci(nat.enabled).to_owned());
-                sec.options
-                    .insert("target".to_owned(), "MASQUERADE".to_owned());
-                sec.options.insert("src".to_owned(), map_zone(out_zone));
-                apply_address_match_to_uci(
+                emit_scalar_nat_sections(
+                    nat,
+                    &rule8,
+                    &label,
+                    "MASQUERADE",
+                    &map_zone(out_zone),
+                    None,
                     src,
                     src_set.as_deref(),
-                    "src_ip",
-                    None,
-                    "src",
                     IpFamily::Any,
-                    &mut sec,
+                    out,
                     warnings,
-                    &nat.id.to_string(),
                 );
-                out.push(sec);
             }
             NatKind::Snat {
                 out_zone,
@@ -1350,29 +1442,96 @@ fn emit_nat_rules(
                 else {
                     continue;
                 };
-                let mut sec = UciSection::new(format!("nm_n_{rule8}"), "nat", false);
-                sec.options
-                    .insert("name".to_owned(), format!("nm:{rule8} {label}"));
-                sec.options
-                    .insert("enabled".to_owned(), bool_uci(nat.enabled).to_owned());
-                sec.options.insert("target".to_owned(), "SNAT".to_owned());
-                sec.options.insert("src".to_owned(), map_zone(out_zone));
-                sec.options.insert("snat_ip".to_owned(), to_ip.to_string());
-                apply_address_match_to_uci(
+                let target_family = if to_ip.is_ipv6() {
+                    IpFamily::Ipv6
+                } else {
+                    IpFamily::Ipv4
+                };
+                emit_scalar_nat_sections(
+                    nat,
+                    &rule8,
+                    &label,
+                    "SNAT",
+                    &map_zone(out_zone),
+                    Some(to_ip.to_string()),
                     src,
                     src_set.as_deref(),
-                    "src_ip",
-                    None,
-                    "src",
-                    IpFamily::Any,
-                    &mut sec,
+                    target_family,
+                    out,
                     warnings,
-                    &nat.id.to_string(),
                 );
-                out.push(sec);
             }
         }
     }
+}
+
+/// Emite uma ou mais seções `config nat` garantindo que `src_ip` seja sempre
+/// escalar (`option src_ip`), conforme exigido por `/usr/share/ucode/fw4.uc`.
+#[allow(clippy::too_many_arguments)]
+fn emit_scalar_nat_sections(
+    nat: &NatRule,
+    rule8: &str,
+    label: &str,
+    target: &str,
+    out_zone: &str,
+    snat_ip: Option<String>,
+    src: &AddressMatch,
+    src_set: Option<&str>,
+    family: IpFamily,
+    out: &mut Vec<UciSection>,
+    warnings: &mut Vec<DriverDiagnostic>,
+) {
+    let neg_prefix = if src.negate { "!" } else { "" };
+    let build_base = |sec_id: String| -> UciSection {
+        let mut sec = UciSection::new(sec_id, "nat", false);
+        sec.options
+            .insert("name".to_owned(), format!("nm:{rule8} {label}"));
+        sec.options
+            .insert("enabled".to_owned(), bool_uci(nat.enabled).to_owned());
+        sec.options.insert("target".to_owned(), target.to_owned());
+        sec.options.insert("src".to_owned(), out_zone.to_owned());
+        if let Some(ip) = &snat_ip {
+            sec.options.insert("snat_ip".to_owned(), ip.clone());
+        }
+        sec
+    };
+
+    if let Some(set_name) = src_set {
+        let mut sec = build_base(format!("nm_n_{rule8}"));
+        sec.options
+            .insert("ipset".to_owned(), format!("{neg_prefix}{set_name} src"));
+        out.push(sec);
+        return;
+    }
+
+    if let AddressMatchKind::Inline { entries } = &src.match_kind {
+        let (_, prefixed_ips, _) = collect_inline_address_values(
+            entries,
+            family,
+            src.negate,
+            false,
+            "src_ip",
+            &nat.id.to_string(),
+            warnings,
+        );
+        if prefixed_ips.len() == 1 {
+            let mut sec = build_base(format!("nm_n_{rule8}"));
+            sec.options
+                .insert("src_ip".to_owned(), prefixed_ips[0].clone());
+            out.push(sec);
+            return;
+        }
+        if prefixed_ips.len() > 1 {
+            for (idx, ip) in prefixed_ips.into_iter().enumerate() {
+                let mut sec = build_base(format!("nm_n_{rule8}_{idx}"));
+                sec.options.insert("src_ip".to_owned(), ip);
+                out.push(sec);
+            }
+            return;
+        }
+    }
+
+    out.push(build_base(format!("nm_n_{rule8}")));
 }
 
 /// Renderiza uma seção UCI como linhas idempotentes de `uci batch`.
@@ -1562,4 +1721,155 @@ fn format_ports_uci(specs: &[PortSpec]) -> String {
         .map(format_port_spec)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Identifica seções UCI não-`nm_*` que precisam ser substituídas para que
+/// `fw4 check` valide sem duplicidade (`defaults`, zonas de mesmo nome, ipsets
+/// colidentes) e sem duplicar `forwarding`/`rule`/`redirect`/`nat` adotados na
+/// importação, preservando sempre seções externas (`vpn_netmonitor`, `include`,
+/// regras `UnsupportedRaw` como `Allow-IGMP`, `Allow-IPSec-ESP`, `MARK`).
+fn collect_reconciled_factory_sections(
+    observed_doc: &UciDocument,
+    desired: &CanonicalRuleset,
+    emitted_sections: &[UciSection],
+) -> Vec<String> {
+    let emitted_zone_names: BTreeSet<String> = emitted_sections
+        .iter()
+        .filter(|s| s.section_type == "zone")
+        .filter_map(|s| s.option("name").map(|n| n.to_ascii_lowercase()))
+        .collect();
+
+    let emitted_forwardings: BTreeSet<(String, String, &'static str)> = emitted_sections
+        .iter()
+        .filter(|s| s.section_type == "forwarding")
+        .filter_map(|s| {
+            let src = s.option("src")?.to_ascii_lowercase();
+            let dest = s.option("dest")?.to_ascii_lowercase();
+            let fam = family_str(parse_family(s.option("family")));
+            Some((src, dest, fam))
+        })
+        .collect();
+
+    let emitted_ipset_names: BTreeSet<String> = emitted_sections
+        .iter()
+        .filter(|s| s.section_type == "ipset")
+        .filter_map(|s| s.option("name").map(|n| n.to_ascii_lowercase()))
+        .collect();
+
+    let adopted_forwarding_ids: BTreeSet<&str> = desired
+        .zone_forwardings
+        .iter()
+        .map(|f| f.id.as_str())
+        .collect();
+
+    let mut named_deletes = Vec::<String>::new();
+    let mut indexed_deletes = Vec::<(String, usize, String)>::new();
+
+    for sec in &observed_doc.sections {
+        if is_managed_section(&sec.id) || is_protected_external_section(sec) {
+            continue;
+        }
+
+        let should_delete = match sec.section_type.as_str() {
+            // `fw4` aceita apenas uma seção `defaults`; `nm_defaults` substitui a de fábrica.
+            "defaults" => true,
+            // Duas zonas com o mesmo `name` causam `Error: redefinition of symbol '<name>_devices'`.
+            "zone" => {
+                let raw_name = sec.option("name").unwrap_or(&sec.id);
+                let normalized = sanitize_slug(raw_name, 15).to_ascii_lowercase();
+                emitted_zone_names.contains(&normalized)
+                    || emitted_zone_names.contains(&raw_name.to_ascii_lowercase())
+            }
+            // Substitui encaminhamentos de fábrica adotados ou duplicados por `nm_f_*`.
+            "forwarding" => {
+                adopted_forwarding_ids.contains(sec.id.as_str())
+                    || match (sec.option("src"), sec.option("dest")) {
+                        (Some(src), Some(dest)) => {
+                            let fam = family_str(parse_family(sec.option("family")));
+                            emitted_forwardings.contains(&(
+                                src.to_ascii_lowercase(),
+                                dest.to_ascii_lowercase(),
+                                fam,
+                            ))
+                        }
+                        _ => false,
+                    }
+            }
+            // Substitui apenas regras explicitamente adotadas na importação (por UUID
+            // determinístico ou marcador `uci:<id>`), preservando `Allow-IGMP`,
+            // `Allow-IPSec-ESP`, `MARK` e regras manuais externas.
+            "rule" => {
+                let expected_id = deterministic_uuid(&format!("openwrt:{}", sec.id));
+                let expected_desc = format!("uci:{}", sec.id);
+                desired.rules.iter().any(|r| {
+                    r.id == expected_id || r.description.as_deref() == Some(expected_desc.as_str())
+                })
+            }
+            "redirect" => {
+                let expected_id = deterministic_uuid(&format!("openwrt:redirect:{}", sec.id));
+                desired.nat_rules.iter().any(|n| n.id == expected_id)
+            }
+            "nat" => {
+                let expected_id = deterministic_uuid(&format!("openwrt:nat:{}", sec.id));
+                desired.nat_rules.iter().any(|n| n.id == expected_id)
+            }
+            "ipset" => {
+                let raw_name = sec.option("name").unwrap_or(&sec.id).to_ascii_lowercase();
+                emitted_ipset_names.contains(&raw_name)
+            }
+            _ => false,
+        };
+
+        if should_delete {
+            if let Some((sec_type, idx)) = parse_indexed_uci_id(&sec.id) {
+                indexed_deletes.push((sec_type, idx, sec.id.clone()));
+            } else {
+                named_deletes.push(sec.id.clone());
+            }
+        }
+    }
+
+    named_deletes.sort();
+    named_deletes.dedup();
+    // Se algum fixture usar `@type[idx]`, remove do maior índice para o menor
+    // para evitar deslocamento de índices no UCI.
+    indexed_deletes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    indexed_deletes.dedup_by(|a, b| a.2 == b.2);
+
+    named_deletes.extend(indexed_deletes.into_iter().map(|(_, _, id)| id));
+    named_deletes
+}
+
+fn is_protected_external_section(sec: &UciSection) -> bool {
+    if sec.section_type == "include" {
+        return true;
+    }
+    if sec.id.eq_ignore_ascii_case("vpn_netmonitor")
+        || sec
+            .option("name")
+            .is_some_and(|n| n.eq_ignore_ascii_case("vpn_netmonitor"))
+    {
+        return true;
+    }
+    if matches!(sec.section_type.as_str(), "forwarding" | "rule")
+        && (sec
+            .option("src")
+            .is_some_and(|z| z.eq_ignore_ascii_case("vpn_netmonitor"))
+            || sec
+                .option("dest")
+                .is_some_and(|z| z.eq_ignore_ascii_case("vpn_netmonitor")))
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_indexed_uci_id(id: &str) -> Option<(String, usize)> {
+    let rest = id.strip_prefix('@')?;
+    let open = rest.find('[')?;
+    let close = rest.strip_suffix(']')?;
+    let sec_type = &rest[..open];
+    let idx_str = &close[open + 1..];
+    let idx = idx_str.parse::<usize>().ok()?;
+    Some((sec_type.to_owned(), idx))
 }

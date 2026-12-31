@@ -28,7 +28,7 @@ use crate::{
         anti_lockout,
         plan::{
             build_compile_context, collect_observed_and_meta, extract_primary_rendered,
-            resolve_country_prefixes, resolve_desired_canonical,
+            merge_dry_run_diagnostics, resolve_country_prefixes, resolve_desired_canonical,
         },
         revisions, sse, targets,
         transport::{
@@ -237,13 +237,7 @@ pub async fn apply_changes(
     );
 
     let dry = driver.dry_run(&handle, &plan).await?;
-    for diag in &dry.diagnostics {
-        if diag.severity == DiagnosticSeverity::Blocker {
-            plan.blockers.push(diag.clone());
-        } else {
-            plan.warnings.push(diag.clone());
-        }
-    }
+    merge_dry_run_diagnostics(&mut plan, &dry.diagnostics);
     plan.rendered_artifacts.extend(dry.extra_artifacts.clone());
     if !dry.ok {
         let detail = dry

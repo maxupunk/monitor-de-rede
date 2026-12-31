@@ -18,16 +18,16 @@ use crate::{
     driver::{
         ApplyMode, ApplyPlan, ApplyReceipt, ArtifactFormat, ConfirmReceipt, DiagnosticSeverity,
         DriverDiagnostic, DriverDiagnosticCode, DryRunResult, QuickBlockEntry, QuickBlockReceipt,
-        QuickBlockRef, RawObservedSnapshot, RenderedArtifact, RollbackReceipt, SshExecutor,
-        TargetEnvironmentMeta, TargetHandle,
+        QuickBlockRef, RawObservedSnapshot, RenderedArtifact, RollbackReceipt, SshExecOutput,
+        SshExecutor, TargetEnvironmentMeta, TargetHandle,
     },
     model::{DriverKind, IpFamily, QuickBlockDirection},
 };
 
 use super::{
     parser::{
-        parse_openwrt_release, parse_uci_show, AUX_FW4_BINARIES, AUX_NET_DUMP, AUX_NFT_FW4,
-        AUX_PENDING_TX, AUX_RELEASE, AUX_UCI_CHANGES, AUX_UCI_NETWORK,
+        extract_openwrt_interfaces, parse_openwrt_release, parse_uci_show, AUX_FW4_BINARIES,
+        AUX_NET_DUMP, AUX_NFT_FW4, AUX_PENDING_TX, AUX_RELEASE, AUX_UCI_CHANGES, AUX_UCI_NETWORK,
     },
     uci::{
         compute_managed_state_hash, LOADFILE_DIR, NFT_FW4_TABLE, QB_IN_V4, QB_IN_V6, QB_OUT_V4,
@@ -40,6 +40,11 @@ const SSH_MUTATION_TIMEOUT_MS: u64 = 25_000;
 const PERSISTENT_QUICK_BLOCK_MIN_TTL_SECS: u32 = 86_400; // 24 h
 const UCI_HEREDOC_MARKER: &str = "__NM_UCI_EOF__";
 const LOADFILE_HEREDOC_MARKER: &str = "__NM_LF_EOF__";
+
+/// Teto seguro por comando SSH `exec` no Dropbear (OpenWrt impõe `MAX_CMD_LEN` ~9000 B).
+/// Comandos acima deste teto são gravados em `/tmp/nm-fw-script-<id>.sh` em chunks `< 4 KiB`
+/// via `printf '%s'` POSIX (sem depender de `base64` no BusyBox) e executados com `sh`.
+pub const MAX_SSH_CMD_BYTES: usize = 3_800;
 
 /// Coleta leve somente-leitura para validar trava otimista (`base_state_hash`)
 /// e ausência de alterações UCI pendentes imediatamente antes do `apply`.
@@ -88,6 +93,12 @@ pub async fn inspect_remote(target: &TargetHandle) -> AppResult<RawObservedSnaps
         .lines()
         .any(|l| l.trim().ends_with("/fw4") || l.trim() == "fw4");
     let os_version = parse_openwrt_release(&release_raw);
+    let interfaces = extract_openwrt_interfaces(&net_dump, &uci_network);
+    let wireguard_interfaces: Vec<String> = interfaces
+        .iter()
+        .filter(|i| i.starts_with("wg"))
+        .cloned()
+        .collect();
 
     let mut auxiliary = BTreeMap::new();
     auxiliary.insert(AUX_RELEASE.to_owned(), release_raw);
@@ -109,6 +120,8 @@ pub async fn inspect_remote(target: &TargetHandle) -> AppResult<RawObservedSnaps
             target_id: target.target_id,
             os_version,
             firewall_backend_version: Some(if has_fw4 { "fw4" } else { "fw3" }.to_owned()),
+            interfaces,
+            wireguard_interfaces,
             ipv6_enabled: true,
             ..TargetEnvironmentMeta::default()
         },
@@ -129,9 +142,10 @@ pub async fn dry_run_remote(target: &TargetHandle, plan: &ApplyPlan) -> AppResul
     }
 
     let uci_batch = extract_uci_batch(plan)?;
+    let loadfiles = extract_loadfile_artifacts(plan)?;
     let ssh = require_ssh(target)?;
-    let cmd = build_dry_run_command(&uci_batch)?;
-    let out = ssh.exec(&cmd, SSH_MUTATION_TIMEOUT_MS).await?;
+    let cmd = build_dry_run_command_with_loadfiles(&uci_batch, &loadfiles)?;
+    let out = exec_script_chunked(ssh, &cmd, SSH_MUTATION_TIMEOUT_MS).await?;
 
     if out.stderr.contains("NM_ERR:uncommitted_uci_changes")
         || out.stdout.contains("NM_ERR:uncommitted_uci_changes")
@@ -175,19 +189,19 @@ pub async fn dry_run_remote(target: &TargetHandle, plan: &ApplyPlan) -> AppResul
     };
 
     let fw4_missing = !exit_ok && is_fw4_missing(exit_code, &out.stdout, &out.stderr);
+    // Retorna apenas diagnósticos novos produzidos pelo dry-run remoto (sem
+    // recopiar `plan.warnings`, evitando duplicação em `services/plan.rs`).
     let diagnostics = if fw4_missing {
-        let mut diags = plan.warnings.clone();
-        diags.push(DriverDiagnostic {
+        vec![DriverDiagnostic {
             code: DriverDiagnosticCode::OpenwrtLegacyFw3,
             severity: DiagnosticSeverity::Blocker,
             item_id: None,
             field: None,
             message: "Binário `fw4` não encontrado no roteador; OpenWrt legado (fw3 / ≤ 21.02) não é suportado.".to_owned(),
             fallback_behavior: None,
-        });
-        diags
+        }]
     } else {
-        plan.warnings.clone()
+        Vec::new()
     };
 
     Ok(DryRunResult {
@@ -234,7 +248,7 @@ pub async fn apply_remote(
         timeout_secs,
         expected_file_sha256.as_deref(),
     )?;
-    let out = ssh.exec(&cmd, SSH_MUTATION_TIMEOUT_MS).await?;
+    let out = exec_script_chunked(ssh, &cmd, SSH_MUTATION_TIMEOUT_MS).await?;
 
     if out.stderr.contains("NM_ERR:uncommitted_uci_changes")
         || out.stdout.contains("NM_ERR:uncommitted_uci_changes")
@@ -278,7 +292,7 @@ pub async fn apply_remote(
 pub async fn confirm_remote(target: &TargetHandle, tx_id: Uuid) -> AppResult<ConfirmReceipt> {
     let ssh = require_ssh(target)?;
     let cmd = build_confirm_command(tx_id);
-    let out = ssh.exec(&cmd, SSH_INSPECT_TIMEOUT_MS).await?;
+    let out = exec_script_chunked(ssh, &cmd, SSH_INSPECT_TIMEOUT_MS).await?;
     if out.exit_code.unwrap_or(0) != 0 {
         return Err(AppError::business_rule(format!(
             "Falha ao confirmar transação {tx_id} no OpenWrt: {}",
@@ -296,7 +310,7 @@ pub async fn confirm_remote(target: &TargetHandle, tx_id: Uuid) -> AppResult<Con
 pub async fn rollback_remote(target: &TargetHandle, tx_id: Uuid) -> AppResult<RollbackReceipt> {
     let ssh = require_ssh(target)?;
     let cmd = build_rollback_command(tx_id);
-    let out = ssh.exec(&cmd, SSH_MUTATION_TIMEOUT_MS).await?;
+    let out = exec_script_chunked(ssh, &cmd, SSH_MUTATION_TIMEOUT_MS).await?;
     if out.exit_code.unwrap_or(0) != 0 {
         return Err(AppError::business_rule(format!(
             "Falha ao reverter transação {tx_id} no OpenWrt: {}",
@@ -454,6 +468,7 @@ fn validate_loadfile_artifact(path: &str, content: &str) -> AppResult<(String, S
         || path.contains('\n')
         || path.contains('\r')
         || path.contains('\0')
+        || path.chars().any(char::is_whitespace)
     {
         return Err(AppError::business_rule(format!(
             "Caminho de loadfile inválido ou inseguro: '{path}'."
@@ -472,20 +487,178 @@ fn validate_loadfile_artifact(path: &str, content: &str) -> AppResult<(String, S
     Ok((path.to_owned(), normalized_content))
 }
 
+/// Divide um script shell grande em comandos curtos POSIX (`<= max_cmd_bytes`)
+/// que gravam o conteúdo em `remote_path` via `printf '%s' '...' >> '<path>'`,
+/// sem depender de `base64` no BusyBox e sem estourar `MAX_CMD_LEN` (~9000 B) do Dropbear.
+pub fn build_chunked_upload_commands(
+    remote_path: &str,
+    script: &str,
+    max_cmd_bytes: usize,
+) -> AppResult<Vec<String>> {
+    if script.contains('\0') {
+        return Err(AppError::business_rule(
+            "Script remoto inválido: contém byte NUL.",
+        ));
+    }
+    if !remote_path.starts_with("/tmp/nm-fw-script-")
+        || !remote_path.ends_with(".sh")
+        || remote_path.contains("..")
+        || remote_path.contains('\'')
+        || remote_path.chars().any(char::is_whitespace)
+    {
+        return Err(AppError::business_rule(format!(
+            "Caminho temporário de script remoto inválido: '{remote_path}'."
+        )));
+    }
+
+    let first_prefix = format!("umask 077; : > '{remote_path}'; printf '%s' '");
+    let next_prefix = "printf '%s' '".to_owned();
+    let suffix = format!("' >> '{remote_path}'");
+
+    if max_cmd_bytes <= first_prefix.len() + suffix.len() + 16 {
+        return Err(AppError::business_rule(
+            "Limite de chunk SSH muito pequeno para o cabeçalho POSIX.",
+        ));
+    }
+
+    let mut commands = Vec::new();
+    let mut chars = script.chars().peekable();
+    let mut is_first = true;
+
+    while chars.peek().is_some() || is_first {
+        let prefix = if is_first {
+            &first_prefix
+        } else {
+            &next_prefix
+        };
+        let budget = max_cmd_bytes - prefix.len() - suffix.len();
+        let mut escaped = String::with_capacity(budget.min(script.len() + 16));
+
+        while let Some(&ch) = chars.peek() {
+            let need = if ch == '\'' { 4 } else { ch.len_utf8() };
+            if escaped.len() + need > budget {
+                break;
+            }
+            chars.next();
+            if ch == '\'' {
+                escaped.push_str("'\\''");
+            } else {
+                escaped.push(ch);
+            }
+        }
+
+        commands.push(format!("{prefix}{escaped}{suffix}"));
+        is_first = false;
+    }
+
+    Ok(commands)
+}
+
+/// Executa um script no roteador respeitando o teto `MAX_SSH_CMD_BYTES` (< 4 KiB):
+/// scripts curtos vão inline numa única chamada SSH; scripts maiores são enviados
+/// em chunks via `printf '%s'` para `/tmp/nm-fw-script-<uuid>.sh`, executados com
+/// `sh` e removidos no retorno (propagando o código de saída original).
+async fn exec_script_chunked(
+    ssh: &dyn SshExecutor,
+    script: &str,
+    timeout_ms: u64,
+) -> AppResult<SshExecOutput> {
+    if script.len() <= MAX_SSH_CMD_BYTES {
+        return ssh.exec(script, timeout_ms).await;
+    }
+
+    let remote_path = format!("/tmp/nm-fw-script-{}.sh", Uuid::new_v4().simple());
+    let upload_cmds = build_chunked_upload_commands(&remote_path, script, MAX_SSH_CMD_BYTES)?;
+
+    for (idx, chunk_cmd) in upload_cmds.iter().enumerate() {
+        let out = ssh.exec(chunk_cmd, SSH_INSPECT_TIMEOUT_MS).await;
+        match out {
+            Ok(res) if res.exit_code.unwrap_or(0) == 0 => {}
+            Ok(res) => {
+                let _ = ssh.exec(&format!("rm -f '{remote_path}'"), 5_000).await;
+                return Err(AppError::business_rule(format!(
+                    "Falha ao transferir chunk {}/{} do script no OpenWrt (código {:?}): {}",
+                    idx + 1,
+                    upload_cmds.len(),
+                    res.exit_code,
+                    res.stderr.trim()
+                )));
+            }
+            Err(err) => {
+                let _ = ssh.exec(&format!("rm -f '{remote_path}'"), 5_000).await;
+                return Err(err);
+            }
+        }
+    }
+
+    let run_cmd = format!("rc=0; sh '{remote_path}' || rc=$?; rm -f '{remote_path}'; exit $rc");
+    ssh.exec(&run_cmd, timeout_ms).await
+}
+
 pub fn build_dry_run_command(uci_batch: &str) -> AppResult<String> {
+    build_dry_run_command_with_loadfiles(uci_batch, &[])
+}
+
+fn build_dry_run_command_with_loadfiles(
+    uci_batch: &str,
+    loadfiles: &[(String, String)],
+) -> AppResult<String> {
     let safe_batch = validate_uci_batch_for_heredoc(uci_batch)?;
-    Ok(format!(
-        "set -e\n\
-         [ -z \"$(uci changes firewall)\" ] || {{ echo 'NM_ERR:uncommitted_uci_changes' >&2; exit 2; }}\n\
-         trap 'uci revert firewall >/dev/null 2>&1 || true' EXIT\n\
-         uci batch <<'{UCI_HEREDOC_MARKER}'\n\
+    let validated_loadfiles: Vec<(String, String)> = loadfiles
+        .iter()
+        .map(|(p, c)| validate_loadfile_artifact(p, c))
+        .collect::<AppResult<Vec<_>>>()?;
+
+    let mut script = String::new();
+    script.push_str("set -e\n");
+    script.push_str(
+        "[ -z \"$(uci changes firewall)\" ] || { echo 'NM_ERR:uncommitted_uci_changes' >&2; exit 2; }\n",
+    );
+    script.push_str("_nm_created_dir=0\n");
+    script.push_str("_nm_created_sets_dir=0\n");
+    script.push_str("_nm_created_files=\"\"\n");
+    script.push_str(&format!(
+        "_nm_cleanup_dry_run() {{\n\
+           for _f in $_nm_created_files; do rm -f \"$_f\" 2>/dev/null || true; done\n\
+           [ \"$_nm_created_sets_dir\" = \"1\" ] && rmdir {SETS_LOADFILE_DIR} 2>/dev/null || true\n\
+           [ \"$_nm_created_dir\" = \"1\" ] && rmdir {LOADFILE_DIR} 2>/dev/null || true\n\
+         }}\n\
+         trap 'uci revert firewall >/dev/null 2>&1 || true; _nm_cleanup_dry_run' EXIT\n"
+    ));
+    // Garante existência temporária dos 4 loadfiles de quick-block antes do 1º apply
+    // (removidos no trap EXIT apenas se não existiam antes do dry-run).
+    script.push_str(&format!(
+        "if [ ! -d {LOADFILE_DIR} ]; then mkdir -p {LOADFILE_DIR}; _nm_created_dir=1; fi\n\
+         for _f in {LOADFILE_DIR}/fw-qb-in-v4.txt {LOADFILE_DIR}/fw-qb-in-v6.txt \
+           {LOADFILE_DIR}/fw-qb-out-v4.txt {LOADFILE_DIR}/fw-qb-out-v6.txt; do\n\
+           if [ ! -f \"$_f\" ]; then : > \"$_f\"; _nm_created_files=\"$_nm_created_files $_f\"; fi\n\
+         done\n"
+    ));
+    if !validated_loadfiles.is_empty() {
+        script.push_str(&format!(
+            "if [ ! -d {SETS_LOADFILE_DIR} ]; then mkdir -p {SETS_LOADFILE_DIR}; _nm_created_sets_dir=1; fi\n"
+        ));
+        for (path, content) in validated_loadfiles {
+            let safe_path = escape_uci(&path);
+            script.push_str(&format!(
+                "if [ ! -f '{safe_path}' ]; then\n\
+                   cat > '{safe_path}' <<'{LOADFILE_HEREDOC_MARKER}'\n\
+                 {content}{LOADFILE_HEREDOC_MARKER}\n\
+                   _nm_created_files=\"$_nm_created_files {safe_path}\"\n\
+                 fi\n"
+            ));
+        }
+    }
+    script.push_str(&format!(
+        "uci batch <<'{UCI_HEREDOC_MARKER}'\n\
          {safe_batch}\
          {UCI_HEREDOC_MARKER}\n\
          printf '===FW4_CHECK===\\n'\n\
          fw4 check\n\
          printf '===FW4_PRINT===\\n'\n\
          fw4 print\n"
-    ))
+    ));
+    Ok(script)
 }
 
 async fn verify_live_base_state_hash(

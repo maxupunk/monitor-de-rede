@@ -183,12 +183,52 @@ fn is_known_uci_list(sec_type: &str, opt: &str) -> bool {
     match sec_type {
         "zone" => matches!(opt, "network" | "device" | "subnet"),
         "ipset" => matches!(opt, "match" | "entry"),
-        "rule" | "redirect" | "nat" => matches!(
+        "rule" => matches!(
             opt,
-            "proto" | "src_ip" | "dest_ip" | "src_mac" | "icmp_type" | "ipset"
+            "proto" | "src_ip" | "dest_ip" | "src_mac" | "icmp_type"
         ),
+        // Em `fw4`, `redirect` e `nat` usam `src_ip`/`dest_ip` escalares (`option`), não listas.
+        "redirect" => matches!(opt, "proto" | "src_mac"),
+        "nat" => matches!(opt, "proto"),
         _ => false,
     }
+}
+
+/// Extrai a lista ordenada e sem duplicatas de interfaces físicas/L3 observadas
+/// em `ubus call network.interface dump` (complementada por `device`/`ports` de
+/// `uci -X show network`), excluindo `lo`.
+#[must_use]
+pub fn extract_openwrt_interfaces(net_dump: &str, uci_network: &str) -> Vec<String> {
+    let mut set = BTreeSet::<String>::new();
+    if let Ok(root) = serde_json::from_str::<Value>(net_dump) {
+        if let Some(interfaces) = root.get("interface").and_then(Value::as_array) {
+            for iface in interfaces {
+                for key in ["l3_device", "device"] {
+                    if let Some(dev) = iface.get(key).and_then(Value::as_str).map(str::trim) {
+                        if !dev.is_empty() && dev != "lo" {
+                            set.insert(dev.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for raw_line in uci_network.lines() {
+        let line = raw_line.trim();
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let parts: Vec<&str> = lhs.split('.').collect();
+        if parts.len() == 3 && parts[0] == "network" && matches!(parts[2], "device" | "ports") {
+            for val in split_uci_values(rhs) {
+                let dev = val.trim();
+                if !dev.is_empty() && dev != "lo" {
+                    set.insert(dev.to_owned());
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 /// Extrai mapa `rede_logica -> l3_device (ou device)` do JSON de
@@ -524,7 +564,10 @@ fn parse_defaults_section(sec: &UciSection) -> DefaultPolicies {
         input: parse_policy_action(sec.option("input"), PolicyAction::Drop),
         output: parse_policy_action(sec.option("output"), PolicyAction::Accept),
         forward: parse_policy_action(sec.option("forward"), PolicyAction::Drop),
-        syn_flood_protection: sec.option_bool("synflood_protect").unwrap_or(true),
+        syn_flood_protection: sec
+            .option_bool("synflood_protect")
+            .or_else(|| sec.option_bool("syn_flood"))
+            .unwrap_or(true),
         drop_invalid: sec.option_bool("drop_invalid").unwrap_or(true),
         allow_established_related: true,
         allow_loopback: true,
@@ -628,7 +671,7 @@ fn parse_address_entry(raw: &str) -> Option<AddressEntry> {
     None
 }
 
-fn parse_family(raw: Option<&str>) -> IpFamily {
+pub(crate) fn parse_family(raw: Option<&str>) -> IpFamily {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("ipv4") => IpFamily::Ipv4,
         Some("ipv6") => IpFamily::Ipv6,
@@ -636,33 +679,94 @@ fn parse_family(raw: Option<&str>) -> IpFamily {
     }
 }
 
-fn parse_protocol_list(protos: &[String]) -> Protocol {
-    if protos.is_empty() {
-        return Protocol::Any;
-    }
+/// Interpreta `proto` UCI de forma estrita (fail-closed): protocolos fora do
+/// modelo canônico (ex.: `igmp`, `esp`, `ah`, `gre`, `sctp`, números L4) ou
+/// combinações incompatíveis nunca caem em `Protocol::Any` — retornam `Err`
+/// com os protocolos não modelados para que a seção seja preservada como
+/// `UnsupportedRaw`.
+pub(crate) fn parse_protocol_list_strict(protos: &[String]) -> Result<Protocol, Vec<String>> {
     let lower: Vec<String> = protos
         .iter()
         .flat_map(|p| p.split_whitespace())
-        .map(str::to_ascii_lowercase)
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
         .collect();
-    let has_tcp = lower.iter().any(|p| p == "tcp");
-    let has_udp = lower.iter().any(|p| p == "udp");
+    if lower.is_empty() {
+        return Ok(Protocol::Any);
+    }
+
+    let mut has_any = false;
+    let mut has_tcp = false;
+    let mut has_udp = false;
+    let mut has_icmp = false;
+    let mut has_icmpv6 = false;
+    let mut unsupported = Vec::new();
+
+    for token in &lower {
+        match token.as_str() {
+            "all" | "any" => has_any = true,
+            "tcp" => has_tcp = true,
+            "udp" => has_udp = true,
+            "tcpudp" => {
+                has_tcp = true;
+                has_udp = true;
+            }
+            "icmp" => has_icmp = true,
+            "icmpv6" | "ipv6-icmp" => has_icmpv6 = true,
+            _ => unsupported.push(token.clone()),
+        }
+    }
+
+    if !unsupported.is_empty() {
+        return Err(unsupported);
+    }
+    if has_any {
+        return Ok(Protocol::Any);
+    }
+
+    let distinct_groups =
+        usize::from(has_tcp || has_udp) + usize::from(has_icmp) + usize::from(has_icmpv6);
+    if distinct_groups > 1 {
+        return Err(lower);
+    }
+
     if has_tcp && has_udp {
-        return Protocol::TcpUdp;
+        Ok(Protocol::TcpUdp)
+    } else if has_tcp {
+        Ok(Protocol::Tcp)
+    } else if has_udp {
+        Ok(Protocol::Udp)
+    } else if has_icmpv6 {
+        Ok(Protocol::Icmpv6)
+    } else if has_icmp {
+        Ok(Protocol::Icmp)
+    } else {
+        Ok(Protocol::Any)
     }
-    if has_tcp {
-        return Protocol::Tcp;
+}
+
+/// Interpreta `option log` no formato real do `fw4`, onde valores não-booleanos
+/// são o próprio prefixo de log (ex.: `option log 'NM_FW:<rule8>:<verdict> '`).
+fn parse_rule_log_option(sec: &UciSection) -> (bool, Option<String>) {
+    let Some(raw) = sec.option("log") else {
+        return (false, None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    {
+        return (false, None);
     }
-    if has_udp {
-        return Protocol::Udp;
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    ) {
+        return (true, sec.option("log_prefix").map(str::to_owned));
     }
-    if lower.iter().any(|p| p == "icmpv6" || p == "ipv6-icmp") {
-        return Protocol::Icmpv6;
-    }
-    if lower.iter().any(|p| p == "icmp") {
-        return Protocol::Icmp;
-    }
-    Protocol::Any
+    (true, Some(raw.to_owned()))
 }
 
 fn parse_ports(raw: Option<&str>) -> Vec<PortSpec> {
@@ -816,7 +920,7 @@ fn parse_rule_section(sec: &UciSection, default_priority: i32) -> Option<Firewal
     );
     let dest = parse_address_match(sec.list_values("dest_ip"), Vec::new(), ipset_opt, "dest");
 
-    let proto = parse_protocol_list(&sec.list_values("proto"));
+    let proto = parse_protocol_list_strict(&sec.list_values("proto")).ok()?;
     let ports = parse_ports(sec.option("dest_port"));
     let icmp_types = sec.list_values("icmp_type");
     let service = if proto == Protocol::Any && ports.is_empty() && icmp_types.is_empty() {
@@ -834,10 +938,7 @@ fn parse_rule_section(sec: &UciSection, default_priority: i32) -> Option<Firewal
         }
     };
 
-    let log_enabled = sec
-        .option("log")
-        .is_some_and(|v| v == "1" || (v != "0" && !v.is_empty()));
-    let log_prefix = sec.option("log_prefix").map(str::to_owned);
+    let (log_enabled, log_prefix) = parse_rule_log_option(sec);
     let log_rate = sec.option("log_limit").and_then(|l| {
         l.split_once('/')
             .and_then(|(n, _)| n.trim().parse::<u32>().ok())
@@ -893,7 +994,7 @@ fn parse_redirect_section(sec: &UciSection, priority: i32) -> Option<NatRule> {
     let dest_ip: IpAddr = sec.option("dest_ip")?.trim().parse().ok()?;
     let external_port = parse_ports(sec.option("src_dport")).into_iter().next()?;
     let internal_port = parse_ports(sec.option("dest_port")).into_iter().next();
-    let proto = parse_protocol_list(&sec.list_values("proto"));
+    let proto = parse_protocol_list_strict(&sec.list_values("proto")).ok()?;
     let allowed_src = parse_address_match(
         sec.list_values("src_ip"),
         sec.list_values("src_mac"),
@@ -920,7 +1021,7 @@ fn parse_redirect_section(sec: &UciSection, priority: i32) -> Option<NatRule> {
             reflection: sec.option_bool("reflection").unwrap_or(false),
             allowed_src,
         },
-        log: sec.option_bool("log").unwrap_or(false),
+        log: parse_rule_log_option(sec).0,
         counter_enabled: true,
     })
 }
@@ -951,7 +1052,7 @@ fn parse_nat_section(sec: &UciSection, priority: i32) -> Option<NatRule> {
         enabled: sec.option_bool("enabled").unwrap_or(true),
         priority,
         nat,
-        log: sec.option_bool("log").unwrap_or(false),
+        log: parse_rule_log_option(sec).0,
         counter_enabled: true,
     })
 }

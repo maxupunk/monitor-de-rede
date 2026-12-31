@@ -905,7 +905,7 @@ Cada item carrega severidade, esforço, responsável sugerido e critério de ace
   - [x] **F5 — Interface Flutter completa (Visão geral, Básico, Avançado, Revisões e Integrações)** 🟢 Concluído
     - `FirewallLayoutScaffold` (`ProductArea.core`), visão geral multi-servidor (`agentPermission`/`canApply`), assistentes do Modo Básico + 6 presets, tabela ordenável + NAT + objetos + `CodeViewer` com `unifiedDiff` no Modo Avançado (sem `if (driver == ...)`), `CommitConfirmBanner` via `Ticker` (zero `Timer.periodic`), confirmação por nome digitado ao desligar `ManagementGuard`, histórico de revisões, aba em `/devices/:id`, widget `firewall_summary`, cartão de Reputação/GeoIP e gancho desacoplado no `vpn_firewall_hints_dialog.dart`.
     - Isolamento em `frontend/test/conventions/solid_dry_conventions_test.dart`, round-trip JSON 1:1 com o backend Rust e cobertura de testes unitários/widget (32/32 + prova §9 sem polling).
-  - [ ] **F6 — Validação ponta a ponta em ambientes reais** *(aguarda equipamentos reais do usuário — fluxos cobertos por testes E2E simulados na suíte)*
+  - [ ] **F6 — Validação ponta a ponta em ambientes reais** *(OpenWrt validado em container local openwrt/rootfs 24.10 (15/15 casos E2E + 9 bugs reais corrigidos); Debian e MikroTik aguardam equipamento)*
     - Validação real contra Debian (`nftables` + Docker + UFW), OpenWrt 24.10 (`fw4`) e MikroTik RouterOS CHR 7.x, incluindo teste destrutivo controlado comprovando rollback automático local no alvo quando a conectividade é interrompida durante o `commit-confirm`.
 
 ---

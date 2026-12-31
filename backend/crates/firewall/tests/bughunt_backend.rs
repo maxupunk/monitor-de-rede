@@ -19,7 +19,14 @@ use netmonitor_firewall::{
             MikrotikRouterOsDriver,
         },
         nftables::{import::import_from_observed, DebianNftablesDriver},
-        openwrt_fw4::{remote::build_quick_block_command, OpenwrtFw4Driver},
+        openwrt_fw4::{
+            parser::extract_openwrt_interfaces,
+            remote::{
+                build_chunked_upload_commands, build_dry_run_command, build_quick_block_command,
+                MAX_SSH_CMD_BYTES,
+            },
+            OpenwrtFw4Driver,
+        },
     },
     model::{
         AddressEntry, AddressMatch, AddressMatchKind, CanonicalRuleset, CoexistenceMode,
@@ -628,4 +635,363 @@ fn b14_traffic_frame_and_snapshot_respect_pg_notify_budget() {
         snap.flows.len(),
         snap.series.len()
     );
+}
+
+#[test]
+fn b15_openwrt_import_unmodeled_protocols_never_fail_open() {
+    let raw_uci = "\
+firewall.cfg01=defaults
+firewall.cfg01.input='REJECT'
+firewall.cfg01.output='ACCEPT'
+firewall.cfg01.forward='REJECT'
+firewall.cfg02=zone
+firewall.cfg02.name='wan'
+firewall.cfg02.network='wan'
+firewall.cfg03=rule
+firewall.cfg03.name='Allow-IGMP'
+firewall.cfg03.src='wan'
+firewall.cfg03.proto='igmp'
+firewall.cfg03.family='ipv4'
+firewall.cfg03.target='ACCEPT'
+firewall.cfg04=rule
+firewall.cfg04.name='Allow-IPSec-ESP'
+firewall.cfg04.src='wan'
+firewall.cfg04.dest='lan'
+firewall.cfg04.proto='esp'
+firewall.cfg04.target='ACCEPT'
+";
+    let driver = OpenwrtFw4Driver;
+    let obs = driver
+        .parse_observed(&RawObservedSnapshot {
+            captured_at: Utc::now(),
+            driver: DriverKind::OpenwrtFw4,
+            payload: raw_uci.into(),
+            auxiliary: BTreeMap::new(),
+            environment: TargetEnvironmentMeta::default(),
+        })
+        .expect("parse");
+    let report = driver
+        .import_ruleset(
+            &obs,
+            &ImportOptions {
+                include_unmanaged_rules: true,
+                preserve_existing_zones: true,
+                management_guard_cidrs: vec![],
+            },
+        )
+        .expect("import");
+
+    assert!(
+        report.canonical.rules.is_empty(),
+        "Allow-IGMP e Allow-IPSec-ESP não podem virar regras ServiceMatch::Any: {:?}",
+        report.canonical.rules
+    );
+    let unsupported_labels: Vec<&str> = report
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.fidelity,
+                netmonitor_firewall::driver::ImportFidelity::UnsupportedRaw { .. }
+            )
+        })
+        .map(|i| i.label.as_str())
+        .collect();
+    assert!(unsupported_labels.contains(&"Allow-IGMP"));
+    assert!(unsupported_labels.contains(&"Allow-IPSec-ESP"));
+}
+
+#[test]
+fn b16_openwrt_chunked_upload_stays_under_dropbear_limit() {
+    let payload = "set firewall.nm_r_1.name='regra com aspas \\' simples'\n".repeat(250);
+    assert!(payload.len() > 10_000);
+    let chunks = build_chunked_upload_commands(
+        "/tmp/nm-fw-script-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sh",
+        &payload,
+        MAX_SSH_CMD_BYTES,
+    )
+    .expect("chunks");
+    assert!(chunks.len() >= 3);
+    for (i, c) in chunks.iter().enumerate() {
+        assert!(
+            c.len() < 4_096,
+            "chunk {i} excedeu 4 KiB (risco de MAX_CMD_LEN no Dropbear): {} B",
+            c.len()
+        );
+    }
+}
+
+#[test]
+fn b17_openwrt_reconciles_factory_defaults_and_zones_without_duplicates() {
+    let factory = "\
+firewall.cfg01e63d=defaults
+firewall.cfg01e63d.input='REJECT'
+firewall.cfg02dc81=zone
+firewall.cfg02dc81.name='lan'
+firewall.cfg02dc81.network='lan'
+firewall.cfg03dc81=zone
+firewall.cfg03dc81.name='wan'
+firewall.cfg03dc81.network='wan'
+firewall.cfg04ad58=forwarding
+firewall.cfg04ad58.src='lan'
+firewall.cfg04ad58.dest='wan'
+firewall.cfg0792bd=rule
+firewall.cfg0792bd.name='Allow-IGMP'
+firewall.cfg0792bd.src='wan'
+firewall.cfg0792bd.proto='igmp'
+firewall.cfg0792bd.target='ACCEPT'
+firewall.vpn_netmonitor=zone
+firewall.vpn_netmonitor.name='vpn_netmonitor'
+firewall.cfg0einc=include
+firewall.cfg0einc.path='/etc/nftables.d/custom.nft'
+";
+    let driver = OpenwrtFw4Driver;
+    let obs = driver
+        .parse_observed(&RawObservedSnapshot {
+            captured_at: Utc::now(),
+            driver: DriverKind::OpenwrtFw4,
+            payload: factory.into(),
+            auxiliary: BTreeMap::new(),
+            environment: TargetEnvironmentMeta::default(),
+        })
+        .expect("parse");
+    let imported = driver
+        .import_ruleset(
+            &obs,
+            &ImportOptions {
+                include_unmanaged_rules: true,
+                preserve_existing_zones: true,
+                management_guard_cidrs: vec![],
+            },
+        )
+        .expect("import");
+    let plan = driver
+        .compile(&imported.canonical, &test_compile_ctx(Some(obs), vec![]))
+        .expect("compile");
+    let uci = &plan.rendered_artifacts[0].content;
+    assert!(uci.contains("delete firewall.cfg01e63d"));
+    assert!(uci.contains("delete firewall.cfg02dc81"));
+    assert!(uci.contains("delete firewall.cfg03dc81"));
+    assert!(uci.contains("delete firewall.cfg04ad58"));
+    assert!(!uci.contains("delete firewall.cfg0792bd"));
+    assert!(!uci.contains("delete firewall.vpn_netmonitor"));
+    assert!(!uci.contains("delete firewall.cfg0einc"));
+}
+
+#[test]
+fn b18_openwrt_fw4_uses_option_log_prefix_directly_without_log_prefix_key() {
+    let driver = OpenwrtFw4Driver;
+    let mut rs = CanonicalRuleset::default();
+    let mut r = base_rule(
+        Uuid::parse_str("a1b2c3d4-0000-4000-8000-000000000001").unwrap(),
+        "drop-telnet",
+    );
+    r.action = RuleAction::Drop;
+    r.log.enabled = true;
+    rs.rules.push(r);
+
+    let plan = driver
+        .compile(&rs, &test_compile_ctx(None, vec![]))
+        .expect("compile");
+    let uci = &plan.rendered_artifacts[0].content;
+    assert!(
+        !uci.contains("log_prefix"),
+        "fw4 desconhece option log_prefix:\n{uci}"
+    );
+    assert!(uci.contains("set firewall.nm_r_a1b2c3d4.log='NM_FW:a1b2c3d4:drop '"));
+    assert!(uci.contains("set firewall.nm_r_qblock_in_v4.log='NM_FW:qblock00:drop '"));
+}
+
+#[test]
+fn b19_openwrt_dry_run_creates_missing_loadfiles_and_qb_uses_net_match() {
+    let driver = OpenwrtFw4Driver;
+    let plan = driver
+        .compile(
+            &CanonicalRuleset::default(),
+            &test_compile_ctx(None, vec![]),
+        )
+        .expect("compile");
+    let uci = &plan.rendered_artifacts[0].content;
+    assert!(uci.contains("add_list firewall.nm_qb_in_v4.match='src_net'"));
+    assert!(uci.contains("add_list firewall.nm_qb_out_v4.match='dest_net'"));
+
+    let dry_cmd = build_dry_run_command(uci).expect("dry_run");
+    assert!(dry_cmd.contains("fw-qb-in-v4.txt"));
+    assert!(dry_cmd.contains("fw-qb-out-v4.txt"));
+}
+
+#[test]
+fn b20_openwrt_extracts_interfaces_from_net_dump_excluding_loopback() {
+    let dump = r#"{"interface":[{"interface":"loopback","l3_device":"lo"},{"interface":"lan","l3_device":"br-lan"},{"interface":"wan","l3_device":"eth1"}]}"#;
+    let ifaces = extract_openwrt_interfaces(dump, "network.br_lan.ports='eth0'\n");
+    assert_eq!(ifaces, vec!["br-lan", "eth0", "eth1"]);
+}
+
+#[test]
+fn b21_openwrt_redirect_and_nat_use_scalar_src_ip_and_omit_disable_ipv6() {
+    let driver = OpenwrtFw4Driver;
+    let mut rs = CanonicalRuleset::default();
+    rs.nat_rules.push(NatRule {
+        id: Uuid::parse_str("55555555-0000-4000-8000-000000000005").unwrap(),
+        name: "PF 8443".into(),
+        enabled: true,
+        priority: 10,
+        nat: NatKind::PortForward {
+            src_zone: "wan".into(),
+            proto: Protocol::Tcp,
+            external_port: PortSpec::Single { port: 8443 },
+            internal_ip: "10.220.10.20".parse().unwrap(),
+            internal_port: Some(PortSpec::Single { port: 80 }),
+            dest_zone: Some("lan".into()),
+            src_dip: None,
+            reflection: true,
+            allowed_src: AddressMatch {
+                match_kind: AddressMatchKind::Inline {
+                    entries: vec![AddressEntry::Cidr {
+                        cidr: "10.220.20.0/24".into(),
+                    }],
+                },
+                negate: false,
+            },
+        },
+        log: false,
+        counter_enabled: true,
+    });
+    rs.nat_rules.push(NatRule {
+        id: Uuid::parse_str("66666666-0000-4000-8000-000000000006").unwrap(),
+        name: "PF Multi".into(),
+        enabled: true,
+        priority: 20,
+        nat: NatKind::PortForward {
+            src_zone: "wan".into(),
+            proto: Protocol::Tcp,
+            external_port: PortSpec::Single { port: 9443 },
+            internal_ip: "10.220.10.21".parse().unwrap(),
+            internal_port: Some(PortSpec::Single { port: 443 }),
+            dest_zone: Some("lan".into()),
+            src_dip: None,
+            reflection: false,
+            allowed_src: AddressMatch {
+                match_kind: AddressMatchKind::Inline {
+                    entries: vec![
+                        AddressEntry::Cidr {
+                            cidr: "10.220.20.0/24".into(),
+                        },
+                        AddressEntry::Cidr {
+                            cidr: "198.51.100.0/24".into(),
+                        },
+                    ],
+                },
+                negate: false,
+            },
+        },
+        log: false,
+        counter_enabled: true,
+    });
+
+    let plan = driver
+        .compile(&rs, &test_compile_ctx(None, vec![]))
+        .expect("compile");
+    let uci = &plan.rendered_artifacts[0].content;
+    assert!(
+        !uci.contains("disable_ipv6"),
+        "nm_defaults não pode emitir disable_ipv6 no fw4:\n{uci}"
+    );
+    assert!(
+        uci.contains("set firewall.nm_d_55555555.src_ip='10.220.20.0/24'"),
+        "redirect com 1 allowed_src deve usar option src_ip escalar:\n{uci}"
+    );
+    assert!(
+        !uci.contains("add_list firewall.nm_d_55555555.src_ip"),
+        "redirect nunca pode emitir src_ip como list:\n{uci}"
+    );
+    assert!(
+        uci.contains("set firewall.nm_d_66666666.ipset='nm_s_nat_66666666 src'"),
+        "redirect com múltiplas origens deve usar ipset:\n{uci}"
+    );
+}
+
+#[test]
+fn b22_openwrt_post_apply_redirect_has_identical_state_hash_no_false_drift() {
+    let driver = OpenwrtFw4Driver;
+    let mut rs = CanonicalRuleset::default();
+    rs.nat_rules.push(NatRule {
+        id: Uuid::parse_str("55555555-0000-4000-8000-000000000005").unwrap(),
+        name: "PF 8443".into(),
+        enabled: true,
+        priority: 10,
+        nat: NatKind::PortForward {
+            src_zone: "wan".into(),
+            proto: Protocol::Tcp,
+            external_port: PortSpec::Single { port: 8443 },
+            internal_ip: "10.220.10.20".parse().unwrap(),
+            internal_port: Some(PortSpec::Single { port: 80 }),
+            dest_zone: Some("lan".into()),
+            src_dip: None,
+            reflection: true,
+            allowed_src: AddressMatch {
+                match_kind: AddressMatchKind::Inline {
+                    entries: vec![AddressEntry::Cidr {
+                        cidr: "10.220.20.0/24".into(),
+                    }],
+                },
+                negate: false,
+            },
+        },
+        log: false,
+        counter_enabled: true,
+    });
+
+    let plan = driver
+        .compile(&rs, &test_compile_ctx(None, vec![]))
+        .expect("compile");
+    let uci_batch = &plan.rendered_artifacts[0].content;
+
+    // Converte `uci batch` gerado em saída equivalente de `uci -X show firewall`.
+    let mut uci_show_lines = Vec::new();
+    for line in uci_batch.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("set ") {
+            uci_show_lines.push(rest.to_owned());
+        } else if let Some(rest) = t.strip_prefix("add_list ") {
+            uci_show_lines.push(rest.to_owned());
+        }
+    }
+    let observed = driver
+        .parse_observed(&RawObservedSnapshot {
+            captured_at: Utc::now(),
+            driver: DriverKind::OpenwrtFw4,
+            payload: uci_show_lines.join("\n"),
+            auxiliary: BTreeMap::new(),
+            environment: TargetEnvironmentMeta::default(),
+        })
+        .expect("parse observed");
+
+    assert_eq!(
+        observed.state_hash, plan.desired_hash,
+        "hash após apply com redirect/src_ip/dest_ip deve coincidir exatamente (zero falso drift)"
+    );
+}
+
+#[test]
+fn b23_openwrt_quick_block_rules_emit_proto_all_to_block_icmp() {
+    let driver = OpenwrtFw4Driver;
+    let plan = driver
+        .compile(
+            &CanonicalRuleset::default(),
+            &test_compile_ctx(None, vec![]),
+        )
+        .expect("compile");
+    let uci = &plan.rendered_artifacts[0].content;
+    for sec in [
+        "nm_r_qblock_in_v4",
+        "nm_r_qblock_out_v4",
+        "nm_r_qblock_in_v6",
+        "nm_r_qblock_out_v6",
+    ] {
+        assert!(
+            uci.contains(&format!("add_list firewall.{sec}.proto='all'")),
+            "regra {sec} sem proto='all' deixa ICMP passar no fw4:\n{uci}"
+        );
+    }
 }

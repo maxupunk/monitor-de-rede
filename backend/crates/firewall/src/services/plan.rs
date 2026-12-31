@@ -17,8 +17,9 @@ use netmonitor_core::{
 
 use crate::{
     driver::{
-        registry::driver_for, CompileContext, DiagnosticSeverity, FirewallDriver, ObservedState,
-        RenderedArtifact, ResolvedCountryPrefixes, TargetEnvironmentMeta, TargetHandle,
+        registry::driver_for, ApplyPlan, CompileContext, DiagnosticSeverity, DriverDiagnostic,
+        FirewallDriver, ObservedState, RenderedArtifact, ResolvedCountryPrefixes,
+        TargetEnvironmentMeta, TargetHandle,
     },
     memory::FirewallMemory,
     model::{
@@ -288,6 +289,21 @@ pub async fn resolve_desired_canonical(
     Ok(effective)
 }
 
+/// Mescla diagnósticos devolvidos pelo `dry_run` no `ApplyPlan` sem duplicar
+/// entradas já emitidas na compilação (DRY entre `services/plan.rs` e `services/apply.rs`).
+pub(crate) fn merge_dry_run_diagnostics(plan: &mut ApplyPlan, diagnostics: &[DriverDiagnostic]) {
+    for diag in diagnostics {
+        let bucket = if diag.severity == DiagnosticSeverity::Blocker {
+            &mut plan.blockers
+        } else {
+            &mut plan.warnings
+        };
+        if !bucket.contains(diag) {
+            bucket.push(diag.clone());
+        }
+    }
+}
+
 /// Compila o ruleset desejado no driver do alvo e, quando não pulado, executa
 /// `dry_run` remoto (somente leitura) para validação nativa e artefatos extras.
 ///
@@ -340,13 +356,7 @@ pub async fn plan_changes(
 
     let dry_run = if let Some(h) = handle.as_ref() {
         let result = driver.dry_run(h, &plan).await?;
-        for diag in &result.diagnostics {
-            if diag.severity == DiagnosticSeverity::Blocker {
-                plan.blockers.push(diag.clone());
-            } else {
-                plan.warnings.push(diag.clone());
-            }
-        }
+        merge_dry_run_diagnostics(&mut plan, &result.diagnostics);
         plan.rendered_artifacts
             .extend(result.extra_artifacts.clone());
         PlanDryRunView::from(result)
