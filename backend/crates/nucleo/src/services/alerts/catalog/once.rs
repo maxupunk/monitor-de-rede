@@ -21,6 +21,7 @@ use crate::{
 const WIFI_WATCH_MARKER: &str = "alerts.wifi_watch_defaults_applied";
 const WIFI_ROAMING_MARKER: &str = "alerts.wifi_roaming_defaults_applied";
 const IMAGE_VULNERABILITY_MARKER: &str = "alerts.image_vulnerability_defaults_applied";
+const FIREWALL_MARKER: &str = "alerts.firewall_defaults_applied";
 
 /// Aplica os templates no escopo se o marcador ainda não existe.
 ///
@@ -93,6 +94,24 @@ pub async fn ensure_image_vulnerabilities<C: ConnectionTrait>(
         db,
         IMAGE_VULNERABILITY_MARKER,
         &templates::IMAGE_VULNERABILITY_KEYS,
+        TemplateScope::global(),
+    )
+    .await
+}
+
+/// Os 8 templates padrão de firewall e segurança, aplicados quando o primeiro
+/// alvo de firewall é cadastrado (ADR 036).
+///
+/// # Errors
+///
+/// Propaga erro do banco.
+pub async fn ensure_firewall_defaults<C: ConnectionTrait>(
+    db: &C,
+) -> AppResult<CatalogApplicationResult> {
+    apply_once(
+        db,
+        FIREWALL_MARKER,
+        &templates::FIREWALL_KEYS,
         TemplateScope::global(),
     )
     .await

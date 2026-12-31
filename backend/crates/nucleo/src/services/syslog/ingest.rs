@@ -9,6 +9,7 @@
 use std::{net::IpAddr, sync::Arc};
 
 use chrono::Utc;
+use netmonitor_core::syslog::{SyslogObservation, SyslogObservers};
 use sea_orm::DatabaseConnection;
 
 use super::{
@@ -32,6 +33,7 @@ pub struct Ingestor {
     pub sources: Arc<SourceRegistry>,
     metrics: Arc<IngestMetrics>,
     matcher: Arc<PatternMatcher>,
+    observers: SyslogObservers,
 }
 
 impl Ingestor {
@@ -54,7 +56,14 @@ impl Ingestor {
             sources,
             metrics,
             matcher,
+            observers: SyslogObservers::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_observers(mut self, observers: SyslogObservers) -> Self {
+        self.observers = observers;
+        self
     }
 
     #[must_use]
@@ -146,6 +155,19 @@ impl Ingestor {
         // quando não há regra de log cadastrada. Ver `matcher`.
         self.matcher
             .record(resolucao.device_id(), &parsed, recebido_em);
+
+        // Observadores síncronos registrados no `shared_store` (ex.: detecção
+        // de ameaças de firewall via `SyslogObserver`, ADR 036).
+        self.observers.notify_all(&SyslogObservation {
+            device_id: resolucao.device_id(),
+            source_ip: origem,
+            received_at: recebido_em,
+            hostname: parsed.hostname.as_deref(),
+            app_name: parsed.app_name.as_deref(),
+            severity: parsed.severity,
+            topics: parsed.topics.as_deref(),
+            message: &parsed.message,
+        });
 
         self.queue.try_enqueue(PendingLog {
             device_id: resolucao.device_id(),

@@ -124,6 +124,23 @@ pub fn request_is_allowed(role: Role, method: &Method, path: &str) -> bool {
             || role.can_manage_plugins();
     }
 
+    // Firewall multi-servidor (ADR 036): leitura é de todos os papéis;
+    // simulação dry-run (`/plan`) é de operador ou admin; qualquer mutação
+    // (regras, quick-block, alvos, rollback, supressões, feeds) é exclusiva
+    // do administrador.
+    if path == "/api/firewall" || path.starts_with("/api/firewall/") {
+        if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+            return true;
+        }
+        if *method == Method::POST
+            && path.starts_with("/api/firewall/targets/")
+            && path.ends_with("/plan")
+        {
+            return role.can_write();
+        }
+        return role.can_manage_firewall();
+    }
+
     // Deploy contínuo (ADR 021): ver é de quem tem a área; mudar, aprovar e
     // abrir o `.env` (senhas da aplicação) é do administrador dela.
     if path == "/api/deploys" || path.starts_with("/api/deploys/") {
@@ -542,6 +559,52 @@ mod tests {
                 &Method::DELETE,
                 "/api/registry/tokens/42"
             ));
+        }
+    }
+
+    #[test]
+    fn firewall_mutacoes_sao_so_admin_e_plan_libera_operador() {
+        for role in [Role::Admin, Role::Operator, Role::Viewer] {
+            assert!(request_is_allowed(
+                role,
+                &Method::GET,
+                "/api/firewall/targets"
+            ));
+            assert!(request_is_allowed(
+                role,
+                &Method::GET,
+                "/api/firewall/targets/1/state"
+            ));
+        }
+        assert!(request_is_allowed(
+            Role::Admin,
+            &Method::POST,
+            "/api/firewall/targets/1/plan"
+        ));
+        assert!(request_is_allowed(
+            Role::Operator,
+            &Method::POST,
+            "/api/firewall/targets/1/plan"
+        ));
+        assert!(!request_is_allowed(
+            Role::Viewer,
+            &Method::POST,
+            "/api/firewall/targets/1/plan"
+        ));
+        for (method, path) in [
+            (Method::POST, "/api/firewall/targets"),
+            (Method::PUT, "/api/firewall/targets/1"),
+            (Method::DELETE, "/api/firewall/targets/1"),
+            (Method::POST, "/api/firewall/targets/1/apply"),
+            (Method::POST, "/api/firewall/targets/1/confirm"),
+            (Method::POST, "/api/firewall/targets/1/quick-block"),
+            (Method::DELETE, "/api/firewall/targets/1/quick-block/9"),
+            (Method::POST, "/api/firewall/suppressions"),
+            (Method::PUT, "/api/firewall/reputation/feeds/1"),
+        ] {
+            assert!(request_is_allowed(Role::Admin, &method, path), "{path}");
+            assert!(!request_is_allowed(Role::Operator, &method, path), "{path}");
+            assert!(!request_is_allowed(Role::Viewer, &method, path), "{path}");
         }
     }
 }

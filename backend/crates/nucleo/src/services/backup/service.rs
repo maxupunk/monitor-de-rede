@@ -84,7 +84,12 @@ pub const BACKED_UP_TABLES: [&str; 13] = [
 /// O que o operador **cadastrou** e o arquivo não leva (senhas de equipamento,
 /// pools de runners, tarefas agendadas…) não é histórico: fica ou volta, ver
 /// [`super::carryover`].
-pub const DEPENDENT_HISTORY: [&str; 15] = [
+pub const DEPENDENT_HISTORY: [&str; 18] = [
+    // Telemetria de firewall: rollups e hits citam `firewall_targets` (que
+    // seguem `probes`/`devices` em cascata); a coleta os refaz.
+    "firewall_traffic_hourly",
+    "firewall_rule_hits_1m",
+    "firewall_traffic_1m",
     // Teste de enlace: pernas e testes citam ids de equipamentos e de enlaces
     // que a restauração substitui.
     "link_test_legs",

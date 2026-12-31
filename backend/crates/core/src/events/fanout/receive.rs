@@ -73,6 +73,13 @@ pub async fn deliver<C: ConnectionTrait>(
         Notice::Forget { origin, key } => bus.apply_remote_forget(&origin, &key),
         Notice::Resync { .. } => bus.reannounce_local_snapshots(),
         Notice::MemoryReset { .. } => bus.apply_remote_memory_reset(),
+        Notice::InterestActive {
+            origin,
+            interest,
+            active,
+            ttl_secs,
+        } => bus.apply_remote_interest(&origin, &interest, active, ttl_secs),
+        Notice::ReputationReloaded { .. } => bus.apply_remote_reputation_reloaded(),
     }
     Ok(())
 }

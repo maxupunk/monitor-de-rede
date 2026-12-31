@@ -19,6 +19,7 @@ pub mod runtime;
 pub mod secret_audit;
 pub mod secret_file;
 pub mod secret_store;
+pub mod shell_escape;
 pub mod sql_like;
 pub mod ssh;
 pub mod stream_token;

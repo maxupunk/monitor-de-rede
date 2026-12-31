@@ -16,8 +16,8 @@ use std::collections::HashSet;
 use loco_rs::Result;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
-/// As 79 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
-pub const CREATION_ORDER: [&str; 79] = [
+/// As 89 tabelas do esquema, na ordem de criação da §6 (pais antes de filhos).
+pub const CREATION_ORDER: [&str; 89] = [
     "users",
     "sites",
     "probes",
@@ -131,6 +131,17 @@ pub const CREATION_ORDER: [&str; 79] = [
     "wifi_watched_clients",
     // Histórico de roaming Wi-Fi. Depois de `devices` pelas FKs.
     "wifi_roaming_events",
+    // Firewall multi-servidor (ADR 036). Sem FK circular entre targets e revisions.
+    "firewall_targets",
+    "firewall_revisions",
+    "firewall_quick_blocks",
+    "firewall_known_services",
+    "firewall_threat_suppressions",
+    "firewall_traffic_1m",
+    "firewall_rule_hits_1m",
+    "firewall_traffic_hourly",
+    "firewall_reputation_feeds",
+    "firewall_reputation_entries",
     // Opcional (§6 #23 / §10). **Não migrada:** a §10.2 optou por
     // `loco_rs::auth::JWT`, que não guarda token no banco. Fica listada porque
     // a limpeza pula tabelas inexistentes e a Fase 6 ainda pode voltar atrás.
@@ -144,7 +155,7 @@ pub const LOG_TABLES: [&str; 2] = ["device_logs", "log_templates"];
 /// Nome legível de cada tabela, para as telas que falam de banco (o espaço
 /// ocupado, o conteúdo de um backup). Um teste garante que nenhuma tabela do
 /// esquema fique sem nome.
-const LABELS: [(&str, &str); 82] = [
+const LABELS: [(&str, &str); 92] = [
     ("users", "Usuários"),
     ("sites", "Sites"),
     ("probes", "Agentes e sondas"),
@@ -244,6 +255,34 @@ const LABELS: [(&str, &str); 82] = [
     ("scheduled_task_runs", "Execuções de tarefas agendadas"),
     ("wifi_watched_clients", "Clientes Wi-Fi vigiados"),
     ("wifi_roaming_events", "Histórico de roaming Wi-Fi"),
+    ("firewall_targets", "Firewall: alvos gerenciados"),
+    ("firewall_revisions", "Firewall: histórico de revisões"),
+    ("firewall_quick_blocks", "Firewall: bloqueios rápidos"),
+    (
+        "firewall_known_services",
+        "Firewall: serviços expostos conhecidos",
+    ),
+    (
+        "firewall_threat_suppressions",
+        "Firewall: supressões de ameaças",
+    ),
+    (
+        "firewall_traffic_1m",
+        "Firewall: telemetria de tráfego (1 min)",
+    ),
+    (
+        "firewall_rule_hits_1m",
+        "Firewall: acertos por regra (1 min)",
+    ),
+    (
+        "firewall_traffic_hourly",
+        "Firewall: telemetria de tráfego (horário)",
+    ),
+    ("firewall_reputation_feeds", "Firewall: feeds de reputação"),
+    (
+        "firewall_reputation_entries",
+        "Firewall: entradas de reputação",
+    ),
     ("auth_tokens", "Tokens de sessão"),
     ("device_logs", "Logs dos dispositivos (Syslog)"),
     ("log_templates", "Modelos de log aprendidos"),
@@ -349,9 +388,9 @@ mod tests {
 
     #[test]
     fn cobre_todas_as_tabelas_sem_repetir() {
-        assert_eq!(CREATION_ORDER.len(), 79);
+        assert_eq!(CREATION_ORDER.len(), 89);
         let unicas: HashSet<&&str> = CREATION_ORDER.iter().collect();
-        assert_eq!(unicas.len(), 79, "há nome de tabela repetido");
+        assert_eq!(unicas.len(), 89, "há nome de tabela repetido");
     }
 
     #[test]

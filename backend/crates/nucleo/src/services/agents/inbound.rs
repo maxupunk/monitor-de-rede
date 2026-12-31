@@ -55,9 +55,21 @@ pub fn publish_live(ctx: &AppContext, probe_id: i64, event: AgentEvent) {
                 serde_json::to_value(snapshot),
             );
         }
+        AgentEvent::FirewallTrafficLive { .. } => {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                if let Err(error) = AgentCommandDispatchers::from_context(&ctx)
+                    .receive(&ctx, probe_id, &event)
+                    .await
+                {
+                    tracing::warn!(%error, probe_id, "falha ao entregar amostra ao vivo de firewall");
+                }
+            });
+        }
         AgentEvent::MetricsRollup { .. }
         | AgentEvent::MonitorResult { .. }
-        | AgentEvent::DiscoveryResult { .. } => {
+        | AgentEvent::DiscoveryResult { .. }
+        | AgentEvent::FirewallTrafficRollup { .. } => {
             tracing::warn!(
                 probe_id,
                 "evento do agente fora da entrega confirmada; ignorado"
@@ -101,14 +113,17 @@ pub async fn store(
             };
             receiver::receive_result(ctx, probe_id, &payload, received_at).await
         }
-        AgentEvent::DiscoveryResult { .. } => {
-            // A varredura é da Rede: vai ao despachante que a trata.
+        AgentEvent::DiscoveryResult { .. } | AgentEvent::FirewallTrafficRollup { .. } => {
+            // A varredura (Rede) e os rollups de firewall (Firewall) vão ao
+            // despachante da área que os trata.
             AgentCommandDispatchers::from_context(ctx)
                 .receive(ctx, probe_id, event)
                 .await?;
             Ok(())
         }
-        AgentEvent::DockerLive { .. } | AgentEvent::DockerInventory { .. } => {
+        AgentEvent::DockerLive { .. }
+        | AgentEvent::DockerInventory { .. }
+        | AgentEvent::FirewallTrafficLive { .. } => {
             publish_live(ctx, probe_id, event.clone());
             Ok(())
         }

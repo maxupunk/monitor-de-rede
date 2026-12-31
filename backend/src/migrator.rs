@@ -18,6 +18,7 @@ impl MigratorTrait for Migrator {
             netmonitor_vpn::migrations::migrations(),
             netmonitor_assistant::migrations::migrations(),
             netmonitor_mcp::migrations::migrations(),
+            netmonitor_firewall::migrations::migrations(),
         ]
         .into_iter()
         .flatten()

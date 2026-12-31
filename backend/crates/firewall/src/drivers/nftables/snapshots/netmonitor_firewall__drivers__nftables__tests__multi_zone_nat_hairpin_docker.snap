@@ -1,0 +1,126 @@
+---
+source: crates/firewall/src/drivers/nftables/mod.rs
+expression: nft
+---
+# Gerado pelo NetMonitor FirewallDriver (DebianNftables)
+# Schema: 1 | Coexistencia: CoexistIsolatedTable
+table inet netmonitor_fw {}
+flush table inet netmonitor_fw
+
+table inet netmonitor_fw {
+    set nm_quick_block_in_v4 {
+        type ipv4_addr
+        flags interval, timeout
+    }
+    set nm_quick_block_in_v6 {
+        type ipv6_addr
+        flags interval, timeout
+    }
+    set nm_quick_block_out_v4 {
+        type ipv4_addr
+        flags interval, timeout
+    }
+    set nm_quick_block_out_v6 {
+        type ipv6_addr
+        flags interval, timeout
+    }
+    set nm_grp_escritorio_v4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = { 10.20.0.0/24, 198.51.100.10 }
+    }
+    set nm_grp_escritorio_v6 {
+        type ipv6_addr
+        flags interval
+        auto-merge
+        elements = { 2001:db8::1 }
+    }
+    set nm_svc_web_tcp {
+        type inet_service
+        flags interval
+        auto-merge
+        elements = { 443, 80 }
+    }
+    chain management_guard_in {
+        iifname "lo" accept comment "nm:guard:loopback"
+        ct state established,related accept comment "nm:guard:established"
+        iifname "wg0" accept comment "nm:guard:vpn_iface"
+        ip saddr { 10.8.0.0/24 } tcp dport 22 counter accept comment "nm:guard:ssh_v4"
+    }
+    chain management_guard_out {
+        oifname "lo" accept comment "nm:guard:loopback_out"
+        ct state established,related accept comment "nm:guard:established_out"
+        ip daddr 10.8.0.1 tcp dport 3333 accept comment "nm:guard:agent_egress"
+        ip daddr { 10.8.0.0/24 } accept comment "nm:guard:mgmt_out_v4"
+        oifname "wg0" accept comment "nm:guard:vpn_out"
+    }
+    chain log_drop_a1b2c3d4 {
+        limit rate 30/minute burst 10 packets log prefix "NM_FW:a1b2c3d4:drop "
+        counter drop comment "nm:a1b2c3d4-0000-4000-8000-000000000002"
+    }
+    chain zone_lan_in {
+        counter accept comment "nm:zone:lan:input_policy"
+    }
+    chain zone_lan_fwd {
+        oifname "eth0" counter accept comment "nm:fwd:lan_to_wan"
+        counter accept comment "nm:zone:lan:forward_policy"
+    }
+    chain zone_wan_in {
+        tcp dport @nm_svc_web_tcp limit rate 100/second burst 200 packets counter accept comment "nm:11111111-0000-4000-8000-000000000001"
+        ip saddr != @nm_grp_escritorio_v4 tcp dport 23 meta day { "Monday", "Friday" } meta hour "08:00"-"18:00" jump log_drop_a1b2c3d4
+        ip6 saddr != @nm_grp_escritorio_v6 tcp dport 23 meta day { "Monday", "Friday" } meta hour "08:00"-"18:00" jump log_drop_a1b2c3d4
+        counter drop comment "nm:zone:wan:input_policy"
+    }
+    chain zone_wan_fwd {
+        counter drop comment "nm:zone:wan:forward_policy"
+    }
+    chain input {
+        type filter hook input priority filter; policy drop;
+        jump management_guard_in
+        ip saddr @nm_quick_block_in_v4 limit rate 30/minute burst 10 packets log prefix "NM_FW:qblock00:drop "
+        ip saddr @nm_quick_block_in_v4 counter drop comment "nm:quick_block:in_v4"
+        ip6 saddr @nm_quick_block_in_v6 limit rate 30/minute burst 10 packets log prefix "NM_FW:qblock00:drop "
+        ip6 saddr @nm_quick_block_in_v6 counter drop comment "nm:quick_block:in_v6"
+        ct state invalid counter drop comment "nm:default:drop_invalid"
+        tcp flags & (fin|syn|rst|ack) == syn limit rate over 25/second burst 50 packets counter drop comment "nm:default:syn_flood"
+        iifname "eth1" jump zone_lan_in
+        iifname "eth0" jump zone_wan_in
+        counter drop comment "nm:default:input_policy"
+    }
+    chain forward {
+        type filter hook forward priority filter - 5; policy drop;
+        ct state established,related accept comment "nm:default:fwd_established"
+        ip saddr @nm_quick_block_in_v4 counter drop comment "nm:quick_block:fwd_in_v4"
+        ip daddr @nm_quick_block_out_v4 limit rate 30/minute burst 10 packets log prefix "NM_FW:qblock00:drop "
+        ip daddr @nm_quick_block_out_v4 counter drop comment "nm:quick_block:fwd_out_v4"
+        ip6 saddr @nm_quick_block_in_v6 counter drop comment "nm:quick_block:fwd_in_v6"
+        ip6 daddr @nm_quick_block_out_v6 counter drop comment "nm:quick_block:fwd_out_v6"
+        ct state invalid counter drop comment "nm:default:fwd_drop_invalid"
+        oifname "eth0" tcp flags syn tcp option maxseg size set rt mtu comment "nm:zone:wan:mss"
+        ct status dnat ip daddr 10.20.0.50 tcp dport 443 counter accept comment "nm:nat_fwd:33333333-0000-4000-8000-000000000003"
+        iifname { "docker0", "br-*" } accept comment "nm:coexist:docker_in"
+        oifname { "docker0", "br-*" } accept comment "nm:coexist:docker_out"
+        iifname "eth1" jump zone_lan_fwd
+        iifname "eth0" jump zone_wan_fwd
+        counter drop comment "nm:default:forward_policy"
+    }
+    chain output {
+        type filter hook output priority filter; policy accept;
+        jump management_guard_out
+        ip daddr @nm_quick_block_out_v4 limit rate 30/minute burst 10 packets log prefix "NM_FW:qblock00:drop "
+        ip daddr @nm_quick_block_out_v4 counter drop comment "nm:quick_block:out_v4"
+        ip6 daddr @nm_quick_block_out_v6 limit rate 30/minute burst 10 packets log prefix "NM_FW:qblock00:drop "
+        ip6 daddr @nm_quick_block_out_v6 counter drop comment "nm:quick_block:out_v6"
+    }
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "eth0" ip daddr 203.0.113.10 tcp dport 8443 counter dnat ip to 10.20.0.50:443 comment "nm:nat:33333333-0000-4000-8000-000000000003"
+        iifname "eth1" ip daddr 203.0.113.10 tcp dport 8443 dnat ip to 10.20.0.50:443 comment "nm:nat_hairpin_dnat:33333333-0000-4000-8000-000000000003"
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "eth0" masquerade comment "nm:zone:wan:masquerade"
+        oifname "eth1" ip daddr 10.20.0.50 tcp dport 443 masquerade comment "nm:nat_hairpin_snat:33333333-0000-4000-8000-000000000003"
+    }
+}

@@ -44,6 +44,8 @@ pub enum ProblemKind {
     StatisticalAnomaly,
     /// Vulnerabilidade conhecida (CVE) em aberto numa imagem do registry.
     Vulnerability,
+    /// Ameaça, anomalia ou drift detectado no firewall multi-servidor (ADR 036).
+    FirewallThreat,
 }
 
 impl ProblemKind {
@@ -63,6 +65,7 @@ impl ProblemKind {
             Self::WifiRoaming => "wifi_roaming",
             Self::StatisticalAnomaly => "statistical_anomaly",
             Self::Vulnerability => "vulnerability",
+            Self::FirewallThreat => "firewall_threat",
         }
     }
 
@@ -83,6 +86,7 @@ impl ProblemKind {
             "wifi_roaming" => Some(Self::WifiRoaming),
             "statistical_anomaly" | "anomaly" => Some(Self::StatisticalAnomaly),
             "vulnerability" => Some(Self::Vulnerability),
+            "firewall_threat" => Some(Self::FirewallThreat),
             _ => None,
         }
     }
@@ -103,6 +107,7 @@ impl ProblemKind {
             Self::WifiRoaming => "ping-pong entre APs",
             Self::StatisticalAnomaly => "anomalia estatística",
             Self::Vulnerability => "vulnerabilidade na imagem",
+            Self::FirewallThreat => "ameaça no firewall",
         }
     }
 }
@@ -146,6 +151,19 @@ pub fn observed_value(kind: ProblemKind, dataset: &AlertFacts) -> Option<String>
         ProblemKind::Vulnerability => number(fields::IMAGE_VULN_CRITICAL)
             .map(|count| format!("{count:.0} crítica(s)"))
             .or_else(|| number(fields::IMAGE_VULN_HIGH).map(|count| format!("{count:.0} alta(s)"))),
+        ProblemKind::FirewallThreat => number(fields::FIREWALL_SCAN_PORTS)
+            .map(|v| format!("{v:.0} portas"))
+            .or_else(|| {
+                number(fields::FIREWALL_BRUTE_ATTEMPTS).map(|v| format!("{v:.0} tentativas"))
+            })
+            .or_else(|| number(fields::FIREWALL_FLOOD_PPS).map(|v| format!("{v:.0} pps")))
+            .or_else(|| number(fields::FIREWALL_BASELINE_Z_SCORE).map(|z| format!("{z:+.1}σ")))
+            .or_else(|| number(fields::FIREWALL_EXPOSED_PORT).map(|p| format!("porta {p:.0}")))
+            .or_else(|| {
+                number(fields::FIREWALL_DRIFT_CHANGES).map(|c| format!("{c:.0} alteração(ões)"))
+            })
+            .or_else(|| number(fields::FIREWALL_BEACON_SCORE).map(|s| format!("score {s:.0}")))
+            .or_else(|| number(fields::FIREWALL_THREAT_SCORE).map(|s| format!("score {s:.0}"))),
         ProblemKind::StatisticalAnomaly => number(fields::LATENCY_Z_SCORE)
             .map(|z| format!("{z:+.1}σ latência"))
             .or_else(|| number(fields::PACKET_LOSS_Z_SCORE).map(|z| format!("{z:+.1}σ perda")))
@@ -228,6 +246,17 @@ fn kind_of_field(field: &str) -> Option<ProblemKind> {
         }
         fields::WIFI_ROAM_STATUS | fields::WIFI_ROAM_COUNT => Some(ProblemKind::WifiRoaming),
         fields::IMAGE_VULN_CRITICAL | fields::IMAGE_VULN_HIGH => Some(ProblemKind::Vulnerability),
+        fields::FIREWALL_THREAT_KIND
+        | fields::FIREWALL_THREAT_SCORE
+        | fields::FIREWALL_SCAN_PORTS
+        | fields::FIREWALL_BRUTE_ATTEMPTS
+        | fields::FIREWALL_FLOOD_PPS
+        | fields::FIREWALL_CONNTRACK_PCT
+        | fields::FIREWALL_BASELINE_Z_SCORE
+        | fields::FIREWALL_EXPOSED_PORT
+        | fields::FIREWALL_DRIFT_CHANGES
+        | fields::FIREWALL_BEACON_SCORE
+        | fields::FIREWALL_REPUTATION_HIT => Some(ProblemKind::FirewallThreat),
         // `status`, `statusCode`, `snmpUptime`, tráfego e campos desconhecidos
         // não dizem nada por si: a decisão passa para o dataset.
         _ => None,
@@ -265,6 +294,17 @@ fn classify_by_dataset(dataset: &AlertFacts) -> ProblemKind {
         || dataset.contains_key(fields::IMAGE_VULN_HIGH)
     {
         return ProblemKind::Vulnerability;
+    }
+    if dataset.contains_key(fields::FIREWALL_THREAT_KIND)
+        || dataset.contains_key(fields::FIREWALL_DRIFT_CHANGES)
+        || dataset.contains_key(fields::FIREWALL_SCAN_PORTS)
+        || dataset.contains_key(fields::FIREWALL_BRUTE_ATTEMPTS)
+        || dataset.contains_key(fields::FIREWALL_FLOOD_PPS)
+        || dataset.contains_key(fields::FIREWALL_REPUTATION_HIT)
+        || dataset.contains_key(fields::FIREWALL_BEACON_SCORE)
+        || dataset.contains_key(fields::FIREWALL_EXPOSED_PORT)
+    {
+        return ProblemKind::FirewallThreat;
     }
     if dataset.get("type").and_then(Value::as_str) == Some("dns") {
         return ProblemKind::DnsFailure;
@@ -313,6 +353,7 @@ mod tests {
             ProblemKind::InterfaceFlap,
             ProblemKind::VpnInstability,
             ProblemKind::Vulnerability,
+            ProblemKind::FirewallThreat,
         ] {
             assert_eq!(ProblemKind::parse(kind.as_str()), Some(kind));
         }

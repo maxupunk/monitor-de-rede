@@ -22,6 +22,7 @@ use crate::{
     initializers::ai::AiInitializer,
     initializers::areas::AreasInitializer,
     initializers::btest::BtestInitializer,
+    initializers::firewall::FirewallInitializer,
     initializers::link_tests::LinkTestsInitializer,
     initializers::monitoring::MonitoringInitializer,
     initializers::process_deps,
@@ -49,6 +50,7 @@ const WORKSPACE_CRATES: &[&str] = &[
     "netmonitor_vpn",
     "netmonitor_assistant",
     "netmonitor_mcp",
+    "netmonitor_firewall",
     "agent_protocol",
 ];
 
@@ -168,6 +170,7 @@ impl Hooks for App {
             Box::new(MonitoringInitializer),
             Box::new(SystemDeviceInitializer),
             Box::new(SyslogInitializer),
+            Box::new(FirewallInitializer),
             Box::new(AiInitializer),
             Box::new(BtestInitializer),
             Box::new(LinkTestsInitializer),
@@ -293,6 +296,7 @@ impl Hooks for App {
             )
             .add_route(controllers::scheduled_tasks::routes().layer(business_auth.clone()))
             .add_route(netmonitor_network_wifi::controllers::routes().layer(business_auth.clone()))
+            .add_route(netmonitor_firewall::routes().layer(business_auth.clone()))
             .add_route(netmonitor_vpn::controllers::vpn_peers::routes().layer(business_auth))
     }
 

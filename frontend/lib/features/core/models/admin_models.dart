@@ -166,6 +166,9 @@ const List<(String, String)> kAuditResourceOptions = <(String, String)>[
   ('link_test_schedule', 'Agendamento de teste de enlace'),
   ('mcp_token', 'Token do MCP'),
   ('mcp_tool', 'Ferramenta do MCP'),
+  ('firewall_target', 'Alvo de firewall'),
+  ('firewall_revision', 'Revisão de firewall'),
+  ('firewall_quick_block', 'Bloqueio rápido de firewall'),
   ('system_setting', 'Configuração do sistema'),
   ('backup', 'Backup do sistema'),
 ];

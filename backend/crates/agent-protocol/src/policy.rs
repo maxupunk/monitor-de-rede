@@ -68,10 +68,19 @@ pub enum Permission {
     /// padrão: executa código de workflows diretamente no sistema operacional
     /// do host.
     RunnerNative,
+    /// Leitura e telemetria de firewall (`nftables`/`conntrack`, ADR 036):
+    /// `ProbeEnvironment`, `Inspect`, `DryRun`, `ReadCounters` e
+    /// `SetFirewallLive`. Fora do padrão: exige `CAP_NET_ADMIN` no host e
+    /// permite monitorar tráfego/drift sem conceder mutação de regras.
+    FirewallRead,
+    /// Mutação do firewall `nftables` do host (ADR 036): `Apply`, `Confirm`,
+    /// `Rollback` e `QuickBlock` na tabela isolada `inet netmonitor_fw`. Fora
+    /// do padrão: altera regras de rede do host; implica `FirewallRead`.
+    Firewall,
 }
 
 impl Permission {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Read,
         Self::Lifecycle,
         Self::Update,
@@ -88,6 +97,8 @@ impl Permission {
         Self::Runner,
         Self::Cleanup,
         Self::RunnerNative,
+        Self::FirewallRead,
+        Self::Firewall,
     ];
 
     #[must_use]
@@ -109,6 +120,8 @@ impl Permission {
             Self::Runner => "runner",
             Self::Cleanup => "cleanup",
             Self::RunnerNative => "runner_native",
+            Self::FirewallRead => "firewall_read",
+            Self::Firewall => "firewall",
         }
     }
 }
@@ -154,6 +167,10 @@ impl Policy {
         let mut allowed: BTreeSet<Permission> = permissions.into_iter().collect();
         // Operar sem enxergar não faz sentido: toda política inclui leitura.
         allowed.insert(Permission::Read);
+        // ADR 036: conceder mutação de firewall implica leitura/telemetria.
+        if allowed.contains(&Permission::Firewall) {
+            allowed.insert(Permission::FirewallRead);
+        }
         Self { allowed }
     }
 
@@ -304,6 +321,20 @@ mod tests {
         assert!(Policy::parse("all")
             .expect("all")
             .allows(Permission::RunnerNative));
+    }
+
+    #[test]
+    fn firewall_e_firewall_read_ficam_fora_do_padrao_e_firewall_implica_leitura() {
+        assert!(!Policy::default().allows(Permission::FirewallRead));
+        assert!(!Policy::default().allows(Permission::Firewall));
+
+        let read_only = Policy::parse("read,firewall_read").expect("política");
+        assert!(read_only.allows(Permission::FirewallRead));
+        assert!(!read_only.allows(Permission::Firewall));
+
+        let write = Policy::parse("read,firewall").expect("política");
+        assert!(write.allows(Permission::Firewall));
+        assert!(write.allows(Permission::FirewallRead));
     }
 
     #[test]

@@ -47,7 +47,8 @@ pub fn install(ctx: &AppContext) {
     let bus: EventBus = coordination.start_event_bus();
     ctx.shared_store.insert(bus.clone());
     Leadership::install(ctx, coordination);
-    ctx.shared_store.insert(ScanSessionService::create(bus));
+    ctx.shared_store
+        .insert(ScanSessionService::create(bus.clone()));
     // Coordenador único de coleta FDB em segundo plano (cooldown de tentativas +
     // worker com debounce para resolução global da topologia MAC/FDB, ADR 027).
     FdbCoordinator::install(ctx);
@@ -65,8 +66,39 @@ pub fn install(ctx: &AppContext) {
     // Os bilhetes que já abriram um stream neste processo.
     StreamTickets::install(ctx);
     // O que as abas estão olhando: decide se os agentes mandam o estado ao
-    // vivo do Docker (ARQ-05).
+    // vivo do Docker (ARQ-05) e o tráfego ao vivo do Firewall (ADR 036).
     Interests::install(ctx);
+    bus.attach_interests(Interests::from_context(ctx));
+    // Memória composta do módulo Firewall (ADR 028) instalada ANTES de
+    // `DetectionEngine::install` e `FirewallTrafficService::install` para que
+    // ambos anexem suas sub-memórias na mesma instância registrada em
+    // `IdKeyedMemories` (evita instância temporária descartada).
+    netmonitor_firewall::memory::FirewallMemory::install(
+        ctx,
+        netmonitor_firewall::memory::FirewallMemory::new(),
+    );
+    // Observadores síncronos do pipeline de syslog (instalado antes de
+    // `syslog::build` em `after_context`, ADR 036).
+    let detection_engine = netmonitor_firewall::detection::DetectionEngine::install(ctx);
+    let firewall_traffic = netmonitor_firewall::traffic::FirewallTrafficService::new();
+    firewall_traffic.consumers.register(std::sync::Arc::new(
+        netmonitor_firewall::detection::DetectionTrafficConsumer::new(
+            ctx.clone(),
+            detection_engine.clone(),
+        ),
+    ));
+    netmonitor_firewall::traffic::FirewallTrafficService::install(ctx, firewall_traffic.clone());
+    let mut syslog_observers: Vec<std::sync::Arc<dyn netmonitor_core::syslog::SyslogObserver>> =
+        vec![firewall_traffic.syslog_observer()];
+    if tokio::runtime::Handle::try_current().is_ok() {
+        syslog_observers.push(std::sync::Arc::new(
+            netmonitor_firewall::detection::DetectionSyslogObserver::spawn(
+                ctx.clone(),
+                detection_engine,
+            ),
+        ));
+    }
+    netmonitor_core::syslog::SyslogObservers::install(ctx, syslog_observers);
     // O que a central lembra entre ciclos por id do banco — a tolerância e a
     // baseline dos alertas, a telemetria dos túneis, o roaming Wi-Fi, a
     // cadência SNMP — e o `invalidate` único que as esquece (ADR 028). Depois
@@ -90,6 +122,10 @@ pub fn install(ctx: &AppContext) {
     // notificação e Web Push): os avisos do deploy contínuo.
     ctx.shared_store
         .insert(crate::registries::servers_central());
+    // O que o módulo Firewall pede ao resto da central (alertas, templates,
+    // notificações — ADR 036).
+    ctx.shared_store
+        .insert(crate::registries::firewall_central());
     // O que as áreas fazem no ciclo do scheduler e na purga (registro de
     // rotinas) e os monitores que elas executam em grupo (o SNMP).
     ctx.shared_store
@@ -104,9 +140,9 @@ pub fn install(ctx: &AppContext) {
     // O acesso ao equipamento que a Rede oferece ao núcleo (identidade SNMP,
     // Wi-Fi, credencial e shell da ativação do log).
     netmonitor_core::devices::access::install(ctx, crate::registries::device_access());
-    // O lado central dos comandos das áreas aos agentes (a varredura).
+    // O lado central dos comandos das áreas aos agentes (varredura + firewall).
     ctx.shared_store
-        .insert(crate::registries::agent_command_dispatchers());
+        .insert(crate::registries::agent_command_dispatchers(ctx));
     // A IA (ADR 017, Fase 8): o classificador do núcleo pelo Decisor, o que o
     // assistente pede ao resto da central e o catálogo de ferramentas que as
     // áreas contribuem. Aqui, e não num initializer: o scheduler classifica

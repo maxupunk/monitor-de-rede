@@ -10,6 +10,7 @@
 pub mod ai;
 pub mod areas;
 pub mod btest;
+pub mod firewall;
 pub mod link_tests;
 pub mod monitoring;
 pub mod process_deps;

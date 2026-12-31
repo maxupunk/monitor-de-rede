@@ -145,7 +145,8 @@ pub fn build(ctx: &AppContext, config: &SyslogConfig) -> AppResult<SyslogService
         queue.clone(),
         Arc::clone(&sources),
         Arc::clone(&matcher),
-    );
+    )
+    .with_observers(netmonitor_core::syslog::SyslogObservers::from_context(ctx));
 
     // A camada de `tracing` grava pela **mesma** fila. É o ponto em que a
     // Fase 4 do roadmap do servidor como dispositivo se resolve sem construir

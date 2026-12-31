@@ -125,6 +125,33 @@ pub const CARRIED: &[CarriedTable] = &[
         name: "image_update_runs",
         references: &[belongs_to("probe_id", "probes")],
     },
+    CarriedTable {
+        name: "firewall_targets",
+        references: &[
+            belongs_to("probe_id", "probes"),
+            belongs_to("device_id", "devices"),
+            points_to("site_id", "sites"),
+        ],
+    },
+    CarriedTable {
+        name: "firewall_revisions",
+        references: &[belongs_to("target_id", "firewall_targets")],
+    },
+    CarriedTable {
+        name: "firewall_quick_blocks",
+        references: &[
+            belongs_to("target_id", "firewall_targets"),
+            points_to("source_alert_id", "alert_events"),
+        ],
+    },
+    CarriedTable {
+        name: "firewall_known_services",
+        references: &[belongs_to("target_id", "firewall_targets")],
+    },
+    CarriedTable {
+        name: "firewall_threat_suppressions",
+        references: &[belongs_to("target_id", "firewall_targets")],
+    },
 ];
 
 /// As linhas que ficam, mas perdem o vínculo (`SET NULL`), e o religam.

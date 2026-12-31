@@ -1,0 +1,43 @@
+[package]
+name = "netmonitor-firewall"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Firewall multi-servidor do NetMonitor (ADR 036): modelo canônico, drivers Debian/nftables, OpenWrt/fw4 e MikroTik/RouterOS, tráfego ao vivo e detecção de ameaças. Depende só de core e agent-protocol."
+
+[lib]
+name = "netmonitor_firewall"
+
+[dependencies]
+sea-orm-migration = { workspace = true }
+netmonitor-core = { workspace = true }
+netmonitor-agent-protocol = { workspace = true }
+loco-rs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+tracing = { workspace = true }
+sea-orm = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+ts-rs = { workspace = true }
+regex = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+reqwest = { workspace = true }
+ipnet = { workspace = true }
+flate2 = { workspace = true }
+validator = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+loco-rs = { workspace = true, features = ["testing"] }
+serial_test = { version = "4.0" }
+insta = { version = "1.34", features = ["redactions", "yaml", "filters"] }
+tempfile = { version = "3" }

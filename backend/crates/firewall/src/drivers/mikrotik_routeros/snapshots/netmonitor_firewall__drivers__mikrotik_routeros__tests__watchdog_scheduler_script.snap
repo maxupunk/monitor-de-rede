@@ -1,0 +1,9 @@
+---
+source: crates/firewall/src/drivers/mikrotik_routeros/tests.rs
+expression: small_plan.arm_command
+---
+/system/scheduler/remove [find name="nm-fw-wd-11110000"]
+/system/script/remove [find name="nm-fw-rb-11110000"]
+/file/remove [find name="nm-fw-rb-11110000.rsc"]
+/system/script/add name="nm-fw-rb-11110000" policy="read,write,policy,test" comment="nm:rollback:11110000-0000-4000-8000-000000000063" source="/ip/firewall/filter/remove [find comment~\"^nm:\"]\n/ip/firewall/raw/remove [find comment~\"^nm:\"]"
+/system/scheduler/add name="nm-fw-wd-11110000" start-time=now interval=1m comment="nm:watchdog:11110000-0000-4000-8000-000000000063:init" on-event=":if ([:len [/system/scheduler/find name=\"nm-fw-wd-11110000\" comment~\":armed\"]] > 0) do={ /system/script/run \"nm-fw-rb-11110000\"; /system/script/remove [find name=\"nm-fw-rb-11110000\"]; /system/scheduler/remove [find name=\"nm-fw-wd-11110000\"]; } else={ /system/scheduler/set [find name=\"nm-fw-wd-11110000\"] comment=\"nm:watchdog:11110000-0000-4000-8000-000000000063:armed\"; }"

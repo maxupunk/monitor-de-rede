@@ -43,6 +43,7 @@ use crate::{
         views::{DockerInventorySnapshot, DockerLiveSnapshot},
         ComposeRequest, ContainerAction, DockerError, LogFilters,
     },
+    firewall::{FirewallCall, FirewallTrafficLiveSample, FirewallTrafficRollupPayload},
     monitoring::CheckResult,
     policy::Permission,
     probes::{ProbeDiscoveryResultPayload, ProbeDiscoveryTask, ProbeTask},
@@ -92,8 +93,12 @@ use crate::{
 ///   que apaga a pasta deixada por uma migração desfeita;
 /// * **14** — runners nativos Windows (ADR 034): `Command::NativeRunner`
 ///   sob a permissão `runner_native`; `RunnerReadiness` traz SO, runtime,
-///   ferramentas e elevação.
-pub const PROTOCOL_VERSION: u16 = 14;
+///   ferramentas e elevação;
+/// * **15** — firewall multi-servidor Debian/nftables (ADR 036):
+///   `Command::Firewall { call: FirewallCall }` e `Command::SetFirewallLive`
+///   sob as permissões `firewall_read` e `firewall` (ambas fora do padrão),
+///   além de `AgentEvent::FirewallTrafficLive` e `FirewallTrafficRollup`.
+pub const PROTOCOL_VERSION: u16 = 15;
 
 /// Código do quadro `Close` do WebSocket com que a central recusa um agente
 /// de outro protocolo (ADR 031). Fica na camada do WebSocket, fora do
@@ -526,6 +531,16 @@ pub enum Command {
     NativeRunner {
         call: NativeRunnerCall,
     },
+    /// Operação fechada de firewall `nftables` no host Linux (ADR 036).
+    Firewall {
+        call: FirewallCall,
+    },
+    /// Liga (`> 0`) ou desliga (`0`) o envio efêmero de amostras ao vivo de
+    /// tráfego do firewall (`AgentEvent::FirewallTrafficLive`).
+    SetFirewallLive {
+        #[serde(rename = "intervalMs")]
+        interval_ms: u64,
+    },
 }
 
 /// Credencial MD5 do btest no fio. O `Debug` não mostra a senha: o comando
@@ -706,6 +721,8 @@ impl Command {
             Self::VolumeSync { .. } => "volume_sync",
             Self::Throughput { .. } => "throughput",
             Self::NativeRunner { call } => call.label(),
+            Self::Firewall { call } => call.label(),
+            Self::SetFirewallLive { .. } => "set_firewall_live",
         }
     }
 
@@ -727,6 +744,8 @@ impl Command {
             }
             Self::Throughput { .. } => Permission::Throughput,
             Self::NativeRunner { .. } => Permission::RunnerNative,
+            Self::Firewall { call } => call.permission(),
+            Self::SetFirewallLive { .. } => Permission::FirewallRead,
         }
     }
 }
@@ -848,6 +867,14 @@ pub enum AgentEvent {
     },
     DiscoveryResult {
         result: Box<ProbeDiscoveryResultPayload>,
+    },
+    /// Amostra ao vivo efêmera de tráfego do firewall (`Body::Event`, sem outbox).
+    FirewallTrafficLive {
+        snapshot: Box<FirewallTrafficLiveSample>,
+    },
+    /// Rollup de 1 min do firewall entregue via `Body::Delivery` confirmado.
+    FirewallTrafficRollup {
+        rollup: Box<FirewallTrafficRollupPayload>,
     },
 }
 
@@ -1376,7 +1403,7 @@ mod tests {
             .encode()
             .expect("codifica");
             let value: Value = serde_json::from_str(&text).expect("json");
-            assert_eq!(value["v"], 14);
+            assert_eq!(value["v"], PROTOCOL_VERSION);
             assert_eq!(value["body"]["command"]["op"], "native_runner");
             assert_eq!(value["body"]["command"]["call"]["call"], wire);
             let again = Envelope::decode(&text).expect("decodifica");
@@ -1384,6 +1411,49 @@ mod tests {
             assert!(!format!("{again:?}").contains("jit-nativo-segredo"));
         }
         assert!(!crate::policy::Policy::default().allows(Permission::RunnerNative));
+    }
+
+    #[test]
+    fn firewall_exige_permissoes_proprias_e_faz_ida_e_volta() {
+        use crate::firewall::{
+            FirewallCall, FirewallIpFamily, QuickBlockAction, QuickBlockDirection,
+        };
+
+        let read_cmd = Command::Firewall {
+            call: FirewallCall::ProbeEnvironment,
+        };
+        assert_eq!(read_cmd.permission(), Permission::FirewallRead);
+        assert_eq!(read_cmd.label(), "firewall.probe_environment");
+
+        let live_cmd = Command::SetFirewallLive { interval_ms: 2_000 };
+        assert_eq!(live_cmd.permission(), Permission::FirewallRead);
+        assert_eq!(live_cmd.label(), "set_firewall_live");
+
+        let qb_cmd = Command::Firewall {
+            call: FirewallCall::QuickBlock {
+                family: FirewallIpFamily::Ipv4,
+                direction: QuickBlockDirection::Egress,
+                element: "198.51.100.42/32".into(),
+                timeout_secs: Some(3600),
+                action: QuickBlockAction::Add,
+            },
+        };
+        assert_eq!(qb_cmd.permission(), Permission::Firewall);
+        assert_eq!(qb_cmd.label(), "firewall.quick_block");
+
+        let text = Envelope::new(Body::Request {
+            deadline_ms: 5_000,
+            command: qb_cmd,
+        })
+        .encode()
+        .expect("codifica");
+        let value: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value["v"], PROTOCOL_VERSION);
+        assert_eq!(value["body"]["command"]["op"], "firewall");
+        assert_eq!(value["body"]["command"]["call"]["call"], "quick_block");
+        assert_eq!(value["body"]["command"]["call"]["direction"], "egress");
+        let again = Envelope::decode(&text).expect("decodifica");
+        assert_eq!(again.encode().expect("recodifica"), text);
     }
 
     #[test]

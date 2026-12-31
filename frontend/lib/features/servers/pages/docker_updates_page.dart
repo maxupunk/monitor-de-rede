@@ -11,7 +11,6 @@ import 'package:netmonitor_app/features/servers/models/image_update_models.dart'
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/image_updates_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/image_update_presentation.dart';
-import 'package:netmonitor_app/features/servers/widgets/agent_allow_line.dart';
 import 'package:netmonitor_app/features/servers/widgets/deploy/registry_credential_dialog.dart';
 import 'package:netmonitor_app/features/servers/widgets/docker_action_feedback.dart';
 import 'package:netmonitor_app/features/servers/widgets/image_updates/docker_update_history_sheet.dart';

@@ -87,11 +87,13 @@ impl TableIo {
 }
 
 /// Tabelas do esquema que o backup completo não leva.
-pub const NOT_IN_FULL_BACKUP: [&str; 8] = [
+pub const NOT_IN_FULL_BACKUP: [&str; 10] = [
     // Bases públicas: o sistema as baixa de novo.
     "oui_vendors",
     "registry_advisories",
     "registry_feeds",
+    "firewall_reputation_feeds",
+    "firewall_reputation_entries",
     // Filas de entrega: voltar com elas reenviaria o que já foi entregue.
     "event_outbox",
     "notification_outbox",
@@ -104,8 +106,13 @@ pub const NOT_IN_FULL_BACKUP: [&str; 8] = [
 
 /// Tabelas que a restauração completa **não** apaga: as bases públicas, que
 /// valem para qualquer instalação e não citam nada do que é substituído.
-pub const KEPT_ON_FULL_RESTORE: [&str; 3] =
-    ["oui_vendors", "registry_advisories", "registry_feeds"];
+pub const KEPT_ON_FULL_RESTORE: [&str; 5] = [
+    "oui_vendors",
+    "registry_advisories",
+    "registry_feeds",
+    "firewall_reputation_feeds",
+    "firewall_reputation_entries",
+];
 
 macro_rules! table_io {
     ($store:expr, $module:path, $name:literal) => {
@@ -325,6 +332,42 @@ static FULL: &[TableIo] = &[
         Store::Main,
         _entities::wifi_roaming_events,
         "wifi_roaming_events"
+    ),
+    table_io!(Store::Main, _entities::firewall_targets, "firewall_targets"),
+    table_io!(
+        Store::Main,
+        _entities::firewall_revisions,
+        "firewall_revisions"
+    ),
+    table_io!(
+        Store::Main,
+        _entities::firewall_quick_blocks,
+        "firewall_quick_blocks"
+    ),
+    table_io!(
+        Store::Main,
+        _entities::firewall_known_services,
+        "firewall_known_services"
+    ),
+    table_io!(
+        Store::Main,
+        _entities::firewall_threat_suppressions,
+        "firewall_threat_suppressions"
+    ),
+    table_io!(
+        Store::Main,
+        _entities::firewall_traffic_1m,
+        "firewall_traffic_1m"
+    ),
+    table_io!(
+        Store::Main,
+        _entities::firewall_rule_hits_1m,
+        "firewall_rule_hits_1m"
+    ),
+    table_io!(
+        Store::Main,
+        _entities::firewall_traffic_hourly,
+        "firewall_traffic_hourly"
     ),
     table_io!(Store::Logs, logs::log_templates, "log_templates"),
     table_io!(Store::Logs, logs::device_logs, "device_logs"),

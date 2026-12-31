@@ -34,7 +34,7 @@ pub struct Screen {
     pub prefetch: Option<(&'static str, &'static str)>,
 }
 
-pub const SCREENS: [Screen; 25] = [
+pub const SCREENS: [Screen; 26] = [
     Screen {
         id: "dashboard",
         label: "Dashboard",
@@ -234,6 +234,14 @@ pub const SCREENS: [Screen; 25] = [
         about: "servidor WireGuard e peers: handshake e tráfego — get_platform_status area='vpn'",
         groups: &[ToolGroup::Platform],
         prefetch: Some(("get_platform_status", r#"{"area":"vpn"}"#)),
+    },
+    Screen {
+        id: "firewall",
+        label: "Firewall",
+        area: Area::Core,
+        about: "firewall multi-servidor (Debian nftables, OpenWrt fw4, MikroTik RouterOS): alvos, regras, tráfego ao vivo e ameaças — get_firewall_overview, get_firewall_rules, get_firewall_traffic_summary, get_firewall_threats",
+        groups: &[ToolGroup::Firewall],
+        prefetch: Some(("get_firewall_overview", "{}")),
     },
 ];
 

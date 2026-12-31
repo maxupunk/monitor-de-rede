@@ -134,6 +134,12 @@ pub enum ResourceType {
     DnsServer,
     /// Ligação entre dois dispositivos no mapa.
     TopologyLink,
+    /// Alvo de firewall gerenciado (ADR 036).
+    FirewallTarget,
+    /// Revisão/aplicação de firewall (ADR 036).
+    FirewallRevision,
+    /// Bloqueio rápido de IP/CIDR com TTL (ADR 036).
+    FirewallQuickBlock,
 }
 
 impl ResourceType {
@@ -170,6 +176,9 @@ impl ResourceType {
             ResourceType::DockerTransfer => "docker_transfer",
             ResourceType::DnsServer => "dns_server",
             ResourceType::TopologyLink => "topology_link",
+            ResourceType::FirewallTarget => "firewall_target",
+            ResourceType::FirewallRevision => "firewall_revision",
+            ResourceType::FirewallQuickBlock => "firewall_quick_block",
         }
     }
 }
@@ -215,6 +224,9 @@ impl std::str::FromStr for ResourceType {
             "docker_transfer" | "dockertransfer" => Ok(ResourceType::DockerTransfer),
             "dns_server" | "dnsserver" => Ok(ResourceType::DnsServer),
             "topology_link" | "topologylink" => Ok(ResourceType::TopologyLink),
+            "firewall_target" | "firewalltarget" => Ok(ResourceType::FirewallTarget),
+            "firewall_revision" | "firewallrevision" => Ok(ResourceType::FirewallRevision),
+            "firewall_quick_block" | "firewallquickblock" => Ok(ResourceType::FirewallQuickBlock),
             _ => Err(AppError::validation(format!(
                 "Tipo de recurso inválido: {s}"
             ))),

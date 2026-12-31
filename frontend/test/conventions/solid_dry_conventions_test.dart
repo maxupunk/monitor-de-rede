@@ -223,22 +223,32 @@ List<String>? _forbiddenFeatureTargetsFor(String relPath) {
       relPath.startsWith('lib/theme/') ||
       relPath.startsWith('lib/features/auth/') ||
       relPath.startsWith('lib/features/core/')) {
-    return const <String>['network', 'servers', 'plugins', 'vpn', 'ai'];
+    return const <String>[
+      'network',
+      'servers',
+      'plugins',
+      'vpn',
+      'ai',
+      'firewall',
+    ];
   }
   if (relPath.startsWith('lib/features/network/')) {
-    return const <String>['servers', 'plugins', 'vpn', 'ai'];
+    return const <String>['servers', 'plugins', 'vpn', 'ai', 'firewall'];
   }
   if (relPath.startsWith('lib/features/servers/')) {
-    return const <String>['network', 'plugins', 'vpn', 'ai'];
+    return const <String>['network', 'plugins', 'vpn', 'ai', 'firewall'];
   }
   if (relPath.startsWith('lib/features/plugins/')) {
-    return const <String>['network', 'servers', 'vpn', 'ai'];
+    return const <String>['network', 'servers', 'vpn', 'ai', 'firewall'];
   }
   if (relPath.startsWith('lib/features/vpn/')) {
-    return const <String>['network', 'servers', 'plugins', 'ai'];
+    return const <String>['network', 'servers', 'plugins', 'ai', 'firewall'];
   }
   if (relPath.startsWith('lib/features/ai/')) {
-    return const <String>['network', 'servers', 'plugins', 'vpn'];
+    return const <String>['network', 'servers', 'plugins', 'vpn', 'firewall'];
+  }
+  if (relPath.startsWith('lib/features/firewall/')) {
+    return const <String>['network', 'servers', 'plugins', 'vpn', 'ai'];
   }
   return null;
 }

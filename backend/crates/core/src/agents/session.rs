@@ -31,7 +31,7 @@ const SLOW_REQUEST: Duration = Duration::from_secs(5);
 /// Limite para despachar `Body::Cancel` quando a fila de saída está cheia.
 const CANCEL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
-const fn permission_bit(permission: Permission) -> u16 {
+const fn permission_bit(permission: Permission) -> u32 {
     match permission {
         Permission::Read => 1 << 0,
         Permission::Lifecycle => 1 << 1,
@@ -49,13 +49,15 @@ const fn permission_bit(permission: Permission) -> u16 {
         Permission::Runner => 1 << 13,
         Permission::Cleanup => 1 << 14,
         Permission::RunnerNative => 1 << 15,
+        Permission::FirewallRead => 1 << 16,
+        Permission::Firewall => 1 << 17,
     }
 }
 
-fn policy_mask(permissions: &[Permission]) -> u16 {
+fn policy_mask(permissions: &[Permission]) -> u32 {
     permissions
         .iter()
-        .fold(0_u16, |mask, &permission| mask | permission_bit(permission))
+        .fold(0_u32, |mask, &permission| mask | permission_bit(permission))
 }
 
 /// Remove um pedido pendente ao ser descartado caso o futuro seja cancelado no
@@ -125,7 +127,7 @@ pub struct AgentSession {
     pub name: String,
     pub hello: Hello,
     pub connected_at: DateTime<Utc>,
-    policy_mask: u16,
+    policy_mask: u32,
     outbound: mpsc::Sender<Envelope>,
     /// Fila dos quadros binários de ponte — separada e de menor prioridade
     /// que a de controle, para um dump não atrasar monitores e Docker.

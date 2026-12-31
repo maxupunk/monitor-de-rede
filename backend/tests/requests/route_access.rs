@@ -96,6 +96,7 @@ const CORE_RESOURCES: &[&str] = &[
     "diagnostics",
     "dns",
     "events",
+    "firewall",
     "logs",
     "maintenance-windows",
     "mcp",
@@ -253,6 +254,55 @@ async fn operador_nao_escreve_no_que_e_do_administrador() {
             }
             assert!(writes > 0, "nenhuma escrita em {prefix}");
         }
+
+        // Firewall (ADR 036 / #45): toda mutação é exclusiva do administrador,
+        // exceto `POST /api/firewall/targets/{id}/plan` (simulação dry-run),
+        // que libera o operador e continua bloqueada para o visualizador.
+        let mut fw_admin_writes = 0;
+        let mut fw_plan_seen = false;
+        for route in routes
+            .iter()
+            .filter(|route| route.template.starts_with("/api/firewall") && !route.is_read())
+        {
+            if route.method == Method::POST && route.template == "/api/firewall/targets/{id}/plan" {
+                fw_plan_seen = true;
+                assert!(request_is_allowed(
+                    Role::Admin,
+                    &route.method,
+                    &route.path()
+                ));
+                assert!(request_is_allowed(
+                    Role::Operator,
+                    &route.method,
+                    &route.path()
+                ));
+                assert!(!request_is_allowed(
+                    Role::Viewer,
+                    &route.method,
+                    &route.path()
+                ));
+            } else {
+                fw_admin_writes += 1;
+                assert!(
+                    !request_is_allowed(Role::Operator, &route.method, &route.path()),
+                    "{} aceita o operador",
+                    route.id()
+                );
+                assert!(request_is_allowed(
+                    Role::Admin,
+                    &route.method,
+                    &route.path()
+                ));
+            }
+        }
+        assert!(
+            fw_plan_seen,
+            "rota POST /api/firewall/targets/{{id}}/plan ausente"
+        );
+        assert!(
+            fw_admin_writes > 0,
+            "nenhuma escrita admin em /api/firewall"
+        );
     })
     .await;
 }
@@ -328,6 +378,26 @@ async fn operador_recebe_403_com_o_motivo_no_que_so_o_administrador_faz() {
             }))
             .await;
         assert_eq!(typed.status_code(), 404, "{}", typed.text());
+    })
+    .await;
+}
+
+/// Garante que `process_deps::install` instala `FirewallMemory` ANTES de
+/// `DetectionEngine` e `FirewallTrafficService`, evitando que suas sub-memórias
+/// sejam anexadas a uma instância temporária descartada (ADR 028).
+#[tokio::test]
+#[serial]
+async fn firewall_memory_anexa_sub_memorias_antes_de_id_keyed_memories() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let fw_memory = netmonitor_firewall::memory::FirewallMemory::from_context(&ctx);
+        let children = fw_memory.child_names();
+        assert_eq!(
+            children.len(),
+            2,
+            "esperava 2 sub-memórias anexadas (detecção + tráfego), veio: {children:?}"
+        );
+        // E o `invalidate` único do processo alcança a mesma instância sem pânico.
+        netmonitor_core::memory::IdKeyedMemories::from_context(&ctx).invalidate();
     })
     .await;
 }

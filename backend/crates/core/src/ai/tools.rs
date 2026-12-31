@@ -126,11 +126,12 @@ pub enum ToolGroup {
     Audit,
     Schedules,
     Dashboard,
+    Firewall,
 }
 
 impl ToolGroup {
     /// Os grupos que podem ser carregados sob demanda, na ordem do catálogo.
-    pub const DEFERRED: [Self; 13] = [
+    pub const DEFERRED: [Self; 14] = [
         Self::History,
         Self::Analysis,
         Self::Charts,
@@ -144,6 +145,7 @@ impl ToolGroup {
         Self::Audit,
         Self::Schedules,
         Self::Dashboard,
+        Self::Firewall,
     ];
 
     #[must_use]
@@ -163,6 +165,7 @@ impl ToolGroup {
             Self::Audit => "audit",
             Self::Schedules => "schedules",
             Self::Dashboard => "dashboard",
+            Self::Firewall => "firewall",
         }
     }
 
@@ -184,6 +187,7 @@ impl ToolGroup {
             Self::Audit => "auditoria: quem mudou o quê",
             Self::Schedules => "tarefas agendadas",
             Self::Dashboard => "cards do dashboard",
+            Self::Firewall => "firewall multi-servidor, regras, tráfego e bloqueios",
         }
     }
 
@@ -207,6 +211,7 @@ impl ToolGroup {
             Self::Audit => "The message is about the audit log: who changed what and when, or which configuration change came before a problem.",
             Self::Schedules => "The user wants something to run automatically at a given time or periodically, or asks about scheduled tasks: list, change, pause, run or delete them.",
             Self::Dashboard => "The user wants to see or change the dashboard layout: add, remove, move, resize or configure dashboard cards or widgets.",
+            Self::Firewall => "The message is about firewall rules, zones, NAT, port forwarding, blocked traffic, attacks, threat alerts or blocking an IP address.",
         }
     }
 

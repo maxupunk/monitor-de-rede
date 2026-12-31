@@ -90,7 +90,7 @@ impl CommandExecutor for LocalExecutor {
                 to_value(result)
             }
             // O modo ao vivo é da sessão, não do executor.
-            Command::SetLive { .. } => Ok(Value::Null),
+            Command::SetLive { .. } | Command::SetFirewallLive { .. } => Ok(Value::Null),
             // A ponte precisa dos quadros binários do canal: é da sessão.
             Command::DatabaseTunnel { .. }
             | Command::VolumeExport { .. }

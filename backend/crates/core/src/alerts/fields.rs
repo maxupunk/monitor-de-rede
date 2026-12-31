@@ -168,9 +168,23 @@ pub const LOG_SEVERITY: &str = "logSeverity";
 pub const LOG_MESSAGE: &str = "logMessage";
 pub const VPN_PREVIOUS_STATUS: &str = "vpnPreviousStatus";
 
+// --- Firewall e detecção de ameaças (ADR 036) --------------------------------
+
+pub const FIREWALL_THREAT_KIND: &str = "firewallThreatKind";
+pub const FIREWALL_THREAT_SCORE: &str = "firewallThreatScore";
+pub const FIREWALL_SCAN_PORTS: &str = "firewallScanPorts";
+pub const FIREWALL_BRUTE_ATTEMPTS: &str = "firewallBruteAttempts";
+pub const FIREWALL_FLOOD_PPS: &str = "firewallFloodPps";
+pub const FIREWALL_CONNTRACK_PCT: &str = "firewallConntrackPct";
+pub const FIREWALL_BASELINE_Z_SCORE: &str = "firewallBaselineZScore";
+pub const FIREWALL_EXPOSED_PORT: &str = "firewallExposedPort";
+pub const FIREWALL_DRIFT_CHANGES: &str = "firewallDriftChanges";
+pub const FIREWALL_BEACON_SCORE: &str = "firewallBeaconScore";
+pub const FIREWALL_REPUTATION_HIT: &str = "firewallReputationHit";
+
 /// Vocabulário completo oferecido na tela de regras. A **ordem importa**: é a
 /// ordem em que os campos aparecem no seletor da interface.
-pub const ALERT_FIELDS: [&str; 62] = [
+pub const ALERT_FIELDS: [&str; 73] = [
     STATUS,
     REACHABILITY_CAUSE,
     LATENCY_MS,
@@ -231,6 +245,17 @@ pub const ALERT_FIELDS: [&str; 62] = [
     SYSLOG_VOLUME_Z_SCORE,
     TRAFFIC_IN_Z_SCORE,
     TRAFFIC_OUT_Z_SCORE,
+    FIREWALL_THREAT_KIND,
+    FIREWALL_THREAT_SCORE,
+    FIREWALL_SCAN_PORTS,
+    FIREWALL_BRUTE_ATTEMPTS,
+    FIREWALL_FLOOD_PPS,
+    FIREWALL_CONNTRACK_PCT,
+    FIREWALL_BASELINE_Z_SCORE,
+    FIREWALL_EXPOSED_PORT,
+    FIREWALL_DRIFT_CHANGES,
+    FIREWALL_BEACON_SCORE,
+    FIREWALL_REPUTATION_HIT,
     // Fora da tela, mas avaliáveis: publicados pelos datasets.
     "success",
     "type",

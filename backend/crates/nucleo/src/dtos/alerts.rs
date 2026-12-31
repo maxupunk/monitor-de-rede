@@ -97,6 +97,18 @@ pub enum AlertField {
     SyslogVolumeZScore,
     TrafficInZScore,
     TrafficOutZScore,
+    // Firewall multi-servidor (ADR 036)
+    FirewallThreatKind,
+    FirewallThreatScore,
+    FirewallScanPorts,
+    FirewallBruteAttempts,
+    FirewallFloodPps,
+    FirewallConntrackPct,
+    FirewallBaselineZScore,
+    FirewallExposedPort,
+    FirewallDriftChanges,
+    FirewallBeaconScore,
+    FirewallReputationHit,
     // Fora da tela, mas avaliáveis
     Success,
     Type,
@@ -162,7 +174,7 @@ mod tests {
     /// Escrita à mão de propósito: é ela que obriga quem acrescenta uma
     /// variante a olhar para a lista do Rust — e o teste abaixo obriga as duas
     /// a coincidirem com a do frontend.
-    const TODAS: [AlertField; 62] = [
+    const TODAS: [AlertField; 73] = [
         AlertField::Status,
         AlertField::ReachabilityCause,
         AlertField::LatencyMs,
@@ -223,6 +235,17 @@ mod tests {
         AlertField::SyslogVolumeZScore,
         AlertField::TrafficInZScore,
         AlertField::TrafficOutZScore,
+        AlertField::FirewallThreatKind,
+        AlertField::FirewallThreatScore,
+        AlertField::FirewallScanPorts,
+        AlertField::FirewallBruteAttempts,
+        AlertField::FirewallFloodPps,
+        AlertField::FirewallConntrackPct,
+        AlertField::FirewallBaselineZScore,
+        AlertField::FirewallExposedPort,
+        AlertField::FirewallDriftChanges,
+        AlertField::FirewallBeaconScore,
+        AlertField::FirewallReputationHit,
         AlertField::Success,
         AlertField::Type,
     ];

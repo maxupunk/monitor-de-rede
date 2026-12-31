@@ -144,6 +144,27 @@ pub const SILENCIO: Duration = Duration::from_millis(700);
 /// Teto por comando, quando o equipamento não para de falar.
 pub const TETO_POR_COMANDO: Duration = Duration::from_secs(10);
 
+/// Modo de resolução da credencial SSH em [`DeviceAccess::exec_ssh`] (ADR 016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSshMode {
+    /// Ação interativa de operador/admin: aceita chave dedicada (`Key`) ou
+    /// sessão em memória (`Ask`), retornando `AppError::MissingCredential` (409)
+    /// quando ausente.
+    Interactive,
+    /// Rotina 24/7 em segundo plano (drift, expiração, coleta): exige
+    /// exclusivamente chave SSH dedicada (`SecretStorage::Key`).
+    BackgroundKeyOnly,
+}
+
+/// Saída completa de um comando SSH executado via [`DeviceAccess::exec_ssh`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSshOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+}
+
 /// Uma shell interativa aberta no equipamento: digita linhas e lê até o
 /// equipamento silenciar.
 #[async_trait]
@@ -230,6 +251,28 @@ pub trait DeviceAccess: Send + Sync {
         port: u16,
         login: &Login,
     ) -> AppResult<Box<dyn DeviceShell>>;
+
+    /// Executa um comando SSH unitário contra o equipamento identificado por
+    /// `device_id` (nunca host/IP livre), roteando pelo `DeviceTransport`
+    /// (local ou via `Command::DeviceIo` no agente remoto) com `PinnedHostKey`
+    /// (TOFU, ADR 016).
+    ///
+    /// # Errors
+    ///
+    /// Dispositivo inexistente, credencial ausente (`MissingCredential` 409) ou
+    /// falha de transporte SSH.
+    async fn exec_ssh(
+        &self,
+        _ctx: &AppContext,
+        _device_id: i64,
+        _command: &str,
+        _timeout_ms: u64,
+        _mode: DeviceSshMode,
+    ) -> AppResult<DeviceSshOutput> {
+        Err(AppError::ServiceUnavailable(
+            "Execução SSH por dispositivo não suportada por este provedor".into(),
+        ))
+    }
 }
 
 #[derive(Clone)]

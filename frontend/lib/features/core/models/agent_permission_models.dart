@@ -122,6 +122,22 @@ const List<AgentPermissionMeta> agentPermissionsCatalog = <AgentPermissionMeta>[
         '(código-fonte, .git), sem cópia.',
     sensitive: true,
   ),
+  AgentPermissionMeta(
+    key: 'firewall_read',
+    label: 'Firewall (somente leitura)',
+    description:
+        'Inspeciona regras nftables, contadores, drift e tráfego ao vivo sem '
+        'alterar o firewall do host.',
+    sensitive: true,
+  ),
+  AgentPermissionMeta(
+    key: 'firewall',
+    label: 'Firewall (gestão completa)',
+    description:
+        'Aplica, confirma e reverte regras nftables na tabela isolada '
+        'netmonitor_fw e bloqueios rápidos O(1) (inclui firewall_read).',
+    sensitive: true,
+  ),
 ];
 
 /// Política padrão do agente quando `AGENT_ALLOW` está vazio.

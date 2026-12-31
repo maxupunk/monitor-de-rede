@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use chrono::Utc;
 use loco_rs::app::AppContext;
@@ -7,6 +10,7 @@ use uuid::Uuid;
 
 use super::{
     fanout::{EventFanout, Standalone},
+    interest::Interests,
     notice::Notice,
 };
 use crate::{
@@ -59,6 +63,9 @@ struct StoredSnapshot {
 /// As memórias do processo que o aviso de reset de outro processo zera.
 type AttachedMemory = Arc<std::sync::Mutex<Option<Arc<dyn IdKeyedMemory>>>>;
 
+/// Registro de interesses que recebe anúncios `Notice::InterestActive` de outros processos.
+type AttachedInterests = Arc<std::sync::Mutex<Option<Interests>>>;
+
 /// Último estado de cada recurso em tempo real, por `(tipo, chave)`.
 type SnapshotMap = std::collections::BTreeMap<(String, String), StoredSnapshot>;
 
@@ -76,6 +83,8 @@ pub struct EventBus {
     snapshots: Arc<std::sync::Mutex<SnapshotMap>>,
     fanout: Arc<dyn EventFanout>,
     memory: AttachedMemory,
+    interests: AttachedInterests,
+    reputation_generation: Arc<AtomicU64>,
 }
 
 impl EventBus {
@@ -97,6 +106,8 @@ impl EventBus {
             snapshots: Arc::default(),
             fanout,
             memory: Arc::default(),
+            interests: Arc::default(),
+            reputation_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -292,6 +303,63 @@ impl EventBus {
         self.memory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Anexa o registro de interesses do processo para receber
+    /// `Notice::InterestActive` de outras instâncias (ADR 036).
+    pub fn attach_interests(&self, interests: Interests) {
+        *self
+            .interests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(interests);
+    }
+
+    /// Anuncia que este processo possui (ou deixou de possuir) assinantes de
+    /// um interesse (`firewall_traffic`).
+    pub fn announce_interest_active(
+        &self,
+        interest: impl Into<String>,
+        active: bool,
+        ttl_secs: u64,
+    ) {
+        self.fanout.announce(Notice::InterestActive {
+            origin: self.origin.clone(),
+            interest: interest.into(),
+            active,
+            ttl_secs,
+        });
+    }
+
+    /// Aplica anúncio de interesse vindo de outra instância.
+    pub fn apply_remote_interest(&self, origin: &str, interest: &str, active: bool, ttl_secs: u64) {
+        let interests = self
+            .interests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(interests) = interests {
+            interests.apply_remote(origin, interest, active, ttl_secs);
+        }
+    }
+
+    /// Geração atual do índice de reputação: incrementa quando o líder publica
+    /// `Notice::ReputationReloaded` (local ou remoto).
+    #[must_use]
+    pub fn reputation_generation(&self) -> u64 {
+        self.reputation_generation.load(Ordering::Acquire)
+    }
+
+    /// Anuncia que os feeds de reputação foram sincronizados no líder (ADR 036).
+    pub fn announce_reputation_reloaded(&self) {
+        self.reputation_generation.fetch_add(1, Ordering::AcqRel);
+        self.fanout.announce(Notice::ReputationReloaded {
+            origin: self.origin.clone(),
+        });
+    }
+
+    /// Outro processo sincronizou os feeds de reputação: incrementa a geração local.
+    pub fn apply_remote_reputation_reloaded(&self) {
+        self.reputation_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Anuncia um aviso aos outros processos (o `Resync` do ouvinte).

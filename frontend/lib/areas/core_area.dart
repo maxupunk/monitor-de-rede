@@ -30,6 +30,17 @@ import 'package:netmonitor_app/features/core/providers/logs_provider.dart';
 import 'package:netmonitor_app/features/core/providers/maintenance_windows_provider.dart';
 import 'package:netmonitor_app/features/core/providers/monitors_provider.dart';
 import 'package:netmonitor_app/features/core/providers/scheduled_tasks_provider.dart';
+import 'package:netmonitor_app/features/firewall/pages/firewall_alerts_page.dart';
+import 'package:netmonitor_app/features/firewall/pages/firewall_history_page.dart';
+import 'package:netmonitor_app/features/firewall/pages/firewall_layout_scaffold.dart';
+import 'package:netmonitor_app/features/firewall/pages/firewall_objects_page.dart';
+import 'package:netmonitor_app/features/firewall/pages/firewall_overview_page.dart';
+import 'package:netmonitor_app/features/firewall/pages/firewall_rules_page.dart';
+import 'package:netmonitor_app/features/firewall/providers/firewall_providers.dart';
+import 'package:netmonitor_app/features/firewall/traffic/firewall_traffic_page.dart';
+import 'package:netmonitor_app/features/firewall/utils/firewall_alert_actions.dart';
+import 'package:netmonitor_app/features/firewall/widgets/firewall_reputation_feeds_card.dart';
+import 'package:netmonitor_app/features/firewall/widgets/firewall_summary_widget.dart';
 
 void _scheduleMonitorsRefresh(Ref ref, SseBus bus) => bus.scheduleRefresh(
   'core_monitors_resync',
@@ -46,6 +57,10 @@ void _scheduleCoreResync(Ref ref, SseBus bus) {
     'maintenance_windows',
     ref.read(maintenanceWindowsProvider.notifier).refreshIfLoaded,
   );
+  bus.scheduleRefresh(
+    'firewall_targets',
+    ref.read(firewallTargetsProvider.notifier).refreshIfLoaded,
+  );
 }
 
 int _extractAlertId(Map<String, dynamic> data) =>
@@ -55,6 +70,35 @@ bool _isScheduledTaskNews(Map<String, dynamic> data) {
   final status = data['status']?.toString();
   return status == 'failed' || status == 'skipped';
 }
+
+final AiScreenContribution _firewallAiScreen = AiScreenContribution(
+  id: 'firewall',
+  title: 'Firewall',
+  description:
+      'Firewall multi-servidor (Debian nftables, OpenWrt fw4, MikroTik RouterOS), '
+      'tráfego ao vivo, regras canônicas e ameaças.',
+  contextBuilder: (ref, state) {
+    final targets = ref.read(firewallTargetsProvider);
+    final selected = targets.selectedTarget;
+    final hasDraft =
+        selected != null &&
+        ref
+            .read(firewallRulesetProvider)
+            .forTarget(selected.id)
+            .hasDraftChanges;
+    return <String, dynamic>{
+      'targetId': selected?.id,
+      'targetName': selected?.name,
+      'driverKind': selected?.driverKind.id,
+      'status': selected?.status.id,
+      'targetsCount': targets.targets.length,
+      'openThreatsCount': targets.openThreatsTotal,
+      'activeBlocksCount': targets.activeBlocksTotal,
+      'hasDraftChanges': hasDraft,
+      'tabPath': state.uri.path,
+    };
+  },
+);
 
 const Map<String, AiScreenContribution>
 _coreAiScreens = <String, AiScreenContribution>{
@@ -187,6 +231,66 @@ final AreaContribution coreArea = AreaContribution(
     ),
     GoRoute(path: '/storages', redirect: (_, _) => '/backup?tab=destinos'),
     GoRoute(path: '/databases', redirect: (_, _) => '/backup?tab=databases'),
+    GoRoute(
+      path: '/firewall',
+      name: 'firewall-overview',
+      builder: (context, state) => FirewallLayoutScaffold(
+        activeTab: FirewallTab.overview,
+        targetQueryParam: state.uri.queryParameters['target'],
+        child: const FirewallOverviewPage(),
+      ),
+    ),
+    GoRoute(
+      path: '/firewall/traffic',
+      name: 'firewall-traffic',
+      builder: (context, state) => FirewallLayoutScaffold(
+        activeTab: FirewallTab.traffic,
+        targetQueryParam: state.uri.queryParameters['target'],
+        child: FirewallTrafficPage(
+          initialFilterIp: state.uri.queryParameters['filterIp'],
+        ),
+      ),
+    ),
+    GoRoute(
+      path: '/firewall/rules',
+      name: 'firewall-rules',
+      builder: (context, state) => FirewallLayoutScaffold(
+        activeTab: FirewallTab.rules,
+        targetQueryParam: state.uri.queryParameters['target'],
+        child: FirewallRulesPage(
+          initialMode: state.uri.queryParameters['mode'],
+          initialWizard: state.uri.queryParameters['wizard'],
+          initialAction: state.uri.queryParameters['action'],
+        ),
+      ),
+    ),
+    GoRoute(
+      path: '/firewall/objects',
+      name: 'firewall-objects',
+      builder: (context, state) => FirewallLayoutScaffold(
+        activeTab: FirewallTab.objects,
+        targetQueryParam: state.uri.queryParameters['target'],
+        child: const FirewallObjectsPage(),
+      ),
+    ),
+    GoRoute(
+      path: '/firewall/alerts',
+      name: 'firewall-alerts',
+      builder: (context, state) => FirewallLayoutScaffold(
+        activeTab: FirewallTab.alerts,
+        targetQueryParam: state.uri.queryParameters['target'],
+        child: const FirewallAlertsPage(),
+      ),
+    ),
+    GoRoute(
+      path: '/firewall/history',
+      name: 'firewall-history',
+      builder: (context, state) => FirewallLayoutScaffold(
+        activeTab: FirewallTab.history,
+        targetQueryParam: state.uri.queryParameters['target'],
+        child: const FirewallHistoryPage(),
+      ),
+    ),
   ],
   routeMeta: <String, AreaRouteMeta>{
     '/': AreaRouteMeta(
@@ -229,6 +333,10 @@ final AreaContribution coreArea = AreaContribution(
       aiScreen: _coreAiScreens['audit'],
     ),
     '/backup': const AreaRouteMeta(area: ProductArea.core, requiresAdmin: true),
+    '/firewall': AreaRouteMeta(
+      area: ProductArea.core,
+      aiScreen: _firewallAiScreen,
+    ),
   },
   nav: const <NavEntry>[
     NavEntry(
@@ -249,6 +357,16 @@ final AreaContribution coreArea = AreaContribution(
         title: 'Dispositivos',
         icon: Icons.devices_outlined,
         to: '/devices',
+      ),
+    ),
+    NavEntry(
+      area: ProductArea.core,
+      section: NavSectionId.monitoring,
+      order: 35,
+      item: NavItemSpec(
+        title: 'Firewall',
+        icon: Icons.shield_outlined,
+        to: '/firewall',
       ),
     ),
     NavEntry(
@@ -362,8 +480,17 @@ final AreaContribution coreArea = AreaContribution(
       ),
     ),
   ],
-  widgets: buildCoreDashboardWidgets(),
-  aiScreens: _coreAiScreens,
+  widgets: <String, DashboardWidgetContribution>{
+    ...buildCoreDashboardWidgets(),
+    'firewall_summary': DashboardWidgetContribution(
+      type: 'firewall_summary',
+      builder: (_, config) => FirewallSummaryCard(config: config),
+    ),
+  },
+  aiScreens: <String, AiScreenContribution>{
+    ..._coreAiScreens,
+    'firewall': _firewallAiScreen,
+  },
   serverConnectPaths: const <ServerConnectPathContribution>[
     ServerConnectPathContribution(
       id: 'lan',
@@ -416,8 +543,27 @@ final AreaContribution coreArea = AreaContribution(
       order: 60,
     ),
   ],
-  settingsCards: buildCoreSettingsCards(),
-  deviceDetailTabs: buildCoreDeviceDetailTabs(),
+  settingsCards: <SettingsCardContribution>[
+    ...buildCoreSettingsCards(),
+    SettingsCardContribution(
+      tab: 'conectividade',
+      order: 30,
+      area: ProductArea.core,
+      builder: (_) => const FirewallReputationFeedsCard(),
+    ),
+  ],
+  deviceDetailTabs: <DeviceDetailTabContribution>[
+    ...buildCoreDeviceDetailTabs(),
+    DeviceDetailTabContribution(
+      id: 'firewall',
+      title: 'Firewall',
+      icon: Icons.shield_outlined,
+      order: 45,
+      area: ProductArea.core,
+      builder: (_, deviceId) => DeviceFirewallTab(deviceId: deviceId),
+    ),
+  ],
+  alertActions: buildFirewallAlertActions(),
   shellOverlays: <WidgetBuilder>[(_) => const OnboardingShellOverlay()],
   sseBuilder: (ref) => <String, SseRoute>{
     // O que mudou com o stream fora do ar não é reenviado: ao voltar (ou ao
@@ -580,6 +726,35 @@ final AreaContribution coreArea = AreaContribution(
       isEphemeral: (data) => !_isScheduledTaskNews(data),
       handle: (data, _, _) =>
           ref.read(scheduledTasksProvider.notifier).applyUpdated(data),
+    ),
+    'firewall:snapshot': SseRoute(
+      ephemeral: true,
+      handle: (data, _, _) =>
+          ref.read(firewallTargetsProvider.notifier).applySnapshot(data),
+    ),
+    'firewall:target_updated': SseRoute(
+      handle: (data, _, _) =>
+          ref.read(firewallTargetsProvider.notifier).applyTargetUpdated(data),
+    ),
+    'firewall:apply_progress': SseRoute(
+      ephemeral: true,
+      handle: (data, _, _) =>
+          ref.read(firewallTargetsProvider.notifier).applyProgress(data),
+    ),
+    'firewall:traffic_snapshot': SseRoute(
+      ephemeral: true,
+      handle: (data, _, _) =>
+          ref.read(firewallTrafficProvider.notifier).applyTrafficSnapshot(data),
+    ),
+    'firewall:traffic_frame': SseRoute(
+      ephemeral: true,
+      handle: (data, _, _) =>
+          ref.read(firewallTrafficProvider.notifier).applyTrafficFrame(data),
+    ),
+    'firewall:threat_detected': SseRoute(
+      ephemeral: true,
+      handle: (data, _, _) =>
+          ref.read(firewallTrafficProvider.notifier).applyThreatDetected(data),
     ),
   },
 );

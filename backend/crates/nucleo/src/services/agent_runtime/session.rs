@@ -31,12 +31,15 @@ use crate::{
     views::docker::{DockerInventorySnapshot, DockerLiveSnapshot},
 };
 
-use agent_protocol::docker::{
-    ci_runners::{NativeRunnerCall, MAX_RUNNERS_PER_HOST},
-    images::ImageImportRequest,
-    transfers::{ImageSaveRequest, VolumeImportRequest, VolumeSyncRequest},
+use agent_protocol::{
+    docker::{
+        ci_runners::{NativeRunnerCall, MAX_RUNNERS_PER_HOST},
+        images::ImageImportRequest,
+        transfers::{ImageSaveRequest, VolumeImportRequest, VolumeSyncRequest},
+    },
+    firewall::{FirewallTrafficLiveSample, FirewallTrafficRollupPayload},
 };
-use netmonitor_core::agents::host::HostDocker;
+use netmonitor_core::agents::host::{HostDocker, HostFirewall};
 
 use super::{executor::CommandExecutor, outbox::Outbox, tunnel::TunnelOpener};
 
@@ -66,24 +69,36 @@ const TUNNEL_BUFFER: usize = 16;
 /// Folga para a tarefa de encaminhamento de chunks drenar após cancelamento/timeout.
 const CHUNK_FORWARD_GRACE: Duration = Duration::from_millis(250);
 
-/// De onde vêm os snapshots ao vivo (o Docker local, nos testes um falso).
+/// De onde vêm os snapshots ao vivo (o Docker e o firewall locais; nos testes, um falso).
 #[async_trait]
 pub trait LiveSource: Send + Sync {
     async fn live(&self) -> Option<DockerLiveSnapshot>;
     async fn inventory(&self) -> Option<DockerInventorySnapshot>;
+
+    /// Amostra ao vivo efêmera de tráfego do firewall (`conntrack` + contadores `nft`).
+    async fn firewall_live(&self, _interval_ms: u64) -> Option<FirewallTrafficLiveSample> {
+        None
+    }
 }
 
-/// O Docker deste host (Servidores, montado pelo binário do agente).
-pub struct HostLive(pub Arc<dyn HostDocker>);
+/// O Docker e o firewall deste host, montados pelo binário do agente.
+pub struct HostLive {
+    pub docker: Arc<dyn HostDocker>,
+    pub firewall: Arc<dyn HostFirewall>,
+}
 
 #[async_trait]
 impl LiveSource for HostLive {
     async fn live(&self) -> Option<DockerLiveSnapshot> {
-        self.0.live().await
+        self.docker.live().await
     }
 
     async fn inventory(&self) -> Option<DockerInventorySnapshot> {
-        self.0.inventory().await
+        self.docker.inventory().await
+    }
+
+    async fn firewall_live(&self, interval_ms: u64) -> Option<FirewallTrafficLiveSample> {
+        self.firewall.live_traffic(interval_ms).await
     }
 }
 
@@ -272,6 +287,10 @@ pub async fn run_with_shutdown(
     let loop_stop = shutdown.child_token();
     let writer = spawn_priority_writer(to_send, tunnel_frames, outgoing, loop_stop.clone());
 
+    let firewall_read_allowed = hello
+        .policy
+        .iter()
+        .any(|p| matches!(p, Permission::FirewallRead | Permission::Firewall));
     let welcome = match handshake(hello, &envelopes, &mut incoming, &loop_stop).await {
         Ok(welcome) => welcome,
         Err(error) => {
@@ -283,6 +302,7 @@ pub async fn run_with_shutdown(
 
     let refresh = Arc::new(Notify::new());
     let mut live = LivePublisher::new(deps.clone(), envelopes.clone());
+    let mut fw_live = FirewallLivePublisher::new(deps.clone(), envelopes.clone());
     let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     let stream_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS));
     let runner_wait_limiter = Arc::new(Semaphore::new(MAX_RUNNER_WAITS));
@@ -296,6 +316,8 @@ pub async fn run_with_shutdown(
     let mut live_interval = welcome.live_interval_ms;
     let mut live_ticks: u32 = 0;
     let mut live_timer = live_ticker(live_interval);
+    let mut fw_live_interval: u64 = 0;
+    let mut fw_live_timer = live_ticker(0);
     // Nada foi enviado **nesta** conexão: o que a anterior mandou e a central
     // não confirmou sai de novo.
     let mut last_sent: u64 = 0;
@@ -334,6 +356,37 @@ pub async fn run_with_shutdown(
                                 Body::Response { outcome: Outcome::Ok { value: Value::Null } },
                             ),
                         );
+                    }
+                    Body::Request { command: Command::SetFirewallLive { interval_ms }, .. } => {
+                        if interval_ms > 0 && !firewall_read_allowed {
+                            send_control_nonblocking(
+                                &envelopes,
+                                Envelope::reply(
+                                    envelope.id,
+                                    Body::Response {
+                                        outcome: Outcome::Err {
+                                            error: RemoteError::new(
+                                                ErrorCode::Forbidden,
+                                                "A política deste host não libera a permissão 'firewall_read'",
+                                            ),
+                                        },
+                                    },
+                                ),
+                            );
+                        } else {
+                            fw_live_interval = interval_ms;
+                            fw_live_timer = live_ticker(fw_live_interval);
+                            if fw_live_interval == 0 {
+                                fw_live.stop();
+                            }
+                            send_control_nonblocking(
+                                &envelopes,
+                                Envelope::reply(
+                                    envelope.id,
+                                    Body::Response { outcome: Outcome::Ok { value: Value::Null } },
+                                ),
+                            );
+                        }
                     }
                     Body::Request { deadline_ms, command } => {
                         let token = CancellationToken::new();
@@ -404,6 +457,12 @@ pub async fn run_with_shutdown(
             () = live.finished() => {
                 live.collected(live_interval > 0);
             }
+            _ = fw_live_timer.tick(), if fw_live_interval > 0 => {
+                fw_live.request(fw_live_interval);
+            }
+            () = fw_live.finished() => {
+                fw_live.collected();
+            }
             () = deps.outbox.pushed() => {
                 last_sent = send_deliveries(&deps.outbox, &envelopes, last_sent);
             }
@@ -419,6 +478,7 @@ pub async fn run_with_shutdown(
         token.cancel();
     }
     live.stop();
+    fw_live.stop();
     drop(tunnel_routes);
     drop(tunnel_out);
     drop(envelopes);
@@ -544,6 +604,63 @@ async fn publish_live(
                 },
             }))
             .await;
+    }
+}
+
+/// Publicador não-bloqueante de amostras ao vivo do firewall (`SetFirewallLive`).
+/// Igual ao [`LivePublisher`]: roda fora do `select!` para nunca atrasar pedidos
+/// de controle, com no máximo uma coleta em voo por vez.
+struct FirewallLivePublisher {
+    deps: SessionDeps,
+    envelopes: mpsc::Sender<Envelope>,
+    running: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl FirewallLivePublisher {
+    const fn new(deps: SessionDeps, envelopes: mpsc::Sender<Envelope>) -> Self {
+        Self {
+            deps,
+            envelopes,
+            running: None,
+        }
+    }
+
+    fn request(&mut self, interval_ms: u64) {
+        if self.running.is_some() {
+            return;
+        }
+        let deps = self.deps.clone();
+        let envelopes = self.envelopes.clone();
+        self.running = Some(tokio::spawn(async move {
+            if let Some(sample) = deps.live.firewall_live(interval_ms).await {
+                let _ = envelopes
+                    .send(Envelope::new(Body::Event {
+                        event: AgentEvent::FirewallTrafficLive {
+                            snapshot: Box::new(sample),
+                        },
+                    }))
+                    .await;
+            }
+        }));
+    }
+
+    async fn finished(&mut self) {
+        match self.running.as_mut() {
+            Some(handle) => {
+                let _ = handle.await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    fn collected(&mut self) {
+        self.running = None;
+    }
+
+    fn stop(&mut self) {
+        if let Some(handle) = self.running.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -880,6 +997,14 @@ impl super::sampler::RollupSink for OutboxSink {
         self.0
             .push(AgentEvent::MetricsRollup {
                 rollup: Box::new(rollup),
+            })
+            .await;
+    }
+
+    async fn accept_firewall(&self, payload: FirewallTrafficRollupPayload) {
+        self.0
+            .push(AgentEvent::FirewallTrafficRollup {
+                rollup: Box::new(payload),
             })
             .await;
     }
@@ -1671,6 +1796,165 @@ mod tests {
                 outcome: Outcome::Ok { .. }
             })
         ));
+
+        drop(to_agent);
+        let _ = tokio::time::timeout(Duration::from_secs(2), agent).await;
+    }
+
+    struct CountingFirewallLive(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl LiveSource for CountingFirewallLive {
+        async fn live(&self) -> Option<DockerLiveSnapshot> {
+            None
+        }
+
+        async fn inventory(&self) -> Option<DockerInventorySnapshot> {
+            None
+        }
+
+        async fn firewall_live(&self, interval_ms: u64) -> Option<FirewallTrafficLiveSample> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(FirewallTrafficLiveSample {
+                collected_at: chrono::Utc::now(),
+                interval_ms,
+                conntrack_count: 1,
+                conntrack_max: 65536,
+                conntrack_accounting: true,
+                flows: Vec::new(),
+                rule_counters: Vec::new(),
+                dropped_packets: 0,
+                rejected_packets: 0,
+                syn_packets: 0,
+                udp_packets: 0,
+                icmp_packets: 0,
+                invalid_packets: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn set_firewall_live_recusa_sem_permissao_e_aceita_com_firewall_read() {
+        // 1. Sem `firewall_read` (política padrão): recusa com `Forbidden` e não coleta.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (to_agent, incoming) = mpsc::channel(16);
+        let (outgoing, mut from_agent) = mpsc::channel(16);
+        let deps = SessionDeps {
+            executor: Arc::new(ListsNothing),
+            outbox: Arc::new(Outbox::in_memory(10)),
+            live: Arc::new(CountingFirewallLive(calls.clone())),
+            tunnels: Arc::new(NoTunnels),
+        };
+        let agent = tokio::spawn(run(deps, hello(), incoming, outgoing));
+
+        from_agent.recv().await.expect("hello");
+        to_agent
+            .send(text(&Envelope::new(Body::Welcome(Welcome {
+                probe_id: 1,
+                name: "srv".into(),
+                live_interval_ms: 0,
+            }))))
+            .await
+            .expect("welcome");
+
+        let req = Envelope::new(Body::Request {
+            deadline_ms: 5_000,
+            command: Command::SetFirewallLive { interval_ms: 500 },
+        });
+        to_agent.send(text(&req)).await.expect("set_fw_live");
+        let reply = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(WireFrame::Text(raw)) = from_agent.recv().await {
+                let env = Envelope::decode(&raw).expect("quadro");
+                if env.id == req.id {
+                    return Some(env.body);
+                }
+            }
+            None
+        })
+        .await
+        .expect("resposta");
+        assert!(matches!(
+            reply,
+            Some(Body::Response {
+                outcome: Outcome::Err { error }
+            }) if error.code == ErrorCode::Forbidden
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "sem firewall_read nunca pode acionar firewall_live"
+        );
+        drop(to_agent);
+        let _ = tokio::time::timeout(Duration::from_secs(2), agent).await;
+
+        // 2. Com `firewall_read` em `AGENT_ALLOW`: aceita e publica `FirewallTrafficLive`.
+        let calls_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (to_agent, incoming) = mpsc::channel(16);
+        let (outgoing, mut from_agent) = mpsc::channel(16);
+        let mut allowed_hello = hello();
+        allowed_hello.policy.push(Permission::FirewallRead);
+        let deps_ok = SessionDeps {
+            executor: Arc::new(ListsNothing),
+            outbox: Arc::new(Outbox::in_memory(10)),
+            live: Arc::new(CountingFirewallLive(calls_ok.clone())),
+            tunnels: Arc::new(NoTunnels),
+        };
+        let agent = tokio::spawn(run(deps_ok, allowed_hello, incoming, outgoing));
+
+        from_agent.recv().await.expect("hello");
+        to_agent
+            .send(text(&Envelope::new(Body::Welcome(Welcome {
+                probe_id: 1,
+                name: "srv".into(),
+                live_interval_ms: 0,
+            }))))
+            .await
+            .expect("welcome");
+
+        let req_ok = Envelope::new(Body::Request {
+            deadline_ms: 5_000,
+            command: Command::SetFirewallLive { interval_ms: 500 },
+        });
+        to_agent.send(text(&req_ok)).await.expect("set_fw_live ok");
+
+        let mut got_ok = false;
+        let mut got_live_event = false;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(WireFrame::Text(raw)) = from_agent.recv().await {
+                let env = Envelope::decode(&raw).expect("quadro");
+                if env.id == req_ok.id
+                    && matches!(
+                        env.body,
+                        Body::Response {
+                            outcome: Outcome::Ok { .. }
+                        }
+                    )
+                {
+                    got_ok = true;
+                } else if matches!(
+                    env.body,
+                    Body::Event {
+                        event: AgentEvent::FirewallTrafficLive { .. }
+                    }
+                ) {
+                    got_live_event = true;
+                }
+                if got_ok && got_live_event {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            got_ok,
+            "SetFirewallLive deveria ser aceito com firewall_read"
+        );
+        assert!(
+            got_live_event,
+            "deveria emitir AgentEvent::FirewallTrafficLive"
+        );
+        assert!(calls_ok.load(std::sync::atomic::Ordering::SeqCst) >= 1);
 
         drop(to_agent);
         let _ = tokio::time::timeout(Duration::from_secs(2), agent).await;

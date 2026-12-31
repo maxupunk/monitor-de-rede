@@ -28,6 +28,7 @@ const List<String> _bitRateUnits = <String>[
   'Gbps',
   'Tbps',
 ];
+const List<String> _packetRateUnits = <String>['pps', 'kpps', 'Mpps', 'Gpps'];
 
 enum SpeedUnit { auto, kbps, mbps, gbps }
 
@@ -110,6 +111,17 @@ String formatBps(num? value, {int fractionDigits = 2, String? fallback}) {
     value,
     1000,
     _bitRateUnits,
+    fractionDigits: fractionDigits,
+    fallback: fallback,
+  );
+}
+
+/// Taxa de pacotes por segundo em base 1000: `1250` → `"1.3 kpps"`.
+String formatPps(num? value, {int fractionDigits = 1, String? fallback}) {
+  return _formatScaled(
+    value,
+    1000,
+    _packetRateUnits,
     fractionDigits: fractionDigits,
     fallback: fallback,
   );

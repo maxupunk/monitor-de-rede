@@ -28,6 +28,8 @@ const Set<String> _backendPermissions = <String>{
   'runner',
   'runner_native',
   'cleanup',
+  'firewall_read',
+  'firewall',
 };
 
 class _RecordingAdapter implements HttpClientAdapter {

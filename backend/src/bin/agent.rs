@@ -97,9 +97,15 @@ fn run_agent_blocking(shutdown: CancellationToken, service_mode: bool) -> Servic
             ping: Some(PingClientCell::open()),
             checkers: registries::agent_monitor_checkers(),
         };
+        let (firewall_handler, firewall) = registries::agent_firewall_components(&config.state_dir);
         let host = AgentHost {
-            handlers: registries::agent_command_handlers(&deps, DeviceNetworks::from_env()),
+            handlers: registries::agent_command_handlers_with_firewall(
+                &deps,
+                DeviceNetworks::from_env(),
+                firewall_handler,
+            ),
             docker: registries::agent_host_docker(),
+            firewall,
             deps,
         };
         if !service_mode {

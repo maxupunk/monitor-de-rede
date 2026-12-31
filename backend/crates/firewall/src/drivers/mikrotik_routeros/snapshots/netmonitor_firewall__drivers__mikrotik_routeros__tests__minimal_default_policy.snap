@@ -1,0 +1,93 @@
+---
+source: crates/firewall/src/drivers/mikrotik_routeros/tests.rs
+expression: script
+---
+# Gerado pelo NetMonitor FirewallDriver (MikrotikRouterOs)
+# Schema: 1 | Escopo: gerenciado por tag comment="nm:*" (regras manuais preservadas)
+
+# 1. Zonas via /interface/list
+:if ([:len [/interface/list/find name="nm-z-wan"]] = 0) do={ /interface/list/add name="nm-z-wan" comment="nm:zone:wan" }
+/interface/list/member/remove [find list="nm-z-wan" comment="nm:zone:wan"]
+/interface/list/member/add list="nm-z-wan" interface="ether1" comment="nm:zone:wan"
+
+# 2. Address-lists (gerencia anti-lockout + grupos canonicos)
+/ip/firewall/address-list/remove [find list="nm-mgmt-guard" comment~"^nm:"]
+/ip/firewall/address-list/add list="nm-mgmt-guard" address="10.8.0.0/24" comment="nm:guard:cidr"
+/ip/firewall/address-list/add list="nm-mgmt-guard" address="10.8.0.1/32" comment="nm:guard:cidr"
+/ip/firewall/address-list/add list="nm-mgmt-guard" address="192.168.88.0/24" comment="nm:guard:cidr"
+
+# 3. Protecao rapida em /ip/firewall/raw (antes do conntrack; ancora por ID interno)
+:local rawAnchor ([/ip/firewall/raw/find]->0);
+:if ([:len $rawAnchor] > 0) do={
+    /ip/firewall/raw/add chain=prerouting in-interface="wg-netmonitor" action=accept comment="nm-next:00000000:guard:raw_vpn_wg-netmonitor" place-before=$rawAnchor
+    /ip/firewall/raw/add chain=prerouting src-address-list="nm-mgmt-guard" action=accept comment="nm-next:00000000:guard:raw_mgmt_in" place-before=$rawAnchor
+    /ip/firewall/raw/add chain=prerouting dst-address-list="nm-mgmt-guard" action=accept comment="nm-next:00000000:guard:raw_mgmt_out" place-before=$rawAnchor
+    /ip/firewall/raw/add chain=prerouting src-address-list="nm-quick-block" limit=30/1m,10:packet action=log log-prefix="NM_FW:qblock00:drop " comment="nm-next:00000000:log:quick_block_in_v4" place-before=$rawAnchor
+    /ip/firewall/raw/add chain=prerouting src-address-list="nm-quick-block" action=drop comment="nm-next:00000000:quick_block:raw_in_v4" place-before=$rawAnchor
+    /ip/firewall/raw/add chain=prerouting dst-address-list="nm-quick-block-egress" limit=30/1m,10:packet action=log log-prefix="NM_FW:qblock00:drop " comment="nm-next:00000000:log:quick_block_out_v4" place-before=$rawAnchor
+    /ip/firewall/raw/add chain=prerouting dst-address-list="nm-quick-block-egress" action=drop comment="nm-next:00000000:quick_block:raw_out_v4" place-before=$rawAnchor
+} else={
+    /ip/firewall/raw/add chain=prerouting in-interface="wg-netmonitor" action=accept comment="nm-next:00000000:guard:raw_vpn_wg-netmonitor"
+    /ip/firewall/raw/add chain=prerouting src-address-list="nm-mgmt-guard" action=accept comment="nm-next:00000000:guard:raw_mgmt_in"
+    /ip/firewall/raw/add chain=prerouting dst-address-list="nm-mgmt-guard" action=accept comment="nm-next:00000000:guard:raw_mgmt_out"
+    /ip/firewall/raw/add chain=prerouting src-address-list="nm-quick-block" limit=30/1m,10:packet action=log log-prefix="NM_FW:qblock00:drop " comment="nm-next:00000000:log:quick_block_in_v4"
+    /ip/firewall/raw/add chain=prerouting src-address-list="nm-quick-block" action=drop comment="nm-next:00000000:quick_block:raw_in_v4"
+    /ip/firewall/raw/add chain=prerouting dst-address-list="nm-quick-block-egress" limit=30/1m,10:packet action=log log-prefix="NM_FW:qblock00:drop " comment="nm-next:00000000:log:quick_block_out_v4"
+    /ip/firewall/raw/add chain=prerouting dst-address-list="nm-quick-block-egress" action=drop comment="nm-next:00000000:quick_block:raw_out_v4"
+}
+
+# 4. Regras de filtro (/ip/firewall/filter) — ancora por ID interno
+:local fltAnchor ([/ip/firewall/filter/find]->0);
+:if ([:len $fltAnchor] > 0) do={
+    /ip/firewall/filter/add chain=input connection-state=established,related,untracked action=accept comment="nm-next:00000000:guard:established" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=input src-address-list="nm-mgmt-guard" protocol=tcp dst-port="22" action=accept comment="nm-next:00000000:guard:ssh" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=input in-interface="wg-netmonitor" action=accept comment="nm-next:00000000:guard:vpn:wg-netmonitor" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=forward connection-state=established,related,untracked action=accept comment="nm-next:00000000:default:fwd_established" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=input connection-state=invalid action=drop comment="nm-next:00000000:default:drop_invalid_in" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=forward connection-state=invalid action=drop comment="nm-next:00000000:default:drop_invalid_fwd" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=input protocol=tcp tcp-flags=syn connection-state=new action=jump jump-target="nm-syn-flood" comment="nm-next:00000000:default:syn_flood_jump" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=nm-syn-flood limit=25/1s,50:packet action=return comment="nm-next:00000000:default:syn_flood_ok" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=nm-syn-flood action=drop comment="nm-next:00000000:default:syn_flood_drop" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=input in-interface-list="nm-z-wan" action=drop comment="nm-next:00000000:zone:wan:input_policy" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=forward in-interface-list="nm-z-wan" action=drop comment="nm-next:00000000:zone:wan:forward_policy" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=input action=drop comment="nm-next:00000000:default:input" place-before=$fltAnchor
+    /ip/firewall/filter/add chain=forward action=drop comment="nm-next:00000000:default:forward" place-before=$fltAnchor
+} else={
+    /ip/firewall/filter/add chain=input connection-state=established,related,untracked action=accept comment="nm-next:00000000:guard:established"
+    /ip/firewall/filter/add chain=input src-address-list="nm-mgmt-guard" protocol=tcp dst-port="22" action=accept comment="nm-next:00000000:guard:ssh"
+    /ip/firewall/filter/add chain=input in-interface="wg-netmonitor" action=accept comment="nm-next:00000000:guard:vpn:wg-netmonitor"
+    /ip/firewall/filter/add chain=forward connection-state=established,related,untracked action=accept comment="nm-next:00000000:default:fwd_established"
+    /ip/firewall/filter/add chain=input connection-state=invalid action=drop comment="nm-next:00000000:default:drop_invalid_in"
+    /ip/firewall/filter/add chain=forward connection-state=invalid action=drop comment="nm-next:00000000:default:drop_invalid_fwd"
+    /ip/firewall/filter/add chain=input protocol=tcp tcp-flags=syn connection-state=new action=jump jump-target="nm-syn-flood" comment="nm-next:00000000:default:syn_flood_jump"
+    /ip/firewall/filter/add chain=nm-syn-flood limit=25/1s,50:packet action=return comment="nm-next:00000000:default:syn_flood_ok"
+    /ip/firewall/filter/add chain=nm-syn-flood action=drop comment="nm-next:00000000:default:syn_flood_drop"
+    /ip/firewall/filter/add chain=input in-interface-list="nm-z-wan" action=drop comment="nm-next:00000000:zone:wan:input_policy"
+    /ip/firewall/filter/add chain=forward in-interface-list="nm-z-wan" action=drop comment="nm-next:00000000:zone:wan:forward_policy"
+    /ip/firewall/filter/add chain=input action=drop comment="nm-next:00000000:default:input"
+    /ip/firewall/filter/add chain=forward action=drop comment="nm-next:00000000:default:forward"
+}
+
+# 5. NAT (/ip/firewall/nat)
+:local natAnchor ([/ip/firewall/nat/find]->0);
+:if ([:len $natAnchor] > 0) do={
+    /ip/firewall/nat/add chain=srcnat out-interface-list="nm-z-wan" action=masquerade comment="nm-next:00000000:zone:wan:masquerade" place-before=$natAnchor
+} else={
+    /ip/firewall/nat/add chain=srcnat out-interface-list="nm-z-wan" action=masquerade comment="nm-next:00000000:zone:wan:masquerade"
+}
+
+# 7. Troca limpa: remove nm:* antigas, promove nm-next e fixa ManagementGuard no topo
+/ip/firewall/raw/remove [find comment~"^nm:"]
+/ip/firewall/filter/remove [find comment~"^nm:"]
+/ip/firewall/nat/remove [find comment~"^nm:"]
+/ip/firewall/mangle/remove [find comment~"^nm:"]
+:foreach r in=[/ip/firewall/raw/find comment~"^nm-next:00000000:"] do={ :local c [/ip/firewall/raw/get $r comment]; /ip/firewall/raw/set $r comment=("nm:" . [:pick $c 17 [:len $c]]); }
+:foreach r in=[/ip/firewall/filter/find comment~"^nm-next:00000000:"] do={ :local c [/ip/firewall/filter/get $r comment]; /ip/firewall/filter/set $r comment=("nm:" . [:pick $c 17 [:len $c]]); }
+:foreach r in=[/ip/firewall/nat/find comment~"^nm-next:00000000:"] do={ :local c [/ip/firewall/nat/get $r comment]; /ip/firewall/nat/set $r comment=("nm:" . [:pick $c 17 [:len $c]]); }
+:foreach r in=[/ip/firewall/mangle/find comment~"^nm-next:00000000:"] do={ :local c [/ip/firewall/mangle/get $r comment]; /ip/firewall/mangle/set $r comment=("nm:" . [:pick $c 17 [:len $c]]); }
+/ip/firewall/raw/move [find comment="nm:guard:raw_mgmt_out"] destination=0
+/ip/firewall/raw/move [find comment="nm:guard:raw_mgmt_in"] destination=0
+/ip/firewall/raw/move [find comment="nm:guard:raw_vpn_wg-netmonitor"] destination=0
+/ip/firewall/filter/move [find comment="nm:guard:vpn:wg-netmonitor"] destination=0
+/ip/firewall/filter/move [find comment="nm:guard:ssh"] destination=0
+/ip/firewall/filter/move [find comment="nm:guard:established"] destination=0

@@ -13,7 +13,7 @@ use netmonitor_assistant::{
 use netmonitor_core::{
     agents::{
         command::{AgentCommandDispatchers, AgentCommandHandler, AgentCommandHandlers},
-        host::HostDocker,
+        host::{HostDocker, HostFirewall},
         targets::DeviceNetworks,
     },
     ai::tools::AiToolHandler,
@@ -177,6 +177,49 @@ pub fn servers_central() -> netmonitor_servers::central::Central {
     netmonitor_servers::central::Central::new(Arc::new(ServersCentral))
 }
 
+/// O que o módulo Firewall pede ao resto da central (ADR 017 / ADR 036):
+/// motor de alertas, fechamento de escopo, criação dos 8 templates padrão e
+/// canais de notificação.
+struct FirewallCentral;
+
+#[async_trait]
+impl netmonitor_firewall::central::CentralServices for FirewallCentral {
+    async fn evaluate_alert(
+        &self,
+        ctx: &AppContext,
+        context: &AlertEvaluationContext,
+    ) -> AppResult<()> {
+        alert_manager::evaluate(ctx, context).await
+    }
+
+    async fn close_alert_scope(
+        &self,
+        ctx: &AppContext,
+        scope_key: &str,
+        reason: &str,
+    ) -> AppResult<usize> {
+        alert_recovery::close_scope(ctx, scope_key, reason).await
+    }
+
+    async fn ensure_firewall_alert_defaults(&self, db: &DatabaseConnection) -> AppResult<()> {
+        alert_catalog::once::ensure_firewall_defaults(db)
+            .await
+            .map(|_| ())
+    }
+
+    async fn notify(&self, ctx: &AppContext, message: &NotificationMessage) {
+        NotificationService::with_default_channels()
+            .notify(ctx, message)
+            .await;
+    }
+}
+
+/// Os serviços da central para o módulo Firewall, para o `shared_store`.
+#[must_use]
+pub fn firewall_central() -> netmonitor_firewall::central::Central {
+    netmonitor_firewall::central::Central::new(Arc::new(FirewallCentral))
+}
+
 /// O que a área Rede pede ao resto da central: o motor de alertas, os
 /// endereços da central, a identificação de dispositivo, a porta publicada
 /// da API e a IA.
@@ -311,13 +354,28 @@ impl network::CentralServices for NetworkCentral {
 
 /// Os comandos das áreas no host do agente (ADR 017, `AgentCommandHandler`):
 /// o Docker (compose incluído), de Servidores; descoberta, acesso a
-/// equipamento e vazão, da Rede. A política local (`AGENT_ALLOW`) continua
-/// no executor, antes deles.
+/// equipamento e vazão, da Rede; firewall (`nftables`/`conntrack`), do módulo
+/// Firewall. A política local (`AGENT_ALLOW`) continua no executor, antes deles.
 #[must_use]
 pub fn agent_command_handlers(deps: &CheckDeps, networks: DeviceNetworks) -> AgentCommandHandlers {
+    let (firewall_handler, _) =
+        agent_firewall_components(&std::env::temp_dir().join("netmonitor-agent-fw"));
+    agent_command_handlers_with_firewall(deps, networks, firewall_handler)
+}
+
+/// Como [`agent_command_handlers`], mas reaproveitando o handler de firewall
+/// construído junto do [`HostFirewall`] em [`agent_firewall_components`] para
+/// compartilhar o mesmo runtime (`pending.json` / `commit-confirm`, ADR 036).
+#[must_use]
+pub fn agent_command_handlers_with_firewall(
+    deps: &CheckDeps,
+    networks: DeviceNetworks,
+    firewall_handler: Arc<dyn AgentCommandHandler>,
+) -> AgentCommandHandlers {
     let mut handlers: Vec<Arc<dyn AgentCommandHandler>> = vec![
         Arc::new(netmonitor_servers::agent_host::DockerCommands::default()),
         Arc::new(netmonitor_servers::agent_host::NativeRunnerCommands::new()),
+        firewall_handler,
     ];
     handlers.extend(netmonitor_network::agent_commands::handlers(
         deps.clone(),
@@ -341,6 +399,15 @@ pub fn agent_host_docker() -> Arc<dyn HostDocker> {
     Arc::new(netmonitor_servers::agent_host::LocalHostDocker)
 }
 
+/// Handler de comandos e coletor [`HostFirewall`] compartilhando o mesmo
+/// runtime de estado em `state_dir` (`nftables` / `conntrack`, ADR 036).
+#[must_use]
+pub fn agent_firewall_components(
+    state_dir: &std::path::Path,
+) -> (Arc<dyn AgentCommandHandler>, Arc<dyn HostFirewall>) {
+    netmonitor_firewall::agent::agent_components(state_dir)
+}
+
 /// O registry de imagens da central (ADR 022), como o deploy o vê: o
 /// submódulo implementa o contrato que a base de Servidores declara.
 #[must_use]
@@ -361,12 +428,18 @@ pub fn install_id_keyed_memories(ctx: &AppContext) {
         alerts::AlertMemory, monitoring::ip_reconciliation::MacLearnCooldown,
     };
 
+    // Instalada antes em `process_deps::install` para que `DetectionEngine` e
+    // `FirewallTrafficService` anexem suas sub-memórias na mesma instância
+    // registrada em `IdKeyedMemories` (mesmo padrão do `FdbCoordinator`).
+    let firewall_memory = netmonitor_firewall::memory::FirewallMemory::from_context(ctx);
+
     let memories: Vec<Arc<dyn IdKeyedMemory>> = vec![
         Arc::new(AlertMemory::install(ctx)),
         Arc::new(MacLearnCooldown::install(ctx)),
         Arc::new(netmonitor_nucleo::services::agents::delivery::DeliveryLedger::install(ctx)),
         Arc::new(DeviceCadence::install(ctx)),
         Arc::new(netmonitor_nucleo::services::syslog::SyslogMemory::new(ctx)),
+        Arc::new(firewall_memory),
         // Instalado antes, com o worker de resolução da topologia.
         Arc::new(FdbCoordinator::from_context(ctx)),
         Arc::new(netmonitor_servers::deploys::live::LiveExecutions::install(
@@ -408,6 +481,7 @@ pub fn area_routines(store: &Arc<SharedStore>) -> AreaRoutines {
     routines.extend(netmonitor_network_link_tests::routines::routines());
     routines.extend(netmonitor_vpn::routines::routines());
     routines.extend(netmonitor_servers_registry::retention::routines());
+    routines.extend(netmonitor_firewall::routines());
     let mut retention = netmonitor_nucleo::services::maintenance::history_retention::retention(
         Arc::downgrade(store),
     );
@@ -415,6 +489,7 @@ pub fn area_routines(store: &Arc<SharedStore>) -> AreaRoutines {
     retention.extend(netmonitor_network::routines::retention());
     retention.extend(netmonitor_network_link_tests::routines::retention());
     retention.extend(netmonitor_network_wifi::routines::retention());
+    retention.extend(netmonitor_firewall::retention_jobs());
     AreaRoutines::new(routines, retention)
 }
 
@@ -426,12 +501,18 @@ pub fn monitor_groups() -> MonitorGroups {
 }
 
 /// O lado central dos comandos das áreas (ADR 017): o despacho das
-/// varreduras pendentes aos agentes conectados.
+/// varreduras pendentes aos agentes conectados e a recepção de tráfego do
+/// firewall (live/rollup).
 #[must_use]
-pub fn agent_command_dispatchers() -> AgentCommandDispatchers {
-    AgentCommandDispatchers::new(vec![Arc::new(
-        netmonitor_network::discovery::remote::DiscoveryDispatch,
-    )])
+pub fn agent_command_dispatchers(ctx: &AppContext) -> AgentCommandDispatchers {
+    let mut dispatchers: Vec<Arc<dyn netmonitor_core::agents::command::AgentCommandDispatcher>> =
+        vec![Arc::new(
+            netmonitor_network::discovery::remote::DiscoveryDispatch,
+        )];
+    if let Some(traffic) = netmonitor_firewall::traffic::FirewallTrafficService::from_context(ctx) {
+        dispatchers.push(traffic.agent_dispatcher());
+    }
+    AgentCommandDispatchers::new(dispatchers)
 }
 
 /// Os serviços da central para a Rede, para o `shared_store`.
@@ -462,7 +543,7 @@ pub fn classifier() -> Arc<dyn Classifier> {
 pub fn ai_tool_catalog() -> Vec<Box<dyn AiToolHandler>> {
     use netmonitor_servers::ai_tools as docker;
 
-    vec![
+    let mut tools: Vec<Box<dyn AiToolHandler>> = vec![
         Box::new(inventory::SystemSummary),
         Box::new(inventory::ListDevices),
         Box::new(inventory::DeviceDetail),
@@ -540,7 +621,9 @@ pub fn ai_tool_catalog() -> Vec<Box<dyn AiToolHandler>> {
         Box::new(dashboard::GetDashboardLayout),
         Box::new(dashboard::UpdateDashboardLayout),
         Box::new(ask::AskUser),
-    ]
+    ];
+    tools.extend(netmonitor_firewall::ai_tools());
+    tools
 }
 
 /// Instala o catálogo de ferramentas no núcleo. Idempotente: o primeiro

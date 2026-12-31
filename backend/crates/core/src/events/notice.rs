@@ -57,6 +57,18 @@ pub enum Notice {
     /// todos os itens"): quem recebe esquece as memórias chaveadas por id
     /// (ADR 028).
     MemoryReset { origin: String },
+    /// Um processo informa que há assinante SSE com um interesse ativo (ex.:
+    /// `firewall_traffic`) para o líder coordenar coleta única (ADR 025 / ADR 036).
+    InterestActive {
+        origin: String,
+        interest: String,
+        active: bool,
+        #[serde(rename = "ttlSecs")]
+        ttl_secs: u64,
+    },
+    /// O líder atualizou os feeds de reputação do firewall (ADR 036): os demais
+    /// processos recarregam o índice em memória.
+    ReputationReloaded { origin: String },
 }
 
 impl Notice {
@@ -67,7 +79,9 @@ impl Notice {
             | Self::Snapshot { origin, .. }
             | Self::Forget { origin, .. }
             | Self::Resync { origin }
-            | Self::MemoryReset { origin } => origin,
+            | Self::MemoryReset { origin }
+            | Self::InterestActive { origin, .. }
+            | Self::ReputationReloaded { origin } => origin,
         }
     }
 

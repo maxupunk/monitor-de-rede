@@ -15,6 +15,7 @@
 
 pub mod device_io;
 pub mod docker;
+pub mod firewall;
 pub mod monitoring;
 pub mod policy;
 pub mod probes;

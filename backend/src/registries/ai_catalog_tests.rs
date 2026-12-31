@@ -392,10 +392,15 @@ async fn exporta_o_contrato_do_chat() {
 }
 
 /// O que toda pergunta de verdade paga em cada rodada, antes de qualquer
-/// dado: o system prompt e o núcleo de ferramentas. Medido em 3.055
-/// tokens (era 3.044, 3.028, 3.021, 3.038, depois 2.795, 2.589, 2.675, 2.727 e 2.970). Subir o teto é
+/// dado: o system prompt e o núcleo de ferramentas. Medido em 3.139
+/// tokens (era 3.055, 3.044, 3.028, 3.021, 3.038, depois 2.795, 2.589, 2.675, 2.727 e 2.970). Subir o teto é
 /// decisão, não acidente: cada token a mais aqui se paga em toda rodada de
-/// toda pergunta. Última subida (3.045 → 3.060): `get_ci_runners` e
+/// toda pergunta. Última subida (3.060 → 3.150): grupo `firewall` no
+/// `load_tools` e suas 7 ferramentas (`get_firewall_overview`,
+/// `get_firewall_rules`, `get_firewall_traffic_summary`, `get_firewall_threats`,
+/// `get_firewall_hourly_pattern`, `plan_firewall_change`,
+/// `apply_firewall_quick_block` — firewall multi-servidor, ADR 036), ~84 tokens.
+/// Antes (3.045 → 3.060): `get_ci_runners` e
 /// `ci_runner_action` na linha do grupo `docker` (diagnóstico e configuração
 /// de runners do GitHub pela IA/MCP, ADR 029 — decisão do produto em
 /// 2026-12-18), ~11 tokens. Antes (3.035 → 3.045): `get_docker_transfers` e
@@ -423,7 +428,7 @@ async fn exporta_o_contrato_do_chat() {
 /// (2.650 → 2.700): o grupo `audit` e a `list_plugin_apps`, ~25 tokens.
 #[test]
 fn custo_fixo_por_rodada_cabe_no_orcamento() {
-    const BUDGET: u64 = 3_060;
+    const BUDGET: u64 = 3_150;
     install_dashboard_widgets();
     install_ai_tools();
     let settings = AiSettings {

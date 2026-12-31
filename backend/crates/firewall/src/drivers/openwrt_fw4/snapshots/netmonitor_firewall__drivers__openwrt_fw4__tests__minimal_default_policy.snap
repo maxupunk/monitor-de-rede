@@ -1,0 +1,112 @@
+---
+source: crates/firewall/src/drivers/openwrt_fw4/tests.rs
+expression: main_uci_artifact(&plan)
+---
+# Gerado pelo NetMonitor FirewallDriver (OpenwrtFw4)
+set firewall.nm_defaults=defaults
+set firewall.nm_defaults.disable_ipv6='0'
+set firewall.nm_defaults.drop_invalid='1'
+set firewall.nm_defaults.forward='DROP'
+set firewall.nm_defaults.input='DROP'
+set firewall.nm_defaults.output='ACCEPT'
+set firewall.nm_defaults.synflood_protect='1'
+
+set firewall.nm_qb_in_v4=ipset
+set firewall.nm_qb_in_v4.family='ipv4'
+set firewall.nm_qb_in_v4.loadfile='/etc/netmonitor/fw-qb-in-v4.txt'
+set firewall.nm_qb_in_v4.name='nm_qb_in_v4'
+set firewall.nm_qb_in_v4.timeout='86400'
+delete firewall.nm_qb_in_v4.match
+add_list firewall.nm_qb_in_v4.match='src_ip'
+
+set firewall.nm_qb_out_v4=ipset
+set firewall.nm_qb_out_v4.family='ipv4'
+set firewall.nm_qb_out_v4.loadfile='/etc/netmonitor/fw-qb-out-v4.txt'
+set firewall.nm_qb_out_v4.name='nm_qb_out_v4'
+set firewall.nm_qb_out_v4.timeout='86400'
+delete firewall.nm_qb_out_v4.match
+add_list firewall.nm_qb_out_v4.match='dest_ip'
+
+set firewall.nm_qb_in_v6=ipset
+set firewall.nm_qb_in_v6.family='ipv6'
+set firewall.nm_qb_in_v6.loadfile='/etc/netmonitor/fw-qb-in-v6.txt'
+set firewall.nm_qb_in_v6.name='nm_qb_in_v6'
+set firewall.nm_qb_in_v6.timeout='86400'
+delete firewall.nm_qb_in_v6.match
+add_list firewall.nm_qb_in_v6.match='src_ip'
+
+set firewall.nm_qb_out_v6=ipset
+set firewall.nm_qb_out_v6.family='ipv6'
+set firewall.nm_qb_out_v6.loadfile='/etc/netmonitor/fw-qb-out-v6.txt'
+set firewall.nm_qb_out_v6.name='nm_qb_out_v6'
+set firewall.nm_qb_out_v6.timeout='86400'
+delete firewall.nm_qb_out_v6.match
+add_list firewall.nm_qb_out_v6.match='dest_ip'
+
+set firewall.nm_g_ssh=rule
+set firewall.nm_g_ssh.dest_port='22'
+set firewall.nm_g_ssh.enabled='1'
+set firewall.nm_g_ssh.name='nm:guard:ssh Acesso gerencia SSH'
+set firewall.nm_g_ssh.src='*'
+set firewall.nm_g_ssh.target='ACCEPT'
+delete firewall.nm_g_ssh.proto
+add_list firewall.nm_g_ssh.proto='tcp'
+delete firewall.nm_g_ssh.src_ip
+add_list firewall.nm_g_ssh.src_ip='10.8.0.0/24'
+add_list firewall.nm_g_ssh.src_ip='192.168.1.0/24'
+
+set firewall.nm_g_mgmt_out=rule
+set firewall.nm_g_mgmt_out.dest='wan'
+set firewall.nm_g_mgmt_out.enabled='1'
+set firewall.nm_g_mgmt_out.name='nm:guard:mgmt_out Saida gerencia central'
+set firewall.nm_g_mgmt_out.src='*'
+set firewall.nm_g_mgmt_out.target='ACCEPT'
+delete firewall.nm_g_mgmt_out.dest_ip
+add_list firewall.nm_g_mgmt_out.dest_ip='10.8.0.0/24'
+add_list firewall.nm_g_mgmt_out.dest_ip='192.168.1.0/24'
+
+set firewall.nm_r_qblock_in_v4=rule
+set firewall.nm_r_qblock_in_v4.enabled='1'
+set firewall.nm_r_qblock_in_v4.family='ipv4'
+set firewall.nm_r_qblock_in_v4.ipset='nm_qb_in_v4 src'
+set firewall.nm_r_qblock_in_v4.log='1'
+set firewall.nm_r_qblock_in_v4.log_limit='30/minute'
+set firewall.nm_r_qblock_in_v4.log_prefix='NM_FW:qblock00:drop '
+set firewall.nm_r_qblock_in_v4.name='nm:qblock00 Bloqueio rapido entrada IPv4'
+set firewall.nm_r_qblock_in_v4.src='wan'
+set firewall.nm_r_qblock_in_v4.target='DROP'
+
+set firewall.nm_r_qblock_out_v4=rule
+set firewall.nm_r_qblock_out_v4.dest='wan'
+set firewall.nm_r_qblock_out_v4.enabled='1'
+set firewall.nm_r_qblock_out_v4.family='ipv4'
+set firewall.nm_r_qblock_out_v4.ipset='nm_qb_out_v4 dest'
+set firewall.nm_r_qblock_out_v4.log='1'
+set firewall.nm_r_qblock_out_v4.log_limit='30/minute'
+set firewall.nm_r_qblock_out_v4.log_prefix='NM_FW:qblock00:drop '
+set firewall.nm_r_qblock_out_v4.name='nm:qblock00 Bloqueio rapido saida IPv4'
+set firewall.nm_r_qblock_out_v4.src='*'
+set firewall.nm_r_qblock_out_v4.target='DROP'
+
+set firewall.nm_r_qblock_in_v6=rule
+set firewall.nm_r_qblock_in_v6.enabled='1'
+set firewall.nm_r_qblock_in_v6.family='ipv6'
+set firewall.nm_r_qblock_in_v6.ipset='nm_qb_in_v6 src'
+set firewall.nm_r_qblock_in_v6.log='1'
+set firewall.nm_r_qblock_in_v6.log_limit='30/minute'
+set firewall.nm_r_qblock_in_v6.log_prefix='NM_FW:qblock00:drop '
+set firewall.nm_r_qblock_in_v6.name='nm:qblock00 Bloqueio rapido entrada IPv6'
+set firewall.nm_r_qblock_in_v6.src='wan'
+set firewall.nm_r_qblock_in_v6.target='DROP'
+
+set firewall.nm_r_qblock_out_v6=rule
+set firewall.nm_r_qblock_out_v6.dest='wan'
+set firewall.nm_r_qblock_out_v6.enabled='1'
+set firewall.nm_r_qblock_out_v6.family='ipv6'
+set firewall.nm_r_qblock_out_v6.ipset='nm_qb_out_v6 dest'
+set firewall.nm_r_qblock_out_v6.log='1'
+set firewall.nm_r_qblock_out_v6.log_limit='30/minute'
+set firewall.nm_r_qblock_out_v6.log_prefix='NM_FW:qblock00:drop '
+set firewall.nm_r_qblock_out_v6.name='nm:qblock00 Bloqueio rapido saida IPv6'
+set firewall.nm_r_qblock_out_v6.src='*'
+set firewall.nm_r_qblock_out_v6.target='DROP'

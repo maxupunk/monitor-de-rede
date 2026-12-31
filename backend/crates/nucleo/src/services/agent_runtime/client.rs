@@ -28,7 +28,10 @@ use tokio_tungstenite::tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 use netmonitor_core::{
-    agents::{command::AgentCommandHandlers, host::HostDocker},
+    agents::{
+        command::AgentCommandHandlers,
+        host::{HostDocker, HostFirewall, NoHostFirewall},
+    },
     shared::crypto::sha256_hex,
 };
 
@@ -59,6 +62,7 @@ pub struct AgentHost {
     pub deps: CheckDeps,
     pub handlers: AgentCommandHandlers,
     pub docker: Arc<dyn HostDocker>,
+    pub firewall: Arc<dyn HostFirewall>,
 }
 
 const TOKEN_HEADER: &str = "x-probe-token";
@@ -292,6 +296,17 @@ pub async fn run_until_shutdown(
         Outbox::open(config.outbox_path(), config.outbox_max)
             .with_legacy(config.legacy_outbox_path()),
     );
+    // Fronteira AGENTS.md §7: a política local (`AGENT_ALLOW`) é soberana.
+    // Sem `firewall_read` (ou `firewall`, que a implica), nenhum coletor
+    // live nem amostrador 1m de firewall é exposto ao runtime do agente.
+    let firewall: Arc<dyn HostFirewall> = if config
+        .policy
+        .allows(crate::services::agents::policy::Permission::FirewallRead)
+    {
+        host.firewall.clone()
+    } else {
+        Arc::new(NoHostFirewall)
+    };
     let deps = SessionDeps {
         executor: Arc::new(LocalExecutor::new(
             config.policy.clone(),
@@ -299,7 +314,10 @@ pub async fn run_until_shutdown(
             host.handlers,
         )),
         outbox: outbox.clone(),
-        live: Arc::new(HostLive(host.docker.clone())),
+        live: Arc::new(HostLive {
+            docker: host.docker.clone(),
+            firewall: firewall.clone(),
+        }),
         tunnels: Arc::new(
             LocalTunnelOpener::new(config.policy.clone(), config.database_targets.clone())
                 .with_docker(host.docker.clone()),
@@ -307,7 +325,8 @@ pub async fn run_until_shutdown(
     };
     let sampler_handle = if sampler::enabled() {
         Some(sampler::spawn_with_shutdown(
-            sampler::Sampler::new(HostMetricsReader::from_env(), host.docker.clone()),
+            sampler::Sampler::new(HostMetricsReader::from_env(), host.docker.clone())
+                .with_firewall(firewall),
             Arc::new(OutboxSink(outbox.clone())),
             shutdown.clone(),
         ))
@@ -325,6 +344,7 @@ pub async fn run_until_shutdown(
         })
     };
     host.docker.starting().await;
+    host.firewall.starting().await;
     let mut backoff = BACKOFF_MIN;
     let mut retried_reenroll = false;
     let mut last_update_try: Option<tokio::time::Instant> = None;

@@ -50,6 +50,13 @@ impl Role {
     pub const fn can_manage_plugins(self) -> bool {
         matches!(self, Self::Admin)
     }
+
+    /// Firewall altera regras de rede e bloqueios em servidores/roteadores —
+    /// mesma régua de segurança de Docker e Plugins (ADR 019 / ADR 036).
+    #[must_use]
+    pub const fn can_manage_firewall(self) -> bool {
+        matches!(self, Self::Admin)
+    }
 }
 
 impl FromStr for Role {

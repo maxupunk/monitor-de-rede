@@ -39,5 +39,6 @@ pub mod routines;
 pub mod schema;
 pub mod shared;
 pub mod storage;
+pub mod syslog;
 pub mod telemetry;
 pub mod vpn_probe;

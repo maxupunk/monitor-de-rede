@@ -102,10 +102,11 @@ pub enum AlertCategory {
     Logs,
     Wifi,
     Vulnerabilidades,
+    Firewall,
 }
 
 impl AlertCategory {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Disponibilidade,
         Self::Desempenho,
         Self::Servicos,
@@ -116,6 +117,7 @@ impl AlertCategory {
         Self::Logs,
         Self::Wifi,
         Self::Vulnerabilidades,
+        Self::Firewall,
     ];
 
     #[must_use]
@@ -131,6 +133,7 @@ impl AlertCategory {
             Self::Logs => "logs",
             Self::Wifi => "wifi",
             Self::Vulnerabilidades => "vulnerabilidades",
+            Self::Firewall => "firewall",
         }
     }
 
@@ -148,6 +151,7 @@ impl AlertCategory {
             Self::Logs => "Padrões no log (syslog)",
             Self::Wifi => "Aparelhos vigiados (Wi-Fi)",
             Self::Vulnerabilidades => "Vulnerabilidades nas imagens (CVE)",
+            Self::Firewall => "Firewall e segurança",
         }
     }
 
@@ -160,7 +164,8 @@ impl AlertCategory {
             | Self::Desempenho
             | Self::Servicos
             | Self::Saude
-            | Self::Logs => Area::Core,
+            | Self::Logs
+            | Self::Firewall => Area::Core,
             Self::Interfaces | Self::Equipamento | Self::Wifi => Area::Network,
             Self::Vpn => Area::Vpn,
             Self::Vulnerabilidades => Area::Servers,
@@ -928,6 +933,138 @@ pub fn all() -> Vec<AlertRuleTemplate> {
             inhibit_when_parent_down: false,
             recommended: false,
         },
+        // --- Firewall e segurança (ADR 036) ---------------------------------
+        //
+        // Fora do conjunto básico: entram automaticamente quando o primeiro
+        // alvo de firewall é cadastrado (`catalog::once::ensure_firewall_defaults`).
+        AlertRuleTemplate {
+            key: "fw_port_scan",
+            name: "Varredura de portas no firewall",
+            description: "Mesma origem tentou alcançar 20 ou mais portas distintas bloqueadas dentro da janela de detecção.",
+            category: AlertCategory::Firewall,
+            rule_type: "custom",
+            condition: json!({ "field": fields::FIREWALL_SCAN_PORTS, "operator": "gte", "value": 20 }),
+            severity: "warning",
+            duration_seconds: 0,
+            recovery_window_seconds: 300,
+            flap_threshold: 5,
+            flap_window_seconds: 900,
+            notification_cooldown_seconds: 900,
+            inhibit_when_parent_down: false,
+            recommended: false,
+        },
+        AlertRuleTemplate {
+            key: "fw_brute_force",
+            name: "Força bruta em serviço protegido",
+            description: "Sequência intensa de tentativas bloqueadas ou falhas de autenticação contra portas sensíveis (SSH, RDP, Web, VPN).",
+            category: AlertCategory::Firewall,
+            rule_type: "custom",
+            condition: json!({ "field": fields::FIREWALL_BRUTE_ATTEMPTS, "operator": "gte", "value": 15 }),
+            severity: "warning",
+            duration_seconds: 0,
+            recovery_window_seconds: 300,
+            flap_threshold: 5,
+            flap_window_seconds: 900,
+            notification_cooldown_seconds: 900,
+            inhibit_when_parent_down: false,
+            recommended: false,
+        },
+        AlertRuleTemplate {
+            key: "fw_flood_ddos",
+            name: "Pico de pacotes descartados (Flood / DDoS)",
+            description: "Taxa de pacotes descartados pelo firewall ultrapassou 500 pps ou a tabela conntrack aproximou-se da saturação.",
+            category: AlertCategory::Firewall,
+            rule_type: "custom",
+            condition: json!({ "field": fields::FIREWALL_FLOOD_PPS, "operator": "gte", "value": 500 }),
+            severity: "critical",
+            duration_seconds: 0,
+            recovery_window_seconds: 300,
+            flap_threshold: 5,
+            flap_window_seconds: 900,
+            notification_cooldown_seconds: 900,
+            inhibit_when_parent_down: false,
+            recommended: false,
+        },
+        AlertRuleTemplate {
+            key: "fw_unusual_destination",
+            name: "Tráfego com IP de reputação maliciosa",
+            description: "Conexão observada envolvendo um endereço listado nos feeds públicos de ameaças (Spamhaus, Feodo, FireHOL, Emerging Threats).",
+            category: AlertCategory::Firewall,
+            rule_type: "custom",
+            condition: json!({ "field": fields::FIREWALL_REPUTATION_HIT, "operator": "gte", "value": 1 }),
+            severity: "critical",
+            duration_seconds: 0,
+            recovery_window_seconds: 300,
+            flap_threshold: 5,
+            flap_window_seconds: 900,
+            notification_cooldown_seconds: 900,
+            inhibit_when_parent_down: false,
+            recommended: false,
+        },
+        AlertRuleTemplate {
+            key: "fw_hourly_baseline",
+            name: "Anomalia de volume de tráfego no firewall",
+            description: "O volume de tráfego ou descartes no firewall desviou mais de 3,5σ do padrão horário histórico do alvo.",
+            category: AlertCategory::Firewall,
+            rule_type: "custom",
+            condition: json!({ "field": fields::FIREWALL_BASELINE_Z_SCORE, "operator": "gte", "value": 3.5 }),
+            severity: "warning",
+            duration_seconds: 0,
+            recovery_window_seconds: 300,
+            flap_threshold: 5,
+            flap_window_seconds: 900,
+            notification_cooldown_seconds: 900,
+            inhibit_when_parent_down: false,
+            recommended: false,
+        },
+        AlertRuleTemplate {
+            key: "fw_new_exposed_service",
+            name: "Novo serviço exposto para WAN",
+            description: "Uma porta antes não conhecida passou a aceitar tráfego de entrada pela zona WAN no alvo.",
+            category: AlertCategory::Firewall,
+            rule_type: "custom",
+            condition: json!({ "field": fields::FIREWALL_EXPOSED_PORT, "operator": "gte", "value": 1 }),
+            severity: "warning",
+            duration_seconds: 0,
+            recovery_window_seconds: 0,
+            flap_threshold: 0,
+            flap_window_seconds: 900,
+            notification_cooldown_seconds: 900,
+            inhibit_when_parent_down: false,
+            recommended: false,
+        },
+        AlertRuleTemplate {
+            key: "fw_config_drift",
+            name: "Alteração externa no firewall (drift)",
+            description: "O estado ativo do firewall no host divergiu da última revisão aplicada pelo NetMonitor.",
+            category: AlertCategory::Firewall,
+            rule_type: "custom",
+            condition: json!({ "field": fields::FIREWALL_DRIFT_CHANGES, "operator": "gte", "value": 1 }),
+            severity: "warning",
+            duration_seconds: 0,
+            recovery_window_seconds: 0,
+            flap_threshold: 0,
+            flap_window_seconds: 900,
+            notification_cooldown_seconds: 900,
+            inhibit_when_parent_down: false,
+            recommended: false,
+        },
+        AlertRuleTemplate {
+            key: "fw_egress_beacon",
+            name: "Comunicação periódica suspeita de saída (beaconing)",
+            description: "Conexões de saída repetidas em intervalos muito regulares para um destino externo não listado como conhecido.",
+            category: AlertCategory::Firewall,
+            rule_type: "custom",
+            condition: json!({ "field": fields::FIREWALL_BEACON_SCORE, "operator": "gte", "value": 80 }),
+            severity: "warning",
+            duration_seconds: 0,
+            recovery_window_seconds: 600,
+            flap_threshold: 5,
+            flap_window_seconds: 900,
+            notification_cooldown_seconds: 900,
+            inhibit_when_parent_down: false,
+            recommended: false,
+        },
     ]
 }
 
@@ -951,6 +1088,19 @@ pub const WIFI_ROAMING_KEYS: [&str; 1] = ["wifi_roaming_ping_pong"];
 pub const IMAGE_VULNERABILITY_KEYS: [&str; 2] =
     ["image_vulnerability_critical", "image_vulnerability_high"];
 
+/// Os 8 templates de firewall e segurança, aplicados quando o primeiro alvo
+/// de firewall é cadastrado (ADR 036).
+pub const FIREWALL_KEYS: [&str; 8] = [
+    "fw_port_scan",
+    "fw_brute_force",
+    "fw_flood_ddos",
+    "fw_unusual_destination",
+    "fw_hourly_baseline",
+    "fw_new_exposed_service",
+    "fw_config_drift",
+    "fw_egress_beacon",
+];
+
 /// Um template pela chave.
 #[must_use]
 pub fn find(key: &str) -> Option<AlertRuleTemplate> {
@@ -972,8 +1122,9 @@ mod tests {
     /// roadmap de syslog) + 3 de saúde de equipamento (Fase 3 do roadmap do
     /// servidor como dispositivo) + 3 de baseline móvel + 3 de anomalias
     /// estatísticas (§2.3.3) + 2 dos aparelhos Wi-Fi vigiados + 1 do
-    /// ping-pong de roaming + 2 de vulnerabilidade nas imagens do registry.
-    const TOTAL_TEMPLATES: usize = 40;
+    /// ping-pong de roaming + 2 de vulnerabilidade nas imagens do registry
+    /// + 8 de firewall e segurança (ADR 036).
+    const TOTAL_TEMPLATES: usize = 48;
 
     #[test]
     fn o_catalogo_tem_os_templates_dos_dois_roadmaps() {
@@ -1004,7 +1155,7 @@ mod tests {
                 template.category.id()
             );
         }
-        assert_eq!(labels.len(), 10);
+        assert_eq!(labels.len(), 11);
     }
 
     #[test]

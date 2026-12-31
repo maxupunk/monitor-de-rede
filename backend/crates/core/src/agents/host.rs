@@ -10,6 +10,7 @@
 
 use agent_protocol::{
     docker::views::{DockerInventorySnapshot, DockerLiveSnapshot, DockerMetricsResponse},
+    firewall::{FirewallTrafficLiveSample, FirewallTrafficRollupPayload},
     tunnel::TunnelStream,
     Capability, ErrorCode, RemoteError,
 };
@@ -164,3 +165,30 @@ impl HostDocker for NoHostDocker {
         Err(docker_missing())
     }
 }
+
+/// O firewall local (`nftables` / `conntrack`) deste host do agente (ADR 036),
+/// contribuído por `netmonitor-firewall` no ponto de montagem do binário
+/// `netmonitor-agent`.
+#[async_trait]
+pub trait HostFirewall: Send + Sync {
+    /// Chamado no boot do agente antes de conectar: recupera eventual transação
+    /// `pending.json` de `commit-confirm` interrompida por reinício.
+    async fn starting(&self) {}
+
+    /// Amostra ao vivo efêmera (`conntrack` + contadores `nft`) enquanto
+    /// `Command::SetFirewallLive { intervalMs > 0 }` estiver ligado.
+    async fn live_traffic(&self, _interval_ms: u64) -> Option<FirewallTrafficLiveSample> {
+        None
+    }
+
+    /// Rollup de 1 minuto para entrega confirmada (`Body::Delivery`) e detecção 24/7.
+    async fn traffic_rollup(&self) -> Option<FirewallTrafficRollupPayload> {
+        None
+    }
+}
+
+/// Agente montado sem o módulo de firewall: no-op seguro.
+pub struct NoHostFirewall;
+
+#[async_trait]
+impl HostFirewall for NoHostFirewall {}

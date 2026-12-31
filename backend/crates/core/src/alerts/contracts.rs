@@ -275,6 +275,18 @@ impl AlertScopeKey {
         format!("registry_image:{repository_id}:{severity}")
     }
 
+    /// Ameaça detectada no firewall de um alvo (`firewall:{kind}:{target_id}:{suffix}`).
+    #[must_use]
+    pub fn firewall_threat(kind: &str, target_id: i64, suffix: &str) -> String {
+        format!("firewall:{kind}:{target_id}:{suffix}")
+    }
+
+    /// Varredura horizontal da mesma origem contra vários alvos (`firewall:port_scan:fleet:{src_ip}`).
+    #[must_use]
+    pub fn firewall_fleet_scan(src_ip: &str) -> String {
+        format!("firewall:port_scan:fleet:{src_ip}")
+    }
+
     /// Extrai o id quando a chave é de monitor.
     ///
     /// Existe por causa da recuperação: alertas antigos foram gravados só com

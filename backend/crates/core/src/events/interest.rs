@@ -8,6 +8,12 @@
 //! A aba só reconecta quando o conjunto de interesses muda (ao entrar ou sair
 //! de uma tela que usa o dado) — sem batimento nem consulta periódica.
 
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
 use loco_rs::app::AppContext;
 
 use super::counter::{ConnectionCounter, CounterGuard};
@@ -19,13 +25,20 @@ pub const DOCKER: &str = "docker";
 /// Configurações de Wi-Fi enquanto alguém olha.
 pub const WIFI: &str = "wifi";
 
+/// A tela de tráfego ao vivo do Firewall (ADR 036): ativa o coletor
+/// compartilhado enquanto houver aba aberta.
+pub const FIREWALL_TRAFFIC: &str = "firewall_traffic";
+
 /// Os interesses que uma conexão pode declarar. O resto é ignorado: o nome
 /// vem da URL e não pode criar chave arbitrária no registro.
-pub const KNOWN: [&str; 2] = [DOCKER, WIFI];
+pub const KNOWN: [&str; 3] = [DOCKER, WIFI, FIREWALL_TRAFFIC];
 
 #[derive(Clone, Default)]
 pub struct Interests {
     counter: ConnectionCounter<&'static str>,
+    /// Interesses anunciados por outras instâncias da central (ADR 025 / ADR 036),
+    /// chaveados por `(nome_interesse, origem)` → instante de expiração.
+    remote: Arc<Mutex<HashMap<(&'static str, String), Instant>>>,
 }
 
 /// Os interesses de uma conexão. Ao cair, descontam todos.
@@ -64,13 +77,50 @@ impl Interests {
         }
     }
 
-    /// Alguma aba aberta exibe este dado agora?
+    /// Alguma aba aberta exibe este dado **neste processo** agora?
     #[must_use]
     pub fn is_watched(&self, name: &str) -> bool {
         KNOWN
             .iter()
             .find(|known| **known == name)
             .is_some_and(|known| self.counter.is_active(known))
+    }
+
+    /// Registra o interesse ativo/inativo anunciado por outro processo da central
+    /// (ADR 025 / ADR 036) com TTL de expiração.
+    pub fn apply_remote(&self, origin: &str, name: &str, active: bool, ttl_secs: u64) {
+        let Some(&known) = KNOWN.iter().find(|known| **known == name) else {
+            return;
+        };
+        let mut map = self
+            .remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (known, origin.to_owned());
+        if active && ttl_secs > 0 {
+            map.insert(key, Instant::now() + Duration::from_secs(ttl_secs));
+        } else {
+            map.remove(&key);
+        }
+    }
+
+    /// Alguma aba aberta exibe este dado **neste processo ou em qualquer outra
+    /// instância da central** cujo anúncio ainda não expirou?
+    #[must_use]
+    pub fn is_watched_anywhere(&self, name: &str) -> bool {
+        if self.is_watched(name) {
+            return true;
+        }
+        let Some(&known) = KNOWN.iter().find(|known| **known == name) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut map = self
+            .remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, deadline| *deadline > now);
+        map.keys().any(|(interest, _)| *interest == known)
     }
 }
 

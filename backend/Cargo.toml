@@ -1,8 +1,8 @@
 [workspace]
-members = [".", "crates/core", "crates/nucleo", "crates/agent-protocol", "crates/servers", "crates/vpn", "crates/assistant", "crates/mcp", "crates/network", "crates/network-wifi", "crates/network-link-tests", "crates/servers-registry"]
+members = [".", "crates/core", "crates/nucleo", "crates/agent-protocol", "crates/servers", "crates/vpn", "crates/assistant", "crates/mcp", "crates/network", "crates/network-wifi", "crates/network-link-tests", "crates/servers-registry", "crates/firewall"]
 # Sem isto, `cargo test`/`cargo clippy` na raiz só cobririam o pacote raiz:
 # os testes que se mudam para um crate sairiam da suíte sem ninguém notar.
-default-members = [".", "crates/core", "crates/nucleo", "crates/agent-protocol", "crates/servers", "crates/vpn", "crates/assistant", "crates/mcp", "crates/network", "crates/network-wifi", "crates/network-link-tests", "crates/servers-registry"]
+default-members = [".", "crates/core", "crates/nucleo", "crates/agent-protocol", "crates/servers", "crates/vpn", "crates/assistant", "crates/mcp", "crates/network", "crates/network-wifi", "crates/network-link-tests", "crates/servers-registry", "crates/firewall"]
 
 [package]
 name = "backend"
@@ -41,7 +41,7 @@ sea-orm = { version = "2.0", features = [
   "macros",
 ] }
 chrono = { version = "0.4" }
-uuid = { version = "1.6", features = ["v4"] }
+uuid = { version = "1.6", features = ["v4", "v5"] }
 ts-rs = { version = "12", features = ["chrono-impl", "serde-compat"] }
 regex = { version = "1.11" }
 anyhow = { version = "1" }
@@ -85,6 +85,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 # pede — ver o comentário em `[dependencies]`.
 surge-ping = { version = "0.9" }
 socket2 = { version = "0.6" }
+ipnet = { version = "2.9" }
+flate2 = { version = "1" }
 netmonitor-core = { path = "crates/core" }
 netmonitor-nucleo = { path = "crates/nucleo" }
 netmonitor-agent-protocol = { path = "crates/agent-protocol" }
@@ -96,6 +98,7 @@ netmonitor-network = { path = "crates/network" }
 netmonitor-network-wifi = { path = "crates/network-wifi" }
 netmonitor-servers-registry = { path = "crates/servers-registry" }
 netmonitor-network-link-tests = { path = "crates/network-link-tests" }
+netmonitor-firewall = { path = "crates/firewall" }
 
 [dependencies]
 loco-rs = { workspace = true  }
@@ -131,6 +134,7 @@ netmonitor-network = { workspace = true }
 netmonitor-network-wifi = { workspace = true }
 netmonitor-servers-registry = { workspace = true }
 netmonitor-network-link-tests = { workspace = true }
+netmonitor-firewall = { workspace = true }
 sea-orm = { workspace = true }
 chrono = { workspace = true }
 # Expressões cron das tarefas agendadas (próximas execuções na hora local do
@@ -212,7 +216,7 @@ rhai = { version = "1", features = ["sync", "serde", "no_module"] }
 
 # --- utilitários ---
 anyhow = { workspace = true }
-ipnet = { version = "2.9" }            # CIDR IPv4 (discovery + VPN)
+ipnet = { workspace = true }            # CIDR IPv4/IPv6 (discovery, VPN, firewall)
 serde_yaml_ng = { version = "0.10" }       # fixtures / seeds
 thiserror = { workspace = true }
 

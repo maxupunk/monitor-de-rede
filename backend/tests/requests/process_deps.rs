@@ -109,6 +109,7 @@ async fn contexto_de_tarefa_tem_as_dependencias_de_processo() {
             "entregas dos agentes",
             "cadência SNMP por dispositivo",
             "origens e janelas de syslog",
+            "firewall",
             "coleta FDB",
             "deploys em execução",
             "telemetria dos túneis",

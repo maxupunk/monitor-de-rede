@@ -1,0 +1,70 @@
+---
+source: crates/firewall/src/drivers/nftables/mod.rs
+expression: nft
+---
+# Gerado pelo NetMonitor FirewallDriver (DebianNftables)
+# Schema: 1 | Coexistencia: CoexistIsolatedTable
+table inet netmonitor_fw {}
+flush table inet netmonitor_fw
+
+table inet netmonitor_fw {
+    set nm_quick_block_in_v4 {
+        type ipv4_addr
+        flags interval, timeout
+    }
+    set nm_quick_block_in_v6 {
+        type ipv6_addr
+        flags interval, timeout
+    }
+    set nm_quick_block_out_v4 {
+        type ipv4_addr
+        flags interval, timeout
+    }
+    set nm_quick_block_out_v6 {
+        type ipv6_addr
+        flags interval, timeout
+    }
+    chain management_guard_in {
+        iifname "lo" accept comment "nm:guard:loopback"
+        ct state established,related accept comment "nm:guard:established"
+        iifname "wg0" accept comment "nm:guard:vpn_iface"
+        ip saddr { 10.8.0.0/24, 192.168.1.0/24 } tcp dport 22 counter accept comment "nm:guard:ssh_v4"
+    }
+    chain management_guard_out {
+        oifname "lo" accept comment "nm:guard:loopback_out"
+        ct state established,related accept comment "nm:guard:established_out"
+        ip daddr 10.8.0.1 tcp dport 3333 accept comment "nm:guard:agent_egress"
+        ip daddr { 10.8.0.0/24, 192.168.1.0/24 } accept comment "nm:guard:mgmt_out_v4"
+        oifname "wg0" accept comment "nm:guard:vpn_out"
+    }
+    chain input {
+        type filter hook input priority filter; policy drop;
+        jump management_guard_in
+        ip saddr @nm_quick_block_in_v4 limit rate 30/minute burst 10 packets log prefix "NM_FW:qblock00:drop "
+        ip saddr @nm_quick_block_in_v4 counter drop comment "nm:quick_block:in_v4"
+        ip6 saddr @nm_quick_block_in_v6 limit rate 30/minute burst 10 packets log prefix "NM_FW:qblock00:drop "
+        ip6 saddr @nm_quick_block_in_v6 counter drop comment "nm:quick_block:in_v6"
+        ct state invalid counter drop comment "nm:default:drop_invalid"
+        tcp flags & (fin|syn|rst|ack) == syn limit rate over 25/second burst 50 packets counter drop comment "nm:default:syn_flood"
+        counter drop comment "nm:default:input_policy"
+    }
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        ct state established,related accept comment "nm:default:fwd_established"
+        ip saddr @nm_quick_block_in_v4 counter drop comment "nm:quick_block:fwd_in_v4"
+        ip daddr @nm_quick_block_out_v4 limit rate 30/minute burst 10 packets log prefix "NM_FW:qblock00:drop "
+        ip daddr @nm_quick_block_out_v4 counter drop comment "nm:quick_block:fwd_out_v4"
+        ip6 saddr @nm_quick_block_in_v6 counter drop comment "nm:quick_block:fwd_in_v6"
+        ip6 daddr @nm_quick_block_out_v6 counter drop comment "nm:quick_block:fwd_out_v6"
+        ct state invalid counter drop comment "nm:default:fwd_drop_invalid"
+        counter drop comment "nm:default:forward_policy"
+    }
+    chain output {
+        type filter hook output priority filter; policy accept;
+        jump management_guard_out
+        ip daddr @nm_quick_block_out_v4 limit rate 30/minute burst 10 packets log prefix "NM_FW:qblock00:drop "
+        ip daddr @nm_quick_block_out_v4 counter drop comment "nm:quick_block:out_v4"
+        ip6 daddr @nm_quick_block_out_v6 limit rate 30/minute burst 10 packets log prefix "NM_FW:qblock00:drop "
+        ip6 daddr @nm_quick_block_out_v6 counter drop comment "nm:quick_block:out_v6"
+    }
+}

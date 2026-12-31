@@ -47,6 +47,7 @@ const PERMITIDAS: &[(&str, &[&str])] = &[
     ("vpn", &["core", "agent-protocol"]),
     ("assistant", &["core", "agent-protocol"]),
     ("mcp", &["core"]),
+    ("firewall", &["core", "agent-protocol"]),
     ("network-wifi", &["core", "agent-protocol", "network"]),
     ("network-link-tests", &["core", "agent-protocol", "network"]),
     ("servers-registry", &["core", "agent-protocol", "servers"]),

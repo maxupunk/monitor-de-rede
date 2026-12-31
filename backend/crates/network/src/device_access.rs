@@ -5,23 +5,32 @@
 
 use std::net::IpAddr;
 
-use agent_protocol::device_io::{Login, TransportKind};
+use agent_protocol::device_io::{DeviceIoCall, DeviceIoReply, Endpoint, Login, TransportKind};
 use async_trait::async_trait;
 use loco_rs::app::AppContext;
 use netmonitor_core::{
+    agents::hub::AgentHub,
     devices::{
-        access::{CredentialView, DeviceAccess, DeviceShell, SnmpSystemInfo},
+        access::{
+            CredentialView, DeviceAccess, DeviceShell, DeviceSshMode, DeviceSshOutput,
+            SecretStorage, SnmpSystemInfo,
+        },
         snmp_credentials::SnmpCredentials,
     },
     models::devices,
     shared::errors::{AppError, AppResult},
 };
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, EntityTrait};
 
 use crate::{
     plugins::{
         self, credentials,
-        transport::shell::{ssh, telnet},
+        transport::{
+            agent::AgentTransport,
+            local::LocalTransport,
+            shell::{ssh, telnet},
+            DeviceTransport,
+        },
     },
     snmp::{
         client::{SnmpClient, SnmpConfig},
@@ -155,5 +164,97 @@ impl DeviceAccess for NetworkDeviceAccess {
                 "A credencial HTTP não abre shell: use a de SSH ou Telnet.",
             )),
         }
+    }
+
+    async fn exec_ssh(
+        &self,
+        ctx: &AppContext,
+        device_id: i64,
+        command: &str,
+        timeout_ms: u64,
+        mode: DeviceSshMode,
+    ) -> AppResult<DeviceSshOutput> {
+        let device = devices::Entity::find_by_id(device_id)
+            .one(&ctx.db)
+            .await?
+            .ok_or_else(|| AppError::not_found("Dispositivo não encontrado."))?;
+        let ip = device
+            .ip_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                AppError::business_rule("O dispositivo não possui endereço IP cadastrado.")
+            })?;
+
+        if mode == DeviceSshMode::BackgroundKeyOnly {
+            let creds = credentials::list(&ctx.db, device_id).await?;
+            let has_dedicated_key = creds.iter().any(|view| {
+                view.kind == TransportKind::Ssh
+                    && view.storage == SecretStorage::Key
+                    && view.has_stored_secret
+            });
+            if !has_dedicated_key {
+                return Err(AppError::MissingCredential {
+                    device_id,
+                    transport: "ssh",
+                    message:
+                        "Operação em segundo plano exige acesso dedicado por chave SSH (ADR 016)."
+                            .into(),
+                });
+            }
+        }
+
+        let resolved = credentials::resolve(&ctx.db, device_id, &[TransportKind::Ssh]).await?;
+        let profile = resolved
+            .credentials
+            .ssh
+            .ok_or_else(|| AppError::MissingCredential {
+                device_id,
+                transport: "ssh",
+                message: "Nenhuma credencial SSH cadastrada para este dispositivo.".into(),
+            })?;
+
+        let transport: std::sync::Arc<dyn DeviceTransport> = match resolved.via_probe_id {
+            None => LocalTransport::shared("central")?,
+            Some(probe_id) => {
+                let session = AgentHub::from_context(ctx)?.get(probe_id).ok_or_else(|| {
+                    AppError::ServiceUnavailable(
+                        "O agente remoto responsável pelo equipamento está desconectado.".into(),
+                    )
+                })?;
+                std::sync::Arc::new(AgentTransport::new(session)?)
+            }
+        };
+
+        let reply = transport
+            .execute(&DeviceIoCall::SshExec {
+                endpoint: Endpoint {
+                    host: ip.to_owned(),
+                    port: profile.port,
+                },
+                login: profile.login,
+                command: command.to_owned(),
+                timeout_ms,
+            })
+            .await?;
+
+        let DeviceIoReply::Exec {
+            stdout,
+            stderr,
+            exit_code,
+            ..
+        } = reply
+        else {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "resposta inesperada ao executar SSH via DeviceTransport"
+            )));
+        };
+
+        Ok(DeviceSshOutput {
+            stdout,
+            stderr,
+            exit_code,
+        })
     }
 }

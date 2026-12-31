@@ -1,6 +1,7 @@
 export 'adaptive_actions_bar.dart';
 export 'adaptive_app_shell.dart';
 export 'adaptive_form_sheet.dart';
+export 'agent_allow_line.dart';
 export 'ai_log_analysis_button.dart';
 export 'app_dropdown_form_field.dart';
 export 'app_markdown.dart';

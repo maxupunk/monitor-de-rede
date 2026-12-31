@@ -7,7 +7,6 @@ import 'package:netmonitor_app/features/servers/models/project_prune_models.dart
 import 'package:netmonitor_app/features/servers/providers/docker_provider.dart';
 import 'package:netmonitor_app/features/servers/providers/project_prune_provider.dart';
 import 'package:netmonitor_app/features/servers/utils/project_prune_presentation.dart';
-import 'package:netmonitor_app/features/servers/widgets/agent_allow_line.dart';
 import 'package:netmonitor_app/shared/widgets/widgets.dart';
 import 'package:netmonitor_app/theme/app_theme.dart';
 
