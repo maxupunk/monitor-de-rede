@@ -9,7 +9,7 @@ use netmonitor_core::shared::errors::AppResult;
 
 use crate::{
     driver::{ImportFidelity, ImportItem, ImportOptions, ImportReport, ObservedState, PlanSection},
-    model::ManagementGuard,
+    model::{ManagementGuard, RuleOrigin},
 };
 
 use super::{
@@ -32,6 +32,12 @@ pub fn import_openwrt_ruleset(
         &BTreeMap::new(),
         options.include_unmanaged_rules || options.preserve_existing_zones,
     );
+
+    // Regras de guarda anti-lockout (`nm_g_*`) já são sintetizadas por `ManagementGuard`;
+    // filtrá-las impede duplicação como regras permanentes `nm_r_*` na recompilação.
+    canonical
+        .rules
+        .retain(|r| r.origin != RuleOrigin::SystemGuard);
 
     // A zona `vpn_netmonitor` (e regras/encaminhamentos vinculados a ela) pertencem
     // à área VPN e são preservados externamente — nunca adotados em `nm_z_*`.
@@ -195,12 +201,16 @@ fn classify_section(sec: &UciSection) -> ImportItem {
                     },
                 };
             }
-            if sec.option("extra").is_some() || sec.option("mark").is_some() {
+            if sec.option("extra").is_some()
+                || sec.option("mark").is_some()
+                || sec.option("src_port").is_some()
+                || !sec.list_values("src_port").is_empty()
+            {
                 return ImportItem {
                     label,
                     section: PlanSection::Rule,
                     fidelity: ImportFidelity::Approximated {
-                        note: "Opções avançadas UCI ('extra'/'mark') não são traduzidas pelo modelo canônico.".to_owned(),
+                        note: "Opções avançadas UCI ('extra'/'mark'/'src_port') não são traduzidas integralmente pelo modelo canônico.".to_owned(),
                     },
                 };
             }

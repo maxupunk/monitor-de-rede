@@ -40,6 +40,7 @@ const POLICY: ToolPolicy = ToolPolicy {
     container_actions: AiAutomationMode::Confirm,
     areas: netmonitor_core::areas::AreaSet::ALL,
     writable: netmonitor_core::areas::AreaSet::ALL,
+    admin_areas: netmonitor_core::ai::tools::AdminAreas::ALL,
 };
 
 const TODAY: &str = "{{today}}";

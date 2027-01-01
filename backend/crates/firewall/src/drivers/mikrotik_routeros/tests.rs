@@ -147,7 +147,8 @@ fn snapshot_minimal_default_policy() {
     assert!(script.contains("nm-quick-block-egress"));
     assert!(script.contains("in-interface=\"wg-netmonitor\""));
     assert!(script.contains("dst-address-list=\"nm-mgmt-guard\""));
-    assert!(script.contains("destination=0"));
+    assert!(!script.contains("destination=0"));
+    assert!(script.contains("destination=$top"));
 
     insta::assert_snapshot!("minimal_default_policy", script);
 }
@@ -506,32 +507,39 @@ fn snapshot_watchdog_scheduler_script_and_file_fallback() {
     let small_plan = build_rollback_plan(
         tx_id,
         60,
-        "/ip/firewall/filter/remove [find comment~\"^nm:\"]\n/ip/firewall/raw/remove [find comment~\"^nm:\"]"
+        "/ip firewall filter remove [find comment~\"^nm:\"]\n/ip firewall raw remove [find comment~\"^nm:\"]"
             .to_owned(),
     );
     assert!(!small_plan.uses_file_fallback);
-    assert!(small_plan.arm_command.contains("start-time=now"));
+    assert!(!small_plan.arm_command.contains("start-time=now"));
+    assert!(small_plan
+        .arm_command
+        .contains("start-time=[/system clock get time]"));
     assert!(small_plan.arm_command.contains("interval=1m"));
     assert!(small_plan.arm_command.contains(":armed"));
     // Garante que quebras de linha são preservadas como `\n` literais dentro de `source="..."`.
     assert!(small_plan
         .arm_command
-        .contains("\\n/ip/firewall/raw/remove"));
+        .contains("\\n/ip firewall raw remove"));
     insta::assert_snapshot!("watchdog_scheduler_script", small_plan.arm_command);
 
-    let huge_script = "/ip/firewall/filter/add chain=input action=drop comment=\"nm:x\"\n"
+    let huge_script = "/ip firewall filter add chain=input action=drop comment=\"nm:x\"\n"
         .repeat((MAX_SYSTEM_SCRIPT_BYTES / 50) + 5);
     let large_plan = build_rollback_plan(tx_id, 90, huge_script);
     assert!(large_plan.uses_file_fallback);
-    assert!(large_plan.arm_command.contains("start-time=now"));
-    assert!(large_plan.arm_command.contains("/file/add name="));
+    assert!(!large_plan.arm_command.contains("start-time=now"));
+    assert!(large_plan.arm_command.len() <= 4_000);
+    assert!(large_plan.arm_commands.len() >= 3);
+    assert!(large_plan
+        .arm_commands
+        .iter()
+        .any(|c| c.contains("/file add name=")));
     assert!(large_plan.arm_command.contains("/import file-name="));
     assert!(large_plan.arm_command.contains("interval=1m30s"));
-    assert!(large_plan.arm_command.contains("\\n"));
 
     let envelope = build_apply_envelope(
         tx_id,
-        "/ip/firewall/raw/add comment=\"nm-next:00000000:a\"",
+        "/ip firewall raw add comment=\"nm-next:00000000:a\"",
         true,
     );
     assert!(envelope.contains(":do {"));
@@ -906,7 +914,7 @@ fn quick_block_commands_ingress_egress_v4_v6_e_validacao() {
         reason: None,
     })
     .expect("in v4");
-    assert!(qb_in_v4.contains("/ip/firewall/address-list"));
+    assert!(qb_in_v4.contains("/ip firewall address-list"));
     assert!(qb_in_v4.contains("list=\"nm-quick-block\""));
     assert!(qb_in_v4.contains("timeout=1h"));
 
@@ -919,9 +927,9 @@ fn quick_block_commands_ingress_egress_v4_v6_e_validacao() {
         reason: None,
     })
     .expect("out v6");
-    assert!(qb_out_v6.contains("/ipv6/firewall/address-list"));
+    assert!(qb_out_v6.contains("/ipv6 firewall address-list"));
     assert!(qb_out_v6.contains("list=\"nm-quick-block-egress\""));
-    assert!(!qb_out_v6.contains("timeout="));
+    assert!(qb_out_v6.contains("timeout=none"));
 
     let unb = build_quick_unblock_command(&QuickBlockRef {
         block_id: 8,
@@ -930,7 +938,7 @@ fn quick_block_commands_ingress_egress_v4_v6_e_validacao() {
         direction: QuickBlockDirection::Egress,
     })
     .expect("unblock");
-    assert!(unb.contains("/ipv6/firewall/address-list/remove"));
+    assert!(unb.contains("/ipv6 firewall address-list remove"));
     assert!(unb.contains("list=\"nm-quick-block-egress\""));
 
     // Rejeita injeção/lixo no CIDR.
@@ -947,12 +955,12 @@ fn quick_block_commands_ingress_egress_v4_v6_e_validacao() {
     // Comandos de confirm e rollback manual.
     let tx = uuid_n(77);
     let confirm = build_confirm_command(tx);
-    assert!(confirm.contains("/system/scheduler/remove"));
-    assert!(confirm.contains("/system/script/remove"));
-    assert!(confirm.contains("/file/remove"));
+    assert!(confirm.contains("/system scheduler remove"));
+    assert!(confirm.contains("/system script remove"));
+    assert!(confirm.contains("/file remove"));
 
     let rb = build_manual_rollback_command(tx);
-    assert!(rb.contains("/system/script/run"));
+    assert!(rb.contains("/system script run"));
     assert!(rb.contains("/import file-name="));
 }
 
@@ -961,6 +969,9 @@ fn quick_block_commands_ingress_egress_v4_v6_e_validacao() {
 struct FakeSshExecutor {
     responses: Mutex<VecDeque<SshExecOutput>>,
     recorded: Mutex<Vec<String>>,
+    inspect_payload: Option<String>,
+    fail_apply_stdout: Option<String>,
+    fail_second_inspect: bool,
 }
 
 impl FakeSshExecutor {
@@ -976,6 +987,23 @@ impl FakeSshExecutor {
         Arc::new(Self {
             responses: Mutex::new(queue),
             recorded: Mutex::new(Vec::new()),
+            inspect_payload: None,
+            fail_apply_stdout: None,
+            fail_second_inspect: false,
+        })
+    }
+
+    fn with_inspect(
+        inspect_payload: &str,
+        fail_apply_stdout: Option<&str>,
+        fail_second_inspect: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(VecDeque::new()),
+            recorded: Mutex::new(Vec::new()),
+            inspect_payload: Some(inspect_payload.to_owned()),
+            fail_apply_stdout: fail_apply_stdout.map(str::to_owned),
+            fail_second_inspect,
         })
     }
 
@@ -987,7 +1015,40 @@ impl FakeSshExecutor {
 #[async_trait]
 impl SshExecutor for FakeSshExecutor {
     async fn exec(&self, command: &str, _timeout_ms: u64) -> AppResult<SshExecOutput> {
-        self.recorded.lock().expect("lock").push(command.to_owned());
+        let mut rec = self.recorded.lock().expect("lock");
+        let prev_inspects = rec.iter().filter(|c| c.contains("===VERSION===")).count();
+        rec.push(command.to_owned());
+        drop(rec);
+
+        if let Some(payload) = &self.inspect_payload {
+            if command.contains("===VERSION===") {
+                if self.fail_second_inspect && prev_inspects >= 1 {
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "FakeSshExecutor inspect pós-apply falhou"
+                    )));
+                }
+                return Ok(SshExecOutput {
+                    stdout: payload.clone(),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                });
+            }
+            if command.contains(":do {") {
+                if let Some(err_out) = &self.fail_apply_stdout {
+                    return Ok(SshExecOutput {
+                        stdout: err_out.clone(),
+                        stderr: String::new(),
+                        exit_code: Some(0),
+                    });
+                }
+            }
+            return Ok(SshExecOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: Some(0),
+            });
+        }
+
         self.responses
             .lock()
             .expect("lock")
@@ -1011,25 +1072,7 @@ fn handle_with_ssh(ssh: Arc<dyn SshExecutor>) -> TargetHandle {
 #[tokio::test]
 async fn fluxo_completo_inspect_dry_run_apply_confirm_rollback_e_quick_block() {
     let driver = MikrotikRouterOsDriver;
-    let ssh = FakeSshExecutor::new(vec![
-        // 1) inspect
-        FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6,
-        // 2) dry_run (inspect pré-req)
-        FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6,
-        // 3) apply: inspect pré -> arm watchdog -> apply envelope -> inspect pós
-        FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6,
-        "",
-        "",
-        FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6,
-        // 4) confirm
-        "",
-        // 5) rollback -> inspect pós
-        "",
-        FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6,
-        // 6) quick_block + quick_unblock
-        "",
-        "",
-    ]);
+    let ssh = FakeSshExecutor::with_inspect(FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6, None, false);
     let target = handle_with_ssh(ssh.clone());
 
     let raw = driver.inspect(&target).await.expect("inspect");
@@ -1099,7 +1142,9 @@ async fn fluxo_completo_inspect_dry_run_apply_confirm_rollback_e_quick_block() {
         .expect("quick_unblock");
 
     let cmds = ssh.commands();
-    assert!(cmds.iter().any(|c| c.contains("start-time=now")));
+    assert!(cmds
+        .iter()
+        .any(|c| c.contains("start-time=[/system clock get time]")));
     assert!(cmds.iter().any(|c| c.contains(":do {")));
     assert!(cmds.iter().any(|c| c.contains("nm-quick-block-egress")));
 }
@@ -1297,22 +1342,36 @@ fn revisao_nat_allowed_src_ipv6_fwd_nat_mgmt_socket_addr_e_negacao_sem_porta() {
     let script = &plan.rendered_artifacts[0].content;
 
     // Item 1: `fwd_nat` antes dos drops terminais em IPv4 E IPv6
-    let v4_block = script
-        .split(":local flt6Anchor")
-        .next()
-        .expect("bloco v4 presente");
-    let v6_block = script
-        .split(":local flt6Anchor")
-        .nth(1)
-        .expect("bloco v6 presente");
+    let v4_filter_lines: Vec<&str> = script
+        .lines()
+        .filter(|l| l.contains("/ip firewall filter add"))
+        .collect();
+    let v6_filter_lines: Vec<&str> = script
+        .lines()
+        .filter(|l| l.contains("/ipv6 firewall filter add"))
+        .collect();
+    let v4_fwd_pos = v4_filter_lines
+        .iter()
+        .position(|l| l.contains(&format!("fwd_nat:{}", uuid_n(201))))
+        .expect("fwd_nat v4 presente");
+    let v4_zone_drop_pos = v4_filter_lines
+        .iter()
+        .position(|l| l.contains("zone:wan:forward_policy"))
+        .expect("zone:wan:forward_policy v4 presente");
     assert!(
-        v4_block.find(&format!("fwd_nat:{}", uuid_n(201))).unwrap()
-            < v4_block.find("zone:wan:forward_policy").unwrap(),
+        v4_fwd_pos < v4_zone_drop_pos,
         "fwd_nat v4 deve preceder drop de zona"
     );
+    let v6_fwd_pos = v6_filter_lines
+        .iter()
+        .position(|l| l.contains(&format!("fwd_nat:{}", uuid_n(202))))
+        .expect("fwd_nat v6 presente");
+    let v6_zone_drop_pos = v6_filter_lines
+        .iter()
+        .position(|l| l.contains("zone:wan:forward_policy"))
+        .expect("zone:wan:forward_policy v6 presente");
     assert!(
-        v6_block.find(&format!("fwd_nat:{}", uuid_n(202))).unwrap()
-            < v6_block.find("zone:wan:forward_policy").unwrap(),
+        v6_fwd_pos < v6_zone_drop_pos,
         "fwd_nat v6 deve preceder drop de zona"
     );
 
@@ -1338,31 +1397,26 @@ fn revisao_nat_allowed_src_ipv6_fwd_nat_mgmt_socket_addr_e_negacao_sem_porta() {
 
     // Item 3: `management_endpoints` com `:porta` normalizados em `nm-mgmt-guard`
     assert!(script.contains(
-        "/ip/firewall/address-list/add list=\"nm-mgmt-guard\" address=\"10.8.0.1\" comment=\"nm:guard:cidr\""
+        "/ip firewall address-list add list=\"nm-mgmt-guard\" address=\"10.8.0.1\" comment=\"nm:guard:cidr\""
     ));
     assert!(script.contains(
-        "/ipv6/firewall/address-list/add list=\"nm-mgmt-guard\" address=\"2001:db8:99::1\" comment=\"nm:guard:cidr\""
+        "/ipv6 firewall address-list add list=\"nm-mgmt-guard\" address=\"2001:db8:99::1/128\" comment=\"nm:guard:cidr\""
     ));
 
-    // Item 4: negação de serviço sem porta gera `protocol=!tcp` / `protocol=!icmp`, e com porta mantém `protocol=tcp dst-port="!22"`
+    // Item 4: negação de serviço sem porta gera `protocol=!tcp` / `protocol=!icmp`, e com porta mantém `protocol=tcp dst-port=!22` ('!' fora das aspas)
     assert!(script.contains("protocol=!tcp action=drop"));
     assert!(script.contains("protocol=!icmp action=drop"));
-    assert!(script.contains("protocol=tcp dst-port=\"!22\" action=drop"));
+    assert!(script.contains("protocol=tcp dst-port=!22 action=drop"));
 }
 
 #[tokio::test]
 async fn apply_em_falha_nao_destroi_watchdog_com_confirm_e_dispara_rollback_antes_de_limpar() {
     let driver = MikrotikRouterOsDriver;
-    let ssh = FakeSshExecutor::new(vec![
-        // 1) inspect pré
+    let ssh = FakeSshExecutor::with_inspect(
         FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6,
-        // 2) arm watchdog
-        "",
-        // 3) apply envelope falha com erro de sintaxe RouterOS
-        "syntax error (line 3 column 12)",
-        // 4) rollback explícito executado em resposta ao erro
-        "",
-    ]);
+        Some("syntax error (line 3 column 12)"),
+        false,
+    );
     let target = handle_with_ssh(ssh.clone());
 
     let raw = RawObservedSnapshot {
@@ -1393,14 +1447,13 @@ async fn apply_em_falha_nao_destroi_watchdog_com_confirm_e_dispara_rollback_ante
     );
 
     let cmds = ssh.commands();
-    assert_eq!(cmds.len(), 4);
-    let recovery_cmd = &cmds[3];
+    let recovery_cmd = cmds.last().expect("comando de recovery");
     // Deve tentar rollback (executando o script ANTES de remover o scheduler), nunca confirm puro.
     let run_pos = recovery_cmd
-        .find("/system/script/run")
-        .expect("deve disparar /system/script/run no rollback");
+        .find("/system script run")
+        .expect("deve disparar /system script run no rollback");
     let sched_rm_pos = recovery_cmd
-        .find("/system/scheduler/remove")
+        .find("/system scheduler remove")
         .expect("scheduler só removido após rollback");
     assert!(
         run_pos < sched_rm_pos,
@@ -1411,15 +1464,7 @@ async fn apply_em_falha_nao_destroi_watchdog_com_confirm_e_dispara_rollback_ante
 #[tokio::test]
 async fn apply_preserva_receipt_e_watchdog_quando_inspect_pos_apply_falha() {
     let driver = MikrotikRouterOsDriver;
-    let ssh = FakeSshExecutor::new(vec![
-        // 1) inspect pré
-        FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6,
-        // 2) arm watchdog
-        "",
-        // 3) apply envelope bem-sucedido
-        "",
-        // 4) inspect pós-apply falha (fila vazia -> FakeSshExecutor retorna Err)
-    ]);
+    let ssh = FakeSshExecutor::with_inspect(FIXTURE_ROUTEROS_715_FASTTRACK_VPN_IPV6, None, true);
     let target = handle_with_ssh(ssh);
 
     let raw = RawObservedSnapshot {

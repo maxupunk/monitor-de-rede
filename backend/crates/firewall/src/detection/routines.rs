@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Timelike, Utc};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
     areas::Area,
@@ -164,6 +164,28 @@ impl Routine for HourlyBaselineRoutine {
                         %error,
                         "falha ao entregar alertas de baseline horária"
                     );
+                }
+            }
+
+            // T-08: na virada da hora local, encerra escopos abertos da hora
+            // anterior para evitar que alertas de baseline fiquem presos para sempre.
+            let local_now = now.with_timezone(&tz);
+            if local_now.minute() < 15 {
+                if let Some(central) = crate::central::Central::from_context(ctx) {
+                    let prev_hour = (local_now.hour() + 23) % 24;
+                    for (metric, _, _) in checks {
+                        let suffix = format!("{}:{prev_hour:02}", metric.as_str());
+                        let scope =
+                            netmonitor_core::alerts::contracts::AlertScopeKey::firewall_threat(
+                                "hourly_baseline_deviation",
+                                target.id,
+                                &suffix,
+                            );
+                        let _ = central
+                            .services()
+                            .close_alert_scope(ctx, &scope, "Janela horária anterior encerrada")
+                            .await;
+                    }
                 }
             }
         }

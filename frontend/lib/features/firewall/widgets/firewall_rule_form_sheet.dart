@@ -71,6 +71,9 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
   bool _destNegate = false;
   bool _logEnabled = false;
   bool _enabled = true;
+  late List<String> _srcGroupIds;
+  late List<String> _destGroupIds;
+  late List<String> _serviceGroupIds;
   String? _validationError;
 
   @override
@@ -103,6 +106,9 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
     _destNegate = r?.dest.negate ?? false;
     _logEnabled = r?.log.enabled ?? false;
     _enabled = r?.enabled ?? true;
+    _srcGroupIds = List<String>.of(r?.src.groupIds ?? const <String>[]);
+    _destGroupIds = List<String>.of(r?.dest.groupIds ?? const <String>[]);
+    _serviceGroupIds = List<String>.of(r?.service.groupIds ?? const <String>[]);
   }
 
   @override
@@ -157,11 +163,15 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
       return;
     }
 
-    final ports = _portsCtrl.text
-        .split(',')
-        .map((p) => p.trim())
-        .where((p) => p.isNotEmpty)
-        .toList(growable: false);
+    final ports = splitPortSpecList(_portsCtrl.text);
+    final invalidPorts = findInvalidPortSpecs(ports);
+    if (invalidPorts.isNotEmpty) {
+      setState(
+        () => _validationError =
+            'Porta inválida: ${invalidPorts.join(', ')}. Use números de 1 a 65535 ou faixas como 8000-8010.',
+      );
+      return;
+    }
     final icmpTypes = _icmpCtrl.text
         .split(',')
         .map((p) => p.trim())
@@ -169,6 +179,20 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
         .toList(growable: false);
     final rateNum = parseIntOrNull(_rateCtrl.text);
     final initial = widget.initial;
+    final initialProto = (initial?.service.proto ?? 'any').trim().toLowerCase();
+    final effectiveSrcGroupIds = srcEntries.isNotEmpty
+        ? const <String>[]
+        : List<String>.unmodifiable(_srcGroupIds);
+    final effectiveDestGroupIds = destEntries.isNotEmpty
+        ? const <String>[]
+        : List<String>.unmodifiable(_destGroupIds);
+    final hasInlineServiceEdit =
+        ports.isNotEmpty ||
+        icmpTypes.isNotEmpty ||
+        (_proto != initialProto && _proto != 'any');
+    final effectiveServiceGroupIds = hasInlineServiceEdit
+        ? const <String>[]
+        : List<String>.unmodifiable(_serviceGroupIds);
 
     final result = FirewallRule(
       id: initial?.id ?? generateFirewallUuidV4(),
@@ -181,16 +205,16 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
       destZone: _destZone,
       src: FirewallAddressMatch(
         negate: _srcNegate,
-        groupIds: initial?.src.groupIds ?? const <String>[],
+        groupIds: effectiveSrcGroupIds,
         entries: srcEntries,
       ),
       dest: FirewallAddressMatch(
         negate: _destNegate,
-        groupIds: initial?.dest.groupIds ?? const <String>[],
+        groupIds: effectiveDestGroupIds,
         entries: destEntries,
       ),
       service: FirewallServiceMatch(
-        groupIds: initial?.service.groupIds ?? const <String>[],
+        groupIds: effectiveServiceGroupIds,
         proto: _proto,
         ports: ports,
         icmpTypes: icmpTypes,
@@ -379,16 +403,22 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
           children: <Widget>[
             TextField(
               controller: _srcCtrl,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'Endereços de origem (vírgula)',
                 hintText: 'IP, CIDR, MAC ou ISO-2',
+                helperText: _srcGroupIds.isNotEmpty
+                    ? 'Grupo vinculado: ${_srcGroupIds.first} (digitar substitui)'
+                    : null,
               ),
             ),
             TextField(
               controller: _destCtrl,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'Endereços de destino (vírgula)',
                 hintText: 'IP, CIDR ou ISO-2',
+                helperText: _destGroupIds.isNotEmpty
+                    ? 'Grupo vinculado: ${_destGroupIds.first} (digitar substitui)'
+                    : null,
               ),
             ),
           ],
@@ -469,9 +499,12 @@ class _FirewallRuleFormBodyState extends State<_FirewallRuleFormBody> {
             ),
             TextField(
               controller: _portsCtrl,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'Portas (vírgula / faixa)',
                 hintText: 'Ex.: 80, 443, 8000-8010',
+                helperText: _serviceGroupIds.isNotEmpty
+                    ? 'Grupo vinculado: ${_serviceGroupIds.first} (digitar substitui)'
+                    : null,
               ),
             ),
             TextField(

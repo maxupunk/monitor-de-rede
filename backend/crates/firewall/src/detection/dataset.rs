@@ -109,10 +109,15 @@ impl AlertDataset for FirewallThreatDataset<'_> {
 
     fn facts(&self) -> AlertFacts {
         let mut facts = Map::new();
-        facts.insert(
-            fields::FIREWALL_THREAT_KIND.into(),
-            json!(self.finding.kind.as_str()),
-        );
+        // T-12: na recuperação (`recovered == true`), omite `firewallThreatKind`
+        // dos fatos de avaliação para que regras baseadas em `firewallThreatKind == ...`
+        // não voltem a casar e impeçam `recovery::resolve_scope` de fechar o alerta.
+        if !self.finding.recovered {
+            facts.insert(
+                fields::FIREWALL_THREAT_KIND.into(),
+                json!(self.finding.kind.as_str()),
+            );
+        }
         facts.insert(
             fields::FIREWALL_THREAT_SCORE.into(),
             json!(self.finding.score),

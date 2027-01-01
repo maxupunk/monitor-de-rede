@@ -13,6 +13,7 @@ use crate::{
         diff::{plan_changes, unified_diff},
         hash::{
             format_log_prefix, format_system_log_prefix, rule_short_id, sanitize_slug, short_hash8,
+            unique_slug,
         },
         ApplyPlan, ArtifactFormat, CompileContext, DiagnosticSeverity, DriverDiagnostic,
         DriverDiagnosticCode, ManagementGuardSummary, RenderedArtifact,
@@ -20,7 +21,7 @@ use crate::{
     model::{
         AddressEntry, AddressGroup, AddressMatch, AddressMatchKind, CanonicalRuleset, FirewallRule,
         IpFamily, NatKind, NatRule, PolicyAction, PortSpec, Protocol, RuleAction, RuleDirection,
-        ServiceEntry, ServiceMatchKind, TimeUnit, Weekday, ZoneRole,
+        RuleOrigin, ServiceEntry, ServiceMatchKind, TimeUnit, Weekday, ZoneRole,
     },
 };
 
@@ -43,6 +44,19 @@ struct CompiledGroupInfo {
     v4_set: Option<String>,
     v6_set: Option<String>,
     mac_set: Option<String>,
+    mac_set_v6: Option<String>,
+    v4_entries: Vec<String>,
+    v6_entries: Vec<String>,
+    mac_entries: Vec<String>,
+}
+
+/// Variante de família + sets/MACs inline resolvida para uma regra UCI.
+#[derive(Debug, Clone)]
+struct RuleFamilyVariant {
+    family: IpFamily,
+    src_set: Option<String>,
+    dest_set: Option<String>,
+    inline_src_macs: Option<Vec<String>>,
 }
 
 /// Compila o modelo canônico em um [`ApplyPlan`] completo e determinístico.
@@ -320,9 +334,10 @@ fn emit_zones(
     warnings: &mut Vec<DriverDiagnostic>,
 ) -> BTreeMap<String, String> {
     let mut name_by_id = BTreeMap::new();
+    let mut used_zone_slugs = BTreeSet::new();
     for zone in &desired.zones {
-        // Nome da zona no fw4 precisa ser curto (<= 15 chars) e seguro.
-        let zone_name = sanitize_slug(&zone.id, 15);
+        // Nome da zona no fw4 precisa ser curto (<= 15 chars), seguro e sem colisão.
+        let zone_name = unique_slug(&zone.id, 15, &mut used_zone_slugs);
         name_by_id.insert(zone.id.clone(), zone_name.clone());
 
         // Se a zona externa `vpn_netmonitor` já existe no roteador, preserva-a sem
@@ -466,13 +481,14 @@ fn emit_address_groups(
     blockers: &mut Vec<DriverDiagnostic>,
 ) -> BTreeMap<String, CompiledGroupInfo> {
     let mut compiled = BTreeMap::new();
+    let mut used_group_slugs = BTreeSet::new();
     let mut total_entries_budget: usize = 0;
 
     for group in &desired.address_groups {
         if group.is_dynamic_blocklist {
             continue;
         }
-        let slug = sanitize_slug(&group.id, 18);
+        let slug = unique_slug(&group.id, 18, &mut used_group_slugs);
         let mut v4_entries = Vec::<String>::new();
         let mut v6_entries = Vec::<String>::new();
         let mut mac_entries = Vec::<String>::new();
@@ -491,11 +507,29 @@ fn emit_address_groups(
                     }
                 }
                 AddressEntry::Range { start, end } => {
-                    let formatted = format!("{start}-{end}");
-                    if matches!(start, IpAddr::V6(_)) {
-                        v6_entries.push(formatted);
-                    } else {
-                        v4_entries.push(formatted);
+                    // No `fw4`, `ipset` com `match='net'` não aceita `start-end` (produz `<ip>/null`);
+                    // decompomos a faixa em CIDRs exatos equivalentes.
+                    match ip_range_to_cidrs(*start, *end) {
+                        Some(cidrs) => {
+                            if matches!(start, IpAddr::V6(_)) {
+                                v6_entries.extend(cidrs);
+                            } else {
+                                v4_entries.extend(cidrs);
+                            }
+                        }
+                        None => {
+                            blockers.push(DriverDiagnostic {
+                                code: DriverDiagnosticCode::IpsetMixedFamilySplit,
+                                severity: DiagnosticSeverity::Blocker,
+                                item_id: Some(group.id.clone()),
+                                field: Some("entries".to_owned()),
+                                message: format!(
+                                    "Faixa de IPs inválida ({start}-{end}) no grupo '{}' para ipset fw4.",
+                                    group.name
+                                ),
+                                fallback_behavior: None,
+                            });
+                        }
                     }
                 }
                 AddressEntry::Mac { mac } => mac_entries.push(mac.to_ascii_lowercase()),
@@ -554,18 +588,35 @@ fn emit_address_groups(
 
         if !v4_entries.is_empty() {
             let name = format!("nm_s_{slug}_v4");
+            info.v4_entries = v4_entries.clone();
             push_ipset_section(&name, "ipv4", "net", v4_entries, out, loadfile_blocks);
             info.v4_set = Some(name);
         }
         if !v6_entries.is_empty() && desired.defaults.ipv6_enabled {
             let name = format!("nm_s_{slug}_v6");
+            info.v6_entries = v6_entries.clone();
             push_ipset_section(&name, "ipv6", "net", v6_entries, out, loadfile_blocks);
             info.v6_set = Some(name);
         }
         if !mac_entries.is_empty() {
-            let name = format!("nm_s_{slug}_mac");
-            push_ipset_section(&name, "ipv4", "mac", mac_entries, out, loadfile_blocks);
-            info.mac_set = Some(name);
+            info.mac_entries = mac_entries.clone();
+            // Grupos pequenos de MAC expandem inline via `list src_mac` (nativo para any/ipv4/ipv6 no fw4).
+            // Emitimos ipsets dedicados por família (`ipv4` e `ipv6`) para suportar grupos grandes ou negação multi-MAC.
+            let name_v4 = format!("nm_s_{slug}_mac");
+            push_ipset_section(
+                &name_v4,
+                "ipv4",
+                "mac",
+                mac_entries.clone(),
+                out,
+                loadfile_blocks,
+            );
+            info.mac_set = Some(name_v4);
+            if desired.defaults.ipv6_enabled {
+                let name_v6 = format!("nm_s_{slug}_mac_v6");
+                push_ipset_section(&name_v6, "ipv6", "mac", mac_entries, out, loadfile_blocks);
+                info.mac_set_v6 = Some(name_v6);
+            }
         }
 
         compiled.insert(group.id.clone(), info);
@@ -719,16 +770,20 @@ fn emit_management_guard(
         out.push(sec);
 
         if !cidrs.is_empty() {
+            // Sem `src`, a regra entra em `chain output` do próprio roteador (e não em `forward`),
+            // protegendo o tráfego de saída de gerência com `proto='all'` (incluindo ICMP/WG).
             let mut out_sec = UciSection::new("nm_g_mgmt_out", "rule", false);
             out_sec.options.insert(
                 "name".to_owned(),
                 "nm:guard:mgmt_out Saida gerencia central".to_owned(),
             );
             out_sec.options.insert("enabled".to_owned(), "1".to_owned());
-            out_sec.options.insert("src".to_owned(), "*".to_owned());
             out_sec
                 .options
                 .insert("dest".to_owned(), wan_zone_name.to_owned());
+            out_sec
+                .lists
+                .insert("proto".to_owned(), vec!["all".to_owned()]);
             out_sec.lists.insert("dest_ip".to_owned(), cidrs.clone());
             out_sec
                 .options
@@ -770,6 +825,8 @@ fn emit_management_guard(
 }
 
 fn emit_quick_block_rules(ipv6_enabled: bool, wan_zone_name: &str, out: &mut Vec<UciSection>) {
+    // Quick-block de entrada precisa cobrir TANTO `input_wan` (`dest=None`) QUANTO
+    // `forward_wan` (`dest=Some("*")`, impedindo IPs bloqueados de alcançar Port Forwards).
     let mut specs = vec![
         (
             "nm_r_qblock_in_v4",
@@ -777,6 +834,14 @@ fn emit_quick_block_rules(ipv6_enabled: bool, wan_zone_name: &str, out: &mut Vec
             "ipv4",
             wan_zone_name,
             None,
+            format!("{QB_IN_V4} src"),
+        ),
+        (
+            "nm_r_qblock_fwd_in_v4",
+            "nm:qblock00 Bloqueio rapido forward entrada IPv4",
+            "ipv4",
+            wan_zone_name,
+            Some("*"),
             format!("{QB_IN_V4} src"),
         ),
         (
@@ -795,6 +860,14 @@ fn emit_quick_block_rules(ipv6_enabled: bool, wan_zone_name: &str, out: &mut Vec
             "ipv6",
             wan_zone_name,
             None,
+            format!("{QB_IN_V6} src"),
+        ));
+        specs.push((
+            "nm_r_qblock_fwd_in_v6",
+            "nm:qblock00 Bloqueio rapido forward entrada IPv6",
+            "ipv6",
+            wan_zone_name,
+            Some("*"),
             format!("{QB_IN_V6} src"),
         ));
         specs.push((
@@ -853,6 +926,11 @@ fn emit_rules(
         .collect();
 
     for rule in sorted_rules {
+        // Regras de guarda anti-lockout (`nm_g_*`) são emitidas exclusivamente por
+        // `emit_management_guard`, nunca duplicadas em `nm_r_*`.
+        if rule.origin == RuleOrigin::SystemGuard {
+            continue;
+        }
         // Expiração determinística via `ctx.now` (ADR 028).
         if let Some(exp) = rule.expires_at {
             if exp <= ctx.now {
@@ -945,7 +1023,7 @@ fn emit_rules(
         let total_variants = service_slices.len() * family_variants.len();
 
         for svc_entry in &service_slices {
-            for (eff_family, src_set_override, dest_set_override) in &family_variants {
+            for variant in &family_variants {
                 let sec_id = if total_variants == 1 {
                     format!("nm_r_{rule8}")
                 } else {
@@ -953,18 +1031,22 @@ fn emit_rules(
                 };
                 variant_idx += 1;
 
-                let sec = build_uci_rule_section(
+                if let Some(sec) = build_uci_rule_section(
                     rule,
                     &sec_id,
                     &rule8,
-                    *eff_family,
+                    variant.family,
                     svc_entry.as_ref(),
-                    src_set_override.as_deref(),
-                    dest_set_override.as_deref(),
+                    variant.src_set.as_deref(),
+                    variant.dest_set.as_deref(),
+                    variant.inline_src_macs.as_deref(),
                     zone_name_by_id,
+                    compiled_groups,
                     warnings,
-                );
-                out.push(sec);
+                    blockers,
+                ) {
+                    out.push(sec);
+                }
             }
         }
     }
@@ -979,9 +1061,12 @@ fn build_uci_rule_section(
     svc: Option<&ServiceEntry>,
     src_set: Option<&str>,
     dest_set: Option<&str>,
+    inline_src_macs: Option<&[String]>,
     zone_name_by_id: &BTreeMap<String, String>,
+    compiled_groups: &BTreeMap<String, CompiledGroupInfo>,
     warnings: &mut Vec<DriverDiagnostic>,
-) -> UciSection {
+    blockers: &mut Vec<DriverDiagnostic>,
+) -> Option<UciSection> {
     let mut sec = UciSection::new(sec_id, "rule", false);
     let label = sanitize_label(&rule.name, 48);
     sec.options
@@ -1031,45 +1116,174 @@ fn build_uci_rule_section(
         }
     }
 
-    // Endereços de origem (inline ou ipset).
-    apply_address_match_to_uci(
+    // No `fw4`, `option ipset` é escalar (apenas 1 por regra). Quando TANTO `src`
+    // quanto `dest` são `GroupRef`, expandimos o menor grupo inline em `src_ip`/`dest_ip`
+    // (se couber abaixo do limiar de loadfile) ou bloqueamos (fail-closed) para nunca
+    // sobrescrever `sec.options["ipset"]` descartando `src`.
+    let (eff_src_set, eff_dest_set, inline_src_from_group, inline_dest_from_group) = match (
+        src_set, dest_set,
+    ) {
+        (Some(s_set), Some(d_set)) => {
+            let src_vals = group_inline_entries_for_family(
+                &rule.src.match_kind,
+                compiled_groups,
+                family,
+                s_set,
+            );
+            let dst_vals = group_inline_entries_for_family(
+                &rule.dest.match_kind,
+                compiled_groups,
+                family,
+                d_set,
+            );
+            match (src_vals, dst_vals) {
+                (Some((s_ips, s_macs)), Some((d_ips, _)))
+                    if (s_ips.len() + s_macs.len()) <= d_ips.len()
+                        && (s_ips.len() + s_macs.len()) <= IPSET_LOADFILE_THRESHOLD =>
+                {
+                    (None, Some(d_set), Some((s_ips, s_macs)), None)
+                }
+                (_, Some((d_ips, _))) if d_ips.len() <= IPSET_LOADFILE_THRESHOLD => {
+                    (Some(s_set), None, None, Some(d_ips))
+                }
+                (Some((s_ips, s_macs)), _)
+                    if (s_ips.len() + s_macs.len()) <= IPSET_LOADFILE_THRESHOLD =>
+                {
+                    (None, Some(d_set), Some((s_ips, s_macs)), None)
+                }
+                _ => {
+                    blockers.push(DriverDiagnostic {
+                            code: DriverDiagnosticCode::IpsetEntryLimitExceeded,
+                            severity: DiagnosticSeverity::Blocker,
+                            item_id: Some(rule.id.to_string()),
+                            field: Some("dest".to_owned()),
+                            message: format!(
+                                "Regra '{}' usa dois grupos grandes simultaneamente em origem e destino; o fw4 suporta apenas 1 'option ipset' por regra.",
+                                rule.name
+                            ),
+                            fallback_behavior: None,
+                        });
+                    return None;
+                }
+            }
+        }
+        (s, d) => (s, d, None, None),
+    };
+
+    // Endereços de origem (MAC inline expandido de grupo, IP inline expandido de grupo, ou ipset).
+    if let Some(macs) = inline_src_macs {
+        let neg_prefix = if rule.src.negate { "!" } else { "" };
+        if !macs.is_empty() {
+            sec.lists.insert(
+                "src_mac".to_owned(),
+                macs.iter().map(|m| format!("{neg_prefix}{m}")).collect(),
+            );
+        }
+    } else if let Some((ips, macs)) = inline_src_from_group {
+        let neg_prefix = if rule.src.negate { "!" } else { "" };
+        if !ips.is_empty() {
+            sec.lists.insert(
+                "src_ip".to_owned(),
+                ips.into_iter()
+                    .map(|v| format!("{neg_prefix}{v}"))
+                    .collect(),
+            );
+        }
+        if !macs.is_empty() {
+            sec.lists.insert(
+                "src_mac".to_owned(),
+                macs.into_iter()
+                    .map(|v| format!("{neg_prefix}{v}"))
+                    .collect(),
+            );
+        }
+    } else if !apply_address_match_to_uci(
         &rule.src,
-        src_set,
+        eff_src_set,
         "src_ip",
         Some("src_mac"),
         "src",
         family,
         &mut sec,
         warnings,
+        blockers,
         &rule.id.to_string(),
-    );
+        &rule.name,
+    ) {
+        return None;
+    }
 
-    // Endereços de destino (inline ou ipset).
-    apply_address_match_to_uci(
+    // Endereços de destino (inline, expandido de grupo ou ipset).
+    if let Some(ips) = inline_dest_from_group {
+        let neg_prefix = if rule.dest.negate { "!" } else { "" };
+        if !ips.is_empty() {
+            sec.lists.insert(
+                "dest_ip".to_owned(),
+                ips.into_iter()
+                    .map(|v| format!("{neg_prefix}{v}"))
+                    .collect(),
+            );
+        }
+    } else if !apply_address_match_to_uci(
         &rule.dest,
-        dest_set,
+        eff_dest_set,
         "dest_ip",
         None,
         "dest",
         family,
         &mut sec,
         warnings,
+        blockers,
         &rule.id.to_string(),
-    );
+        &rule.name,
+    ) {
+        return None;
+    }
 
     // Serviço / protocolo / portas / ICMP types.
     if let Some(entry) = svc {
-        let protos = protocol_to_uci(entry.protocol);
+        // No `fw4`, `proto='all'` descarta `dest_port` silenciosamente (fail-open).
+        // Quando há portas com `Protocol::Any`, compilamos para `tcp udp`.
+        let effective_proto = if entry.protocol == Protocol::Any && !entry.ports.is_empty() {
+            Protocol::TcpUdp
+        } else {
+            entry.protocol
+        };
+        let mut protos = protocol_to_uci(effective_proto);
+        let svc_negate = rule.service.negate;
+        if svc_negate && entry.ports.is_empty() && entry.icmp_types.is_empty() {
+            if effective_proto == Protocol::Any {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ManagementGuardViolation,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some("service".to_owned()),
+                    message: format!(
+                        "Regra '{}' nega serviço 'Any' sem protocolo/porta específica.",
+                        rule.name
+                    ),
+                    fallback_behavior: None,
+                });
+                return None;
+            }
+            protos = protos.into_iter().map(|p| format!("!{p}")).collect();
+        }
         if !protos.is_empty() {
             sec.lists.insert("proto".to_owned(), protos);
         }
         if !entry.ports.is_empty() {
-            let rendered = format_ports_uci(&entry.ports);
-            sec.options.insert("dest_port".to_owned(), rendered);
+            // No `fw4.uc`, `to_array("!80 443")` trata `!` por token:
+            // cada porta precisa do prefixo `!` para negar o conjunto inteiro.
+            let value = format_ports_uci(&entry.ports, svc_negate);
+            sec.options.insert("dest_port".to_owned(), value);
         }
         if !entry.icmp_types.is_empty() {
-            sec.lists
-                .insert("icmp_type".to_owned(), entry.icmp_types.clone());
+            let types = if svc_negate {
+                entry.icmp_types.iter().map(|t| format!("!{t}")).collect()
+            } else {
+                entry.icmp_types.clone()
+            };
+            sec.lists.insert("icmp_type".to_owned(), types);
         }
     }
 
@@ -1149,7 +1363,35 @@ fn build_uci_rule_section(
 
     sec.options
         .insert("target".to_owned(), target_str.to_owned());
-    sec
+    Some(sec)
+}
+
+fn group_inline_entries_for_family(
+    match_kind: &AddressMatchKind,
+    compiled_groups: &BTreeMap<String, CompiledGroupInfo>,
+    family: IpFamily,
+    selected_set: &str,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let AddressMatchKind::GroupRef { group_id } = match_kind else {
+        return None;
+    };
+    let info = compiled_groups.get(group_id)?;
+    if info.mac_set.as_deref() == Some(selected_set) {
+        return Some((Vec::new(), info.mac_entries.clone()));
+    }
+    match family {
+        IpFamily::Ipv4 => Some((info.v4_entries.clone(), Vec::new())),
+        IpFamily::Ipv6 => Some((info.v6_entries.clone(), Vec::new())),
+        IpFamily::Any => {
+            if info.v4_set.as_deref() == Some(selected_set) {
+                Some((info.v4_entries.clone(), Vec::new()))
+            } else if info.v6_set.as_deref() == Some(selected_set) {
+                Some((info.v6_entries.clone(), Vec::new()))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Extrai endereços IP/CIDR/faixa inline compatíveis com `family`, retornando
@@ -1194,7 +1436,7 @@ fn collect_inline_address_values(
             }
             AddressEntry::Mac { mac } => {
                 if collect_macs {
-                    macs.push(mac.to_ascii_lowercase());
+                    macs.push(format!("{neg_prefix}{}", mac.to_ascii_lowercase()));
                 }
             }
             AddressEntry::Fqdn { hostname } => {
@@ -1226,8 +1468,10 @@ fn apply_address_match_to_uci(
     family: IpFamily,
     sec: &mut UciSection,
     warnings: &mut Vec<DriverDiagnostic>,
+    blockers: &mut Vec<DriverDiagnostic>,
     rule_id: &str,
-) {
+    rule_name: &str,
+) -> bool {
     let neg_prefix = if addr_match.negate { "!" } else { "" };
 
     if let Some(set_name) = set_override {
@@ -1235,10 +1479,13 @@ fn apply_address_match_to_uci(
             "ipset".to_owned(),
             format!("{neg_prefix}{set_name} {dir_tag}"),
         );
-        return;
+        return true;
     }
 
     if let AddressMatchKind::Inline { entries } = &addr_match.match_kind {
+        if entries.is_empty() {
+            return true;
+        }
         let (_, ips, macs) = collect_inline_address_values(
             entries,
             family,
@@ -1248,6 +1495,32 @@ fn apply_address_match_to_uci(
             rule_id,
             warnings,
         );
+        if ips.is_empty() && macs.is_empty() {
+            let has_country = entries
+                .iter()
+                .any(|e| matches!(e, AddressEntry::Country { .. }));
+            let has_fqdn = entries
+                .iter()
+                .any(|e| matches!(e, AddressEntry::Fqdn { .. }));
+            let code = if has_country {
+                DriverDiagnosticCode::UnsupportedGeoipDatabase
+            } else if has_fqdn {
+                DriverDiagnosticCode::UnsupportedFqdnStaticOnly
+            } else {
+                DriverDiagnosticCode::IpsetMixedFamilySplit
+            };
+            blockers.push(DriverDiagnostic {
+                code,
+                severity: DiagnosticSeverity::Blocker,
+                item_id: Some(rule_id.to_owned()),
+                field: Some(dir_tag.to_owned()),
+                message: format!(
+                    "Regra '{rule_name}' definiu filtro inline em '{dir_tag}' sem nenhuma entrada compilável para {family:?} no fw4 (bloqueado para evitar fail-open)."
+                ),
+                fallback_behavior: None,
+            });
+            return false;
+        }
         if !ips.is_empty() {
             sec.lists.insert(ip_list_key.to_owned(), ips);
         }
@@ -1257,6 +1530,7 @@ fn apply_address_match_to_uci(
             }
         }
     }
+    true
 }
 
 fn emit_nat_rules(
@@ -1278,6 +1552,7 @@ fn emit_nat_rules(
     };
 
     let resolve_nat_src_set = |addr_match: &AddressMatch,
+                               target_family: IpFamily,
                                nat_id: uuid::Uuid,
                                nat_name: &str,
                                field: &str,
@@ -1288,7 +1563,11 @@ fn emit_nat_rules(
         };
         let resolved = compiled_groups
             .get(group_id)
-            .and_then(|g| g.v4_set.clone().or_else(|| g.v6_set.clone()));
+            .and_then(|g| match target_family {
+                IpFamily::Ipv4 => g.v4_set.clone(),
+                IpFamily::Ipv6 => g.v6_set.clone(),
+                IpFamily::Any => g.v4_set.clone().or_else(|| g.v6_set.clone()),
+            });
         if let Some(set_name) = resolved {
             Ok(Some(set_name))
         } else {
@@ -1298,7 +1577,7 @@ fn emit_nat_rules(
                 item_id: Some(nat_id.to_string()),
                 field: Some(field.to_owned()),
                 message: format!(
-                    "Regra NAT '{}' referencia grupo '{}' inexistente ou sem entradas compatíveis (bloqueado para evitar fail-open).",
+                    "Regra NAT '{}' referencia grupo '{}' inexistente ou sem entradas compatíveis para {target_family:?} (bloqueado para evitar fail-open).",
                     nat_name, group_id
                 ),
                 fallback_behavior: None,
@@ -1337,9 +1616,19 @@ fn emit_nat_rules(
                     });
                     continue;
                 };
-                let Ok(src_set) =
-                    resolve_nat_src_set(allowed_src, nat.id, &nat.name, "allowedSrc", blockers)
-                else {
+                let target_family = if internal_ip.is_ipv6() {
+                    IpFamily::Ipv6
+                } else {
+                    IpFamily::Ipv4
+                };
+                let Ok(src_set) = resolve_nat_src_set(
+                    allowed_src,
+                    target_family,
+                    nat.id,
+                    &nat.name,
+                    "allowedSrc",
+                    blockers,
+                ) else {
                     continue;
                 };
 
@@ -1351,7 +1640,14 @@ fn emit_nat_rules(
                 sec.options.insert("target".to_owned(), "DNAT".to_owned());
                 sec.options.insert("src".to_owned(), map_zone(src_zone));
                 sec.options.insert("dest".to_owned(), map_zone(dest_z));
-                let protos = protocol_to_uci(*proto);
+                // Em `config redirect` há sempre `src_dport`; `proto='all'` faria o `fw4`
+                // ignorar `src_dport` (fail-open). Converte `Any` para `tcp udp`.
+                let eff_proto = if *proto == Protocol::Any {
+                    Protocol::TcpUdp
+                } else {
+                    *proto
+                };
+                let protos = protocol_to_uci(eff_proto);
                 if !protos.is_empty() {
                     sec.lists.insert("proto".to_owned(), protos);
                 }
@@ -1373,52 +1669,112 @@ fn emit_nat_rules(
                 }
 
                 // No `fw4`, `redirect.src_ip` é escalar (`[ "network" ]`, não lista):
-                // 1 entrada vai em `option src_ip`; múltiplas entradas usam um `ipset` dedicado.
+                // 1 entrada vai em `option src_ip`; múltiplas entradas usam um `ipset` dedicado (`match='net'`),
+                // decompondo `AddressEntry::Range` em CIDRs exatos (ipset `match='net'` rejeita `start-end`).
                 let neg_prefix = if allowed_src.negate { "!" } else { "" };
                 if let Some(set_name) = src_set {
                     sec.options
                         .insert("ipset".to_owned(), format!("{neg_prefix}{set_name} src"));
                 } else if let AddressMatchKind::Inline { entries } = &allowed_src.match_kind {
-                    let target_family = if internal_ip.is_ipv6() {
-                        IpFamily::Ipv6
-                    } else {
-                        IpFamily::Ipv4
-                    };
-                    let (raw_ips, prefixed_ips, _) = collect_inline_address_values(
-                        entries,
-                        target_family,
-                        allowed_src.negate,
-                        false,
-                        "src_ip",
-                        &nat.id.to_string(),
-                        warnings,
-                    );
-                    if prefixed_ips.len() == 1 {
-                        sec.options
-                            .insert("src_ip".to_owned(), prefixed_ips[0].clone());
-                    } else if raw_ips.len() > 1 {
-                        let set_name = format!("nm_s_nat_{rule8}");
-                        let mut ipset = UciSection::new(&set_name, "ipset", false);
-                        ipset.options.insert("name".to_owned(), set_name.clone());
-                        ipset
-                            .options
-                            .insert("family".to_owned(), family_str(target_family).to_owned());
-                        ipset
-                            .lists
-                            .insert("match".to_owned(), vec!["net".to_owned()]);
-                        ipset.lists.insert("entry".to_owned(), raw_ips);
-                        out.push(ipset);
-                        sec.options
-                            .insert("ipset".to_owned(), format!("{neg_prefix}{set_name} src"));
+                    if !entries.is_empty() {
+                        let mut resolved_cidrs = Vec::<String>::new();
+                        let mut range_failed = false;
+                        for entry in entries {
+                            match entry {
+                                AddressEntry::Ip { ip } => {
+                                    if family_allows_ip(target_family, *ip) {
+                                        resolved_cidrs.push(ip.to_string());
+                                    }
+                                }
+                                AddressEntry::Cidr { cidr } => {
+                                    let is_v6 = cidr.contains(':');
+                                    if (target_family == IpFamily::Ipv4 && is_v6)
+                                        || (target_family == IpFamily::Ipv6 && !is_v6)
+                                    {
+                                        continue;
+                                    }
+                                    resolved_cidrs.push(cidr.clone());
+                                }
+                                AddressEntry::Range { start, end } => {
+                                    if family_allows_ip(target_family, *start) {
+                                        match ip_range_to_cidrs(*start, *end) {
+                                            Some(cidrs) => resolved_cidrs.extend(cidrs),
+                                            None => {
+                                                blockers.push(DriverDiagnostic {
+                                                    code: DriverDiagnosticCode::IpsetMixedFamilySplit,
+                                                    severity: DiagnosticSeverity::Blocker,
+                                                    item_id: Some(nat.id.to_string()),
+                                                    field: Some("allowedSrc".to_owned()),
+                                                    message: format!(
+                                                        "Port Forward '{}' contém faixa de IPs inválida ({start}-{end}) em allowedSrc.",
+                                                        nat.name
+                                                    ),
+                                                    fallback_behavior: None,
+                                                });
+                                                range_failed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                AddressEntry::Fqdn { hostname } => {
+                                    warnings.push(DriverDiagnostic {
+                                        code: DriverDiagnosticCode::UnsupportedFqdnStaticOnly,
+                                        severity: DiagnosticSeverity::Warning,
+                                        item_id: Some(nat.id.to_string()),
+                                        field: Some("allowedSrc".to_owned()),
+                                        message: format!(
+                                            "FQDN '{hostname}' em allowedSrc não é resolvido dinamicamente no fw4."
+                                        ),
+                                        fallback_behavior: Some(
+                                            "Omitido no redirect UCI; use IP/CIDR.".to_owned(),
+                                        ),
+                                    });
+                                }
+                                AddressEntry::Mac { .. } | AddressEntry::Country { .. } => {}
+                            }
+                        }
+                        if range_failed {
+                            continue;
+                        }
+                        if resolved_cidrs.is_empty() {
+                            blockers.push(DriverDiagnostic {
+                                code: DriverDiagnosticCode::UnsupportedFqdnStaticOnly,
+                                severity: DiagnosticSeverity::Blocker,
+                                item_id: Some(nat.id.to_string()),
+                                field: Some("allowedSrc".to_owned()),
+                                message: format!(
+                                    "Port Forward '{}' definiu allowedSrc inline sem nenhuma entrada compilável para {target_family:?} (bloqueado para evitar fail-open).",
+                                    nat.name
+                                ),
+                                fallback_behavior: None,
+                            });
+                            continue;
+                        }
+                        if resolved_cidrs.len() == 1 {
+                            sec.options.insert(
+                                "src_ip".to_owned(),
+                                format!("{neg_prefix}{}", resolved_cidrs[0]),
+                            );
+                        } else {
+                            let set_name = format!("nm_s_nat_{rule8}");
+                            let mut ipset = UciSection::new(&set_name, "ipset", false);
+                            ipset.options.insert("name".to_owned(), set_name.clone());
+                            ipset
+                                .options
+                                .insert("family".to_owned(), family_str(target_family).to_owned());
+                            ipset
+                                .lists
+                                .insert("match".to_owned(), vec!["net".to_owned()]);
+                            ipset.lists.insert("entry".to_owned(), resolved_cidrs);
+                            out.push(ipset);
+                            sec.options
+                                .insert("ipset".to_owned(), format!("{neg_prefix}{set_name} src"));
+                        }
                     }
                 }
                 out.push(sec);
             }
             NatKind::Masquerade { out_zone, src } => {
-                let Ok(src_set) = resolve_nat_src_set(src, nat.id, &nat.name, "src", blockers)
-                else {
-                    continue;
-                };
                 emit_scalar_nat_sections(
                     nat,
                     &rule8,
@@ -1427,10 +1783,11 @@ fn emit_nat_rules(
                     &map_zone(out_zone),
                     None,
                     src,
-                    src_set.as_deref(),
+                    compiled_groups,
                     IpFamily::Any,
                     out,
                     warnings,
+                    blockers,
                 );
             }
             NatKind::Snat {
@@ -1438,10 +1795,6 @@ fn emit_nat_rules(
                 src,
                 to_ip,
             } => {
-                let Ok(src_set) = resolve_nat_src_set(src, nat.id, &nat.name, "src", blockers)
-                else {
-                    continue;
-                };
                 let target_family = if to_ip.is_ipv6() {
                     IpFamily::Ipv6
                 } else {
@@ -1455,10 +1808,11 @@ fn emit_nat_rules(
                     &map_zone(out_zone),
                     Some(to_ip.to_string()),
                     src,
-                    src_set.as_deref(),
+                    compiled_groups,
                     target_family,
                     out,
                     warnings,
+                    blockers,
                 );
             }
         }
@@ -1466,7 +1820,8 @@ fn emit_nat_rules(
 }
 
 /// Emite uma ou mais seções `config nat` garantindo que `src_ip` seja sempre
-/// escalar (`option src_ip`), conforme exigido por `/usr/share/ucode/fw4.uc`.
+/// escalar (`option src_ip`), nunca emitindo `option ipset` (UNSUPPORTED em
+/// `config nat` no `fw4.uc`) nem violando De Morgan em `negate: true`.
 #[allow(clippy::too_many_arguments)]
 fn emit_scalar_nat_sections(
     nat: &NatRule,
@@ -1476,12 +1831,12 @@ fn emit_scalar_nat_sections(
     out_zone: &str,
     snat_ip: Option<String>,
     src: &AddressMatch,
-    src_set: Option<&str>,
+    compiled_groups: &BTreeMap<String, CompiledGroupInfo>,
     family: IpFamily,
     out: &mut Vec<UciSection>,
     warnings: &mut Vec<DriverDiagnostic>,
+    blockers: &mut Vec<DriverDiagnostic>,
 ) {
-    let neg_prefix = if src.negate { "!" } else { "" };
     let build_base = |sec_id: String| -> UciSection {
         let mut sec = UciSection::new(sec_id, "nat", false);
         sec.options
@@ -1493,27 +1848,109 @@ fn emit_scalar_nat_sections(
         if let Some(ip) = &snat_ip {
             sec.options.insert("snat_ip".to_owned(), ip.clone());
         }
+        if nat.log {
+            sec.options.insert("log".to_owned(), "1".to_owned());
+        }
         sec
     };
 
-    if let Some(set_name) = src_set {
-        let mut sec = build_base(format!("nm_n_{rule8}"));
-        sec.options
-            .insert("ipset".to_owned(), format!("{neg_prefix}{set_name} src"));
-        out.push(sec);
-        return;
-    }
+    let neg_prefix = if src.negate { "!" } else { "" };
 
-    if let AddressMatchKind::Inline { entries } = &src.match_kind {
-        let (_, prefixed_ips, _) = collect_inline_address_values(
-            entries,
-            family,
-            src.negate,
-            false,
-            "src_ip",
-            &nat.id.to_string(),
-            warnings,
-        );
+    let resolved_ips: Option<Vec<String>> = match &src.match_kind {
+        AddressMatchKind::Any => None,
+        AddressMatchKind::GroupRef { group_id } => {
+            // `fw4` não suporta `option ipset` em `config nat`: expande o grupo para
+            // entradas `src_ip` escalares quando seguro, ou bloqueia (fail-closed).
+            let Some(info) = compiled_groups.get(group_id) else {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::IpsetMixedFamilySplit,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(nat.id.to_string()),
+                    field: Some("src".to_owned()),
+                    message: format!(
+                        "Regra NAT '{}' referencia grupo '{}' inexistente (bloqueado para evitar fail-open).",
+                        nat.name, group_id
+                    ),
+                    fallback_behavior: None,
+                });
+                return;
+            };
+            let entries: Vec<String> = match family {
+                IpFamily::Ipv4 => info.v4_entries.clone(),
+                IpFamily::Ipv6 => info.v6_entries.clone(),
+                IpFamily::Any => {
+                    if !info.v4_entries.is_empty() {
+                        info.v4_entries.clone()
+                    } else {
+                        info.v6_entries.clone()
+                    }
+                }
+            };
+            if entries.is_empty() || entries.len() > 32 {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::IpsetEntryLimitExceeded,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(nat.id.to_string()),
+                    field: Some("src".to_owned()),
+                    message: format!(
+                        "Regra NAT '{}' usa grupo '{}' incompatível com expansão escalar em 'config nat' do fw4 (bloqueado para evitar fail-open).",
+                        nat.name, group_id
+                    ),
+                    fallback_behavior: None,
+                });
+                return;
+            }
+            Some(
+                entries
+                    .into_iter()
+                    .map(|ip| format!("{neg_prefix}{ip}"))
+                    .collect(),
+            )
+        }
+        AddressMatchKind::Inline { entries } if entries.is_empty() => None,
+        AddressMatchKind::Inline { entries } => {
+            let (_, prefixed_ips, _) = collect_inline_address_values(
+                entries,
+                family,
+                src.negate,
+                false,
+                "src_ip",
+                &nat.id.to_string(),
+                warnings,
+            );
+            if prefixed_ips.is_empty() {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::IpsetMixedFamilySplit,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(nat.id.to_string()),
+                    field: Some("src".to_owned()),
+                    message: format!(
+                        "Regra NAT '{}' definiu src inline sem nenhuma entrada compilável para {family:?} (bloqueado para evitar fail-open).",
+                        nat.name
+                    ),
+                    fallback_behavior: None,
+                });
+                return;
+            }
+            Some(prefixed_ips)
+        }
+    };
+
+    if let Some(prefixed_ips) = resolved_ips {
+        if src.negate && prefixed_ips.len() > 1 {
+            blockers.push(DriverDiagnostic {
+                code: DriverDiagnosticCode::ManagementGuardViolation,
+                severity: DiagnosticSeverity::Blocker,
+                item_id: Some(nat.id.to_string()),
+                field: Some("src".to_owned()),
+                message: format!(
+                    "Regra NAT '{}' com negação e múltiplos CIDRs não pode ser dividida em múltiplas seções 'config nat' (violaria De Morgan / fail-open).",
+                    nat.name
+                ),
+                fallback_behavior: None,
+            });
+            return;
+        }
         if prefixed_ips.len() == 1 {
             let mut sec = build_base(format!("nm_n_{rule8}"));
             sec.options
@@ -1521,14 +1958,12 @@ fn emit_scalar_nat_sections(
             out.push(sec);
             return;
         }
-        if prefixed_ips.len() > 1 {
-            for (idx, ip) in prefixed_ips.into_iter().enumerate() {
-                let mut sec = build_base(format!("nm_n_{rule8}_{idx}"));
-                sec.options.insert("src_ip".to_owned(), ip);
-                out.push(sec);
-            }
-            return;
+        for (idx, ip) in prefixed_ips.into_iter().enumerate() {
+            let mut sec = build_base(format!("nm_n_{rule8}_{idx}"));
+            sec.options.insert("src_ip".to_owned(), ip);
+            out.push(sec);
         }
+        return;
     }
 
     out.push(build_base(format!("nm_n_{rule8}")));
@@ -1576,8 +2011,6 @@ fn resolve_service_entries(
     }
 }
 
-type RuleFamilyVariant = (IpFamily, Option<String>, Option<String>);
-
 fn resolve_rule_family_variants(
     rule: &FirewallRule,
     compiled_groups: &BTreeMap<String, CompiledGroupInfo>,
@@ -1615,7 +2048,12 @@ fn resolve_rule_family_variants(
     };
 
     if src_group.is_none() && dest_group.is_none() {
-        return Ok(vec![(rule.family, None, None)]);
+        return Ok(vec![RuleFamilyVariant {
+            family: rule.family,
+            src_set: None,
+            dest_set: None,
+            inline_src_macs: None,
+        }]);
     }
 
     let mut variants = Vec::new();
@@ -1623,17 +2061,101 @@ fn resolve_rule_family_variants(
     let wants_v6 = ipv6_enabled && matches!(rule.family, IpFamily::Any | IpFamily::Ipv6);
 
     if wants_v4 {
-        let s4 = src_group.and_then(|g| g.v4_set.clone().or_else(|| g.mac_set.clone()));
+        let s4 = src_group.and_then(|g| g.v4_set.clone());
         let d4 = dest_group.and_then(|g| g.v4_set.clone());
         if (src_group.is_none() || s4.is_some()) && (dest_group.is_none() || d4.is_some()) {
-            variants.push((IpFamily::Ipv4, s4, d4));
+            variants.push(RuleFamilyVariant {
+                family: IpFamily::Ipv4,
+                src_set: s4,
+                dest_set: d4,
+                inline_src_macs: None,
+            });
         }
     }
     if wants_v6 {
         let s6 = src_group.and_then(|g| g.v6_set.clone());
         let d6 = dest_group.and_then(|g| g.v6_set.clone());
         if (src_group.is_none() || s6.is_some()) && (dest_group.is_none() || d6.is_some()) {
-            variants.push((IpFamily::Ipv6, s6, d6));
+            variants.push(RuleFamilyVariant {
+                family: IpFamily::Ipv6,
+                src_set: s6,
+                dest_set: d6,
+                inline_src_macs: None,
+            });
+        }
+    }
+    // Se `src_group` possui entradas MAC:
+    // - Quando couber inline (`<= IPSET_LOADFILE_THRESHOLD`) e não for negação multi-MAC,
+    //   expande em `list src_mac` (nativo para `family='any'`, `'ipv4'` e `'ipv6'` no `fw4`,
+    //   evitando que um ipset MAC `family='ipv4'` descarte regras IPv6 ou restrinja `any`!).
+    // - Caso contrário, usa ipsets MAC separados por família (`_mac` IPv4 e `_mac_v6` IPv6).
+    if let Some(sg) = src_group.filter(|g| !g.mac_entries.is_empty()) {
+        let can_inline_mac = sg.mac_entries.len() <= IPSET_LOADFILE_THRESHOLD
+            && !(rule.src.negate && sg.mac_entries.len() > 1);
+        if can_inline_mac {
+            if let Some(dg) = dest_group {
+                if wants_v4 {
+                    if let Some(d4) = dg.v4_set.clone() {
+                        variants.push(RuleFamilyVariant {
+                            family: IpFamily::Ipv4,
+                            src_set: None,
+                            dest_set: Some(d4),
+                            inline_src_macs: Some(sg.mac_entries.clone()),
+                        });
+                    }
+                }
+                if wants_v6 {
+                    if let Some(d6) = dg.v6_set.clone() {
+                        variants.push(RuleFamilyVariant {
+                            family: IpFamily::Ipv6,
+                            src_set: None,
+                            dest_set: Some(d6),
+                            inline_src_macs: Some(sg.mac_entries.clone()),
+                        });
+                    }
+                }
+            } else {
+                let eff_fam = if !ipv6_enabled && rule.family == IpFamily::Any {
+                    IpFamily::Ipv4
+                } else {
+                    rule.family
+                };
+                if eff_fam != IpFamily::Ipv6 || ipv6_enabled {
+                    variants.push(RuleFamilyVariant {
+                        family: eff_fam,
+                        src_set: None,
+                        dest_set: None,
+                        inline_src_macs: Some(sg.mac_entries.clone()),
+                    });
+                }
+            }
+        } else {
+            if wants_v4 {
+                if let Some(mac_v4) = sg.mac_set.clone() {
+                    let d4 = dest_group.and_then(|g| g.v4_set.clone());
+                    if dest_group.is_none() || d4.is_some() {
+                        variants.push(RuleFamilyVariant {
+                            family: IpFamily::Ipv4,
+                            src_set: Some(mac_v4),
+                            dest_set: d4,
+                            inline_src_macs: None,
+                        });
+                    }
+                }
+            }
+            if wants_v6 {
+                if let Some(mac_v6) = sg.mac_set_v6.clone() {
+                    let d6 = dest_group.and_then(|g| g.v6_set.clone());
+                    if dest_group.is_none() || d6.is_some() {
+                        variants.push(RuleFamilyVariant {
+                            family: IpFamily::Ipv6,
+                            src_set: Some(mac_v6),
+                            dest_set: d6,
+                            inline_src_macs: None,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1715,10 +2237,17 @@ fn format_port_spec(spec: &PortSpec) -> String {
     }
 }
 
-fn format_ports_uci(specs: &[PortSpec]) -> String {
+fn format_ports_uci(specs: &[PortSpec], negate: bool) -> String {
     specs
         .iter()
-        .map(format_port_spec)
+        .map(|spec| {
+            let s = format_port_spec(spec);
+            if negate {
+                format!("!{s}")
+            } else {
+                s
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1872,4 +2401,88 @@ fn parse_indexed_uci_id(id: &str) -> Option<(String, usize)> {
     let idx_str = &close[open + 1..];
     let idx = idx_str.parse::<usize>().ok()?;
     Some((sec_type.to_owned(), idx))
+}
+
+/// Decompõe uma faixa inclusiva `[start, end]` de IPv4 ou IPv6 no conjunto mínimo
+/// de prefixos CIDR exatos (exigido por `ipset match='net'` no OpenWrt `fw4`).
+fn ip_range_to_cidrs(start: IpAddr, end: IpAddr) -> Option<Vec<String>> {
+    match (start, end) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let mut cur = u32::from(a);
+            let last = u32::from(b);
+            if cur > last {
+                return None;
+            }
+            let mut out = Vec::new();
+            loop {
+                let mut prefix_len: u8 = 32;
+                while prefix_len > 0 {
+                    let next_len = prefix_len - 1;
+                    let shift = 32 - u32::from(next_len);
+                    let size_minus_one = if shift == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << shift) - 1
+                    };
+                    if (cur & size_minus_one) == 0 && cur.saturating_add(size_minus_one) <= last {
+                        prefix_len = next_len;
+                    } else {
+                        break;
+                    }
+                }
+                let shift = 32 - u32::from(prefix_len);
+                let size_minus_one = if shift == 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << shift) - 1
+                };
+                out.push(format!("{}/{prefix_len}", std::net::Ipv4Addr::from(cur)));
+                let block_end = cur.saturating_add(size_minus_one);
+                if block_end >= last {
+                    break;
+                }
+                cur = block_end.checked_add(1)?;
+            }
+            Some(out)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let mut cur = u128::from(a);
+            let last = u128::from(b);
+            if cur > last {
+                return None;
+            }
+            let mut out = Vec::new();
+            loop {
+                let mut prefix_len: u8 = 128;
+                while prefix_len > 0 {
+                    let next_len = prefix_len - 1;
+                    let shift = 128 - u32::from(next_len);
+                    let size_minus_one = if shift == 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << shift) - 1
+                    };
+                    if (cur & size_minus_one) == 0 && cur.saturating_add(size_minus_one) <= last {
+                        prefix_len = next_len;
+                    } else {
+                        break;
+                    }
+                }
+                let shift = 128 - u32::from(prefix_len);
+                let size_minus_one = if shift == 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << shift) - 1
+                };
+                out.push(format!("{}/{prefix_len}", std::net::Ipv6Addr::from(cur)));
+                let block_end = cur.saturating_add(size_minus_one);
+                if block_end >= last {
+                    break;
+                }
+                cur = block_end.checked_add(1)?;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }

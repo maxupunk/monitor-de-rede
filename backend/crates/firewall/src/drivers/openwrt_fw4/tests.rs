@@ -1228,8 +1228,9 @@ fn quick_block_ipsets_declaram_timeout_e_guard_egress_precede_qblock_out() {
         pos_mgmt_out < pos_qb_out_v4,
         "nm_g_mgmt_out deve preceder nm_r_qblock_out_v4"
     );
-    assert!(uci.contains("set firewall.nm_g_mgmt_out.src='*'"));
+    assert!(!uci.contains("set firewall.nm_g_mgmt_out.src="));
     assert!(uci.contains("set firewall.nm_g_mgmt_out.dest='wan'"));
+    assert!(uci.contains("add_list firewall.nm_g_mgmt_out.proto='all'"));
     assert!(uci.contains("add_list firewall.nm_g_mgmt_out.dest_ip='10.8.0.1/32'"));
     assert!(uci.contains("set firewall.nm_g_mgmt_out.target='ACCEPT'"));
     assert!(plan.management_guard_summary.agent_egress_preserved);

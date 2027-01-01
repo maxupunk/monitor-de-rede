@@ -87,6 +87,8 @@ impl ExporterRateLimiter {
 pub struct FieldSpec {
     pub field_type: u16,
     pub length: u16,
+    /// `true` quando o bit enterprise IPFIX (`0x8000`) está ligado (IE vendor-specific, nunca IANA).
+    pub enterprise: bool,
 }
 
 /// Template decodificado para interpretar Data FlowSets.
@@ -291,9 +293,11 @@ fn parse_template_set(
         let mut fields = Vec::with_capacity(field_count);
         let mut record_len = 0usize;
         let mut ok = true;
+        let mut truncated = false;
         for _ in 0..field_count {
             if off + 4 > body.len() {
                 ok = false;
+                truncated = true;
                 break;
             }
             let raw_type = u16::from_be_bytes([body[off], body[off + 1]]);
@@ -304,20 +308,29 @@ fn parse_template_set(
             if enterprise {
                 if off + 4 > body.len() {
                     ok = false;
+                    truncated = true;
                     break;
                 }
                 off += 4;
             }
             if length == 0 || length == 0xFFFF {
-                // Campos de comprimento variável não suportados no parser compacto.
+                // T-04a: campos de comprimento variável não são suportados, mas
+                // continuamos avançando `off` pelos demais campos deste template
+                // para nunca dessincronizar nem envenenar o cache com templates forjados.
                 ok = false;
-                break;
+                continue;
             }
-            record_len = record_len.saturating_add(usize::from(length));
-            fields.push(FieldSpec {
-                field_type: raw_type & 0x7FFF,
-                length,
-            });
+            if ok {
+                record_len = record_len.saturating_add(usize::from(length));
+                fields.push(FieldSpec {
+                    field_type: raw_type & 0x7FFF,
+                    length,
+                    enterprise,
+                });
+            }
+        }
+        if truncated {
+            break;
         }
         if ok && record_len > 0 {
             cache.insert(
@@ -363,6 +376,12 @@ fn parse_data_set(
             let len = usize::from(field.length);
             let slice = &rec[foff..foff + len];
             foff += len;
+
+            // T-04b: ignora campos Enterprise-Specific IPFIX (bit 0x8000) para nunca
+            // colidir com IDs IANA padronizados (ex.: 8=sourceIPv4Address, 1=bytes).
+            if field.enterprise {
+                continue;
+            }
 
             // IDs padronizados IANA IPFIX / NetFlow v9 (RFC 5102 / 7011).
             match field.field_type {

@@ -99,7 +99,6 @@ impl ReputationIndex {
         let mut v4_by_len: [Vec<V4Entry>; 33] = std::array::from_fn(|_| Vec::new());
         let mut v6_map: std::collections::BTreeMap<u8, Vec<V6Entry>> =
             std::collections::BTreeMap::new();
-        let mut total_entries = 0usize;
 
         for entry in entries {
             let feed_idx = match feeds.iter().position(|f| f.slug == entry.feed_slug) {
@@ -126,7 +125,6 @@ impl ReputationIndex {
                             cidr_str: v4.to_string(),
                             label: entry.label,
                         });
-                        total_entries += 1;
                     }
                 }
                 IpNet::V6(v6) => {
@@ -138,18 +136,35 @@ impl ReputationIndex {
                             cidr_str: v6.to_string(),
                             label: entry.label,
                         });
-                        total_entries += 1;
                     }
                 }
             }
         }
 
+        let feed_priority = |feed_idx: u16| -> u8 {
+            match feeds
+                .get(usize::from(feed_idx))
+                .map(|f| f.kind)
+                .unwrap_or(ReputationFeedKind::Custom)
+            {
+                ReputationFeedKind::C2Botnet => 0,
+                ReputationFeedKind::BotnetHijack => 1,
+                ReputationFeedKind::Attackers => 2,
+                ReputationFeedKind::Compromised => 3,
+                ReputationFeedKind::Anonymizer => 4,
+                ReputationFeedKind::Custom => 5,
+            }
+        };
+
+        let mut total_entries = 0usize;
         let mut v4_lengths = Vec::new();
         for len in (0u8..=32).rev() {
             let bucket = &mut v4_by_len[usize::from(len)];
             if !bucket.is_empty() {
-                bucket.sort_unstable_by_key(|e| e.network);
+                // T-10: em duplicatas de CIDR, prioriza feeds mais severos (ex.: C2Botnet > Attackers).
+                bucket.sort_unstable_by_key(|e| (e.network, feed_priority(e.feed_idx)));
                 bucket.dedup_by_key(|e| e.network);
+                total_entries += bucket.len();
                 v4_lengths.push(len);
             }
         }
@@ -159,8 +174,9 @@ impl ReputationIndex {
             .into_iter()
             .rev()
             .map(|(len, mut bucket)| {
-                bucket.sort_unstable_by_key(|e| e.network);
+                bucket.sort_unstable_by_key(|e| (e.network, feed_priority(e.feed_idx)));
                 bucket.dedup_by_key(|e| e.network);
+                total_entries += bucket.len();
                 (len, bucket)
             })
             .collect();

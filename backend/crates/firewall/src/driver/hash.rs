@@ -132,6 +132,38 @@ pub fn short_hash8(input: &str) -> String {
     sha256_hex(input)[..8].to_string()
 }
 
+/// Gera um slug determinístico único dentro de `used` (máx. `max_len` chars).
+/// Quando dois IDs distintos sanitizam para o mesmo slug, desambigua com `_<hash4>`
+/// (`docs/firewall/drivers.md` §3).
+pub fn unique_slug(
+    raw_id: &str,
+    max_len: usize,
+    used: &mut std::collections::BTreeSet<String>,
+) -> String {
+    let base = sanitize_slug(raw_id, max_len);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let hash4 = &short_hash8(raw_id)[..4];
+    let prefix_max = max_len.saturating_sub(5);
+    let prefix: String = base.chars().take(prefix_max).collect();
+    let candidate = format!("{}_{hash4}", prefix.trim_end_matches('_'));
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    let mut seq = 2u32;
+    loop {
+        let suffix = format!("_{hash4}_{seq}");
+        let pmax = max_len.saturating_sub(suffix.len());
+        let p: String = base.chars().take(pmax).collect();
+        let next = format!("{}{suffix}", p.trim_end_matches('_'));
+        if used.insert(next.clone()) {
+            return next;
+        }
+        seq += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

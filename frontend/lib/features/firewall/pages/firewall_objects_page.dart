@@ -136,11 +136,12 @@ class _FirewallObjectsPageState extends ConsumerState<FirewallObjectsPage> {
     _ensureLoaded(target);
 
     final isAdmin = ref.watch(authProvider).isAdmin;
-    final canonical = ref
+    final rulesetState = ref
         .watch(firewallRulesetProvider)
-        .forTarget(target.id)
-        .effective;
-    final blocks = ref.watch(firewallThreatsProvider).quickBlocksFor(target.id);
+        .forTarget(target.id);
+    final canonical = rulesetState.effective;
+    final threatsState = ref.watch(firewallThreatsProvider);
+    final blocks = threatsState.quickBlocksFor(target.id);
     final activeBlocks = blocks
         .where((b) => b.isActive)
         .toList(growable: false);
@@ -178,14 +179,31 @@ class _FirewallObjectsPageState extends ConsumerState<FirewallObjectsPage> {
           ],
         ),
         const SizedBox(height: 12),
-        if (_tabIndex == 0)
+        if (_tabIndex < 3 &&
+            rulesetState.error != null &&
+            rulesetState.error!.isNotEmpty) ...<Widget>[
+          InlineErrorPanel(
+            message: rulesetState.error!,
+            onRetry: () => ref
+                .read(firewallRulesetProvider.notifier)
+                .fetchRevisions(target.id),
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (_tabIndex < 3 &&
+            rulesetState.loading &&
+            canonical.zones.isEmpty &&
+            canonical.addressGroups.isEmpty &&
+            canonical.serviceGroups.isEmpty)
+          const LoadingStateView(message: 'Carregando zonas e objetos...')
+        else if (_tabIndex == 0)
           _buildZonesTab(context, target, canonical)
         else if (_tabIndex == 1)
           _buildAddressGroupsTab(context, target, canonical, isAdmin)
         else if (_tabIndex == 2)
           _buildServiceGroupsTab(context, target, canonical, isAdmin)
         else
-          _buildQuickBlocksTab(context, target, blocks, isAdmin),
+          _buildQuickBlocksTab(context, target, blocks, threatsState, isAdmin),
       ],
     );
   }
@@ -405,15 +423,19 @@ class _FirewallObjectsPageState extends ConsumerState<FirewallObjectsPage> {
     BuildContext context,
     FirewallTargetSummary target,
     List<FirewallQuickBlock> blocks,
+    FirewallThreatsState threatsState,
     bool isAdmin,
   ) {
+    final canMutate = isAdmin && target.canApply && target.isOnline;
+    final error = threatsState.error;
+
     return SectionCard(
       title: 'Bloqueios rápidos (O(1))',
       subtitle:
           'Aplicados diretamente em nm_quick_block_* / nm_qb_* / nm-quick-block sem recompilar regras.',
       icon: Icons.block,
       iconTone: SemanticTone.error,
-      trailing: isAdmin && target.canApply
+      trailing: canMutate
           ? FilledButton.icon(
               onPressed: () => _addQuickBlock(target),
               style: FilledButton.styleFrom(
@@ -424,14 +446,33 @@ class _FirewallObjectsPageState extends ConsumerState<FirewallObjectsPage> {
               label: const Text('Bloquear IP'),
             )
           : null,
-      child: blocks.isEmpty
+      child: error != null && error.isNotEmpty && blocks.isEmpty
+          ? InlineErrorPanel(
+              message: error,
+              onRetry: () => ref
+                  .read(firewallThreatsProvider.notifier)
+                  .fetchQuickBlocks(target.id),
+            )
+          : threatsState.loading && blocks.isEmpty
+          ? const LoadingStateView(message: 'Carregando bloqueios rápidos...')
+          : blocks.isEmpty
           ? const EmptyStateView(
               icon: Icons.verified_user_outlined,
               tone: SemanticTone.success,
               title: 'Nenhum bloqueio rápido ativo neste alvo',
             )
           : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                if (error != null && error.isNotEmpty) ...<Widget>[
+                  InlineErrorPanel(
+                    message: error,
+                    onRetry: () => ref
+                        .read(firewallThreatsProvider.notifier)
+                        .fetchQuickBlocks(target.id),
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 for (final b in blocks) ...<Widget>[
                   NestedPanel(
                     tone: b.isActive ? SemanticTone.error : null,
@@ -487,13 +528,22 @@ class _FirewallObjectsPageState extends ConsumerState<FirewallObjectsPage> {
                           ],
                         ),
                         if (isAdmin && b.isActive)
-                          OutlinedButton.icon(
-                            onPressed: () => _revokeBlock(target, b),
-                            icon: const Icon(
-                              Icons.lock_open_outlined,
-                              size: 16,
+                          Tooltip(
+                            message: !target.isOnline
+                                ? 'Alvo offline — aguarde reconexão para desbloquear'
+                                : !target.canApply
+                                ? 'Agente sem permissão de escrita (firewall)'
+                                : 'Remover bloqueio imediatamente',
+                            child: OutlinedButton.icon(
+                              onPressed: canMutate
+                                  ? () => _revokeBlock(target, b)
+                                  : null,
+                              icon: const Icon(
+                                Icons.lock_open_outlined,
+                                size: 16,
+                              ),
+                              label: const Text('Desbloquear'),
                             ),
-                            label: const Text('Desbloquear'),
                           ),
                       ],
                     ),
@@ -598,12 +648,22 @@ class _AddServiceGroupBodyState extends State<_AddServiceGroupBody> {
 
   @override
   Widget build(BuildContext context) {
+    final ports = splitPortSpecList(_portsCtrl.text);
+    final invalidPorts = findInvalidPortSpecs(ports);
+    final portError = invalidPorts.isNotEmpty
+        ? 'Porta inválida: ${invalidPorts.join(', ')}. Use 1–65535 ou faixa.'
+        : null;
+    final canAdd =
+        _nameCtrl.text.trim().isNotEmpty &&
+        ports.isNotEmpty &&
+        invalidPorts.isEmpty;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         TextField(
           controller: _nameCtrl,
+          onChanged: (_) => setState(() {}),
           decoration: const InputDecoration(
             labelText: 'Nome do grupo',
             hintText: 'Ex.: Web',
@@ -627,9 +687,11 @@ class _AddServiceGroupBodyState extends State<_AddServiceGroupBody> {
             ),
             TextField(
               controller: _portsCtrl,
-              decoration: const InputDecoration(
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
                 labelText: 'Portas (vírgula)',
                 hintText: '80, 443',
+                errorText: portError,
               ),
             ),
           ],
@@ -644,23 +706,18 @@ class _AddServiceGroupBodyState extends State<_AddServiceGroupBody> {
               child: const Text('Cancelar'),
             ),
             FilledButton(
-              onPressed: () {
-                final name = _nameCtrl.text.trim();
-                final ports = _portsCtrl.text
-                    .split(',')
-                    .map((e) => e.trim())
-                    .where((e) => e.isNotEmpty)
-                    .toList(growable: false);
-                if (name.isEmpty || ports.isEmpty) return;
-                Navigator.of(context).pop(
-                  FirewallServiceGroup(
-                    id: 'svc-${DateTime.now().microsecondsSinceEpoch}',
-                    name: name,
-                    proto: _proto,
-                    ports: ports,
-                  ),
-                );
-              },
+              onPressed: canAdd
+                  ? () {
+                      Navigator.of(context).pop(
+                        FirewallServiceGroup(
+                          id: 'svc-${DateTime.now().microsecondsSinceEpoch}',
+                          name: _nameCtrl.text.trim(),
+                          proto: _proto,
+                          ports: ports,
+                        ),
+                      );
+                    }
+                  : null,
               child: const Text('Adicionar ao rascunho'),
             ),
           ],

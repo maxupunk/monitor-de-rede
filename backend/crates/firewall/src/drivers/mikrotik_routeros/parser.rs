@@ -34,21 +34,22 @@ use super::{
 };
 
 /// Comando único somente-leitura executado no `inspect` (RouterOS v6 e v7).
+/// Usa `print stats terse without-paging` nas tabelas de firewall para incluir `bytes=`/`packets=`.
 pub const INSPECT_COMMAND: &str = concat!(
     ":put \"===VERSION===\"; :put [/system resource get version]; ",
     ":put \"===IPV6_SETTINGS===\"; :do { /ipv6 settings print without-paging } on-error={ :put \"disabled\" }; ",
     ":put \"===IFACES===\"; /interface print terse without-paging; ",
     ":put \"===IFACE_LISTS===\"; /interface list print terse without-paging; ",
     ":put \"===IFACE_MEMBERS===\"; /interface list member print terse without-paging; ",
-    ":put \"===IP_FILTER===\"; /ip firewall filter print terse without-paging; ",
-    ":put \"===IP_NAT===\"; /ip firewall nat print terse without-paging; ",
-    ":put \"===IP_RAW===\"; /ip firewall raw print terse without-paging; ",
-    ":put \"===IP_MANGLE===\"; /ip firewall mangle print terse without-paging; ",
+    ":put \"===IP_FILTER===\"; /ip firewall filter print stats terse without-paging; ",
+    ":put \"===IP_NAT===\"; /ip firewall nat print stats terse without-paging; ",
+    ":put \"===IP_RAW===\"; /ip firewall raw print stats terse without-paging; ",
+    ":put \"===IP_MANGLE===\"; /ip firewall mangle print stats terse without-paging; ",
     ":put \"===IP_ADDRLIST===\"; /ip firewall address-list print terse without-paging; ",
-    ":put \"===IPV6_FILTER===\"; :do { /ipv6 firewall filter print terse without-paging } on-error={}; ",
-    ":put \"===IPV6_NAT===\"; :do { /ipv6 firewall nat print terse without-paging } on-error={}; ",
-    ":put \"===IPV6_RAW===\"; :do { /ipv6 firewall raw print terse without-paging } on-error={}; ",
-    ":put \"===IPV6_MANGLE===\"; :do { /ipv6 firewall mangle print terse without-paging } on-error={}; ",
+    ":put \"===IPV6_FILTER===\"; :do { /ipv6 firewall filter print stats terse without-paging } on-error={}; ",
+    ":put \"===IPV6_NAT===\"; :do { /ipv6 firewall nat print stats terse without-paging } on-error={}; ",
+    ":put \"===IPV6_RAW===\"; :do { /ipv6 firewall raw print stats terse without-paging } on-error={}; ",
+    ":put \"===IPV6_MANGLE===\"; :do { /ipv6 firewall mangle print stats terse without-paging } on-error={}; ",
     ":put \"===IPV6_ADDRLIST===\"; :do { /ipv6 firewall address-list print terse without-paging } on-error={}; ",
     ":put \"===SCHEDULERS===\"; /system scheduler print terse without-paging where name~\"^nm-fw-wd-\""
 );
@@ -300,10 +301,11 @@ pub fn has_active_fasttrack(parsed: &ParsedRouterOsSnapshot) -> bool {
     })
 }
 
-/// Extrai contadores (`bytes`/`packets`) das regras gerenciadas pelo NetMonitor.
+/// Extrai contadores (`bytes`/`packets`) das regras gerenciadas pelo NetMonitor,
+/// agregando sub-regras expandidas (`:0`, `:1`) sob o mesmo `rule_id`.
 #[must_use]
 pub fn extract_rule_counters(parsed: &ParsedRouterOsSnapshot) -> Vec<RuleCounter> {
-    let mut counters = Vec::new();
+    let mut totals = BTreeMap::<String, (u64, u64)>::new();
     let all_tables = parsed
         .ip_filter
         .iter()
@@ -330,13 +332,18 @@ pub fn extract_rule_counters(parsed: &ParsedRouterOsSnapshot) -> Vec<RuleCounter
             .get("bytes")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
-        counters.push(RuleCounter {
+        let acc = totals.entry(rule_id).or_insert((0, 0));
+        acc.0 = acc.0.saturating_add(packets);
+        acc.1 = acc.1.saturating_add(bytes);
+    }
+    totals
+        .into_iter()
+        .map(|(rule_id, (packets, bytes))| RuleCounter {
             rule_id,
             packets,
             bytes,
-        });
-    }
-    counters
+        })
+        .collect()
 }
 
 fn extract_counter_rule_id(comment: &str) -> Option<String> {
@@ -346,14 +353,15 @@ fn extract_counter_rule_id(comment: &str) -> Option<String> {
         return None;
     }
     let token = rest.split_whitespace().next().unwrap_or(rest);
-    if let Some(uuid_part) = token.strip_prefix("nat:") {
-        return Some(uuid_part.to_owned());
+    let body = token.strip_prefix("nat:").unwrap_or(token);
+    // Usa `.get(..36)` para evitar panic quando o byte 36 cai no meio de caractere UTF-8,
+    // e extrai o UUID base removendo sufixos de expansão (`:0`, `:1`).
+    if let Some(prefix) = body.get(..36) {
+        if Uuid::parse_str(prefix).is_ok() {
+            return Some(prefix.to_owned());
+        }
     }
-    // Se tiver sufixo de expansão (`<uuid>:0`), mantém o UUID base.
-    if token.len() >= 36 && Uuid::parse_str(&token[..36]).is_ok() {
-        return Some(token[..36].to_owned());
-    }
-    Some(token.to_owned())
+    Some(body.to_owned())
 }
 
 /// Identifica portas `accept` ou `dst-nat` expostas a partir de zonas WAN (ou sem filtro de origem).
@@ -726,7 +734,11 @@ pub fn reconstruct_canonical(
                 }
                 continue;
             }
-            if comment.starts_with("nm:default:") || comment.starts_with("nm:zone:") {
+            if comment.starts_with("nm:default:")
+                || comment.starts_with("nm:zone:")
+                || comment.starts_with("nm:fwd_nat:")
+                || comment.starts_with("nm:fwd:")
+            {
                 continue;
             }
         }
@@ -802,7 +814,9 @@ pub fn terse_to_firewall_rule(
             let with = entry.get("reject-with").and_then(|rw| match rw {
                 "tcp-reset" => Some(RejectWith::TcpReset),
                 "icmp-admin-prohibited" => Some(RejectWith::IcmpAdminProhibited),
-                "icmp-host-unreachable" => Some(RejectWith::IcmpHostUnreachable),
+                "icmp-host-unreachable" | "icmp-address-unreachable" => {
+                    Some(RejectWith::IcmpHostUnreachable)
+                }
                 "icmp-port-unreachable" => Some(RejectWith::IcmpPortUnreachable),
                 _ => None,
             });

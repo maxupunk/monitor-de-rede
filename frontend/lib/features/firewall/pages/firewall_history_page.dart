@@ -37,7 +37,20 @@ class _FirewallHistoryPageState extends ConsumerState<FirewallHistoryPage> {
     final detail = await ref
         .read(firewallRulesetProvider.notifier)
         .fetchRevisionDetail(target.id, rev.id);
-    if (!mounted || detail == null) return;
+    if (!mounted) return;
+    if (detail == null) {
+      final err = ref.read(firewallRulesetProvider).forTarget(target.id).error;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            err != null && err.isNotEmpty
+                ? err
+                : 'Erro ao carregar detalhes da revisão v${rev.version}.',
+          ),
+        ),
+      );
+      return;
+    }
     await showAdaptiveFormSheet<void>(
       context: context,
       title: 'Revisão v${rev.version} · ${target.name}',
@@ -70,6 +83,17 @@ class _FirewallHistoryPageState extends ConsumerState<FirewallHistoryPage> {
     if (!mounted) return;
     if (loaded) {
       context.go('/firewall/rules?target=${target.id}');
+    } else {
+      final err = ref.read(firewallRulesetProvider).forTarget(target.id).error;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            err != null && err.isNotEmpty
+                ? err
+                : 'Erro ao carregar revisão v${rev.version} como rascunho.',
+          ),
+        ),
+      );
     }
   }
 
@@ -109,6 +133,17 @@ class _FirewallHistoryPageState extends ConsumerState<FirewallHistoryPage> {
       );
     }
 
+    if (rulesetState.error != null &&
+        rulesetState.error!.isNotEmpty &&
+        rulesetState.revisions.isEmpty) {
+      return ErrorStateView(
+        message: rulesetState.error!,
+        onRetry: () => ref
+            .read(firewallRulesetProvider.notifier)
+            .fetchRevisions(target.id),
+      );
+    }
+
     if (rulesetState.revisions.isEmpty) {
       return const EmptyStateView(
         icon: Icons.history,
@@ -118,85 +153,100 @@ class _FirewallHistoryPageState extends ConsumerState<FirewallHistoryPage> {
       );
     }
 
-    return SectionCard(
-      title: 'Revisões de ${target.name}',
-      subtitle:
-          'Restaurar uma versão anterior sempre passa por prévia, dry-run e commit-confirm.',
-      icon: Icons.history,
-      child: Column(
-        children: <Widget>[
-          for (final rev in rulesetState.revisions) ...<Widget>[
-            NestedPanel(
-              child: Wrap(
-                spacing: 12,
-                runSpacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                alignment: WrapAlignment.spaceBetween,
-                children: <Widget>[
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (rulesetState.error != null &&
+            rulesetState.error!.isNotEmpty) ...<Widget>[
+          InlineErrorPanel(
+            message: rulesetState.error!,
+            onRetry: () => ref
+                .read(firewallRulesetProvider.notifier)
+                .fetchRevisions(target.id),
+          ),
+          const SizedBox(height: 12),
+        ],
+        SectionCard(
+          title: 'Revisões de ${target.name}',
+          subtitle:
+              'Restaurar uma versão anterior sempre passa por prévia, dry-run e commit-confirm.',
+          icon: Icons.history,
+          child: Column(
+            children: <Widget>[
+              for (final rev in rulesetState.revisions) ...<Widget>[
+                NestedPanel(
+                  child: Wrap(
+                    spacing: 12,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    alignment: WrapAlignment.spaceBetween,
                     children: <Widget>[
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: <Widget>[
+                              Text(
+                                'Revisão v${rev.version}',
+                                style: context.textTheme.titleSmall?.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              SemanticChip(
+                                label: rev.status,
+                                tone: _statusTone(rev.status),
+                                compact: true,
+                              ),
+                              if (rev.addedCount > 0 ||
+                                  rev.modifiedCount > 0 ||
+                                  rev.removedCount > 0)
+                                SemanticChip(
+                                  label:
+                                      '+${rev.addedCount} ~${rev.modifiedCount} -${rev.removedCount}',
+                                  tone: SemanticTone.secondary,
+                                  compact: true,
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
                           Text(
-                            'Revisão v${rev.version}',
-                            style: context.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w800,
+                            '${rev.changeNote ?? 'Sem nota'} · '
+                            '${rev.appliedByName ?? rev.createdByName ?? 'Sistema'} · '
+                            '${formatShortDateTime(rev.appliedAt ?? rev.createdAt)}',
+                            style: context.textTheme.bodySmall?.copyWith(
+                              color: context.colorScheme.onSurfaceVariant,
                             ),
                           ),
-                          SemanticChip(
-                            label: rev.status,
-                            tone: _statusTone(rev.status),
-                            compact: true,
+                        ],
+                      ),
+                      Wrap(
+                        spacing: 8,
+                        children: <Widget>[
+                          OutlinedButton.icon(
+                            onPressed: () => _inspectRevision(target, rev),
+                            icon: const Icon(Icons.code, size: 16),
+                            label: const Text('Ver artefatos'),
                           ),
-                          if (rev.addedCount > 0 ||
-                              rev.modifiedCount > 0 ||
-                              rev.removedCount > 0)
-                            SemanticChip(
-                              label:
-                                  '+${rev.addedCount} ~${rev.modifiedCount} -${rev.removedCount}',
-                              tone: SemanticTone.secondary,
-                              compact: true,
+                          if (isAdmin)
+                            FilledButton.tonalIcon(
+                              onPressed: () => _restoreRevision(target, rev),
+                              icon: const Icon(Icons.restore, size: 16),
+                              label: const Text('Restaurar'),
                             ),
                         ],
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '${rev.changeNote ?? 'Sem nota'} · '
-                        '${rev.appliedByName ?? rev.createdByName ?? 'Sistema'} · '
-                        '${formatShortDateTime(rev.appliedAt ?? rev.createdAt)}',
-                        style: context.textTheme.bodySmall?.copyWith(
-                          color: context.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
                     ],
                   ),
-                  Wrap(
-                    spacing: 8,
-                    children: <Widget>[
-                      OutlinedButton.icon(
-                        onPressed: () => _inspectRevision(target, rev),
-                        icon: const Icon(Icons.code, size: 16),
-                        label: const Text('Ver artefatos'),
-                      ),
-                      if (isAdmin)
-                        FilledButton.tonalIcon(
-                          onPressed: () => _restoreRevision(target, rev),
-                          icon: const Icon(Icons.restore, size: 16),
-                          label: const Text('Restaurar'),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 8),
-          ],
-        ],
-      ),
+                ),
+                const SizedBox(height: 8),
+              ],
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

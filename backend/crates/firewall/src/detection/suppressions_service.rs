@@ -24,7 +24,7 @@ use crate::{
         suppressions::{SuppressionMatchType, SuppressionRule},
         types::ThreatKind,
     },
-    entities::firewall_threat_suppressions,
+    entities::{firewall_targets, firewall_threat_suppressions},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -177,6 +177,17 @@ pub async fn create(
         .filter(|s| !s.is_empty())
         .unwrap_or("Exceção adicionada pelo administrador")
         .to_owned();
+
+    if let Some(target_id) = input.target_id {
+        let exists = firewall_targets::Entity::find_by_id(target_id)
+            .one(db)
+            .await?;
+        if exists.is_none() {
+            return Err(AppError::not_found(
+                "Alvo de firewall (targetId) não encontrado.",
+            ));
+        }
+    }
 
     let txn = begin_write(db).await?;
     let saved = firewall_threat_suppressions::ActiveModel {

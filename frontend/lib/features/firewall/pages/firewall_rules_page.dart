@@ -43,16 +43,50 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
   int _advancedSection = 0; // 0=regras, 1=nat, 2=politicas/guard, 3=ruleset
   int? _loadedTargetId;
   bool _wizardHandled = false;
+  bool _actionHandled = false;
   final TextEditingController _searchCtrl = TextEditingController();
 
   @override
   void initState() {
     super.initState();
     if (widget.initialMode == 'advanced') _mode = 'advanced';
+    if (widget.initialAction == 'drift') {
+      _mode = 'advanced';
+      _advancedSection = 3;
+    }
     Future<void>.microtask(() {
       if (!mounted) return;
       ref.read(firewallRulesetProvider.notifier).fetchPresets();
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant FirewallRulesPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialMode != widget.initialMode &&
+        widget.initialMode == 'advanced') {
+      _mode = 'advanced';
+    }
+    if (oldWidget.initialAction != widget.initialAction &&
+        widget.initialAction == 'drift') {
+      _mode = 'advanced';
+      _advancedSection = 3;
+      _actionHandled = false;
+      final current = ref.read(firewallTargetsProvider).resolveSingleTarget();
+      if (current != null) {
+        Future<void>.microtask(() => _triggerDriftPlan(current));
+      }
+    }
+  }
+
+  Future<void> _triggerDriftPlan(FirewallTargetSummary target) async {
+    if (!mounted || _actionHandled) return;
+    _actionHandled = true;
+    final auth = ref.read(authProvider);
+    if (!_canEditOrSimulate(auth)) return;
+    await ref
+        .read(firewallRulesetProvider.notifier)
+        .planChanges(target.id, simulationOnly: !auth.isAdmin);
   }
 
   @override
@@ -70,6 +104,10 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
         ref.read(firewallRulesetProvider.notifier).fetchRevisions(target.id),
         ref.read(firewallTrafficProvider.notifier).fetchRuleHits(target.id),
       ]);
+      if (!mounted) return;
+      if (!_actionHandled && widget.initialAction == 'drift') {
+        await _triggerDriftPlan(target);
+      }
       if (!mounted) return;
       if (!_wizardHandled &&
           widget.initialWizard != null &&
@@ -306,6 +344,10 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
   ) {
     final nextVisibleIndex = visibleIndex + delta;
     if (nextVisibleIndex < 0 || nextVisibleIndex >= visibleRules.length) return;
+    if (visibleRules[visibleIndex].isSystemGuard ||
+        visibleRules[nextVisibleIndex].isSystemGuard) {
+      return;
+    }
     final movingId = visibleRules[visibleIndex].id;
     final neighborId = visibleRules[nextVisibleIndex].id;
     final fromIdx = allSortedRules.indexWhere((r) => r.id == movingId);
@@ -333,36 +375,30 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
     FirewallTargetSummary target,
     bool enable,
   ) async {
-    final cur = ref
-        .read(firewallRulesetProvider)
-        .forTarget(target.id)
-        .effective;
     if (!enable) {
       final typedName = await _confirmDisableGuardByName(target.name);
       if (!mounted || typedName == null) return;
-      final ok = await ref
-          .read(firewallTargetsProvider.notifier)
-          .updateTargetConfig(
-            target.id,
-            managementGuard: cur.managementGuard.copyWith(enabled: false),
-            confirmDisableGuardTargetName: typedName,
-          );
-      if (!mounted) return;
-      if (ok) {
-        _commitDraft(
-          target,
-          cur.copyWith(
-            managementGuard: cur.managementGuard.copyWith(enabled: false),
-          ),
-          isAdmin: true,
-        );
-      }
+      final latest = ref
+          .read(firewallRulesetProvider)
+          .forTarget(target.id)
+          .effective;
+      _commitDraft(
+        target,
+        latest.copyWith(
+          managementGuard: latest.managementGuard.copyWith(enabled: false),
+        ),
+        isAdmin: true,
+      );
       return;
     }
+    final latest = ref
+        .read(firewallRulesetProvider)
+        .forTarget(target.id)
+        .effective;
     _commitDraft(
       target,
-      cur.copyWith(
-        managementGuard: cur.managementGuard.copyWith(enabled: true),
+      latest.copyWith(
+        managementGuard: latest.managementGuard.copyWith(enabled: true),
       ),
       isAdmin: true,
     );
@@ -863,9 +899,20 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
                 ? OutlinedButton.icon(
                     onPressed: rulesetState.planning
                         ? null
-                        : () => ref
-                              .read(firewallRulesetProvider.notifier)
-                              .planChanges(target.id, simulationOnly: !isAdmin),
+                        : () => withDeviceAccess<FirewallApplyPlan?>(
+                            context: context,
+                            ref: ref,
+                            fallbackDeviceId: target.deviceId,
+                            deviceName: target.name,
+                            actionLabel: 'Compilar prévia do ruleset',
+                            action: () => ref
+                                .read(firewallRulesetProvider.notifier)
+                                .planChanges(
+                                  target.id,
+                                  simulationOnly: !isAdmin,
+                                  rethrowMissingCredential: true,
+                                ),
+                          ),
                     icon: const Icon(Icons.refresh, size: 16),
                     label: const Text('Compilar prévia'),
                   )
@@ -922,9 +969,14 @@ class _FirewallRulesPageState extends ConsumerState<FirewallRulesPage> {
                         ? trafficState.hitForRule(rules[i].id)
                         : null,
                     canEdit: canEditOrSim && !rules[i].isSystemGuard,
-                    canMoveUp: i > 0 && !rules[i].isSystemGuard,
+                    canMoveUp:
+                        i > 0 &&
+                        !rules[i].isSystemGuard &&
+                        !rules[i - 1].isSystemGuard,
                     canMoveDown:
-                        i < rules.length - 1 && !rules[i].isSystemGuard,
+                        i < rules.length - 1 &&
+                        !rules[i].isSystemGuard &&
+                        !rules[i + 1].isSystemGuard,
                     onMoveUp: () =>
                         _moveRulePriority(target, allSortedRules, rules, i, -1),
                     onMoveDown: () =>

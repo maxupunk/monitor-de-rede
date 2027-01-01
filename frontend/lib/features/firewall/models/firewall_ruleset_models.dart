@@ -17,6 +17,8 @@ String generateFirewallUuidV4() {
       '${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20, 32)}';
 }
 
+final RegExp _digitsOnlyRe = RegExp(r'^\d+$');
+
 /// Converte uma string de porta (`"443"` ou `"8000-8010"`) para o JSON `PortSpec` do Rust.
 Map<String, dynamic>? portSpecToJson(String raw) {
   final trimmed = raw.trim();
@@ -24,18 +26,43 @@ Map<String, dynamic>? portSpecToJson(String raw) {
   if (trimmed.contains('-')) {
     final parts = trimmed.split('-');
     if (parts.length == 2) {
-      final start = int.tryParse(parts[0].trim());
-      final end = int.tryParse(parts[1].trim());
-      if (start != null && end != null && start >= 1 && end <= 65535) {
+      final startRaw = parts[0].trim();
+      final endRaw = parts[1].trim();
+      if (!_digitsOnlyRe.hasMatch(startRaw) ||
+          !_digitsOnlyRe.hasMatch(endRaw)) {
+        return null;
+      }
+      final start = int.tryParse(startRaw);
+      final end = int.tryParse(endRaw);
+      if (start != null &&
+          end != null &&
+          start >= 1 &&
+          end <= 65535 &&
+          start <= end) {
         return <String, dynamic>{'kind': 'range', 'start': start, 'end': end};
       }
     }
     return null;
   }
+  if (!_digitsOnlyRe.hasMatch(trimmed)) return null;
   final port = int.tryParse(trimmed);
   if (port == null || port < 1 || port > 65535) return null;
   return <String, dynamic>{'kind': 'single', 'port': port};
 }
+
+/// Valida se uma string representa uma porta (`"443"`) ou faixa (`"8000-8010"`) válida.
+bool isValidPortSpec(String raw) => portSpecToJson(raw) != null;
+
+/// Quebra uma lista textual de portas/faixas separada por vírgula.
+List<String> splitPortSpecList(String raw) => raw
+    .split(',')
+    .map((p) => p.trim())
+    .where((p) => p.isNotEmpty)
+    .toList(growable: false);
+
+/// Retorna as especificações de porta inválidas em [specs].
+List<String> findInvalidPortSpecs(Iterable<String> specs) =>
+    specs.where((p) => !isValidPortSpec(p)).toList(growable: false);
 
 /// Converte um `PortSpec` do Rust (`{kind: single, port}` ou `{kind: range, start, end}`)
 /// ou string legada em string legível (`"443"` ou `"8000-8010"`).
@@ -431,14 +458,21 @@ class FirewallServiceEntry {
     );
   }
 
-  Map<String, dynamic> toJson() => <String, dynamic>{
-    'protocol': protocol,
-    'ports': ports
-        .map(portSpecToJson)
-        .whereType<Map<String, dynamic>>()
-        .toList(growable: false),
-    'icmpTypes': icmpTypes,
-  };
+  Map<String, dynamic> toJson() {
+    final serializedPorts = <Map<String, dynamic>>[];
+    for (final raw in ports) {
+      final spec = portSpecToJson(raw);
+      if (spec == null) {
+        throw FormatException('Especificação de porta inválida: "$raw"');
+      }
+      serializedPorts.add(spec);
+    }
+    return <String, dynamic>{
+      'protocol': protocol,
+      'ports': serializedPorts,
+      'icmpTypes': icmpTypes,
+    };
+  }
 }
 
 /// Grupo reutilizável de serviços/portas (`ServiceGroup` em Rust).
@@ -1050,12 +1084,23 @@ class FirewallNatRule {
           'toIp': snatIp ?? '0.0.0.0',
         };
       default:
-        final extSpec =
-            portSpecToJson(externalPort ?? '443') ??
-            const <String, dynamic>{'kind': 'single', 'port': 443};
-        final intSpec = internalPort != null
-            ? portSpecToJson(internalPort!)
-            : null;
+        final rawExt = externalPort?.trim() ?? '';
+        final extSpec = portSpecToJson(rawExt);
+        if (extSpec == null) {
+          throw FormatException(
+            'Porta externa inválida no Port Forward: "$rawExt"',
+          );
+        }
+        final rawInt = internalPort?.trim() ?? '';
+        Map<String, dynamic>? intSpec;
+        if (rawInt.isNotEmpty) {
+          intSpec = portSpecToJson(rawInt);
+          if (intSpec == null) {
+            throw FormatException(
+              'Porta interna inválida no Port Forward: "$rawInt"',
+            );
+          }
+        }
         return <String, dynamic>{
           'kind': 'port_forward',
           'srcZone': srcZone ?? 'wan',

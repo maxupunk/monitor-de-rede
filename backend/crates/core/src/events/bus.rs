@@ -5,7 +5,7 @@ use std::sync::{
 
 use chrono::Utc;
 use loco_rs::app::AppContext;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 
 use super::{
@@ -85,6 +85,7 @@ pub struct EventBus {
     memory: AttachedMemory,
     interests: AttachedInterests,
     reputation_generation: Arc<AtomicU64>,
+    reputation_notify: Arc<Notify>,
 }
 
 impl EventBus {
@@ -108,6 +109,7 @@ impl EventBus {
             memory: Arc::default(),
             interests: Arc::default(),
             reputation_generation: Arc::new(AtomicU64::new(0)),
+            reputation_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -357,9 +359,19 @@ impl EventBus {
         });
     }
 
-    /// Outro processo sincronizou os feeds de reputação: incrementa a geração local.
+    /// Notificador disparado sempre que outro processo anuncia
+    /// `Notice::ReputationReloaded` (ADR 025/036), permitindo recarga imediata
+    /// em instâncias não-líderes.
+    #[must_use]
+    pub fn reputation_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.reputation_notify)
+    }
+
+    /// Outro processo sincronizou os feeds de reputação: incrementa a geração local
+    /// e acorda o ouvinte de recarga deste processo.
     pub fn apply_remote_reputation_reloaded(&self) {
         self.reputation_generation.fetch_add(1, Ordering::AcqRel);
+        self.reputation_notify.notify_waiters();
     }
 
     /// Anuncia um aviso aos outros processos (o `Resync` do ouvinte).
@@ -486,5 +498,20 @@ mod tests {
 
         bus.apply_remote_snapshot("b", "ap-1".into(), estado(6, 3));
         assert_eq!(bus.current_snapshots()[0].payload["v"], 3);
+    }
+
+    #[tokio::test]
+    async fn core03_reputation_notifier_acorda_ouvinte_em_aviso_remoto() {
+        let bus = EventBus::create();
+        let notifier = bus.reputation_notifier();
+        let notified = notifier.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        bus.apply_remote_reputation_reloaded();
+        assert_eq!(bus.reputation_generation(), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+            .await
+            .expect("reputation_notifier deve acordar imediatamente");
     }
 }

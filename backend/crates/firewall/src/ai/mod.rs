@@ -507,6 +507,14 @@ impl AiToolHandler for ApplyFirewallQuickBlockTool {
     }
 
     async fn execute(&self, ctx: &AppContext, args: &ToolArgs) -> AppResult<ToolOutput> {
+        let actor_user_id = netmonitor_core::ai::access::require_area_admin(
+            ctx,
+            args,
+            Area::Core,
+            "Apenas administradores podem aplicar bloqueios rápidos no firewall.",
+        )
+        .await?;
+
         let Some(target_id) = args.integer("target_id") else {
             return Ok(ToolOutput::not_found("target_id é obrigatório."));
         };
@@ -543,7 +551,7 @@ impl AiToolHandler for ApplyFirewallQuickBlockTool {
                 target_id,
                 input,
                 requester_ip,
-                args.actor().user_id,
+                Some(actor_user_id),
                 Utc::now(),
             )
             .await,

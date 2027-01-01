@@ -116,10 +116,29 @@ class FirewallTrafficState {
 /// Store de tráfego do firewall: 100% alimentada por SSE no modo ao vivo (§9)
 /// e por chamadas HTTP pontuais sob demanda para histórico, top talkers e conexões.
 class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
+  // sessão: só cresce.
+  int _nextReqId = 0;
+  final Map<int, int> _historyReqSeq = <int, int>{};
+  final Map<int, int> _topReqSeq = <int, int>{};
+  final Map<int, int> _connectionsReqSeq = <int, int>{};
+  final Map<int, int> _ruleHitsReqSeq = <int, int>{};
+
   @override
-  FirewallTrafficState build() => const FirewallTrafficState();
+  FirewallTrafficState build() {
+    _historyReqSeq.clear();
+    _topReqSeq.clear();
+    _connectionsReqSeq.clear();
+    _ruleHitsReqSeq.clear();
+    return const FirewallTrafficState();
+  }
 
   ApiClient get _api => ref.read(apiClientProvider);
+
+  int _nextSeq(Map<int, int> map, int targetId) {
+    final next = ++_nextReqId;
+    map[targetId] = next;
+    return next;
+  }
 
   void _updateTarget(
     int targetId,
@@ -225,6 +244,7 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
     required String to,
     required String granularity,
   }) async {
+    final reqId = _nextSeq(_historyReqSeq, targetId);
     _updateTarget(
       targetId,
       (s) => s.copyWith(loadingHistory: true, clearError: true),
@@ -239,6 +259,7 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
         },
         timeout: _trafficQueryTimeout,
       );
+      if (_historyReqSeq[targetId] != reqId) return;
       final map = asJsonMap(raw);
       final obj = map['data'] is Map ? asJsonMap(map['data']) : map;
       final parsed = FirewallTrafficHistoryResponse.fromJson(<String, dynamic>{
@@ -251,6 +272,7 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
         (s) => s.copyWith(history: parsed, loadingHistory: false),
       );
     } catch (err) {
+      if (_historyReqSeq[targetId] != reqId) return;
       _updateTarget(
         targetId,
         (s) => s.copyWith(loadingHistory: false, error: describeError(err)),
@@ -260,6 +282,7 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
 
   /// Top talkers / portas / bloqueados / regras (`GET .../traffic/top`).
   Future<void> fetchTop(int targetId, {String by = 'talkers'}) async {
+    final reqId = _nextSeq(_topReqSeq, targetId);
     _updateTarget(
       targetId,
       (s) => s.copyWith(loadingTop: true, topBy: by, clearError: true),
@@ -270,6 +293,7 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
         queryParameters: <String, dynamic>{'by': by},
         timeout: _trafficQueryTimeout,
       );
+      if (_topReqSeq[targetId] != reqId) return;
       final map = asJsonMap(raw);
       final entries = asJsonList(
         raw is List ? raw : (map['items'] ?? map['entries'] ?? map['data']),
@@ -280,6 +304,7 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
         (s) => s.copyWith(topEntries: entries, loadingTop: false, topBy: by),
       );
     } catch (err) {
+      if (_topReqSeq[targetId] != reqId) return;
       _updateTarget(
         targetId,
         (s) => s.copyWith(loadingTop: false, error: describeError(err)),
@@ -297,6 +322,7 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
     String? ip,
     int? port,
   }) async {
+    final reqId = _nextSeq(_connectionsReqSeq, targetId);
     _updateTarget(
       targetId,
       (s) => s.copyWith(loadingConnections: true, clearError: true),
@@ -314,12 +340,14 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
         },
         timeout: _trafficQueryTimeout,
       );
+      if (_connectionsReqSeq[targetId] != reqId) return;
       final parsed = FirewallConnectionsPage.fromJson(asJsonMap(raw));
       _updateTarget(
         targetId,
         (s) => s.copyWith(connectionsPage: parsed, loadingConnections: false),
       );
     } catch (err) {
+      if (_connectionsReqSeq[targetId] != reqId) return;
       _updateTarget(
         targetId,
         (s) => s.copyWith(loadingConnections: false, error: describeError(err)),
@@ -329,6 +357,7 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
 
   /// Acertos agregados por regra (`GET .../traffic/rule-hits?days=14`).
   Future<void> fetchRuleHits(int targetId, {int days = 14}) async {
+    final reqId = _nextSeq(_ruleHitsReqSeq, targetId);
     _updateTarget(
       targetId,
       (s) => s.copyWith(loadingRuleHits: true, clearError: true),
@@ -339,6 +368,7 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
         queryParameters: <String, dynamic>{'days': days},
         timeout: _trafficQueryTimeout,
       );
+      if (_ruleHitsReqSeq[targetId] != reqId) return;
       final map = asJsonMap(raw);
       final hits = asJsonList(
         raw is List ? raw : (map['data'] ?? map['items'] ?? map['ruleHits']),
@@ -349,6 +379,7 @@ class FirewallTrafficNotifier extends Notifier<FirewallTrafficState> {
         (s) => s.copyWith(ruleHits: hits, loadingRuleHits: false),
       );
     } catch (err) {
+      if (_ruleHitsReqSeq[targetId] != reqId) return;
       _updateTarget(
         targetId,
         (s) => s.copyWith(loadingRuleHits: false, error: describeError(err)),

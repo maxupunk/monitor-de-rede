@@ -99,8 +99,10 @@ table inet netmonitor_fw {
         ct state invalid counter drop comment "nm:default:fwd_drop_invalid"
         oifname "eth0" tcp flags syn tcp option maxseg size set rt mtu comment "nm:zone:wan:mss"
         ct status dnat ip daddr 10.20.0.50 tcp dport 443 counter accept comment "nm:nat_fwd:33333333-0000-4000-8000-000000000003"
-        iifname { "docker0", "br-*" } accept comment "nm:coexist:docker_in"
-        oifname { "docker0", "br-*" } accept comment "nm:coexist:docker_out"
+        iifname "docker0" accept comment "nm:coexist:docker_in"
+        iifname "br-*" accept comment "nm:coexist:docker_in"
+        oifname "docker0" accept comment "nm:coexist:docker_out"
+        oifname "br-*" accept comment "nm:coexist:docker_out"
         iifname "eth1" jump zone_lan_fwd
         iifname "eth0" jump zone_wan_fwd
         counter drop comment "nm:default:forward_policy"
@@ -121,6 +123,6 @@ table inet netmonitor_fw {
     chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
         oifname "eth0" masquerade comment "nm:zone:wan:masquerade"
-        oifname "eth1" ip daddr 10.20.0.50 tcp dport 443 masquerade comment "nm:nat_hairpin_snat:33333333-0000-4000-8000-000000000003"
+        iifname "eth1" oifname "eth1" ip saddr 10.20.0.0/24 ip daddr 10.20.0.50 tcp dport 443 masquerade comment "nm:nat_hairpin_snat:33333333-0000-4000-8000-000000000003"
     }
 }

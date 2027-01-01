@@ -96,7 +96,9 @@ pub fn validate_nft_script_scope(
         }
 
         // Dentro de `table inet netmonitor_fw { ... }` (`depth >= 1`):
-        // inspeciona cada sub-instrução separada por `;` fora de aspas.
+        // inspeciona cada sub-instrução separada por `;` fora de aspas e também
+        // cada segmento separado por `{`/`}` para barrar diretivas após chaves na
+        // mesma linha (ex.: `chain c {} define x = 1` ou `chain c { define x = 1 }`).
         for sub in split_statements_outside_quotes(code) {
             let trimmed_sub = sub.trim();
             if trimmed_sub.is_empty() {
@@ -105,10 +107,29 @@ pub fn validate_nft_script_scope(
             let normalized_sub = collapse_spaces(trimmed_sub);
             check_substatement_forbidden(&normalized_sub, line_no, false)?;
 
+            for seg in split_brace_segments_outside_quotes(trimmed_sub) {
+                let trimmed_seg = seg.trim();
+                if trimmed_seg.is_empty() {
+                    continue;
+                }
+                let normalized_seg = collapse_spaces(trimmed_seg);
+                check_substatement_forbidden(&normalized_seg, line_no, false)?;
+            }
+
             if depth == 1 {
-                if normalized_sub == "chain management_guard_in {" {
+                if matches!(
+                    normalized_sub.as_str(),
+                    "chain management_guard_in {"
+                        | "chain management_guard_in {}"
+                        | "chain management_guard_in { }"
+                ) {
                     has_guard_in = true;
-                } else if normalized_sub == "chain management_guard_out {" {
+                } else if matches!(
+                    normalized_sub.as_str(),
+                    "chain management_guard_out {"
+                        | "chain management_guard_out {}"
+                        | "chain management_guard_out { }"
+                ) {
                     has_guard_out = true;
                 }
             }
@@ -203,6 +224,35 @@ fn split_statements_outside_quotes(code: &str) -> Vec<&str> {
             '\\' if in_quotes => escaped = true,
             '"' => in_quotes = !in_quotes,
             ';' if !in_quotes => {
+                parts.push(&code[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= code.len() {
+        parts.push(&code[start..]);
+    }
+    parts
+}
+
+/// Divide uma sub-instrução por `{` e `}` ignorando chaves dentro de aspas duplas.
+/// Garante que diretivas proibidas colocadas imediatamente dentro ou após `{}` na
+/// mesma linha sejam inspecionadas como início de instrução independente.
+fn split_brace_segments_outside_quotes(code: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in code.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '{' | '}' if !in_quotes => {
                 parts.push(&code[start..idx]);
                 start = idx + 1;
             }

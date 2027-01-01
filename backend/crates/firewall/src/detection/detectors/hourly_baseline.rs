@@ -256,9 +256,48 @@ pub fn evaluate_hourly_baseline(
     let z_robust = (input.current_hourly_rate - stats.median) / effective_spread;
     let ratio = input.current_hourly_rate / stats.median.max(1.0);
 
-    // Recuperação quando retorna abaixo da banda 2.5σ.
+    // T-08: emite recuperação explícita quando retorna abaixo da banda 2.5σ,
+    // permitindo ao motor de alertas resolver o alerta aberto deste slot horário.
     if z_robust < BASELINE_RECOVERY_Z {
-        return None;
+        let z_rounded = (z_robust * 100.0).round() / 100.0;
+        let mut metric_facts = Map::new();
+        metric_facts.insert("firewallBaselineZScore".into(), json!(z_rounded));
+        let mut evidence = Map::new();
+        evidence.insert("metric".into(), json!(input.metric.as_str()));
+        evidence.insert("dayKind".into(), json!(stats.day_kind.as_str()));
+        evidence.insert("localHour".into(), json!(stats.local_hour));
+        evidence.insert("zRobust".into(), json!(z_rounded));
+        return Some(ThreatFinding {
+            kind: ThreatKind::HourlyBaselineDeviation,
+            target_id: input.target_id,
+            target_name: input.target_name.clone(),
+            site_id: input.site_id,
+            device_id: input.device_id,
+            scope_suffix: format!("{}:{:02}", input.metric.as_str(), stats.local_hour),
+            is_fleet_scope: false,
+            severity: ThreatSeverity::Info,
+            score: 0.0,
+            message: format!(
+                "Volume normalizado às {:02}h em {} ({}, {z_rounded:.1}σ).",
+                stats.local_hour,
+                input.target_name,
+                input.metric.label_pt()
+            ),
+            source_ip: None,
+            dest_ip: None,
+            dest_port: None,
+            proto: None,
+            country: None,
+            asn: None,
+            asn_org: None,
+            reputation_feed: None,
+            metric_facts,
+            evidence,
+            suggested_actions: Vec::new(),
+            recovered: true,
+            refresh_open: false,
+            detected_at: now,
+        });
     }
 
     let meets_trigger = z_robust >= BASELINE_Z_THRESHOLD

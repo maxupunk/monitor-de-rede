@@ -151,6 +151,14 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
         })
         .toList(growable: false);
 
+    final visibleSuppressions = selectedTargetId == null
+        ? threatsState.suppressions
+        : threatsState.suppressions
+              .where(
+                (s) => s.targetId == null || s.targetId == selectedTargetId,
+              )
+              .toList(growable: false);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -169,7 +177,7 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
             AppTabItem(
               label: 'Serviços conhecidos e exceções',
               icon: Icons.verified_outlined,
-              count: threatsState.suppressions.length,
+              count: visibleSuppressions.length,
             ),
             const AppTabItem(
               label: 'GeoIP e reputação',
@@ -181,6 +189,8 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
         if (_section == 0)
           _buildAlertsList(
             context,
+            alertsState: alertsState,
+            threatsState: threatsState,
             firewallAlerts: firewallAlerts,
             isAdmin: isAdmin,
             canTriage: canTriage,
@@ -190,6 +200,7 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
             context,
             selectedTargetId: selectedTargetId,
             threatsState: threatsState,
+            visibleSuppressions: visibleSuppressions,
             isAdmin: isAdmin,
           )
         else
@@ -200,28 +211,66 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
 
   Widget _buildAlertsList(
     BuildContext context, {
+    required AlertsState alertsState,
+    required FirewallThreatsState threatsState,
     required List<AlertEvent> firewallAlerts,
     required bool isAdmin,
     required bool canTriage,
   }) {
+    final alertsError = alertsState.error;
+    final threatsError = threatsState.error;
+    if (alertsError != null &&
+        alertsError.isNotEmpty &&
+        firewallAlerts.isEmpty) {
+      return ErrorStateView(
+        message: alertsError,
+        onRetry: () => ref.read(alertsProvider.notifier).fetchActiveAlerts(),
+      );
+    }
+    if (alertsState.loading && firewallAlerts.isEmpty) {
+      return const LoadingStateView(
+        message: 'Carregando ameaças ativas do Firewall...',
+      );
+    }
     if (firewallAlerts.isEmpty) {
-      return EmptyStateView(
-        icon: Icons.verified_user_outlined,
-        tone: SemanticTone.success,
-        title: 'Nenhuma ameaça ativa no Firewall',
-        description:
-            'Varreduras de porta, força bruta, floods, desvios de baseline e '
-            'drift de regras aparecerão aqui em tempo real.',
-        action: OutlinedButton(
-          onPressed: () => context.go('/alerts'),
-          child: const Text('Abrir Central de Alertas'),
-        ),
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (threatsError != null && threatsError.isNotEmpty) ...<Widget>[
+            InlineErrorPanel(message: threatsError, onRetry: _loadInitial),
+            const SizedBox(height: 12),
+          ],
+          EmptyStateView(
+            icon: Icons.verified_user_outlined,
+            tone: SemanticTone.success,
+            title: 'Nenhuma ameaça ativa no Firewall',
+            description:
+                'Varreduras de porta, força bruta, floods, desvios de baseline e '
+                'drift de regras aparecerão aqui em tempo real.',
+            action: OutlinedButton(
+              onPressed: () => context.go('/alerts'),
+              child: const Text('Abrir Central de Alertas'),
+            ),
+          ),
+        ],
       );
     }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        if (alertsError != null && alertsError.isNotEmpty) ...<Widget>[
+          InlineErrorPanel(
+            message: alertsError,
+            onRetry: () =>
+                ref.read(alertsProvider.notifier).fetchActiveAlerts(),
+          ),
+          const SizedBox(height: 10),
+        ],
+        if (threatsError != null && threatsError.isNotEmpty) ...<Widget>[
+          InlineErrorPanel(message: threatsError, onRetry: _loadInitial),
+          const SizedBox(height: 10),
+        ],
         for (final alert in firewallAlerts) ...<Widget>[
           _FirewallThreatAlertCard(
             alert: alert,
@@ -265,15 +314,31 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
     BuildContext context, {
     required int? selectedTargetId,
     required FirewallThreatsState threatsState,
+    required List<FirewallThreatSuppression> visibleSuppressions,
     required bool isAdmin,
   }) {
     final known = selectedTargetId != null
         ? threatsState.knownServicesFor(selectedTargetId)
         : const <FirewallKnownService>[];
+    final threatsError = threatsState.error;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        if (threatsError != null && threatsError.isNotEmpty) ...<Widget>[
+          InlineErrorPanel(
+            message: threatsError,
+            onRetry: () {
+              ref.read(firewallThreatsProvider.notifier).fetchSuppressions();
+              if (selectedTargetId != null) {
+                ref
+                    .read(firewallThreatsProvider.notifier)
+                    .fetchKnownServices(selectedTargetId);
+              }
+            },
+          ),
+          const SizedBox(height: 12),
+        ],
         SectionCard(
           title: 'Serviços expostos conhecidos na WAN',
           subtitle: selectedTargetId == null
@@ -308,14 +373,14 @@ class _FirewallAlertsPageState extends ConsumerState<FirewallAlertsPage> {
           title: 'Supressões e exceções',
           subtitle: 'Regras anti-falso positivo por tipo de ameaça e IP/CIDR.',
           icon: Icons.notifications_off_outlined,
-          child: threatsState.suppressions.isEmpty
+          child: visibleSuppressions.isEmpty
               ? const EmptyStateView(
                   icon: Icons.notifications_active_outlined,
                   title: 'Nenhuma supressão cadastrada',
                 )
               : Column(
                   children: <Widget>[
-                    for (final sup in threatsState.suppressions) ...<Widget>[
+                    for (final sup in visibleSuppressions) ...<Widget>[
                       NestedPanel(
                         child: Row(
                           children: <Widget>[

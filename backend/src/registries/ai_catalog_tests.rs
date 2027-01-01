@@ -104,6 +104,7 @@ fn ferramentas_ativas_so_entram_quando_liberadas() {
         container_actions: AiAutomationMode::Confirm,
         areas: AreaSet::ALL,
         writable: AreaSet::ALL,
+        ..ToolPolicy::passive()
     });
     assert_eq!(todas.definitions().len(), ai_tool_catalog().len());
 }
@@ -120,6 +121,7 @@ fn catalogo_sob_demanda_manda_o_nucleo_e_so_o_que_foi_carregado() {
         container_actions: AiAutomationMode::Confirm,
         areas: AreaSet::ALL,
         writable: AreaSet::ALL,
+        ..ToolPolicy::passive()
     });
     let nomes = |carregados: &ToolGroups| -> Vec<String> {
         registro
@@ -272,6 +274,7 @@ fn acoes_sempre_pedem_confirmacao_e_testes_ativos_so_quando_configurado() {
         container_actions: AiAutomationMode::Confirm,
         areas: AreaSet::ALL,
         writable: AreaSet::ALL,
+        ..ToolPolicy::passive()
     };
     assert!(!sem.needs_confirmation(ToolKind::Passive));
     assert!(!sem.needs_confirmation(ToolKind::Active));
@@ -336,6 +339,7 @@ fn acesso_a_equipamento_nunca_e_liberado_pelo_risco() {
         container_actions: AiAutomationMode::Auto,
         areas: AreaSet::ALL,
         writable: AreaSet::ALL,
+        ..ToolPolicy::passive()
     };
     assert!(politica.needs_confirmation(ToolKind::DeviceAccess));
     assert_eq!(

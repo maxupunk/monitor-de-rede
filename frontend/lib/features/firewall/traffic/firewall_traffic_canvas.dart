@@ -62,6 +62,7 @@ class FirewallTrafficCanvasState extends State<FirewallTrafficCanvas>
   bool _disableAnimations = false;
   Size _lastViewport = const Size(960, 460);
   FirewallTrafficLayout? _cachedLayout;
+  double _cachedLerpValue = -1.0;
 
   /// Exposto para testes de acessibilidade (`MediaQuery.disableAnimationsOf`).
   @visibleForTesting
@@ -201,10 +202,14 @@ class FirewallTrafficCanvasState extends State<FirewallTrafficCanvas>
   }
 
   FirewallTrafficLayout _resolveLayout(Size viewport) {
-    if (_cachedLayout != null && _lastViewport == viewport) {
+    final lerpVal = _lerpController.value;
+    if (_cachedLayout != null &&
+        _lastViewport == viewport &&
+        _cachedLerpValue == lerpVal) {
       return _cachedLayout!;
     }
     _lastViewport = viewport;
+    _cachedLerpValue = lerpVal;
     final built = buildFirewallTrafficLayout(
       snapshot: widget.snapshot,
       visibleFlows: widget.visibleFlows,
@@ -374,7 +379,6 @@ class FirewallTrafficCanvasState extends State<FirewallTrafficCanvas>
                   constraints.maxWidth,
                   constraints.maxHeight,
                 );
-                final layout = _resolveLayout(viewport);
 
                 return Stack(
                   children: <Widget>[
@@ -386,21 +390,13 @@ class FirewallTrafficCanvasState extends State<FirewallTrafficCanvas>
                       boundaryMargin: const EdgeInsets.all(48),
                       child: GestureDetector(
                         behavior: HitTestBehavior.opaque,
-                        onTapUp: (d) => _handleTapUp(d, layout),
+                        onTapUp: (d) =>
+                            _handleTapUp(d, _resolveLayout(viewport)),
                         child: RepaintBoundary(
                           child: AnimatedBuilder(
                             animation: _lerpController,
                             builder: (context, _) {
-                              final currentLayout = _lerpController.isAnimating
-                                  ? buildFirewallTrafficLayout(
-                                      snapshot: widget.snapshot,
-                                      visibleFlows: widget.visibleFlows,
-                                      viewportSize: viewport,
-                                      recentThreats: widget.recentThreats,
-                                      interpolatedRates:
-                                          _currentInterpolatedRates(),
-                                    )
-                                  : layout;
+                              final currentLayout = _resolveLayout(viewport);
                               return CustomPaint(
                                 size: currentLayout.canvasSize,
                                 painter: FirewallTrafficPainter(

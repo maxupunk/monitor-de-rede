@@ -50,6 +50,10 @@ class _FirewallReputationFeedsCardState
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          if (threats.error != null && threats.error!.isNotEmpty) ...<Widget>[
+            InlineErrorPanel(message: threats.error!, onRetry: _load),
+            const SizedBox(height: 12),
+          ],
           // GeoIP DB-IP Lite (ligado por padrão + atribuição CC BY 4.0)
           NestedPanel(
             tone: geoip.enabled ? SemanticTone.info : null,

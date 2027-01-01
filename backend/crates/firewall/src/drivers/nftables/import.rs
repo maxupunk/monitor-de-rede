@@ -13,7 +13,7 @@ use crate::{
         ImportOptions, ImportReport, ObservedState, PlanSection,
     },
     drivers::nftables::parser::{
-        classify_external_table, parse_nft_json, translate_nft_rule_to_canonical,
+        classify_external_table, parse_nft_json, translate_nft_rule_with_reason,
     },
     model::{CanonicalRuleset, FirewallRule},
 };
@@ -62,6 +62,14 @@ pub fn import_from_observed(
             .entry((ch.family.clone(), ch.table.clone()))
             .or_default()
             .push(ch.name.clone());
+    }
+
+    let mut sets_by_table: BTreeMap<(&str, &str), BTreeMap<&str, &[String]>> = BTreeMap::new();
+    for s in &doc.sets {
+        sets_by_table
+            .entry((s.family.as_str(), s.table.as_str()))
+            .or_default()
+            .insert(s.name.as_str(), s.elements.as_slice());
     }
 
     let mut external_counts: BTreeMap<(String, String), u32> = BTreeMap::new();
@@ -125,8 +133,9 @@ pub fn import_from_observed(
             rule.family, rule.table, rule.chain, idx
         );
         let det_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, det_seed.as_bytes());
-        match translate_nft_rule_to_canonical(rule, det_id, next_priority) {
-            Some(mut translated) => {
+        let table_sets = sets_by_table.get(&(rule.family.as_str(), rule.table.as_str()));
+        match translate_nft_rule_with_reason(rule, det_id, next_priority, table_sets) {
+            Ok(mut translated) => {
                 next_priority += 10;
                 rename_imported_rule(&mut translated, owner, &rule.chain, idx + 1);
                 let fidelity = if owner == "ufw" {
@@ -146,15 +155,13 @@ pub fn import_from_observed(
                 });
                 canonical.rules.push(translated);
             }
-            None => {
+            Err(reason) => {
                 items.push(ImportItem {
                     label: format!("{} {}::{}", rule.family, rule.table, rule.chain),
                     section: PlanSection::Rule,
                     fidelity: ImportFidelity::UnsupportedRaw {
                         raw_snippet: serde_json::to_string(&rule.expr).unwrap_or_default(),
-                        reason:
-                            "Regra sem veredito canônico direto (ex.: salto interno ou retorno)."
-                                .into(),
+                        reason,
                     },
                 });
             }

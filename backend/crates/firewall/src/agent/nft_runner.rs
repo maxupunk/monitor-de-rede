@@ -145,13 +145,14 @@ impl NftRunner for SystemNftRunner {
             .map(|s| s.trim().to_string());
         let in_container = detect_in_container();
         let has_cap_net_admin = detect_cap_net_admin();
-        let interfaces = detect_interfaces();
+        let iface_meta = detect_interfaces_meta();
+        let interfaces: Vec<String> = iface_meta.iter().map(|m| m.name.clone()).collect();
         let wireguard_interfaces = interfaces
             .iter()
             .filter(|i| i.starts_with("wg"))
             .cloned()
             .collect();
-        let isolated_netns = in_container && detect_isolated_netns(&interfaces);
+        let isolated_netns = in_container && detect_isolated_netns(&iface_meta);
         let active_managers = detect_active_managers();
         let docker_detected = interfaces
             .iter()
@@ -228,13 +229,26 @@ impl NftRunner for SystemNftRunner {
             format!("{{ {normalized} }}")
         };
 
-        self.run_args(
-            &[op, "element", "inet", "netmonitor_fw", set_name, &elem_expr],
-            None,
-        )
-        .await
-        .map(|_| ())
+        match self
+            .run_args(
+                &[op, "element", "inet", "netmonitor_fw", set_name, &elem_expr],
+                None,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if remove && is_nft_missing_element_error(&err) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
+}
+
+/// Reconhece erro idempotente do `nft delete element` quando o elemento já expirou
+/// por TTL ou foi limpo em um `flush table` anterior.
+#[must_use]
+pub fn is_nft_missing_element_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no such file or directory") || lower.contains("does not exist")
 }
 
 /// Detecta `CAP_NET_ADMIN` (bit 12) no `CapEff` de `/proc/self/status` no Linux.
@@ -276,31 +290,100 @@ fn detect_in_container() -> bool {
     }
 }
 
-/// Heurística segura: em container, se só há `lo` e 1 `eth0` virtual sem `network_mode: host`
-/// (ou variável `AGENT_NETNS_MODE!=host` / sem `/run/systemd/system`), considera netns isolado.
-fn detect_isolated_netns(interfaces: &[String]) -> bool {
-    if std::env::var("AGENT_HOST_NETNS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
-        return false;
-    }
-    // Se estamos em container e não enxergamos systemd do host nem múltiplas interfaces físicas,
-    // assumimos netns isolado por segurança (fail-closed contra alterar netns do container).
-    let has_host_markers = std::path::Path::new("/run/systemd/system").exists();
-    let non_lo_count = interfaces.iter().filter(|i| i.as_str() != "lo").count();
-    !has_host_markers && non_lo_count <= 2
+/// Metadados sysfs de uma interface de rede Linux para detecção confiável de netns isolado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetIfaceMeta {
+    pub name: String,
+    pub ifindex: Option<u32>,
+    pub iflink: Option<u32>,
+    pub has_device_dir: bool,
 }
 
-fn detect_interfaces() -> Vec<String> {
+/// Determina de forma pura e fail-closed se um container está em namespace de rede isolado.
+///
+/// - `AGENT_HOST_NETNS=1|true` libera explicitamente (`false`);
+/// - `AGENT_HOST_NETNS=0|false` força isolado (`true`);
+/// - Em `network_mode: host` (mesmo em VPS com 1–2 NICs), pelo menos uma interface não-`lo`
+///   expõe `/sys/class/net/<iface>/device` (NIC física/virtio) ou possui `ifindex == iflink`
+///   (não é `veth` apontando para outro namespace);
+/// - Em container com netns isolado (mesmo ligado a 3+ redes Docker), todas as interfaces
+///   não-`lo` são `veth` cujo `iflink` aponta para fora do netns local (`iflink != ifindex`
+///   e ausente dos `ifindex` locais) e sem diretório `device` -> retorna `true`.
+#[must_use]
+pub fn is_isolated_netns_from_meta(
+    host_netns_env: Option<&str>,
+    has_systemd_host: bool,
+    ifaces: &[NetIfaceMeta],
+) -> bool {
+    if let Some(val) = host_netns_env {
+        let trimmed = val.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return false;
+        }
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return true;
+        }
+    }
+    if has_systemd_host {
+        return false;
+    }
+
+    let non_lo: Vec<&NetIfaceMeta> = ifaces.iter().filter(|i| i.name != "lo").collect();
+    if non_lo.is_empty() {
+        return true;
+    }
+
+    let local_ifindexes: std::collections::HashSet<u32> =
+        ifaces.iter().filter_map(|i| i.ifindex).collect();
+
+    let has_host_level_iface = non_lo.iter().any(|iface| {
+        if iface.has_device_dir {
+            return true;
+        }
+        match (iface.ifindex, iface.iflink) {
+            // NIC/bridge/tunnel local ao próprio namespace (não-veth cruzando netns).
+            (Some(idx), Some(link)) if idx == link => true,
+            // Subinterface (VLAN/macvlan) vinculada a uma interface existente neste mesmo netns.
+            (Some(_), Some(link)) => local_ifindexes.contains(&link),
+            _ => false,
+        }
+    });
+
+    !has_host_level_iface
+}
+
+fn detect_isolated_netns(ifaces: &[NetIfaceMeta]) -> bool {
+    let env_val = std::env::var("AGENT_HOST_NETNS").ok();
+    let has_systemd_host = std::path::Path::new("/run/systemd/system").exists();
+    is_isolated_netns_from_meta(env_val.as_deref(), has_systemd_host, ifaces)
+}
+
+fn detect_interfaces_meta() -> Vec<NetIfaceMeta> {
     #[cfg(target_os = "linux")]
     {
         let mut out = Vec::new();
         if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
             for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    out.push(name.to_string());
-                }
+                let Some(name) = entry.file_name().to_str().map(String::from) else {
+                    continue;
+                };
+                let base = entry.path();
+                let ifindex = std::fs::read_to_string(base.join("ifindex"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let iflink = std::fs::read_to_string(base.join("iflink"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let has_device_dir = base.join("device").exists();
+                out.push(NetIfaceMeta {
+                    name,
+                    ifindex,
+                    iflink,
+                    has_device_dir,
+                });
             }
         }
-        out.sort();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
     #[cfg(not(target_os = "linux"))]
@@ -387,5 +470,78 @@ mod tests {
         assert!(!parse_cap_net_admin_from_proc_status(
             "Name:\tnetmonitor-agent\nCapEff:\t0000000000000000\n"
         ));
+    }
+
+    #[test]
+    fn quick_block_remove_identifica_erro_idempotente_de_elemento_ausente() {
+        assert!(is_nft_missing_element_error(
+            "Error: Could not process rule: No such file or directory"
+        ));
+        assert!(is_nft_missing_element_error(
+            "Error: Element 203.0.113.5 does not exist"
+        ));
+        assert!(!is_nft_missing_element_error(
+            "Error: Operation not permitted"
+        ));
+    }
+
+    #[test]
+    fn detecta_netns_isolado_sem_falso_positivo_em_vps_nem_falso_negativo_multi_bridge() {
+        let lo = NetIfaceMeta {
+            name: "lo".into(),
+            ifindex: Some(1),
+            iflink: Some(1),
+            has_device_dir: false,
+        };
+        // VPS com 1 NIC física em `network_mode: host` (sem /run/systemd/system): NÃO isolado.
+        let vps_host = vec![
+            lo.clone(),
+            NetIfaceMeta {
+                name: "eth0".into(),
+                ifindex: Some(2),
+                iflink: Some(2),
+                has_device_dir: true,
+            },
+        ];
+        assert!(!is_isolated_netns_from_meta(None, false, &vps_host));
+
+        // Container isolado conectado a 3 redes Docker (3 veths apontando para host netns): ISOLADO.
+        let multi_bridge_container = vec![
+            lo.clone(),
+            NetIfaceMeta {
+                name: "eth0".into(),
+                ifindex: Some(14),
+                iflink: Some(15),
+                has_device_dir: false,
+            },
+            NetIfaceMeta {
+                name: "eth1".into(),
+                ifindex: Some(16),
+                iflink: Some(17),
+                has_device_dir: false,
+            },
+            NetIfaceMeta {
+                name: "eth2".into(),
+                ifindex: Some(18),
+                iflink: Some(19),
+                has_device_dir: false,
+            },
+        ];
+        assert!(is_isolated_netns_from_meta(
+            None,
+            false,
+            &multi_bridge_container
+        ));
+
+        // Container `--network=none` (só `lo`): ISOLADO.
+        assert!(is_isolated_netns_from_meta(None, false, &[lo]));
+
+        // Override explícito por variável de ambiente.
+        assert!(!is_isolated_netns_from_meta(
+            Some("true"),
+            false,
+            &multi_bridge_container
+        ));
+        assert!(is_isolated_netns_from_meta(Some("false"), true, &vps_host));
     }
 }

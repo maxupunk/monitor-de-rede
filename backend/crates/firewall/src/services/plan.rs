@@ -105,6 +105,29 @@ pub fn forget_observed_snapshot(ctx: &AppContext, target_id: i64) {
     };
 }
 
+/// Coleta `(ObservedState, TargetEnvironmentMeta, is_live)` via `driver.inspect`
+/// (atualizando o cache) ou faz fallback para o último snapshot em cache quando
+/// `handle` é `None` ou a coleta falhar em simulação.
+pub async fn collect_observed_and_meta_with_source(
+    ctx: &AppContext,
+    target: &firewall_targets::Model,
+    driver: &dyn FirewallDriver,
+    handle: Option<&TargetHandle>,
+) -> (Option<ObservedState>, Option<TargetEnvironmentMeta>, bool) {
+    if let Some(h) = handle {
+        if let Ok(raw) = driver.inspect(h).await {
+            if let Ok(observed) = driver.parse_observed(&raw) {
+                cache_observed_snapshot(ctx, target.id, observed.clone(), raw.environment.clone());
+                return (Some(observed), Some(raw.environment), true);
+            }
+        }
+    }
+    match get_cached_observed_snapshot(ctx, target.id) {
+        Some((obs, env)) => (Some(obs), Some(env), false),
+        None => (None, None, false),
+    }
+}
+
 /// Coleta `(ObservedState, TargetEnvironmentMeta)` vivo via `driver.inspect`
 /// (atualizando o cache) ou faz fallback para o último snapshot em cache quando
 /// `allow_remote == false` ou a coleta falhar em simulação.
@@ -114,18 +137,8 @@ pub async fn collect_observed_and_meta(
     driver: &dyn FirewallDriver,
     handle: Option<&TargetHandle>,
 ) -> (Option<ObservedState>, Option<TargetEnvironmentMeta>) {
-    if let Some(h) = handle {
-        if let Ok(raw) = driver.inspect(h).await {
-            if let Ok(observed) = driver.parse_observed(&raw) {
-                cache_observed_snapshot(ctx, target.id, observed.clone(), raw.environment.clone());
-                return (Some(observed), Some(raw.environment));
-            }
-        }
-    }
-    match get_cached_observed_snapshot(ctx, target.id) {
-        Some((obs, env)) => (Some(obs), Some(env)),
-        None => (None, None),
-    }
+    let (obs, env, _) = collect_observed_and_meta_with_source(ctx, target, driver, handle).await;
+    (obs, env)
 }
 
 /// Coleta códigos ISO-2 de país referenciados nas regras, grupos e NAT do ruleset.

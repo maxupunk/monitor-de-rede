@@ -350,6 +350,13 @@ impl DetectionEngine {
                 bus.publish_ephemeral(SSE_THREAT_DETECTED, payload);
             }
         }
+        if !findings.is_empty() && bus.is_some() {
+            if let Ok(all) =
+                crate::services::targets::list_targets(ctx, true, chrono::Utc::now()).await
+            {
+                crate::services::sse::publish_snapshot(ctx, all);
+            }
+        }
         Ok(())
     }
 }

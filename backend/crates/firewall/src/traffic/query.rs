@@ -169,7 +169,14 @@ pub async fn top<C: ConnectionTrait>(
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
 
     let items = if by == "rules" {
-        let hits = rule_hits(db, target_id, RuleHitsQuery { days: query.days }, now).await?;
+        let hits = rule_hits_with_memory(
+            db,
+            Some(memory),
+            target_id,
+            RuleHitsQuery { days: query.days },
+            now,
+        )
+        .await?;
         hits.into_iter()
             .take(limit)
             .map(|h| TrafficTopEntryDto {
@@ -289,6 +296,18 @@ pub async fn rule_hits<C: ConnectionTrait>(
     query: RuleHitsQuery,
     now: DateTime<Utc>,
 ) -> AppResult<Vec<RuleHitSummaryDto>> {
+    rule_hits_with_memory(db, None, target_id, query, now).await
+}
+
+/// Variante de [`rule_hits`] que normaliza `rule8 -> UUID` usando o índice em
+/// memória (RF-02), mesclando eventuais linhas legadas já persistidas no banco.
+pub async fn rule_hits_with_memory<C: ConnectionTrait>(
+    db: &C,
+    memory: Option<&FirewallTrafficMemory>,
+    target_id: i64,
+    query: RuleHitsQuery,
+    now: DateTime<Utc>,
+) -> AppResult<Vec<RuleHitSummaryDto>> {
     let days = query.days.unwrap_or(14).clamp(1, 90);
     let cutoff = (now - Duration::days(days)).fixed_offset();
 
@@ -303,7 +322,10 @@ pub async fn rule_hits<C: ConnectionTrait>(
         let ts = row.bucket_at.with_timezone(&Utc);
         let packets = u64::try_from(row.packets.max(0)).unwrap_or(0);
         let bytes = u64::try_from(row.bytes.max(0)).unwrap_or(0);
-        acc.entry(row.rule_id)
+        let resolved_id = memory.map_or(row.rule_id.clone(), |mem| {
+            mem.resolve_rule_id(target_id, &row.rule_id)
+        });
+        acc.entry(resolved_id)
             .and_modify(|(p, b, last)| {
                 *p = p.saturating_add(packets);
                 *b = b.saturating_add(bytes);
@@ -424,5 +446,54 @@ mod tests {
         );
         assert_eq!(allowed.data.len(), 2);
         assert!(allowed.data.iter().all(|f| !f.verdict.is_blocked()));
+    }
+
+    #[test]
+    fn rf02_resolve_rule_hits_converte_prefixo_openwrt_8hex_para_uuid() {
+        let mem = FirewallTrafficMemory::new();
+        let rule_uuid = uuid::Uuid::parse_str("44444444-4444-4444-8444-444444444404").unwrap();
+        let mut ruleset = CanonicalRuleset::default();
+        ruleset.rules.push(crate::model::FirewallRule {
+            id: rule_uuid,
+            name: "Regra teste".into(),
+            description: None,
+            enabled: true,
+            priority: 100,
+            direction: crate::model::RuleDirection::Input,
+            family: crate::model::IpFamily::Ipv4,
+            src_zone: None,
+            dest_zone: None,
+            src: crate::model::AddressMatch::default(),
+            dest: crate::model::AddressMatch::default(),
+            service: crate::model::ServiceMatch::default(),
+            action: crate::model::RuleAction::Accept,
+            rate_limit: None,
+            log: crate::model::LogOptions::default(),
+            schedule: None,
+            expires_at: None,
+            origin: crate::model::RuleOrigin::Manual,
+            counter_enabled: true,
+        });
+        mem.upsert_target(
+            1,
+            "gw-openwrt".into(),
+            DriverKind::OpenwrtFw4,
+            None,
+            Some(1),
+            vec![],
+            &ruleset,
+        );
+
+        let resolved = mem.resolve_rule_hits(
+            1,
+            vec![crate::traffic::model::RuleHitDelta {
+                rule_id: "44444444".into(),
+                delta_packets: 280,
+                delta_bytes: 16_800,
+            }],
+        );
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].rule_id, rule_uuid.to_string());
+        assert_eq!(resolved[0].delta_packets, 280);
     }
 }

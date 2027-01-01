@@ -36,6 +36,7 @@ const LEITURA: ToolPolicy = ToolPolicy {
     container_actions: netmonitor_assistant::settings::AiAutomationMode::Off,
     areas: netmonitor_core::areas::AreaSet::ALL,
     writable: netmonitor_core::areas::AreaSet::ALL,
+    admin_areas: netmonitor_core::ai::tools::AdminAreas::ALL,
 };
 
 const COM_ACOES: ToolPolicy = ToolPolicy {
@@ -46,6 +47,7 @@ const COM_ACOES: ToolPolicy = ToolPolicy {
     container_actions: netmonitor_assistant::settings::AiAutomationMode::Off,
     areas: netmonitor_core::areas::AreaSet::ALL,
     writable: netmonitor_core::areas::AreaSet::ALL,
+    admin_areas: netmonitor_core::ai::tools::AdminAreas::ALL,
 };
 
 async fn aparelho(ctx: &AppContext) -> devices::Model {

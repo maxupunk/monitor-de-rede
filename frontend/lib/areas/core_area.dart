@@ -237,6 +237,7 @@ final AreaContribution coreArea = AreaContribution(
       builder: (context, state) => FirewallLayoutScaffold(
         activeTab: FirewallTab.overview,
         targetQueryParam: state.uri.queryParameters['target'],
+        deviceIdQueryParam: state.uri.queryParameters['deviceId'],
         child: const FirewallOverviewPage(),
       ),
     ),
@@ -246,6 +247,7 @@ final AreaContribution coreArea = AreaContribution(
       builder: (context, state) => FirewallLayoutScaffold(
         activeTab: FirewallTab.traffic,
         targetQueryParam: state.uri.queryParameters['target'],
+        deviceIdQueryParam: state.uri.queryParameters['deviceId'],
         child: FirewallTrafficPage(
           initialFilterIp: state.uri.queryParameters['filterIp'],
         ),
@@ -257,6 +259,7 @@ final AreaContribution coreArea = AreaContribution(
       builder: (context, state) => FirewallLayoutScaffold(
         activeTab: FirewallTab.rules,
         targetQueryParam: state.uri.queryParameters['target'],
+        deviceIdQueryParam: state.uri.queryParameters['deviceId'],
         child: FirewallRulesPage(
           initialMode: state.uri.queryParameters['mode'],
           initialWizard: state.uri.queryParameters['wizard'],
@@ -272,6 +275,7 @@ final AreaContribution coreArea = AreaContribution(
       builder: (context, state) => FirewallLayoutScaffold(
         activeTab: FirewallTab.objects,
         targetQueryParam: state.uri.queryParameters['target'],
+        deviceIdQueryParam: state.uri.queryParameters['deviceId'],
         child: const FirewallObjectsPage(),
       ),
     ),
@@ -281,6 +285,7 @@ final AreaContribution coreArea = AreaContribution(
       builder: (context, state) => FirewallLayoutScaffold(
         activeTab: FirewallTab.alerts,
         targetQueryParam: state.uri.queryParameters['target'],
+        deviceIdQueryParam: state.uri.queryParameters['deviceId'],
         child: const FirewallAlertsPage(),
       ),
     ),
@@ -290,6 +295,7 @@ final AreaContribution coreArea = AreaContribution(
       builder: (context, state) => FirewallLayoutScaffold(
         activeTab: FirewallTab.history,
         targetQueryParam: state.uri.queryParameters['target'],
+        deviceIdQueryParam: state.uri.queryParameters['deviceId'],
         child: const FirewallHistoryPage(),
       ),
     ),

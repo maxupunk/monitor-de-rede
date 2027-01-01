@@ -2,7 +2,7 @@
 //! lê `/proc/net/nf_conntrack` + contadores `nft -j list table inet netmonitor_fw`
 //! para alimentar os eventos ao vivo (`SetFirewallLive`) e rollups de 1 minuto.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, io::BufRead};
 
 use agent_protocol::firewall::{AgentFlowSample, AgentRuleCounterSample};
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,14 @@ struct FlowCounters {
     packets_orig: u64,
     bytes_reply: u64,
     packets_reply: u64,
+    conns: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AggregatedFlowEntry {
+    counters: FlowCounters,
+    state: Option<String>,
+    nat_target: Option<String>,
 }
 
 /// Rastreador de deltas de conntrack + contadores `nft` (uma instância por cadência:
@@ -107,15 +115,11 @@ impl TrafficDeltaTracker {
         max_flows: usize,
     ) -> TrafficSampleDelta {
         let is_baseline = !self.initialized;
-        let mut next_flows = HashMap::with_capacity(sample.entries.len());
-        let mut flows = Vec::new();
-
-        let mut allowed_bytes = 0u64;
-        let mut allowed_packets = 0u64;
-        let mut syn_packets = 0u64;
-        let mut udp_packets = 0u64;
-        let mut icmp_packets = 0u64;
-        let mut new_conns = 0u32;
+        // Passo 1: agrega todas as entradas do snapshot atual por `FlowKey` ANTES de
+        // comparar com `self.prev_flows`. Evita falsos resets/deltas fantasma quando
+        // múltiplas entradas compartilham a mesma tupla (ex.: vários pings ICMP sem porta).
+        let mut aggregated: HashMap<FlowKey, AggregatedFlowEntry> =
+            HashMap::with_capacity(sample.entries.len());
 
         for e in &sample.entries {
             let src_port = e.src_port.unwrap_or(0);
@@ -129,24 +133,61 @@ impl TrafficDeltaTracker {
                 reply_src_ip: e.reply_src_ip.clone(),
                 reply_src_port: e.reply_src_port,
             };
-            let curr = FlowCounters {
-                bytes_orig: e.bytes_orig.unwrap_or(0),
-                packets_orig: e.packets_orig.unwrap_or(0),
-                bytes_reply: e.bytes_reply.unwrap_or(0),
-                packets_reply: e.packets_reply.unwrap_or(0),
+            let nat_target = match (&e.reply_src_ip, e.reply_src_port) {
+                (Some(rip), Some(rport)) if rip != &e.dst_ip || Some(rport) != e.dst_port => {
+                    Some(format!("{rip}:{rport}"))
+                }
+                _ => None,
             };
-            // Acumula no snapshot atual caso existam entradas duplicadas de mesma tupla.
-            let agg = next_flows
-                .entry(key.clone())
-                .or_insert(FlowCounters::default());
-            agg.bytes_orig = agg.bytes_orig.saturating_add(curr.bytes_orig);
-            agg.packets_orig = agg.packets_orig.saturating_add(curr.packets_orig);
-            agg.bytes_reply = agg.bytes_reply.saturating_add(curr.bytes_reply);
-            agg.packets_reply = agg.packets_reply.saturating_add(curr.packets_reply);
+            let entry = aggregated.entry(key).or_default();
+            entry.counters.bytes_orig = entry
+                .counters
+                .bytes_orig
+                .saturating_add(e.bytes_orig.unwrap_or(0));
+            entry.counters.packets_orig = entry
+                .counters
+                .packets_orig
+                .saturating_add(e.packets_orig.unwrap_or(0));
+            entry.counters.bytes_reply = entry
+                .counters
+                .bytes_reply
+                .saturating_add(e.bytes_reply.unwrap_or(0));
+            entry.counters.packets_reply = entry
+                .counters
+                .packets_reply
+                .saturating_add(e.packets_reply.unwrap_or(0));
+            entry.counters.conns = entry.counters.conns.saturating_add(1);
+            if entry.nat_target.is_none() {
+                entry.nat_target = nat_target;
+            }
+            let incoming_syn = matches!(e.state.as_deref(), Some("SYN_SENT" | "SYN_RECV"));
+            if entry.state.is_none() || incoming_syn {
+                entry.state.clone_from(&e.state);
+            }
+        }
+
+        let mut next_flows: HashMap<FlowKey, FlowCounters> =
+            HashMap::with_capacity(aggregated.len());
+        let mut flows = Vec::new();
+
+        let mut allowed_bytes = 0u64;
+        let mut allowed_packets = 0u64;
+        let mut syn_packets = 0u64;
+        let mut udp_packets = 0u64;
+        let mut icmp_packets = 0u64;
+        let mut new_conns = 0u32;
+
+        // Passo 2: calcula deltas sobre cada tupla já agregada.
+        for (key, agg) in &aggregated {
+            let curr = agg.counters;
+            next_flows.insert(key.clone(), curr);
 
             let (is_new, d_bytes_out, d_bytes_in, d_pkts_out, d_pkts_in) = if is_baseline {
                 (false, 0, 0, 0, 0)
-            } else if let Some(prev) = self.prev_flows.get(&key) {
+            } else if let Some(prev) = self.prev_flows.get(key) {
+                if curr.conns > prev.conns {
+                    new_conns = new_conns.saturating_add(curr.conns - prev.conns);
+                }
                 (
                     false,
                     monotonic_delta(curr.bytes_orig, prev.bytes_orig),
@@ -155,7 +196,7 @@ impl TrafficDeltaTracker {
                     monotonic_delta(curr.packets_reply, prev.packets_reply),
                 )
             } else {
-                new_conns = new_conns.saturating_add(1);
+                new_conns = new_conns.saturating_add(curr.conns);
                 (
                     true,
                     curr.bytes_orig,
@@ -170,17 +211,17 @@ impl TrafficDeltaTracker {
             allowed_bytes = allowed_bytes.saturating_add(d_bytes_total);
             allowed_packets = allowed_packets.saturating_add(d_pkts_total);
 
-            let is_syn = matches!(e.state.as_deref(), Some("SYN_SENT" | "SYN_RECV"));
+            let is_syn = matches!(agg.state.as_deref(), Some("SYN_SENT" | "SYN_RECV"));
             let proto_pkts = if sample.conntrack_accounting {
                 if d_pkts_total > 0 {
                     d_pkts_total
                 } else if is_new && is_syn {
-                    1
+                    u64::from(curr.conns.max(1))
                 } else {
                     0
                 }
             } else if is_new {
-                1
+                u64::from(curr.conns.max(1))
             } else {
                 0
             };
@@ -188,9 +229,10 @@ impl TrafficDeltaTracker {
             if is_syn {
                 syn_packets = syn_packets.saturating_add(proto_pkts);
             }
-            if e.proto.eq_ignore_ascii_case("udp") {
+            if key.proto.eq_ignore_ascii_case("udp") {
                 udp_packets = udp_packets.saturating_add(proto_pkts);
-            } else if e.proto.eq_ignore_ascii_case("icmp") || e.proto.eq_ignore_ascii_case("icmpv6")
+            } else if key.proto.eq_ignore_ascii_case("icmp")
+                || key.proto.eq_ignore_ascii_case("icmpv6")
             {
                 icmp_packets = icmp_packets.saturating_add(proto_pkts);
             }
@@ -201,25 +243,19 @@ impl TrafficDeltaTracker {
                 || d_pkts_total > 0
                 || !sample.conntrack_accounting;
             if keep_flow {
-                let nat_target = match (&e.reply_src_ip, e.reply_src_port) {
-                    (Some(rip), Some(rport)) if rip != &e.dst_ip || Some(rport) != e.dst_port => {
-                        Some(format!("{rip}:{rport}"))
-                    }
-                    _ => None,
-                };
                 flows.push(AgentFlowSample {
-                    src_ip: e.src_ip.clone(),
-                    dst_ip: e.dst_ip.clone(),
-                    src_port,
-                    dst_port,
-                    proto: e.proto.clone(),
-                    tcp_state: e.state.clone(),
-                    nat_target,
+                    src_ip: key.src_ip.clone(),
+                    dst_ip: key.dst_ip.clone(),
+                    src_port: key.src_port,
+                    dst_port: key.dst_port,
+                    proto: key.proto.clone(),
+                    tcp_state: agg.state.clone(),
+                    nat_target: agg.nat_target.clone(),
                     bytes_out: d_bytes_out,
                     bytes_in: d_bytes_in,
                     packets_out: d_pkts_out,
                     packets_in: d_pkts_in,
-                    conns: 1,
+                    conns: curr.conns,
                 });
             }
         }
@@ -316,10 +352,23 @@ pub const MAX_CONNTRACK_SAMPLE_LINES: usize = 4_000;
 /// Parser puro de `/proc/net/nf_conntrack` (IPv4 e IPv6, com e sem `nf_conntrack_acct`).
 #[must_use]
 pub fn parse_proc_nf_conntrack(raw: &str, max_entries: usize) -> (Vec<ConntrackEntrySample>, bool) {
+    parse_proc_nf_conntrack_reader(std::io::Cursor::new(raw.as_bytes()), max_entries)
+}
+
+/// Lê `/proc/net/nf_conntrack` em streaming linha a linha respeitando `max_entries`,
+/// evitando carregar dezenas de MB em RAM sob flood ou tabela cheia.
+#[must_use]
+pub fn parse_proc_nf_conntrack_reader<R: BufRead>(
+    reader: R,
+    max_entries: usize,
+) -> (Vec<ConntrackEntrySample>, bool) {
     let mut entries = Vec::new();
     let mut has_accounting = false;
 
-    for line in raw.lines().take(max_entries) {
+    for line_res in reader.lines().take(max_entries) {
+        let Ok(line) = line_res else {
+            break;
+        };
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.len() < 6 {
             continue;
@@ -395,27 +444,44 @@ pub fn parse_proc_nf_conntrack(raw: &str, max_entries: usize) -> (Vec<ConntrackE
     (entries, has_accounting)
 }
 
+/// Resolve `active_conns` real a partir do contador do kernel (`nf_conntrack_count`),
+/// usando `sampled_len` apenas como fallback quando o sysctl não estiver disponível.
+#[must_use]
+pub fn resolve_active_conns(kernel_count: Option<u32>, sampled_len: usize) -> u32 {
+    kernel_count.unwrap_or_else(|| u32::try_from(sampled_len).unwrap_or(u32::MAX))
+}
+
 /// Coleta uma amostra ao vivo do host (conntrack local + contadores `nft`).
 pub async fn collect_local_sample(
     runner: &dyn crate::agent::nft_runner::NftRunner,
 ) -> AgentFirewallTrafficSample {
-    let (entries, conntrack_accounting, conntrack_max) = tokio::task::spawn_blocking(|| {
-        #[cfg(target_os = "linux")]
-        {
-            let raw = std::fs::read_to_string("/proc/net/nf_conntrack").unwrap_or_default();
-            let (entries, acct) = parse_proc_nf_conntrack(&raw, MAX_CONNTRACK_SAMPLE_LINES);
-            let max = std::fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_max")
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            (entries, acct, max)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            (Vec::new(), false, None)
-        }
-    })
-    .await
-    .unwrap_or_default();
+    let (entries, conntrack_accounting, conntrack_count, conntrack_max) =
+        tokio::task::spawn_blocking(|| {
+            #[cfg(target_os = "linux")]
+            {
+                let (entries, acct) = std::fs::File::open("/proc/net/nf_conntrack")
+                    .map(|f| {
+                        parse_proc_nf_conntrack_reader(
+                            std::io::BufReader::new(f),
+                            MAX_CONNTRACK_SAMPLE_LINES,
+                        )
+                    })
+                    .unwrap_or_default();
+                let count = std::fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_count")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let max = std::fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_max")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                (entries, acct, count, max)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                (Vec::new(), false, None, None)
+            }
+        })
+        .await
+        .unwrap_or_default();
 
     let (rule_counters, verdict_counters) = runner
         .list_managed_table_json()
@@ -425,7 +491,7 @@ pub async fn collect_local_sample(
         .map(|d| (extract_rule_counters(&d), extract_verdict_counters(&d)))
         .unwrap_or_default();
 
-    let active_conns = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    let active_conns = resolve_active_conns(conntrack_count, entries.len());
     AgentFirewallTrafficSample {
         conntrack_accounting,
         active_conns,

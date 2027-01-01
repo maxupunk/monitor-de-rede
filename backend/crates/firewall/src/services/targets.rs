@@ -505,6 +505,13 @@ pub async fn create_target(
         }
     }
 
+    if let Some(sid) = site_id {
+        let exists = sites::Entity::find_by_id(sid).one(&ctx.db).await?;
+        if exists.is_none() {
+            return Err(AppError::not_found("Site (siteId) não encontrado."));
+        }
+    }
+
     let capabilities = driver_for(input.driver_kind).capabilities();
     let capabilities_json = serde_json::to_value(&capabilities)
         .map_err(|err| AppError::Internal(anyhow::anyhow!("capabilities: {err}")))?;
@@ -546,9 +553,6 @@ pub async fn create_target(
 
     let summary = build_summary(ctx, &inserted, true, now).await?;
     sse::publish_target_updated(ctx, summary.clone()).await;
-    if let Ok(all) = list_targets(ctx, true, now).await {
-        sse::publish_snapshot(ctx, all);
-    }
     Ok(summary)
 }
 
@@ -615,6 +619,13 @@ pub async fn update_target(
 ///
 /// `NotFound` se o alvo não existir; `Conflict` se houver `commit-confirm` pendente.
 pub async fn delete_target(ctx: &AppContext, target_id: i64, now: DateTime<Utc>) -> AppResult<()> {
+    let locks = crate::services::apply::TargetApplyLocks::from_context(ctx);
+    let _target_lock = locks.try_lock_target(target_id).ok_or_else(|| {
+        AppError::conflict(
+            "Já existe uma aplicação ou operação de firewall em andamento para este alvo. Aguarde antes de removê-lo.",
+        )
+    })?;
+
     let existing = find_target(&ctx.db, target_id).await?;
     if existing.pending_tx_id.is_some() {
         return Err(AppError::conflict(
@@ -628,6 +639,7 @@ pub async fn delete_target(ctx: &AppContext, target_id: i64, now: DateTime<Utc>)
         .await?;
     txn.commit().await?;
 
+    locks.remove_target(target_id);
     remove_traffic_target(ctx, target_id);
     crate::services::plan::forget_observed_snapshot(ctx, target_id);
     sse::forget_apply_progress(ctx, target_id);
@@ -829,12 +841,14 @@ pub async fn inspect_target(
 
     let raw = driver.inspect(&handle).await?;
     let mut observed = driver.parse_observed(&raw)?;
-    crate::services::plan::cache_observed_snapshot(
-        ctx,
-        target.id,
-        observed.clone(),
-        raw.environment.clone(),
-    );
+    if target.pending_tx_id.is_none() {
+        crate::services::plan::cache_observed_snapshot(
+            ctx,
+            target.id,
+            observed.clone(),
+            raw.environment.clone(),
+        );
+    }
 
     let applied = revisions::load_applied_revision(&ctx.db, &target).await?;
     let (drift_status, expected_info) = match &applied {
@@ -874,9 +888,15 @@ pub async fn inspect_target(
 
     let txn = begin_write(&ctx.db).await?;
     let row = find_target(&txn, target_id).await?;
+    let has_pending_tx = row.pending_tx_id.is_some();
     let mut active: firewall_targets::ActiveModel = row.into();
-    active.observed_state_hash = Set(Some(observed.state_hash.clone()));
-    active.drift_status = Set(drift_status.to_owned());
+    // Durante `commit-confirm` pendente, preserva `observed_state_hash` e
+    // `drift_status` confirmados anteriormente para que um rollback posterior
+    // não deixe o alvo preso com o hash temporário descartado.
+    if !has_pending_tx {
+        active.observed_state_hash = Set(Some(observed.state_hash.clone()));
+        active.drift_status = Set(drift_status.to_owned());
+    }
     active.last_inspected_at = Set(Some(now.into()));
     active.unmanaged_warning_json = Set(warning.and_then(|w| serde_json::to_value(w).ok()));
     active.updated_at = Set(now.into());
@@ -1002,11 +1022,15 @@ pub async fn import_target(
     )
     .await?;
 
-    // Atualiza o hash observado e faz bootstrap das portas já expostas em WAN.
+    // Atualiza o hash observado (exceto durante commit-confirm pendente) e faz
+    // bootstrap das portas já expostas em WAN.
     let txn = begin_write(&ctx.db).await?;
     let row = find_target(&txn, target_id).await?;
+    let has_pending_tx = row.pending_tx_id.is_some();
     let mut active: firewall_targets::ActiveModel = row.into();
-    active.observed_state_hash = Set(Some(observed.state_hash.clone()));
+    if !has_pending_tx {
+        active.observed_state_hash = Set(Some(observed.state_hash.clone()));
+    }
     active.last_inspected_at = Set(Some(now.into()));
     active.updated_at = Set(now.into());
     let updated = active.update(&txn).await?;

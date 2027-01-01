@@ -254,9 +254,11 @@ async fn poll_openwrt_one(
         .unwrap_or_default();
 
     let nft_counters = parse_nft_json_counters(nft_sec);
-    let rule_hits = memory
+    let raw_rule_hits = memory
         .with_counter_prev(target_id, |prev| prev.diff(&nft_counters))
         .unwrap_or_default();
+    // RF-02: resolve prefixos curtos de 8 hex (`!fw4: nm:<rule8>`) para o UUID completo da regra.
+    let rule_hits = memory.resolve_rule_hits(target_id, raw_rule_hits);
     let fallback_bytes: u64 = rule_hits.iter().map(|r| r.delta_bytes).sum();
     let dt = if live { 5.0 } else { 60.0 };
     let fallback_bps = (fallback_bytes > 0).then(|| (fallback_bytes as f64 * 8.0) / dt);
@@ -314,9 +316,10 @@ async fn poll_mikrotik_one(
     counters.extend(nat_counters);
     let dynamic_hits = parse_routeros_dynamic_address_list(addrlist_sec);
 
-    let rule_hits = memory
+    let raw_rule_hits = memory
         .with_counter_prev(target_id, |prev| prev.diff(&counters))
         .unwrap_or_default();
+    let rule_hits = memory.resolve_rule_hits(target_id, raw_rule_hits);
     let fallback_bytes: u64 = rule_hits.iter().map(|r| r.delta_bytes).sum();
     let dt = if live { 5.0 } else { 60.0 };
     let fallback_bps = (fallback_bytes > 0).then(|| (fallback_bytes as f64 * 8.0) / dt);

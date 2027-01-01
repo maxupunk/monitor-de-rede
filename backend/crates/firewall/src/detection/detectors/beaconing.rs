@@ -81,23 +81,27 @@ pub fn compute_beacon_score(
     let mad_t = median_of(&abs_devs_t).unwrap_or(0.0);
     let cv_time = (1.4826 * mad_t) / median_dt;
 
-    // Regularidade de bytes de saída.
+    // Regularidade de bytes de saída. Quando `median_bytes == 0.0` (ex.: `nf_conntrack_acct=0`),
+    // não pontua regularidade máxima artificial (`s_bytes = 0.0` neutro) para evitar falso positivo.
     let bytes_f: Vec<f64> = state.bytes_out_samples.iter().map(|&b| b as f64).collect();
     let median_bytes = median_of(&bytes_f).unwrap_or(0.0);
-    let cv_bytes = if median_bytes > 0.0 {
+    let (cv_bytes, s_bytes) = if median_bytes > 0.0 {
         let abs_devs_b: Vec<f64> = bytes_f.iter().map(|b| (b - median_bytes).abs()).collect();
         let mad_b = median_of(&abs_devs_b).unwrap_or(0.0);
-        (1.4826 * mad_b) / median_bytes
+        let cv = (1.4826 * mad_b) / median_bytes;
+        if cv > MAX_CV_BYTES {
+            return None;
+        }
+        (cv, (1.0 - (cv / 0.50)).clamp(0.0, 1.0))
     } else {
-        0.0
+        (0.0, 0.0)
     };
 
-    if cv_time > MAX_CV_TIME || cv_bytes > MAX_CV_BYTES || median_bytes > MAX_BEACON_MEDIAN_BYTES {
+    if cv_time > MAX_CV_TIME || median_bytes > MAX_BEACON_MEDIAN_BYTES {
         return None;
     }
 
     let s_time = (1.0 - (cv_time / 0.25)).clamp(0.0, 1.0);
-    let s_bytes = (1.0 - (cv_bytes / 0.50)).clamp(0.0, 1.0);
     let s_dest = destination_rarity.clamp(0.0, 1.0);
 
     let score = 0.50 * s_time + 0.25 * s_bytes + 0.25 * s_dest;
@@ -144,11 +148,12 @@ pub fn evaluate_window(
             continue;
         }
 
-        let timestamps: Vec<DateTime<Utc>> = if flow.seen_timestamps.is_empty() {
-            vec![flow.last_seen_at]
-        } else {
-            flow.seen_timestamps.clone()
-        };
+        // T-07b: sem instantes de novas conexões (`seen_timestamps` vazio), trata-se
+        // de fluxo persistente já estabelecido — não registra novo pulso de beacon.
+        if flow.seen_timestamps.is_empty() {
+            continue;
+        }
+        let timestamps = flow.seen_timestamps.clone();
         let bytes_per_conn = flow.bytes_out / flow.conn_count.max(1);
         let state = memory.record_beacon_samples(
             input.target_id,

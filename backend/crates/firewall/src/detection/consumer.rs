@@ -280,10 +280,15 @@ impl FirewallTrafficConsumer for DetectionTrafficConsumer {
         )
         .unwrap_or(0);
 
-        let geo_entry = self
-            .engine
-            .memory()
-            .get_known_geo_asn(target.id, Instant::now());
+        let now_inst = Instant::now();
+        let geo_entry = self.engine.memory().get_known_geo_asn(target.id, now_inst);
+        // T-09a: após reinício da central o perfil GeoIP/ASN em memória começa vazio;
+        // só habilita `unseen_geo_asn` depois de 1 h de aquecimento em RAM (reputação
+        // e `watched_countries` continuam disparando imediatamente).
+        let profile_warmed = geo_entry
+            .as_ref()
+            .is_some_and(|e| now_inst.saturating_duration_since(e.started_at).as_secs() >= 3_600);
+        let effective_history_days = if profile_warmed { history_days } else { 0 };
         let known_countries = geo_entry
             .as_ref()
             .map(|e| e.countries.clone())
@@ -295,7 +300,8 @@ impl FirewallTrafficConsumer for DetectionTrafficConsumer {
 
         self.engine.refresh_allowlist_if_stale(&ctx.db).await;
         let allowlist = self.current_allowlist();
-        let mut input = convert_flow_window(summary, &target, total_targets, history_days);
+        let mut input =
+            convert_flow_window(summary, &target, total_targets, effective_history_days);
         input.active_link_test = has_active_link_test(&ctx.db, target.device_id).await;
         for burst in &mut input.auth_port_bursts {
             if allowlist.is_netmonitor_origin(burst.src_ip) {
@@ -313,8 +319,11 @@ impl FirewallTrafficConsumer for DetectionTrafficConsumer {
             now,
         );
 
-        // Atualiza perfil histórico conhecido em memória com países/ASNs vistos.
-        if !summary.egress_flows.is_empty() {
+        // T-09b: só aprende novos países/ASNs durante o período de aprendizado ou
+        // aquecimento pós-restart. Depois de pronto, conexões pequenas abaixo do limiar
+        // não entram em `known_asns`/`known_countries` (evita bypass por sonda inicial).
+        let learning_or_warming = history_days < 7 || !profile_warmed;
+        if learning_or_warming && !summary.egress_flows.is_empty() {
             let mut countries = known_countries;
             let mut asns = known_asns;
             for flow in &summary.egress_flows {
@@ -327,7 +336,15 @@ impl FirewallTrafficConsumer for DetectionTrafficConsumer {
             }
             self.engine
                 .memory()
-                .put_known_geo_asn(target.id, countries, asns, Instant::now());
+                .put_known_geo_asn(target.id, countries, asns, now_inst);
+        } else if geo_entry.is_none() {
+            // Inicializa o relógio de aquecimento mesmo antes do primeiro fluxo egress.
+            self.engine.memory().put_known_geo_asn(
+                target.id,
+                known_countries,
+                known_asns,
+                now_inst,
+            );
         }
 
         if !findings.is_empty() {

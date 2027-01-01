@@ -201,28 +201,68 @@ impl GeoIpEnricher {
         let country_path = dir.join("dbip-country-lite.csv.gz");
         let asn_path = dir.join("dbip-asn-lite.csv.gz");
 
-        let mut tables = GeoTables::default();
+        let mut new_country = GeoTables::default();
+        let mut country_ok = false;
+        let mut last_err: Option<String> = None;
         if country_path.exists() {
-            match load_country_gz(&country_path, &mut tables) {
-                Ok(n) => tracing::info!(faixas = n, "GeoIP DB-IP Lite Country carregado do disco"),
-                Err(err) => tracing::warn!(%err, "falha ao ler dbip-country-lite.csv.gz"),
+            match load_country_gz(&country_path, &mut new_country) {
+                Ok(n) if n > 0 => {
+                    country_ok = true;
+                    tracing::info!(faixas = n, "GeoIP DB-IP Lite Country carregado do disco");
+                }
+                Ok(_) => {
+                    let msg = "dbip-country-lite.csv.gz não contém faixas válidas".to_string();
+                    tracing::warn!("{msg}");
+                    last_err = Some(msg);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "falha ao ler dbip-country-lite.csv.gz");
+                    last_err = Some(err.to_string());
+                }
             }
         }
+        let mut new_asn = GeoTables::default();
+        let mut asn_ok = false;
         if asn_path.exists() {
-            match load_asn_gz(&asn_path, &mut tables) {
-                Ok(n) => tracing::info!(faixas = n, "GeoIP DB-IP Lite ASN carregado do disco"),
-                Err(err) => tracing::warn!(%err, "falha ao ler dbip-asn-lite.csv.gz"),
+            match load_asn_gz(&asn_path, &mut new_asn) {
+                Ok(n) if n > 0 => {
+                    asn_ok = true;
+                    tracing::info!(faixas = n, "GeoIP DB-IP Lite ASN carregado do disco");
+                }
+                Ok(_) => {
+                    let msg = "dbip-asn-lite.csv.gz não contém faixas válidas".to_string();
+                    tracing::warn!("{msg}");
+                    last_err = Some(msg);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "falha ao ler dbip-asn-lite.csv.gz");
+                    last_err = Some(err.to_string());
+                }
             }
         }
 
-        let loaded = tables.is_loaded();
-        if loaded {
-            if let Ok(mut state) = self.inner.write() {
-                state.tables = tables;
+        // T-05: fail-open estrito — só substitui a sub-tabela que foi lida com
+        // sucesso; arquivo corrompido nunca apaga a tabela válida já em RAM.
+        if let Ok(mut state) = self.inner.write() {
+            if country_ok {
+                state.tables.countries_v4 = new_country.countries_v4;
+                state.tables.countries_v6 = new_country.countries_v6;
                 state.cache.clear();
             }
+            if asn_ok {
+                state.tables.asns_v4 = new_asn.asns_v4;
+                state.tables.asns_v6 = new_asn.asns_v6;
+                state.tables.orgs = new_asn.orgs;
+                state.cache.clear();
+            }
+            if let Some(err) = last_err {
+                state.last_error = Some(err);
+            } else if country_ok || asn_ok {
+                state.last_error = None;
+            }
+            return state.tables.is_loaded();
         }
-        loaded
+        false
     }
 
     /// Carrega tabelas diretamente a partir de CSVs em texto/bytes (útil para
@@ -449,14 +489,26 @@ impl GeoIpEnricher {
                 let mut tables = GeoTables::default();
                 parse_country_csv(
                     BufReader::new(
-                        GzDecoder::new(country_gz.as_slice()).take(MAX_DECOMPRESSED_BYTES),
+                        GzDecoder::new(country_gz.as_slice()).take(MAX_DECOMPRESSED_BYTES + 1),
                     ),
                     &mut tables,
                 )?;
                 parse_asn_csv(
-                    BufReader::new(GzDecoder::new(asn_gz.as_slice()).take(MAX_DECOMPRESSED_BYTES)),
+                    BufReader::new(
+                        GzDecoder::new(asn_gz.as_slice()).take(MAX_DECOMPRESSED_BYTES + 1),
+                    ),
                     &mut tables,
                 )?;
+                if tables.countries_v4.is_empty() && tables.countries_v6.is_empty() {
+                    return Err(AppError::validation(
+                        "base GeoIP Country baixada não contém faixas válidas",
+                    ));
+                }
+                if tables.asns_v4.is_empty() && tables.asns_v6.is_empty() {
+                    return Err(AppError::validation(
+                        "base GeoIP ASN baixada não contém faixas válidas",
+                    ));
+                }
                 sort_tables(&mut tables);
                 Ok((tables, country_gz, asn_gz))
             })
@@ -689,7 +741,7 @@ fn load_country_gz(path: &Path, tables: &mut GeoTables) -> AppResult<usize> {
         .map_err(|e| AppError::Internal(anyhow::anyhow!("erro abrindo {path:?}: {e}")))?;
     let before = tables.countries_v4.len() + tables.countries_v6.len();
     parse_country_csv(
-        BufReader::new(GzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES)),
+        BufReader::new(GzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES + 1)),
         tables,
     )?;
     sort_tables(tables);
@@ -701,17 +753,76 @@ fn load_asn_gz(path: &Path, tables: &mut GeoTables) -> AppResult<usize> {
         .map_err(|e| AppError::Internal(anyhow::anyhow!("erro abrindo {path:?}: {e}")))?;
     let before = tables.asns_v4.len() + tables.asns_v6.len();
     parse_asn_csv(
-        BufReader::new(GzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES)),
+        BufReader::new(GzDecoder::new(file).take(MAX_DECOMPRESSED_BYTES + 1)),
         tables,
     )?;
     sort_tables(tables);
     Ok((tables.asns_v4.len() + tables.asns_v6.len()).saturating_sub(before))
 }
 
+/// Teto seguro por linha CSV (evita alocação de 256 MiB em arquivo malformado sem `\n`).
+const MAX_GEOIP_CSV_LINE_BYTES: usize = 16 * 1024;
+
+/// Lê a próxima linha com teto de bytes por linha e teto total descomprimido,
+/// propagando erros de I/O, gzip corrompido, UTF-8 inválido ou gzip bomb (T-05).
+fn read_bounded_csv_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    total_bytes: &mut u64,
+) -> AppResult<Option<String>> {
+    buf.clear();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| AppError::validation(format!("erro lendo stream GeoIP: {e}")))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > MAX_GEOIP_CSV_LINE_BYTES {
+                return Err(AppError::validation(
+                    "linha do CSV GeoIP excedeu o tamanho máximo permitido",
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            *total_bytes = total_bytes.saturating_add(take as u64);
+            if *total_bytes > MAX_DECOMPRESSED_BYTES {
+                return Err(AppError::validation(
+                    "base GeoIP excedeu o tamanho máximo descomprimido (proteção gzip bomb)",
+                ));
+            }
+            break;
+        }
+        let take = available.len();
+        if buf.len().saturating_add(take) > MAX_GEOIP_CSV_LINE_BYTES {
+            return Err(AppError::validation(
+                "linha do CSV GeoIP excedeu o tamanho máximo permitido",
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(take);
+        *total_bytes = total_bytes.saturating_add(take as u64);
+        if *total_bytes > MAX_DECOMPRESSED_BYTES {
+            return Err(AppError::validation(
+                "base GeoIP excedeu o tamanho máximo descomprimido (proteção gzip bomb)",
+            ));
+        }
+    }
+    let text = String::from_utf8(std::mem::take(buf))
+        .map_err(|e| AppError::validation(format!("CSV GeoIP com UTF-8 inválido: {e}")))?;
+    Ok(Some(text))
+}
+
 /// Parseia CSV DB-IP Lite Country: `start_ip,end_ip,CC`.
-fn parse_country_csv<R: BufRead>(reader: R, tables: &mut GeoTables) -> AppResult<()> {
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+fn parse_country_csv<R: BufRead>(mut reader: R, tables: &mut GeoTables) -> AppResult<()> {
+    let mut raw_buf = Vec::with_capacity(256);
+    let mut total_bytes = 0u64;
+    while let Some(line) = read_bounded_csv_line(&mut reader, &mut raw_buf, &mut total_bytes)? {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -761,7 +872,7 @@ fn parse_country_csv<R: BufRead>(reader: R, tables: &mut GeoTables) -> AppResult
 }
 
 /// Parseia CSV DB-IP Lite ASN: `start_ip,end_ip,asn,"Organization Name"`.
-fn parse_asn_csv<R: BufRead>(reader: R, tables: &mut GeoTables) -> AppResult<()> {
+fn parse_asn_csv<R: BufRead>(mut reader: R, tables: &mut GeoTables) -> AppResult<()> {
     let mut org_intern: HashMap<String, u32> = HashMap::new();
     for (idx, org) in tables.orgs.iter().enumerate() {
         if let Ok(i) = u32::try_from(idx) {
@@ -769,8 +880,9 @@ fn parse_asn_csv<R: BufRead>(reader: R, tables: &mut GeoTables) -> AppResult<()>
         }
     }
 
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+    let mut raw_buf = Vec::with_capacity(256);
+    let mut total_bytes = 0u64;
+    while let Some(line) = read_bounded_csv_line(&mut reader, &mut raw_buf, &mut total_bytes)? {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;

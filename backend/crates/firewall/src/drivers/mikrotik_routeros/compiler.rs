@@ -2,13 +2,15 @@
 //!
 //! Invariantes garantidas:
 //! - 100% puro e determinístico (recebe `ctx.now`, ADR 028; pronto para snapshots `insta`);
-//! - **Zero `place-before=0/1/2` numérico** (usa âncora por ID interno `*N` e
-//!   `move [find comment="..."] destination=0` em ordem inversa);
+//! - **Zero `place-before=0/1/2` numérico e zero `destination=0` numérico** (usa âncora
+//!   por ID interno `*N` em comandos autocontidos de linha única);
+//! - Caminhos compatíveis com RouterOS v6 e v7 (separados por espaço: `/ip firewall ...`);
 //! - Troca em 3 etapas (`nm-next:<tx8>:*` → remove `nm:*` antigos → promove `nm-next` → `nm:*`)
 //!   sem janela desprotegida;
 //! - `quick_block` ingress (`nm-quick-block`) e egress (`nm-quick-block-egress`) em
-//!   `/ip(v6)/firewall/raw`, precedidos por `in-interface="wg-netmonitor"`,
-//!   `src-address-list="nm-mgmt-guard"` e `dst-address-list="nm-mgmt-guard"`;
+//!   `/ip firewall raw` e `/ipv6 firewall raw`, precedidos por `in-interface` WireGuard
+//!   (quando presente no roteador), `src-address-list="nm-mgmt-guard"` e
+//!   `dst-address-list="nm-mgmt-guard"`;
 //! - Log com rate-limit seguro via regra separada `action=log limit=...` antes do
 //!   veredito `drop`/`reject` (jamais `limit=` na própria regra de bloqueio!).
 
@@ -24,8 +26,8 @@ use crate::{
     driver::{
         diff::{plan_changes, unified_diff},
         hash::{format_log_prefix, format_system_log_prefix},
-        ip_matches_any_cidr, ApplyPlan, ArtifactFormat, CompileContext, DiagnosticSeverity,
-        DriverDiagnostic, DriverDiagnosticCode, ManagementGuardSummary, RenderedArtifact,
+        ApplyPlan, ArtifactFormat, CompileContext, DiagnosticSeverity, DriverDiagnostic,
+        DriverDiagnosticCode, ManagementGuardSummary, RenderedArtifact,
     },
     model::{
         AddressEntry, AddressGroup, AddressMatch, AddressMatchKind, CanonicalRuleset, FirewallRule,
@@ -36,7 +38,10 @@ use crate::{
 };
 
 use super::{
-    helpers::{escape_routeros, sanitize_slug, short_hash, short_uuid},
+    helpers::{
+        escape_routeros, normalize_routeros_address_list_entry, sanitize_slug, short_hash,
+        short_uuid,
+    },
     rollback::PLACEHOLDER_NEXT_PREFIX,
     MGMT_GUARD_LIST, QUICK_BLOCK_EGRESS_LIST, QUICK_BLOCK_INGRESS_LIST, VPN_INTERFACE_NAME,
 };
@@ -174,10 +179,15 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     let zone_map: BTreeMap<&str, &FirewallZone> =
         desired.zones.iter().map(|z| (z.id.as_str(), z)).collect();
 
-    // 1. Zonas (/interface/list + membros + address-list para zonas só por subnet)
+    // 1. Zonas (/interface list + membros + address-list para zonas só por subnet)
     let mut zone_lines = Vec::new();
     let mut zone_list_names = BTreeMap::<String, String>::new();
-    let mut zone_subnet_lists = BTreeMap::<String, String>::new();
+    let mut zones_with_iface_list = BTreeSet::<String>::new();
+    let mut zone_subnet_lists_v4 = BTreeMap::<String, String>::new();
+    let mut zone_subnet_lists_v6 = BTreeMap::<String, String>::new();
+
+    // Limpa membros antigos gerenciados para que interfaces removidas de zonas nunca fiquem órfãs.
+    zone_lines.push("/interface list member remove [find comment~\"^nm:zone:\"]".to_owned());
 
     for zone in &desired.zones {
         let slug = sanitize_slug(&zone.id);
@@ -185,34 +195,30 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         zone_list_names.insert(zone.id.clone(), list_name.clone());
 
         if !zone.interfaces.is_empty() {
+            zones_with_iface_list.insert(zone.id.clone());
             zone_lines.push(format!(
-                ":if ([:len [/interface/list/find name=\"{list_name}\"]] = 0) do={{ /interface/list/add name=\"{list_name}\" comment=\"nm:zone:{slug}\" }}"
-            ));
-            zone_lines.push(format!(
-                "/interface/list/member/remove [find list=\"{list_name}\" comment=\"nm:zone:{slug}\"]"
+                ":if ([:len [/interface list find name=\"{list_name}\"]] = 0) do={{ /interface list add name=\"{list_name}\" comment=\"nm:zone:{slug}\" }}"
             ));
             for iface in &zone.interfaces {
                 let esc_iface = escape_routeros(iface);
                 zone_lines.push(format!(
-                    "/interface/list/member/add list=\"{list_name}\" interface=\"{esc_iface}\" comment=\"nm:zone:{slug}\""
+                    "/interface list member add list=\"{list_name}\" interface=\"{esc_iface}\" comment=\"nm:zone:{slug}\""
                 ));
             }
         }
-        if !zone.subnets.is_empty() {
-            let sub_list = format!("nm-zsub-{slug}");
-            zone_subnet_lists.insert(zone.id.clone(), sub_list.clone());
-        }
     }
 
-    // 2. Address-lists (nm-mgmt-guard + grupos canônicos + subnets de zona)
+    // 2. Address-lists (nm-mgmt-guard + grupos canônicos + subnets de zona + listas de negação)
     let mut addrlist_v4_lines = Vec::new();
     let mut addrlist_v6_lines = Vec::new();
+    let mut neg_v4_lines = Vec::new();
+    let mut neg_v6_lines = Vec::new();
     let mut total_v4_entries: usize = 0;
     let mut total_v6_entries: usize = 0;
 
-    // Monta lista de gerência combinando ManagementGuard + endpoints de targetMeta.
-    // Normaliza endpoints em formato `SocketAddr` (`10.8.0.1:3333` ou `[fd00::1]:3333`)
-    // extraindo o IP antes de inserir em `nm-mgmt-guard`.
+    // Monta lista de gerência combinando ManagementGuard + endpoints de targetMeta,
+    // normalizando no formato canônico do RouterOS (IPv4 sem /32, IPv6 host com /128)
+    // para evitar `already have such entry` quando "10.8.0.1:3333" e "10.8.0.1/32" coexistem.
     let mut mgmt_cidrs: BTreeSet<String> = desired
         .management_guard
         .preserve_management_cidrs
@@ -225,25 +231,38 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         }
     }
 
+    // Limpeza incondicional de escopos gerenciados (inclusive grupos/zonas/negações deletados).
     addrlist_v4_lines.push(format!(
-        "/ip/firewall/address-list/remove [find list=\"{MGMT_GUARD_LIST}\" comment~\"^nm:\"]"
+        "/ip firewall address-list remove [find list=\"{MGMT_GUARD_LIST}\" comment~\"^nm:\"]"
     ));
+    addrlist_v4_lines
+        .push("/ip firewall address-list remove [find comment~\"^nm:grp:\"]".to_owned());
+    addrlist_v4_lines
+        .push("/ip firewall address-list remove [find comment~\"^nm:zsub:\"]".to_owned());
+    addrlist_v4_lines
+        .push("/ip firewall address-list remove [find comment~\"^nm:neg:\"]".to_owned());
     if emit_ipv6 {
         addrlist_v6_lines.push(format!(
-            "/ipv6/firewall/address-list/remove [find list=\"{MGMT_GUARD_LIST}\" comment~\"^nm:\"]"
+            "/ipv6 firewall address-list remove [find list=\"{MGMT_GUARD_LIST}\" comment~\"^nm:\"]"
         ));
+        addrlist_v6_lines
+            .push("/ipv6 firewall address-list remove [find comment~\"^nm:grp:\"]".to_owned());
+        addrlist_v6_lines
+            .push("/ipv6 firewall address-list remove [find comment~\"^nm:zsub:\"]".to_owned());
+        addrlist_v6_lines
+            .push("/ipv6 firewall address-list remove [find comment~\"^nm:neg:\"]".to_owned());
     }
     for cidr in &mgmt_cidrs {
         match classify_cidr_or_ip(cidr) {
             Some(IpFamily::Ipv6) if emit_ipv6 => {
                 addrlist_v6_lines.push(format!(
-                    "/ipv6/firewall/address-list/add list=\"{MGMT_GUARD_LIST}\" address=\"{}\" comment=\"nm:guard:cidr\"",
+                    "/ipv6 firewall address-list add list=\"{MGMT_GUARD_LIST}\" address=\"{}\" comment=\"nm:guard:cidr\"",
                     escape_routeros(cidr)
                 ));
             }
             Some(IpFamily::Ipv4) => {
                 addrlist_v4_lines.push(format!(
-                    "/ip/firewall/address-list/add list=\"{MGMT_GUARD_LIST}\" address=\"{}\" comment=\"nm:guard:cidr\"",
+                    "/ip firewall address-list add list=\"{MGMT_GUARD_LIST}\" address=\"{}\" comment=\"nm:guard:cidr\"",
                     escape_routeros(cidr)
                 ));
             }
@@ -251,21 +270,49 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         }
     }
 
-    // Subnets de zonas (usadas em hairpin NAT e zonas sem interface).
+    // Subnets de zonas (usadas em hairpin NAT e zonas sem interface física).
     for zone in &desired.zones {
-        if let Some(sub_list) = zone_subnet_lists.get(&zone.id) {
-            let slug = sanitize_slug(&zone.id);
-            addrlist_v4_lines.push(format!(
-                "/ip/firewall/address-list/remove [find list=\"{sub_list}\" comment~\"^nm:\"]"
-            ));
-            for subnet in &zone.subnets {
-                if classify_cidr_or_ip(subnet) == Some(IpFamily::Ipv4) {
-                    addrlist_v4_lines.push(format!(
-                        "/ip/firewall/address-list/add list=\"{sub_list}\" address=\"{}\" comment=\"nm:zsub:{slug}\"",
-                        escape_routeros(subnet)
-                    ));
+        if zone.subnets.is_empty() {
+            continue;
+        }
+        let slug = sanitize_slug(&zone.id);
+        let sub_list = format!("nm-zsub-{slug}");
+        let mut seen_v4 = BTreeSet::new();
+        let mut seen_v6 = BTreeSet::new();
+        for subnet in &zone.subnets {
+            match classify_cidr_or_ip(subnet) {
+                Some(IpFamily::Ipv4) => {
+                    if let Ok((norm, _)) =
+                        normalize_routeros_address_list_entry(subnet, IpFamily::Ipv4)
+                    {
+                        if seen_v4.insert(norm.clone()) {
+                            addrlist_v4_lines.push(format!(
+                                "/ip firewall address-list add list=\"{sub_list}\" address=\"{}\" comment=\"nm:zsub:{slug}\"",
+                                escape_routeros(&norm)
+                            ));
+                        }
+                    }
                 }
+                Some(IpFamily::Ipv6) if emit_ipv6 => {
+                    if let Ok((norm, _)) =
+                        normalize_routeros_address_list_entry(subnet, IpFamily::Ipv6)
+                    {
+                        if seen_v6.insert(norm.clone()) {
+                            addrlist_v6_lines.push(format!(
+                                "/ipv6 firewall address-list add list=\"{sub_list}\" address=\"{}\" comment=\"nm:zsub:{slug}\"",
+                                escape_routeros(&norm)
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
+        }
+        if !seen_v4.is_empty() {
+            zone_subnet_lists_v4.insert(zone.id.clone(), sub_list.clone());
+        }
+        if !seen_v6.is_empty() {
+            zone_subnet_lists_v6.insert(zone.id.clone(), sub_list);
         }
     }
 
@@ -279,29 +326,54 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         let list_name = format!("nm-grp-{slug}");
         let mut v4_items = Vec::new();
         let mut v6_items = Vec::new();
+        let mut seen_v4 = BTreeSet::new();
+        let mut seen_v6 = BTreeSet::new();
         let mut mac_items = Vec::new();
+
+        let mut push_v4 = |item: String| {
+            if seen_v4.insert(item.clone()) {
+                v4_items.push(item);
+            }
+        };
+        let mut push_v6 = |item: String| {
+            if seen_v6.insert(item.clone()) {
+                v6_items.push(item);
+            }
+        };
 
         for entry in &group.entries {
             match entry {
                 AddressEntry::Ip { ip } => match ip {
-                    IpAddr::V4(v4) => v4_items.push(v4.to_string()),
-                    IpAddr::V6(v6) => v6_items.push(v6.to_string()),
+                    IpAddr::V4(v4) => push_v4(v4.to_string()),
+                    IpAddr::V6(v6) => push_v6(format!("{v6}/128")),
                 },
                 AddressEntry::Cidr { cidr } => match classify_cidr_or_ip(cidr) {
-                    Some(IpFamily::Ipv4) => v4_items.push(cidr.clone()),
-                    Some(IpFamily::Ipv6) => v6_items.push(cidr.clone()),
+                    Some(IpFamily::Ipv4) => {
+                        if let Ok((norm, _)) =
+                            normalize_routeros_address_list_entry(cidr, IpFamily::Ipv4)
+                        {
+                            push_v4(norm);
+                        }
+                    }
+                    Some(IpFamily::Ipv6) => {
+                        if let Ok((norm, _)) =
+                            normalize_routeros_address_list_entry(cidr, IpFamily::Ipv6)
+                        {
+                            push_v6(norm);
+                        }
+                    }
                     _ => {}
                 },
                 AddressEntry::Range { start, end } => match (start, end) {
-                    (IpAddr::V4(a), IpAddr::V4(b)) => v4_items.push(format!("{a}-{b}")),
-                    (IpAddr::V6(a), IpAddr::V6(b)) => v6_items.push(format!("{a}-{b}")),
+                    (IpAddr::V4(a), IpAddr::V4(b)) => push_v4(format!("{a}-{b}")),
+                    (IpAddr::V6(a), IpAddr::V6(b)) => push_v6(format!("{a}-{b}")),
                     _ => {}
                 },
                 AddressEntry::Fqdn { hostname } => {
                     // RouterOS address-list resolve FQDN nativamente via DNS do roteador!
-                    v4_items.push(hostname.clone());
+                    push_v4(hostname.clone());
                     if emit_ipv6 {
-                        v6_items.push(hostname.clone());
+                        push_v6(hostname.clone());
                     }
                 }
                 AddressEntry::Mac { mac } => {
@@ -310,8 +382,20 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
                 AddressEntry::Country { code } => {
                     let upper = code.to_ascii_uppercase();
                     if let Some(resolved) = ctx.resolved_geoip.get(&upper) {
-                        v4_items.extend(resolved.ipv4.iter().cloned());
-                        v6_items.extend(resolved.ipv6.iter().cloned());
+                        for item in &resolved.ipv4 {
+                            if let Ok((norm, _)) =
+                                normalize_routeros_address_list_entry(item, IpFamily::Ipv4)
+                            {
+                                push_v4(norm);
+                            }
+                        }
+                        for item in &resolved.ipv6 {
+                            if let Ok((norm, _)) =
+                                normalize_routeros_address_list_entry(item, IpFamily::Ipv6)
+                            {
+                                push_v6(norm);
+                            }
+                        }
                     } else {
                         blockers.push(DriverDiagnostic {
                             code: DriverDiagnosticCode::UnsupportedGeoipDatabase,
@@ -340,7 +424,7 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
                 item_id: Some(group.id.clone()),
                 field: None,
                 message: format!(
-                    "Grupo misto IPv4+IPv6 '{}' dividido entre /ip/firewall/address-list e /ipv6/firewall/address-list.",
+                    "Grupo misto IPv4+IPv6 '{}' dividido entre /ip firewall address-list e /ipv6 firewall address-list.",
                     group.name
                 ),
                 fallback_behavior: None,
@@ -349,24 +433,18 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
 
         if has_v4 {
             total_v4_entries += v4_items.len();
-            addrlist_v4_lines.push(format!(
-                "/ip/firewall/address-list/remove [find list=\"{list_name}\" comment~\"^nm:\"]"
-            ));
             for item in &v4_items {
                 addrlist_v4_lines.push(format!(
-                    "/ip/firewall/address-list/add list=\"{list_name}\" address=\"{}\" comment=\"nm:grp:{slug}\"",
+                    "/ip firewall address-list add list=\"{list_name}\" address=\"{}\" comment=\"nm:grp:{slug}\"",
                     escape_routeros(item)
                 ));
             }
         }
         if has_v6 {
             total_v6_entries += v6_items.len();
-            addrlist_v6_lines.push(format!(
-                "/ipv6/firewall/address-list/remove [find list=\"{list_name}\" comment~\"^nm:\"]"
-            ));
             for item in &v6_items {
                 addrlist_v6_lines.push(format!(
-                    "/ipv6/firewall/address-list/add list=\"{list_name}\" address=\"{}\" comment=\"nm:grp:{slug}\"",
+                    "/ipv6 firewall address-list add list=\"{list_name}\" address=\"{}\" comment=\"nm:grp:{slug}\"",
                     escape_routeros(item)
                 ));
             }
@@ -400,14 +478,19 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         });
     }
 
-    // 3. Regras /ip/firewall/raw e /ipv6/firewall/raw (guard VPN + mgmt ingress/egress + quick-block)
+    // 3. Regras /ip firewall raw e /ipv6 firewall raw (guard VPN existente + mgmt ingress/egress + quick-block)
+    // Nunca emite `in-interface="wg-netmonitor"` incondicionalmente quando o roteador não possui essa interface.
     let mut wg_ifaces: BTreeSet<String> = ctx
         .target_meta
         .wireguard_interfaces
         .iter()
         .cloned()
         .collect();
-    wg_ifaces.insert(VPN_INTERFACE_NAME.to_owned());
+    for iface in &ctx.target_meta.interfaces {
+        if iface == VPN_INTERFACE_NAME || iface.starts_with("wg") {
+            wg_ifaces.insert(iface.clone());
+        }
+    }
 
     let raw_v4_rules = build_raw_rules(false, &wg_ifaces, desired.management_guard.enabled);
     let raw_v6_rules = if emit_ipv6 {
@@ -549,12 +632,12 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
             }
         }
 
-        // Checagem anti-lockout: impede bloqueio explícito de CIDR de gerência na entrada.
+        // Checagem anti-lockout: impede bloqueio explícito ou por super-CIDR/grupo de CIDR de gerência na entrada.
         if desired.management_guard.enabled
             && rule.enabled
             && rule.direction == RuleDirection::Input
             && !matches!(rule.action, RuleAction::Accept)
-            && rule_blocks_management(rule, &mgmt_cidrs)
+            && rule_blocks_management(rule, &mgmt_cidrs, &addr_groups)
         {
             blockers.push(DriverDiagnostic {
                 code: DriverDiagnosticCode::ManagementGuardViolation,
@@ -592,9 +675,15 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
             rule,
             emit_ipv6,
             &zone_list_names,
+            &zones_with_iface_list,
+            &zone_subnet_lists_v4,
+            &zone_subnet_lists_v6,
+            &zone_map,
             &addr_groups,
             &svc_groups,
             &group_families,
+            &mut neg_v4_lines,
+            &mut neg_v6_lines,
             &mut flt_v4_rules,
             &mut flt_v6_rules,
             &mut warnings,
@@ -607,23 +696,54 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         if !fwd.enabled {
             continue;
         }
-        let src_list = zone_list_names
-            .get(&fwd.src_zone)
-            .cloned()
-            .unwrap_or_else(|| format!("nm-z-{}", sanitize_slug(&fwd.src_zone)));
-        let dst_list = zone_list_names
-            .get(&fwd.dest_zone)
-            .cloned()
-            .unwrap_or_else(|| format!("nm-z-{}", sanitize_slug(&fwd.dest_zone)));
         let h = short_hash(&format!("{}->{}", fwd.src_zone, fwd.dest_zone));
-        let stmt = format!(
-            "chain=forward in-interface-list=\"{src_list}\" out-interface-list=\"{dst_list}\" action=accept comment=\"{PLACEHOLDER_NEXT_PREFIX}fwd:{h}\""
-        );
         if matches!(fwd.family, IpFamily::Any | IpFamily::Ipv4) {
-            flt_v4_rules.push(stmt.clone());
+            if let (Some(src_c), Some(dst_c)) = (
+                resolve_zone_clause(
+                    &fwd.src_zone,
+                    true,
+                    &zone_list_names,
+                    &zones_with_iface_list,
+                    &zone_subnet_lists_v4,
+                    &zone_map,
+                ),
+                resolve_zone_clause(
+                    &fwd.dest_zone,
+                    false,
+                    &zone_list_names,
+                    &zones_with_iface_list,
+                    &zone_subnet_lists_v4,
+                    &zone_map,
+                ),
+            ) {
+                flt_v4_rules.push(format!(
+                    "chain=forward{src_c}{dst_c} action=accept comment=\"{PLACEHOLDER_NEXT_PREFIX}fwd:{h}\""
+                ));
+            }
         }
         if emit_ipv6 && matches!(fwd.family, IpFamily::Any | IpFamily::Ipv6) {
-            flt_v6_rules.push(stmt);
+            if let (Some(src_c), Some(dst_c)) = (
+                resolve_zone_clause(
+                    &fwd.src_zone,
+                    true,
+                    &zone_list_names,
+                    &zones_with_iface_list,
+                    &zone_subnet_lists_v6,
+                    &zone_map,
+                ),
+                resolve_zone_clause(
+                    &fwd.dest_zone,
+                    false,
+                    &zone_list_names,
+                    &zones_with_iface_list,
+                    &zone_subnet_lists_v6,
+                    &zone_map,
+                ),
+            ) {
+                flt_v6_rules.push(format!(
+                    "chain=forward{src_c}{dst_c} action=accept comment=\"{PLACEHOLDER_NEXT_PREFIX}fwd:{h}\""
+                ));
+            }
         }
     }
 
@@ -642,7 +762,7 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         emit_ipv6,
         is_legacy_v6,
         zone_list_names: &zone_list_names,
-        zone_subnet_lists: &zone_subnet_lists,
+        zone_subnet_lists: &zone_subnet_lists_v4,
         zone_map: &zone_map,
         addr_groups: &addr_groups,
         group_families: &group_families,
@@ -652,6 +772,8 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         emit_nat_rule(
             nat,
             &nat_ctx,
+            &mut neg_v4_lines,
+            &mut neg_v6_lines,
             &mut nat_v4_rules,
             &mut nat_v6_rules,
             &mut flt_v4_rules,
@@ -739,17 +861,25 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
             ));
         }
         if zone.mss_clamping {
-            let stmt = format!(
+            mangle_v4_rules.push(format!(
                 "chain=forward out-interface-list=\"{list_name}\" protocol=tcp tcp-flags=syn tcp-mss=1453-65535 action=change-mss new-mss=clamp-to-pmtu passthrough=yes comment=\"{PLACEHOLDER_NEXT_PREFIX}zone:{slug}:mss\""
-            );
-            mangle_v4_rules.push(stmt.clone());
+            ));
             if emit_ipv6 {
-                mangle_v6_rules.push(stmt);
+                // Em IPv6 sobre Ethernet MTU 1500 o MSS máximo é 1440 (nunca filtrar tcp-mss=1453-65535).
+                mangle_v6_rules.push(format!(
+                    "chain=forward out-interface-list=\"{list_name}\" protocol=tcp tcp-flags=syn action=change-mss new-mss=clamp-to-pmtu passthrough=yes comment=\"{PLACEHOLDER_NEXT_PREFIX}zone:{slug}:mss\""
+                ));
             }
         }
     }
 
-    // 6. Montagem final do script `.rsc`
+    // Incorpora listas sintetizadas de negação multi-item (`nm-neg-*`) antes de emitir as regras.
+    addrlist_v4_lines.extend(neg_v4_lines);
+    if emit_ipv6 {
+        addrlist_v6_lines.extend(neg_v6_lines);
+    }
+
+    // 6. Montagem final do script `.rsc` (caminhos separados por espaço compatíveis com v6 e v7)
     let mut script = vec![
         "# Gerado pelo NetMonitor FirewallDriver (MikrotikRouterOs)".to_owned(),
         format!(
@@ -760,7 +890,7 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     ];
 
     if !zone_lines.is_empty() {
-        script.push("# 1. Zonas via /interface/list".to_owned());
+        script.push("# 1. Zonas via /interface list".to_owned());
         script.extend(zone_lines);
         script.push(String::new());
     }
@@ -773,49 +903,29 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     script.push(String::new());
 
     script.push(
-        "# 3. Protecao rapida em /ip/firewall/raw (antes do conntrack; ancora por ID interno)"
+        "# 3. Protecao rapida em /ip firewall raw (antes do conntrack; ancora por ID interno)"
             .to_owned(),
     );
-    append_anchored_block(&mut script, "/ip/firewall/raw", "rawAnchor", &raw_v4_rules);
+    append_anchored_block(&mut script, "/ip firewall raw", &raw_v4_rules);
     if emit_ipv6 && !raw_v6_rules.is_empty() {
-        append_anchored_block(
-            &mut script,
-            "/ipv6/firewall/raw",
-            "raw6Anchor",
-            &raw_v6_rules,
-        );
+        append_anchored_block(&mut script, "/ipv6 firewall raw", &raw_v6_rules);
     }
     script.push(String::new());
 
-    script.push("# 4. Regras de filtro (/ip/firewall/filter) — ancora por ID interno".to_owned());
-    append_anchored_block(
-        &mut script,
-        "/ip/firewall/filter",
-        "fltAnchor",
-        &flt_v4_rules,
-    );
+    script.push("# 4. Regras de filtro (/ip firewall filter) — ancora por ID interno".to_owned());
+    append_anchored_block(&mut script, "/ip firewall filter", &flt_v4_rules);
     if emit_ipv6 && !flt_v6_rules.is_empty() {
-        append_anchored_block(
-            &mut script,
-            "/ipv6/firewall/filter",
-            "flt6Anchor",
-            &flt_v6_rules,
-        );
+        append_anchored_block(&mut script, "/ipv6 firewall filter", &flt_v6_rules);
     }
     script.push(String::new());
 
     if !nat_v4_rules.is_empty() || !nat_v6_rules.is_empty() {
-        script.push("# 5. NAT (/ip/firewall/nat)".to_owned());
+        script.push("# 5. NAT (/ip firewall nat)".to_owned());
         if !nat_v4_rules.is_empty() {
-            append_anchored_block(&mut script, "/ip/firewall/nat", "natAnchor", &nat_v4_rules);
+            append_anchored_block(&mut script, "/ip firewall nat", &nat_v4_rules);
         }
         if emit_ipv6 && !nat_v6_rules.is_empty() {
-            append_anchored_block(
-                &mut script,
-                "/ipv6/firewall/nat",
-                "nat6Anchor",
-                &nat_v6_rules,
-            );
+            append_anchored_block(&mut script, "/ipv6 firewall nat", &nat_v6_rules);
         }
         script.push(String::new());
     }
@@ -823,52 +933,56 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     if !mangle_v4_rules.is_empty() || !mangle_v6_rules.is_empty() {
         script.push("# 6. Mangle (MSS clamping)".to_owned());
         if !mangle_v4_rules.is_empty() {
-            append_anchored_block(
-                &mut script,
-                "/ip/firewall/mangle",
-                "mglAnchor",
-                &mangle_v4_rules,
-            );
+            append_anchored_block(&mut script, "/ip firewall mangle", &mangle_v4_rules);
         }
         if emit_ipv6 && !mangle_v6_rules.is_empty() {
-            append_anchored_block(
-                &mut script,
-                "/ipv6/firewall/mangle",
-                "mgl6Anchor",
-                &mangle_v6_rules,
-            );
+            append_anchored_block(&mut script, "/ipv6 firewall mangle", &mangle_v6_rules);
         }
         script.push(String::new());
     }
 
-    // 7. Troca limpa: remove nm:* antigas, promove nm-next:<tx8>:* -> nm:* e fixa guards no topo via move destination=0
+    // 7. Troca limpa: remove nm:* antigas, promove nm-next:<tx8>:* -> nm:* e fixa guards no topo via ID interno
     script.push(
         "# 7. Troca limpa: remove nm:* antigas, promove nm-next e fixa ManagementGuard no topo"
             .to_owned(),
     );
     let mut tables_to_swap = vec![
-        "/ip/firewall/raw",
-        "/ip/firewall/filter",
-        "/ip/firewall/nat",
-        "/ip/firewall/mangle",
+        "/ip firewall raw",
+        "/ip firewall filter",
+        "/ip firewall nat",
+        "/ip firewall mangle",
     ];
     if emit_ipv6 {
         tables_to_swap.extend([
-            "/ipv6/firewall/raw",
-            "/ipv6/firewall/filter",
-            "/ipv6/firewall/nat",
-            "/ipv6/firewall/mangle",
+            "/ipv6 firewall raw",
+            "/ipv6 firewall filter",
+            "/ipv6 firewall nat",
+            "/ipv6 firewall mangle",
         ]);
     }
     for table in &tables_to_swap {
-        script.push(format!("{table}/remove [find comment~\"^nm:\"]"));
+        script.push(format!("{table} remove [find comment~\"^nm:\"]"));
     }
     for table in &tables_to_swap {
         script.push(format!(
-            ":foreach r in=[{table}/find comment~\"^{PLACEHOLDER_NEXT_PREFIX}\"] do={{ :local c [{table}/get $r comment]; {table}/set $r comment=(\"nm:\" . [:pick $c 17 [:len $c]]); }}"
+            ":foreach r in=[{table} find comment~\"^{PLACEHOLDER_NEXT_PREFIX}\"] do={{ :local c [{table} get $r comment]; {table} set $r comment=(\"nm:\" . [:pick $c 17 [:len $c]]); }}"
         ));
     }
-    // Move as regras de ManagementGuard para destination=0 em ordem inversa (funciona até com chain vazia),
+    // Remove /interface list de zonas deletadas após a remoção das regras antigas que poderiam referenciá-las.
+    if zones_with_iface_list.is_empty() {
+        script.push("/interface list remove [find comment~\"^nm:zone:\"]".to_owned());
+    } else {
+        let keep_clauses: Vec<String> = zones_with_iface_list
+            .iter()
+            .filter_map(|z| zone_list_names.get(z))
+            .map(|name| format!("name!=\"{}\"", escape_routeros(name)))
+            .collect();
+        script.push(format!(
+            "/interface list remove [find where comment~\"^nm:zone:\" and {}]",
+            keep_clauses.join(" and ")
+        ));
+    }
+    // Move as regras de ManagementGuard para o topo por ID interno (jamais `destination=0` numérico),
     // tanto em /raw (protegendo contra quick-block) quanto em /filter.
     if desired.management_guard.enabled {
         let mut raw_guard_comments = Vec::new();
@@ -878,28 +992,20 @@ pub fn compile_routeros(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         raw_guard_comments.push("nm:guard:raw_mgmt_in".to_owned());
         raw_guard_comments.push("nm:guard:raw_mgmt_out".to_owned());
         for comment in raw_guard_comments.iter().rev() {
-            script.push(format!(
-                "/ip/firewall/raw/move [find comment=\"{comment}\"] destination=0"
-            ));
+            append_move_to_top(&mut script, "/ip firewall raw", comment);
         }
         if emit_ipv6 {
             for comment in raw_guard_comments.iter().rev() {
-                script.push(format!(
-                    "/ipv6/firewall/raw/move [find comment=\"{comment}\"] destination=0"
-                ));
+                append_move_to_top(&mut script, "/ipv6 firewall raw", comment);
             }
         }
     }
     for comment in guard_v4_comments.iter().rev() {
-        script.push(format!(
-            "/ip/firewall/filter/move [find comment=\"{comment}\"] destination=0"
-        ));
+        append_move_to_top(&mut script, "/ip firewall filter", comment);
     }
     if emit_ipv6 {
         for comment in guard_v6_comments.iter().rev() {
-            script.push(format!(
-                "/ipv6/firewall/filter/move [find comment=\"{comment}\"] destination=0"
-            ));
+            append_move_to_top(&mut script, "/ipv6 firewall filter", comment);
         }
     }
 
@@ -983,27 +1089,27 @@ fn build_raw_rules(
     rules
 }
 
-/// Emite bloco usando âncora por ID interno (`:local anchor ([/table/find]->0)`)
-/// sem nunca usar `place-before=0/1/2` numérico.
-fn append_anchored_block(
-    out: &mut Vec<String>,
-    table: &str,
-    anchor_var: &str,
-    rule_args: &[String],
-) {
-    if rule_args.is_empty() {
-        return;
-    }
-    out.push(format!(":local {anchor_var} ([{table}/find]->0);"));
-    out.push(format!(":if ([:len ${anchor_var}] > 0) do={{"));
+/// Emite comandos autocontidos de linha única usando âncora por ID interno (`*N`),
+/// sem nunca usar `place-before=0/1/2` numérico e sem depender de `:local` entre chamadas SSH.
+///
+/// Cada linha é isolada em bloco anônimo `{ ... }` para que declarações `:local a` nunca
+/// colidam no mesmo escopo lexical ao empacotar várias linhas no `:do { ... }` ou `/import`.
+fn append_anchored_block(out: &mut Vec<String>, table: &str, rule_args: &[String]) {
     for args in rule_args {
-        out.push(format!("    {table}/add {args} place-before=${anchor_var}"));
+        out.push(format!(
+            "{{ :local a ([{table} find where !(comment~\"^{PLACEHOLDER_NEXT_PREFIX}\")]->0); :if ([:len $a] > 0) do={{ {table} add {args} place-before=$a }} else={{ {table} add {args} }} }}"
+        ));
     }
-    out.push("} else={".to_owned());
-    for args in rule_args {
-        out.push(format!("    {table}/add {args}"));
-    }
-    out.push("}".to_owned());
+}
+
+/// Move a regra com `comment` para o topo da tabela usando ID interno (`*N`),
+/// jamais usando `destination=0` numérico (que falha em SSH não-interativo).
+/// Envolvido em `{ ... }` para isolar o escopo de `:local top` / `:local ids`.
+fn append_move_to_top(out: &mut Vec<String>, table: &str, comment: &str) {
+    let esc = escape_routeros(comment);
+    out.push(format!(
+        "{{ :local top ([{table} find]->0); :local ids [{table} find comment=\"{esc}\"]; :if ([:len $top] > 0 && [:len $ids] > 0 && ($ids->0) != $top) do={{ {table} move $ids destination=$top }} }}"
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1011,9 +1117,15 @@ fn emit_canonical_rule(
     rule: &FirewallRule,
     emit_ipv6: bool,
     zone_list_names: &BTreeMap<String, String>,
+    zones_with_iface_list: &BTreeSet<String>,
+    zone_subnet_lists_v4: &BTreeMap<String, String>,
+    zone_subnet_lists_v6: &BTreeMap<String, String>,
+    zone_map: &BTreeMap<&str, &FirewallZone>,
     addr_groups: &BTreeMap<&str, &AddressGroup>,
     svc_groups: &BTreeMap<&str, &ServiceGroup>,
     group_families: &BTreeMap<String, (bool, bool, Vec<String>)>,
+    neg_v4_lines: &mut Vec<String>,
+    neg_v6_lines: &mut Vec<String>,
     flt_v4: &mut Vec<String>,
     flt_v6: &mut Vec<String>,
     warnings: &mut Vec<DriverDiagnostic>,
@@ -1025,8 +1137,8 @@ fn emit_canonical_rule(
         RuleDirection::Forward => "forward",
     };
 
-    // Resolve serviços (ServiceGroup ou inline) expandindo TcpUdp em TCP + UDP.
-    // Fail-closed: ServiceGroup ausente/vazio ou Inline vazio gera blocker e não emite regra.
+    // Resolve serviços (ServiceGroup ou inline) expandindo TcpUdp em TCP + UDP e múltiplos icmp_types.
+    // Fail-closed: ServiceGroup ausente/vazio, Inline vazio ou icmp_type inválido gera blocker.
     let expanded_services = match expand_services(&rule.service, svc_groups, rule.id, &rule.name) {
         Ok(svcs) => svcs,
         Err(diag) => {
@@ -1041,7 +1153,7 @@ fn emit_canonical_rule(
             item_id: Some(rule.id.to_string()),
             field: Some("service".to_owned()),
             message: format!(
-                "Regra '{}' expandida em {} regras RouterOS por combinar múltiplos protocolos.",
+                "Regra '{}' expandida em {} regras RouterOS por combinar múltiplos protocolos ou tipos ICMP.",
                 rule.name,
                 expanded_services.len()
             ),
@@ -1061,7 +1173,7 @@ fn emit_canonical_rule(
                     "Regra '{}': RouterOS avalia `time=` sempre no relógio local do roteador (sem flag UTC por regra).",
                     rule.name
                 ),
-                fallback_behavior: Some("Aplicado no fuso horário configurado em /system/clock.".to_owned()),
+                fallback_behavior: Some("Aplicado no fuso horário configurado em /system clock.".to_owned()),
             });
         }
         match expand_schedule_clauses(sched) {
@@ -1086,24 +1198,34 @@ fn emit_canonical_rule(
     let wants_v4 = matches!(rule.family, IpFamily::Any | IpFamily::Ipv4);
     let wants_v6 = emit_ipv6 && matches!(rule.family, IpFamily::Any | IpFamily::Ipv6);
 
-    let src_v4_clauses = resolve_addr_clauses(
-        &rule.src,
-        "src",
-        IpFamily::Ipv4,
-        addr_groups,
-        group_families,
-        blockers,
-        rule.id,
-    );
-    let dst_v4_clauses = resolve_addr_clauses(
-        &rule.dest,
-        "dst",
-        IpFamily::Ipv4,
-        addr_groups,
-        group_families,
-        blockers,
-        rule.id,
-    );
+    let src_v4_clauses = if wants_v4 {
+        resolve_addr_clauses(
+            &rule.src,
+            "src",
+            IpFamily::Ipv4,
+            addr_groups,
+            group_families,
+            neg_v4_lines,
+            blockers,
+            rule.id,
+        )
+    } else {
+        Vec::new()
+    };
+    let dst_v4_clauses = if wants_v4 {
+        resolve_addr_clauses(
+            &rule.dest,
+            "dst",
+            IpFamily::Ipv4,
+            addr_groups,
+            group_families,
+            neg_v4_lines,
+            blockers,
+            rule.id,
+        )
+    } else {
+        Vec::new()
+    };
     let src_v6_clauses = if wants_v6 {
         resolve_addr_clauses(
             &rule.src,
@@ -1111,6 +1233,7 @@ fn emit_canonical_rule(
             IpFamily::Ipv6,
             addr_groups,
             group_families,
+            neg_v6_lines,
             blockers,
             rule.id,
         )
@@ -1124,6 +1247,7 @@ fn emit_canonical_rule(
             IpFamily::Ipv6,
             addr_groups,
             group_families,
+            neg_v6_lines,
             blockers,
             rule.id,
         )
@@ -1131,8 +1255,20 @@ fn emit_canonical_rule(
         Vec::new()
     };
 
-    let zone_clauses = build_zone_clauses(rule, zone_list_names);
-    let action_clause = build_action_clause(&rule.action);
+    let zone_clauses_v4 = build_zone_clauses(
+        rule,
+        zone_list_names,
+        zones_with_iface_list,
+        zone_subnet_lists_v4,
+        zone_map,
+    );
+    let zone_clauses_v6 = build_zone_clauses(
+        rule,
+        zone_list_names,
+        zones_with_iface_list,
+        zone_subnet_lists_v6,
+        zone_map,
+    );
     let rule_log_prefix = format_log_prefix(rule.id, &rule.action);
     let disabled_clause = if rule.enabled { "" } else { " disabled=yes" };
     let rate_clause = rule.rate_limit.as_ref().map(|rl| {
@@ -1147,9 +1283,11 @@ fn emit_canonical_rule(
 
     // Helper para emitir em uma família específica.
     let emit_family = |is_v6: bool,
+                       zone_clauses: &str,
                        src_list: &[String],
                        dst_list: &[String],
                        target: &mut Vec<String>| {
+        let action_clause = build_action_clause(&rule.action, is_v6);
         let mut sub_idx = 0usize;
         for svc in &expanded_services {
             if is_v6 && matches!(svc.protocol, Protocol::Icmp) {
@@ -1205,10 +1343,14 @@ fn emit_canonical_rule(
     };
 
     if wants_v4 && !src_v4_clauses.is_empty() && !dst_v4_clauses.is_empty() {
-        emit_family(false, &src_v4_clauses, &dst_v4_clauses, flt_v4);
+        if let Some(zc) = zone_clauses_v4.as_deref() {
+            emit_family(false, zc, &src_v4_clauses, &dst_v4_clauses, flt_v4);
+        }
     }
     if wants_v6 && !src_v6_clauses.is_empty() && !dst_v6_clauses.is_empty() {
-        emit_family(true, &src_v6_clauses, &dst_v6_clauses, flt_v6);
+        if let Some(zc) = zone_clauses_v6.as_deref() {
+            emit_family(true, zc, &src_v6_clauses, &dst_v6_clauses, flt_v6);
+        }
     }
 }
 
@@ -1226,6 +1368,8 @@ struct NatEmitCtx<'a> {
 fn emit_nat_rule(
     nat: &NatRule,
     ctx: &NatEmitCtx<'_>,
+    neg_v4_lines: &mut Vec<String>,
+    neg_v6_lines: &mut Vec<String>,
     nat_v4: &mut Vec<String>,
     nat_v6: &mut Vec<String>,
     flt_v4: &mut Vec<String>,
@@ -1292,12 +1436,18 @@ fn emit_nat_rule(
             } else {
                 IpFamily::Ipv4
             };
+            let neg_target = if internal_ip.is_ipv6() {
+                neg_v6_lines
+            } else {
+                neg_v4_lines
+            };
             let src_clauses = resolve_addr_clauses(
                 allowed_src,
                 "src",
                 target_family,
                 ctx.addr_groups,
                 ctx.group_families,
+                neg_target,
                 blockers,
                 nat.id,
             );
@@ -1409,6 +1559,7 @@ fn emit_nat_rule(
                 IpFamily::Ipv4,
                 ctx.addr_groups,
                 ctx.group_families,
+                neg_v4_lines,
                 blockers,
                 nat.id,
             );
@@ -1457,12 +1608,18 @@ fn emit_nat_rule(
             } else {
                 IpFamily::Ipv4
             };
+            let neg_target = if to_ip.is_ipv6() {
+                neg_v6_lines
+            } else {
+                neg_v4_lines
+            };
             let src_clauses = resolve_addr_clauses(
                 src,
                 "src",
                 target_family,
                 ctx.addr_groups,
                 ctx.group_families,
+                neg_target,
                 blockers,
                 nat.id,
             );
@@ -1493,35 +1650,92 @@ fn emit_nat_rule(
     }
 }
 
-fn build_zone_clauses(rule: &FirewallRule, zone_list_names: &BTreeMap<String, String>) -> String {
-    let mut out = String::new();
-    if let Some(sz) = &rule.src_zone {
-        if sz != "*" {
-            let list = zone_list_names
-                .get(sz)
-                .cloned()
-                .unwrap_or_else(|| format!("nm-z-{}", sanitize_slug(sz)));
-            out.push_str(&format!(" in-interface-list=\"{list}\""));
-        }
+fn resolve_zone_clause(
+    zone_id: &str,
+    is_src: bool,
+    zone_list_names: &BTreeMap<String, String>,
+    zones_with_iface_list: &BTreeSet<String>,
+    zone_subnet_lists: &BTreeMap<String, String>,
+    zone_map: &BTreeMap<&str, &FirewallZone>,
+) -> Option<String> {
+    if zone_id == "*" {
+        return Some(String::new());
     }
-    if let Some(dz) = &rule.dest_zone {
-        if dz != "*" {
-            let list = zone_list_names
-                .get(dz)
-                .cloned()
-                .unwrap_or_else(|| format!("nm-z-{}", sanitize_slug(dz)));
-            out.push_str(&format!(" out-interface-list=\"{list}\""));
-        }
+    if zones_with_iface_list.contains(zone_id) {
+        let list = zone_list_names
+            .get(zone_id)
+            .cloned()
+            .unwrap_or_else(|| format!("nm-z-{}", sanitize_slug(zone_id)));
+        let attr = if is_src {
+            "in-interface-list"
+        } else {
+            "out-interface-list"
+        };
+        return Some(format!(" {attr}=\"{list}\""));
     }
-    out
+    if let Some(sub_list) = zone_subnet_lists.get(zone_id) {
+        let attr = if is_src {
+            "src-address-list"
+        } else {
+            "dst-address-list"
+        };
+        return Some(format!(" {attr}=\"{sub_list}\""));
+    }
+    if zone_map.contains_key(zone_id) {
+        // Zona existe no ruleset mas sem interfaces nem subnets da família atual: não emitir lista inexistente.
+        return None;
+    }
+    let list = zone_list_names
+        .get(zone_id)
+        .cloned()
+        .unwrap_or_else(|| format!("nm-z-{}", sanitize_slug(zone_id)));
+    let attr = if is_src {
+        "in-interface-list"
+    } else {
+        "out-interface-list"
+    };
+    Some(format!(" {attr}=\"{list}\""))
 }
 
+fn build_zone_clauses(
+    rule: &FirewallRule,
+    zone_list_names: &BTreeMap<String, String>,
+    zones_with_iface_list: &BTreeSet<String>,
+    zone_subnet_lists: &BTreeMap<String, String>,
+    zone_map: &BTreeMap<&str, &FirewallZone>,
+) -> Option<String> {
+    let mut out = String::new();
+    if let Some(sz) = &rule.src_zone {
+        out.push_str(&resolve_zone_clause(
+            sz,
+            true,
+            zone_list_names,
+            zones_with_iface_list,
+            zone_subnet_lists,
+            zone_map,
+        )?);
+    }
+    if let Some(dz) = &rule.dest_zone {
+        out.push_str(&resolve_zone_clause(
+            dz,
+            false,
+            zone_list_names,
+            zones_with_iface_list,
+            zone_subnet_lists,
+            zone_map,
+        )?);
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_addr_clauses(
     am: &AddressMatch,
     side: &str, // "src" | "dst"
     family: IpFamily,
     addr_groups: &BTreeMap<&str, &AddressGroup>,
     group_families: &BTreeMap<String, (bool, bool, Vec<String>)>,
+    neg_addrlist_lines: &mut Vec<String>,
     blockers: &mut Vec<DriverDiagnostic>,
     rule_id: uuid::Uuid,
 ) -> Vec<String> {
@@ -1530,21 +1744,52 @@ fn resolve_addr_clauses(
         AddressMatchKind::Any => vec![String::new()],
         AddressMatchKind::GroupRef { group_id } => {
             if let Some((has_v4, has_v6, macs)) = group_families.get(group_id) {
-                let mut clauses = Vec::new();
+                if side == "dst" && !macs.is_empty() {
+                    blockers.push(DriverDiagnostic {
+                        code: DriverDiagnosticCode::UnsupportedMacInOutput,
+                        severity: DiagnosticSeverity::Blocker,
+                        item_id: Some(rule_id.to_string()),
+                        field: Some("dest".to_owned()),
+                        message: format!(
+                            "Grupo '{}' contém endereço MAC usado em destino (`dest`): RouterOS suporta apenas `src-mac-address`.",
+                            group_id
+                        ),
+                        fallback_behavior: None,
+                    });
+                    return Vec::new();
+                }
                 let slug = sanitize_slug(group_id);
                 let has_ip = match family {
                     IpFamily::Ipv4 | IpFamily::Any => *has_v4,
                     IpFamily::Ipv6 => *has_v6,
                 };
+                if am.negate && ((has_ip && !macs.is_empty()) || macs.len() > 1) {
+                    blockers.push(DriverDiagnostic {
+                        code: DriverDiagnosticCode::IpsetEntryLimitExceeded,
+                        severity: DiagnosticSeverity::Blocker,
+                        item_id: Some(rule_id.to_string()),
+                        field: Some(side.to_owned()),
+                        message: format!(
+                            "Grupo '{}' negado combina múltiplos MACs ou IP+MAC: expandir em múltiplas regras negadas violaria a Lei de De Morgan.",
+                            group_id
+                        ),
+                        fallback_behavior: None,
+                    });
+                    return Vec::new();
+                }
+                let mut clauses = Vec::new();
                 if has_ip {
-                    clauses.push(format!(" {side}-address-list=\"{bang}nm-grp-{slug}\""));
+                    // RouterOS exige '!' FORA das aspas (`src-address-list=!"nm-grp-..."`).
+                    clauses.push(format!(" {side}-address-list={bang}\"nm-grp-{slug}\""));
                 }
                 if side == "src" {
                     for mac in macs {
-                        clauses.push(format!(
-                            " src-mac-address=\"{bang}{}\"",
-                            escape_routeros(mac)
-                        ));
+                        let esc_mac = escape_routeros(mac);
+                        if am.negate {
+                            clauses.push(format!(" src-mac-address=!{esc_mac}"));
+                        } else {
+                            clauses.push(format!(" src-mac-address=\"{esc_mac}\""));
+                        }
                     }
                 }
                 clauses
@@ -1566,7 +1811,10 @@ fn resolve_addr_clauses(
             }
         }
         AddressMatchKind::Inline { entries } => {
-            let mut clauses = Vec::new();
+            let mut ip_items = Vec::new();
+            let mut mac_items = Vec::new();
+            let mut has_blocker = false;
+
             for entry in entries {
                 match entry {
                     AddressEntry::Ip { ip } => {
@@ -1575,15 +1823,12 @@ fn resolve_addr_clauses(
                             IpFamily::Ipv6 => ip.is_ipv6(),
                         };
                         if matches_fam {
-                            clauses.push(format!(" {side}-address=\"{bang}{ip}\""));
+                            ip_items.push(ip.to_string());
                         }
                     }
                     AddressEntry::Cidr { cidr } => {
                         if classify_cidr_or_ip(cidr) == Some(family) {
-                            clauses.push(format!(
-                                " {side}-address=\"{bang}{}\"",
-                                escape_routeros(cidr)
-                            ));
+                            ip_items.push(cidr.clone());
                         }
                     }
                     AddressEntry::Range { start, end } => {
@@ -1592,15 +1837,25 @@ fn resolve_addr_clauses(
                             IpFamily::Ipv6 => start.is_ipv6() && end.is_ipv6(),
                         };
                         if matches_fam {
-                            clauses.push(format!(" {side}-address=\"{bang}{start}-{end}\""));
+                            ip_items.push(format!("{start}-{end}"));
                         }
                     }
                     AddressEntry::Mac { mac } => {
                         if side == "src" {
-                            clauses.push(format!(
-                                " src-mac-address=\"{bang}{}\"",
-                                escape_routeros(mac)
-                            ));
+                            mac_items.push(mac.clone());
+                        } else {
+                            blockers.push(DriverDiagnostic {
+                                code: DriverDiagnosticCode::UnsupportedMacInOutput,
+                                severity: DiagnosticSeverity::Blocker,
+                                item_id: Some(rule_id.to_string()),
+                                field: Some("dest".to_owned()),
+                                message: format!(
+                                    "Endereço MAC '{}' em destino (`dest`) não é suportado no RouterOS (apenas `src-mac-address`).",
+                                    mac
+                                ),
+                                fallback_behavior: None,
+                            });
+                            has_blocker = true;
                         }
                     }
                     AddressEntry::Fqdn { hostname } => {
@@ -1615,6 +1870,7 @@ fn resolve_addr_clauses(
                             ),
                             fallback_behavior: None,
                         });
+                        has_blocker = true;
                     }
                     AddressEntry::Country { code } => {
                         blockers.push(DriverDiagnostic {
@@ -1628,7 +1884,66 @@ fn resolve_addr_clauses(
                             ),
                             fallback_behavior: None,
                         });
+                        has_blocker = true;
                     }
+                }
+            }
+
+            if has_blocker {
+                return Vec::new();
+            }
+
+            // Lei de De Morgan: `negate: true` com 2+ itens inline NUNCA pode gerar múltiplas regras
+            // negadas (que derrubariam 100% do tráfego). Sintetizamos uma address-list dedicada `nm-neg-*`.
+            if am.negate && ip_items.len() + mac_items.len() > 1 {
+                if !mac_items.is_empty() {
+                    blockers.push(DriverDiagnostic {
+                        code: DriverDiagnosticCode::IpsetEntryLimitExceeded,
+                        severity: DiagnosticSeverity::Blocker,
+                        item_id: Some(rule_id.to_string()),
+                        field: Some(side.to_owned()),
+                        message: "Negação inline com múltiplos MACs ou mistura IP+MAC não pode ser compilada sem violar a Lei de De Morgan no RouterOS.".to_owned(),
+                        fallback_behavior: None,
+                    });
+                    return Vec::new();
+                }
+                let short = short_uuid(rule_id);
+                let list_name = format!("nm-neg-{short}-{side}");
+                let table = if family == IpFamily::Ipv6 {
+                    "/ipv6 firewall address-list"
+                } else {
+                    "/ip firewall address-list"
+                };
+                let mut seen = BTreeSet::new();
+                for raw_item in &ip_items {
+                    let norm = normalize_routeros_address_list_entry(raw_item, family)
+                        .map(|(s, _)| s)
+                        .unwrap_or_else(|_| raw_item.clone());
+                    if seen.insert(norm.clone()) {
+                        neg_addrlist_lines.push(format!(
+                            "{table} add list=\"{list_name}\" address=\"{}\" comment=\"nm:neg:{short}\"",
+                            escape_routeros(&norm)
+                        ));
+                    }
+                }
+                return vec![format!(" {side}-address-list=!\"{list_name}\"")];
+            }
+
+            let mut clauses = Vec::new();
+            for item in &ip_items {
+                let esc = escape_routeros(item);
+                if am.negate {
+                    clauses.push(format!(" {side}-address=!{esc}"));
+                } else {
+                    clauses.push(format!(" {side}-address=\"{esc}\""));
+                }
+            }
+            for mac in &mac_items {
+                let esc = escape_routeros(mac);
+                if am.negate {
+                    clauses.push(format!(" src-mac-address=!{esc}"));
+                } else {
+                    clauses.push(format!(" src-mac-address=\"{esc}\""));
                 }
             }
             clauses
@@ -1695,6 +2010,40 @@ fn expand_services(
                 ports: entry.ports,
                 icmp_types: Vec::new(),
             });
+        } else if !entry.icmp_types.is_empty() {
+            if sm.negate && entry.icmp_types.len() > 1 {
+                return Err(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ServiceGroupExpanded,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule_id.to_string()),
+                    field: Some("service".to_owned()),
+                    message: format!(
+                        "Regra '{rule_name}': negação com múltiplos tipos ICMP não pode ser expandida em regras separadas no RouterOS (Lei de De Morgan)."
+                    ),
+                    fallback_behavior: None,
+                });
+            }
+            let is_v6_icmp = entry.protocol == Protocol::Icmpv6;
+            for raw_icmp in &entry.icmp_types {
+                let mapped = map_routeros_icmp_option(raw_icmp, is_v6_icmp).ok_or_else(|| {
+                    DriverDiagnostic {
+                        code: DriverDiagnosticCode::ServiceGroupExpanded,
+                        severity: DiagnosticSeverity::Blocker,
+                        item_id: Some(rule_id.to_string()),
+                        field: Some("service.icmpTypes".to_owned()),
+                        message: format!(
+                            "Regra '{rule_name}': tipo ICMP '{}' não é reconhecido para conversão em `icmp-options` numérico do RouterOS.",
+                            raw_icmp
+                        ),
+                        fallback_behavior: None,
+                    }
+                })?;
+                out.push(ServiceEntry {
+                    protocol: entry.protocol,
+                    ports: Vec::new(),
+                    icmp_types: vec![mapped],
+                });
+            }
         } else {
             out.push(entry);
         }
@@ -1702,8 +2051,85 @@ fn expand_services(
     Ok(out)
 }
 
+/// Converte nomes simbólicos ICMP/ICMPv6 ou valores numéricos `type[:code[-code2]]`
+/// para o formato numérico exigido por `icmp-options=` no RouterOS.
+fn map_routeros_icmp_option(raw: &str, is_v6: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Aceita valores já numéricos no formato RouterOS: `8`, `8:0`, `11:0-255`.
+    if is_valid_numeric_icmp_option(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase().replace('_', "-");
+    let mapped = if is_v6 {
+        match lower.as_str() {
+            "destination-unreachable" | "dest-unreach" => "1:0-255",
+            "packet-too-big" => "2:0",
+            "time-exceeded" | "ttl-exceeded" => "3:0-255",
+            "parameter-problem" => "4:0-255",
+            "echo-request" => "128:0",
+            "echo-reply" => "129:0",
+            "mld-listener-query" => "130:0",
+            "mld-listener-report" => "131:0",
+            "mld-listener-done" => "132:0",
+            "nd-router-solicit" | "router-solicitation" => "133:0",
+            "nd-router-advert" | "router-advertisement" => "134:0",
+            "nd-neighbor-solicit" | "neighbor-solicitation" => "135:0",
+            "nd-neighbor-advert" | "neighbor-advertisement" => "136:0",
+            "nd-redirect" | "redirect" => "137:0",
+            _ => return None,
+        }
+    } else {
+        match lower.as_str() {
+            "echo-reply" => "0:0",
+            "destination-unreachable" | "dest-unreach" => "3:0-255",
+            "net-unreachable" | "network-unreachable" => "3:0",
+            "host-unreachable" => "3:1",
+            "protocol-unreachable" => "3:2",
+            "port-unreachable" => "3:3",
+            "fragmentation-needed" => "3:4",
+            "source-quench" => "4:0",
+            "redirect" => "5:0-255",
+            "echo-request" => "8:0",
+            "router-advertisement" => "9:0",
+            "router-solicitation" => "10:0",
+            "time-exceeded" => "11:0-255",
+            "ttl-exceeded" => "11:0",
+            "parameter-problem" => "12:0-255",
+            "timestamp-request" => "13:0",
+            "timestamp-reply" => "14:0",
+            _ => return None,
+        }
+    };
+    Some(mapped.to_owned())
+}
+
+fn is_valid_numeric_icmp_option(s: &str) -> bool {
+    let mut parts = s.split(':');
+    let Some(t_str) = parts.next() else {
+        return false;
+    };
+    if t_str.parse::<u8>().is_err() {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(code_part) => {
+            if parts.next().is_some() {
+                return false;
+            }
+            if let Some((a, b)) = code_part.split_once('-') {
+                matches!((a.parse::<u8>(), b.parse::<u8>()), (Ok(x), Ok(y)) if x <= y)
+            } else {
+                code_part.parse::<u8>().is_ok()
+            }
+        }
+    }
+}
+
 fn build_service_clause(svc: &ServiceEntry, negate: bool) -> String {
-    let bang = if negate { "!" } else { "" };
     let proto_bang = if negate && svc.ports.is_empty() && svc.icmp_types.is_empty() {
         "!"
     } else {
@@ -1725,11 +2151,19 @@ fn build_service_clause(svc: &ServiceEntry, negate: bool) -> String {
             .map(format_port_spec)
             .collect::<Vec<_>>()
             .join(",");
-        out.push_str(&format!(" dst-port=\"{bang}{joined}\""));
+        if negate {
+            out.push_str(&format!(" dst-port=!{joined}"));
+        } else {
+            out.push_str(&format!(" dst-port=\"{joined}\""));
+        }
     }
     if !svc.icmp_types.is_empty() {
         let first = escape_routeros(&svc.icmp_types[0]);
-        out.push_str(&format!(" icmp-options=\"{bang}{first}\""));
+        if negate {
+            out.push_str(&format!(" icmp-options=!{first}"));
+        } else {
+            out.push_str(&format!(" icmp-options={first}"));
+        }
     }
     out
 }
@@ -1741,7 +2175,7 @@ fn format_port_spec(spec: &PortSpec) -> String {
     }
 }
 
-fn build_action_clause(action: &RuleAction) -> String {
+fn build_action_clause(action: &RuleAction, is_v6: bool) -> String {
     match action {
         RuleAction::Accept => "action=accept".to_owned(),
         RuleAction::Drop => "action=drop".to_owned(),
@@ -1749,7 +2183,13 @@ fn build_action_clause(action: &RuleAction) -> String {
             let rw = match with.unwrap_or(RejectWith::IcmpAdminProhibited) {
                 RejectWith::TcpReset => "tcp-reset",
                 RejectWith::IcmpAdminProhibited => "icmp-admin-prohibited",
-                RejectWith::IcmpHostUnreachable => "icmp-host-unreachable",
+                RejectWith::IcmpHostUnreachable => {
+                    if is_v6 {
+                        "icmp-address-unreachable"
+                    } else {
+                        "icmp-host-unreachable"
+                    }
+                }
                 RejectWith::IcmpPortUnreachable => "icmp-port-unreachable",
             };
             format!("action=reject reject-with={rw}")
@@ -1840,19 +2280,22 @@ fn normalize_mgmt_endpoint(raw: &str) -> Option<String> {
     if t.is_empty() {
         return None;
     }
-    if t.parse::<IpNet>().is_ok() || t.parse::<IpAddr>().is_ok() {
-        return Some(t.to_owned());
-    }
-    if let Ok(sock) = t.parse::<SocketAddr>() {
-        return Some(sock.ip().to_string());
-    }
-    let unbracketed = t.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
-    if let Some(inner) = unbracketed {
+    let ip_or_cidr = if t.parse::<IpNet>().is_ok() || t.parse::<IpAddr>().is_ok() {
+        t.to_owned()
+    } else if let Ok(sock) = t.parse::<SocketAddr>() {
+        sock.ip().to_string()
+    } else {
+        let inner = t.strip_prefix('[').and_then(|s| s.strip_suffix(']'))?;
         if inner.parse::<IpAddr>().is_ok() {
-            return Some(inner.to_owned());
+            inner.to_owned()
+        } else {
+            return None;
         }
-    }
-    None
+    };
+    let fam = classify_cidr_or_ip(&ip_or_cidr)?;
+    normalize_routeros_address_list_entry(&ip_or_cidr, fam)
+        .ok()
+        .map(|(s, _)| s)
 }
 
 fn classify_cidr_or_ip(raw: &str) -> Option<IpFamily> {
@@ -1886,23 +2329,67 @@ fn match_has_mac(am: &AddressMatch, groups: &BTreeMap<&str, &AddressGroup>) -> b
     }
 }
 
-fn rule_blocks_management(rule: &FirewallRule, mgmt_cidrs: &BTreeSet<String>) -> bool {
-    if mgmt_cidrs.is_empty() {
+fn parse_to_ipnet(raw: &str) -> Option<IpNet> {
+    let t = raw.trim();
+    if let Ok(net) = t.parse::<IpNet>() {
+        return Some(net.trunc());
+    }
+    if let Ok(ip) = t.parse::<IpAddr>() {
+        return Some(IpNet::from(ip));
+    }
+    None
+}
+
+fn entry_overlaps_mgmt(entry: &AddressEntry, mgmt_nets: &[IpNet]) -> bool {
+    match entry {
+        AddressEntry::Ip { ip } => mgmt_nets.iter().any(|m| m.contains(ip)),
+        AddressEntry::Cidr { cidr } => parse_to_ipnet(cidr).is_some_and(|net| {
+            mgmt_nets
+                .iter()
+                .any(|m| net.contains(m) || m.contains(&net))
+        }),
+        AddressEntry::Range { start, end } => mgmt_nets.iter().any(|m| match (start, end, m) {
+            (IpAddr::V4(a), IpAddr::V4(b), IpNet::V4(mv)) => {
+                *a <= mv.broadcast() && mv.network() <= *b
+            }
+            (IpAddr::V6(a), IpAddr::V6(b), IpNet::V6(mv)) => {
+                *a <= mv.broadcast() && mv.network() <= *b
+            }
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn rule_blocks_management(
+    rule: &FirewallRule,
+    mgmt_cidrs: &BTreeSet<String>,
+    addr_groups: &BTreeMap<&str, &AddressGroup>,
+) -> bool {
+    if mgmt_cidrs.is_empty() || rule.src.negate {
         return false;
     }
-    let cidrs_vec: Vec<String> = mgmt_cidrs.iter().cloned().collect();
-    if let AddressMatchKind::Inline { entries } = &rule.src.match_kind {
-        if !rule.src.negate {
-            for entry in entries {
-                match entry {
-                    AddressEntry::Ip { ip } if ip_matches_any_cidr(*ip, &cidrs_vec) => return true,
-                    AddressEntry::Cidr { cidr } if mgmt_cidrs.contains(cidr) => return true,
-                    _ => {}
-                }
-            }
-        }
+    let mgmt_nets: Vec<IpNet> = mgmt_cidrs
+        .iter()
+        .filter_map(|raw| parse_to_ipnet(raw))
+        .collect();
+    if mgmt_nets.is_empty() {
+        return false;
     }
-    false
+    match &rule.src.match_kind {
+        AddressMatchKind::Inline { entries } => entries
+            .iter()
+            .any(|entry| entry_overlaps_mgmt(entry, &mgmt_nets)),
+        AddressMatchKind::GroupRef { group_id } => {
+            addr_groups.get(group_id.as_str()).is_some_and(|group| {
+                group
+                    .entries
+                    .iter()
+                    .any(|entry| entry_overlaps_mgmt(entry, &mgmt_nets))
+            })
+        }
+        AddressMatchKind::Any => false,
+    }
 }
 
 /// Garante referência explícita ao `ZoneRole` usado em validações futuras.

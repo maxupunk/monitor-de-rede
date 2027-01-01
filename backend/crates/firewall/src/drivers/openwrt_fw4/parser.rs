@@ -546,7 +546,12 @@ pub fn uci_doc_to_canonical(
 pub(crate) fn is_quick_block_rule_section(id: &str) -> bool {
     matches!(
         id,
-        "nm_r_qblock_in_v4" | "nm_r_qblock_in_v6" | "nm_r_qblock_out_v4" | "nm_r_qblock_out_v6"
+        "nm_r_qblock_in_v4"
+            | "nm_r_qblock_in_v6"
+            | "nm_r_qblock_fwd_in_v4"
+            | "nm_r_qblock_fwd_in_v6"
+            | "nm_r_qblock_out_v4"
+            | "nm_r_qblock_out_v6"
     )
 }
 
@@ -668,6 +673,13 @@ fn parse_address_entry(raw: &str) -> Option<AddressEntry> {
             mac: cleaned.to_ascii_lowercase(),
         });
     }
+    if let Some((a, b)) = cleaned.split_once('-') {
+        if let (Ok(start), Ok(end)) = (a.trim().parse::<IpAddr>(), b.trim().parse::<IpAddr>()) {
+            if start.is_ipv4() == end.is_ipv4() {
+                return Some(AddressEntry::Range { start, end });
+            }
+        }
+    }
     None
 }
 
@@ -685,6 +697,13 @@ pub(crate) fn parse_family(raw: Option<&str>) -> IpFamily {
 /// com os protocolos não modelados para que a seção seja preservada como
 /// `UnsupportedRaw`.
 pub(crate) fn parse_protocol_list_strict(protos: &[String]) -> Result<Protocol, Vec<String>> {
+    parse_protocol_list_strict_with_default(protos, Protocol::Any)
+}
+
+pub(crate) fn parse_protocol_list_strict_with_default(
+    protos: &[String],
+    default_when_empty: Protocol,
+) -> Result<Protocol, Vec<String>> {
     let lower: Vec<String> = protos
         .iter()
         .flat_map(|p| p.split_whitespace())
@@ -692,7 +711,7 @@ pub(crate) fn parse_protocol_list_strict(protos: &[String]) -> Result<Protocol, 
         .filter(|t| !t.is_empty())
         .collect();
     if lower.is_empty() {
-        return Ok(Protocol::Any);
+        return Ok(default_when_empty);
     }
 
     let mut has_any = false;
@@ -775,7 +794,7 @@ fn parse_ports(raw: Option<&str>) -> Vec<PortSpec> {
     };
     let mut ports = Vec::new();
     for token in text.split(|c: char| c.is_whitespace() || c == ',') {
-        let token = token.trim();
+        let token = token.trim().trim_start_matches('!').trim();
         if token.is_empty() {
             continue;
         }
@@ -819,16 +838,24 @@ fn parse_address_match(
     let mut negate = false;
     let mut entries = Vec::new();
     for raw in ips {
-        if raw.trim_start().starts_with('!') {
-            negate = true;
-        }
-        if let Some(entry) = parse_address_entry(&raw) {
-            entries.push(entry);
+        // `fw4` aceita múltiplos IPs/CIDRs separados por espaço dentro de uma única `option src_ip`.
+        for token in raw.split_whitespace() {
+            if token.starts_with('!') {
+                negate = true;
+            }
+            if let Some(entry) = parse_address_entry(token) {
+                entries.push(entry);
+            }
         }
     }
     for mac in macs {
-        if let Some(entry) = parse_address_entry(&mac) {
-            entries.push(entry);
+        for token in mac.split_whitespace() {
+            if token.starts_with('!') {
+                negate = true;
+            }
+            if let Some(entry) = parse_address_entry(token) {
+                entries.push(entry);
+            }
         }
     }
     if entries.is_empty() {
@@ -868,23 +895,21 @@ fn parse_schedule(sec: &UciSection) -> Option<RuleSchedule> {
             s.trim().to_owned()
         }
     };
-    let weekdays = sec
-        .option("weekdays")
-        .map(|w| {
-            w.split_whitespace()
-                .filter_map(|d| match d.to_ascii_lowercase().as_str() {
-                    "mon" => Some(Weekday::Mon),
-                    "tue" => Some(Weekday::Tue),
-                    "wed" => Some(Weekday::Wed),
-                    "thu" => Some(Weekday::Thu),
-                    "fri" => Some(Weekday::Fri),
-                    "sat" => Some(Weekday::Sat),
-                    "sun" => Some(Weekday::Sun),
-                    _ => None,
-                })
-                .collect()
+    let weekdays: Vec<Weekday> = sec
+        .list_values("weekdays")
+        .iter()
+        .flat_map(|w| w.split_whitespace())
+        .filter_map(|d| match d.to_ascii_lowercase().as_str() {
+            "mon" | "monday" => Some(Weekday::Mon),
+            "tue" | "tuesday" => Some(Weekday::Tue),
+            "wed" | "wednesday" => Some(Weekday::Wed),
+            "thu" | "thursday" => Some(Weekday::Thu),
+            "fri" | "friday" => Some(Weekday::Fri),
+            "sat" | "saturday" => Some(Weekday::Sat),
+            "sun" | "sunday" => Some(Weekday::Sun),
+            _ => None,
         })
-        .unwrap_or_default();
+        .collect();
     Some(RuleSchedule {
         start_time: normalize_hhmm(start_raw),
         stop_time: normalize_hhmm(stop_raw),
@@ -905,10 +930,12 @@ fn parse_rule_section(sec: &UciSection, default_priority: i32) -> Option<Firewal
 
     let src_zone = sec.option("src").filter(|s| *s != "*").map(str::to_owned);
     let dest_zone = sec.option("dest").filter(|s| *s != "*").map(str::to_owned);
+    // No `fw4.uc`, regras sem `src` (tanto `(None, Some(_))` quanto `(None, None)`)
+    // entram em `chain output` do próprio roteador.
     let direction = match (sec.option("src"), sec.option("dest")) {
         (Some(_), Some(_)) => RuleDirection::Forward,
-        (None, Some(_)) => RuleDirection::Output,
-        _ => RuleDirection::Input,
+        (None, Some(_)) | (None, None) => RuleDirection::Output,
+        (Some(_), None) => RuleDirection::Input,
     };
 
     let ipset_opt = sec.option("ipset");
@@ -920,9 +947,27 @@ fn parse_rule_section(sec: &UciSection, default_priority: i32) -> Option<Firewal
     );
     let dest = parse_address_match(sec.list_values("dest_ip"), Vec::new(), ipset_opt, "dest");
 
-    let proto = parse_protocol_list_strict(&sec.list_values("proto")).ok()?;
-    let ports = parse_ports(sec.option("dest_port"));
+    let raw_dest_port = sec.option("dest_port");
+    let port_negated = raw_dest_port.is_some_and(|p| {
+        p.split(|c: char| c.is_whitespace() || c == ',')
+            .any(|t| t.trim().starts_with('!'))
+    });
+    let ports = parse_ports(raw_dest_port);
     let icmp_types = sec.list_values("icmp_type");
+    // No `fw4`, omitir `option proto` em `config rule` assume `tcpudp` (nunca `all`).
+    let default_proto = if !icmp_types.is_empty() {
+        if parse_family(sec.option("family")) == IpFamily::Ipv6 {
+            Protocol::Icmpv6
+        } else {
+            Protocol::Icmp
+        }
+    } else if !ports.is_empty() {
+        Protocol::TcpUdp
+    } else {
+        Protocol::Any
+    };
+    let proto =
+        parse_protocol_list_strict_with_default(&sec.list_values("proto"), default_proto).ok()?;
     let service = if proto == Protocol::Any && ports.is_empty() && icmp_types.is_empty() {
         ServiceMatch::default()
     } else {
@@ -934,7 +979,7 @@ fn parse_rule_section(sec: &UciSection, default_priority: i32) -> Option<Firewal
                     icmp_types,
                 }],
             },
-            negate: false,
+            negate: port_negated,
         }
     };
 
@@ -994,7 +1039,10 @@ fn parse_redirect_section(sec: &UciSection, priority: i32) -> Option<NatRule> {
     let dest_ip: IpAddr = sec.option("dest_ip")?.trim().parse().ok()?;
     let external_port = parse_ports(sec.option("src_dport")).into_iter().next()?;
     let internal_port = parse_ports(sec.option("dest_port")).into_iter().next();
-    let proto = parse_protocol_list_strict(&sec.list_values("proto")).ok()?;
+    // No `fw4`, omitir `option proto` em `config redirect` assume `tcpudp` (nunca `all`).
+    let proto =
+        parse_protocol_list_strict_with_default(&sec.list_values("proto"), Protocol::TcpUdp)
+            .ok()?;
     let allowed_src = parse_address_match(
         sec.list_values("src_ip"),
         sec.list_values("src_mac"),

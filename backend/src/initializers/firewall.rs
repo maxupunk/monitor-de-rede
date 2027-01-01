@@ -54,6 +54,48 @@ impl Initializer for FirewallInitializer {
         }
         if let Err(error) = reputation::reload_index_from_db(&ctx.db, &rep_store).await {
             tracing::warn!(%error, "não foi possível carregar índice de reputação do firewall");
+        } else if let Ok(bus) = netmonitor_core::events::EventBus::from_context(ctx) {
+            rep_store.mark_loaded(bus.reputation_generation());
+        }
+
+        // Em qualquer instância (inclusive não-líderes), recarrega o índice de
+        // reputação assim que o líder anunciar `Notice::ReputationReloaded` (ADR 025/036).
+        if let Ok(bus) = netmonitor_core::events::EventBus::from_context(ctx) {
+            let db = ctx.db.clone();
+            let store = rep_store.clone();
+            let notifier = bus.reputation_notifier();
+            tokio::spawn(async move {
+                loop {
+                    let notified = notifier.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    let current_gen = bus.reputation_generation();
+                    if store.needs_reload(current_gen) {
+                        match reputation::reload_index_from_db(&db, &store).await {
+                            Ok(loaded) => {
+                                store.mark_loaded(current_gen);
+                                tracing::debug!(
+                                    loaded,
+                                    generation = current_gen,
+                                    "índice de reputação recarregado após aviso remoto"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "falha ao recarregar índice de reputação após aviso remoto"
+                                );
+                                // Backoff para evitar spin-loop de CPU/banco sob falha transitória.
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            }
+                        }
+                        continue;
+                    }
+
+                    notified.await;
+                }
+            });
         }
 
         // Publica o snapshot inicial dos alvos no barramento global (AGENTS.md §9)

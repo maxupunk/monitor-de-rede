@@ -940,10 +940,10 @@ pub fn all() -> Vec<AlertRuleTemplate> {
         AlertRuleTemplate {
             key: "fw_port_scan",
             name: "Varredura de portas no firewall",
-            description: "Mesma origem tentou alcançar 20 ou mais portas distintas bloqueadas dentro da janela de detecção.",
+            description: "Mesma origem sondou múltiplas portas bloqueadas, varreu alvos da frota, enviou flags furtivas ou acionou detecção nativa de scan no firewall.",
             category: AlertCategory::Firewall,
             rule_type: "custom",
-            condition: json!({ "field": fields::FIREWALL_SCAN_PORTS, "operator": "gte", "value": 20 }),
+            condition: json!({ "field": fields::FIREWALL_THREAT_KIND, "operator": "eq", "value": "port_scan" }),
             severity: "warning",
             duration_seconds: 0,
             recovery_window_seconds: 300,
@@ -956,10 +956,10 @@ pub fn all() -> Vec<AlertRuleTemplate> {
         AlertRuleTemplate {
             key: "fw_brute_force",
             name: "Força bruta em serviço protegido",
-            description: "Sequência intensa de tentativas bloqueadas ou falhas de autenticação contra portas sensíveis (SSH, RDP, Web, VPN).",
+            description: "Sequência intensa de tentativas bloqueadas ou falhas de autenticação contra portas sensíveis (SSH, RDP, Web, VPN, Winbox).",
             category: AlertCategory::Firewall,
             rule_type: "custom",
-            condition: json!({ "field": fields::FIREWALL_BRUTE_ATTEMPTS, "operator": "gte", "value": 15 }),
+            condition: json!({ "field": fields::FIREWALL_BRUTE_ATTEMPTS, "operator": "gte", "value": 10 }),
             severity: "warning",
             duration_seconds: 0,
             recovery_window_seconds: 300,
@@ -972,10 +972,10 @@ pub fn all() -> Vec<AlertRuleTemplate> {
         AlertRuleTemplate {
             key: "fw_flood_ddos",
             name: "Pico de pacotes descartados (Flood / DDoS)",
-            description: "Taxa de pacotes descartados pelo firewall ultrapassou 500 pps ou a tabela conntrack aproximou-se da saturação.",
+            description: "Taxa de pacotes SYN/UDP/ICMP/INVALID excedeu o limiar ou a tabela conntrack aproximou-se da saturação.",
             category: AlertCategory::Firewall,
             rule_type: "custom",
-            condition: json!({ "field": fields::FIREWALL_FLOOD_PPS, "operator": "gte", "value": 500 }),
+            condition: json!({ "field": fields::FIREWALL_THREAT_KIND, "operator": "eq", "value": "flood_ddos" }),
             severity: "critical",
             duration_seconds: 0,
             recovery_window_seconds: 300,
@@ -987,12 +987,12 @@ pub fn all() -> Vec<AlertRuleTemplate> {
         },
         AlertRuleTemplate {
             key: "fw_unusual_destination",
-            name: "Tráfego com IP de reputação maliciosa",
-            description: "Conexão observada envolvendo um endereço listado nos feeds públicos de ameaças (Spamhaus, Feodo, FireHOL, Emerging Threats).",
+            name: "Destino incomum ou IP de reputação maliciosa",
+            description: "Conexão de saída para IP em lista de reputação, país monitorado ou país/ASN inédito para o alvo.",
             category: AlertCategory::Firewall,
             rule_type: "custom",
-            condition: json!({ "field": fields::FIREWALL_REPUTATION_HIT, "operator": "gte", "value": 1 }),
-            severity: "critical",
+            condition: json!({ "field": fields::FIREWALL_THREAT_KIND, "operator": "eq", "value": "unusual_destination" }),
+            severity: "warning",
             duration_seconds: 0,
             recovery_window_seconds: 300,
             flap_threshold: 5,
@@ -1055,7 +1055,7 @@ pub fn all() -> Vec<AlertRuleTemplate> {
             description: "Conexões de saída repetidas em intervalos muito regulares para um destino externo não listado como conhecido.",
             category: AlertCategory::Firewall,
             rule_type: "custom",
-            condition: json!({ "field": fields::FIREWALL_BEACON_SCORE, "operator": "gte", "value": 80 }),
+            condition: json!({ "field": fields::FIREWALL_BEACON_SCORE, "operator": "gte", "value": 0.80 }),
             severity: "warning",
             duration_seconds: 0,
             recovery_window_seconds: 600,
@@ -1268,5 +1268,99 @@ mod tests {
         assert!(json.get("flap_threshold").is_none());
         assert!(json.get("notification_cooldown_seconds").is_none());
         assert!(json.get("ruleType").is_none());
+    }
+
+    #[test]
+    fn templates_de_firewall_casam_com_fatos_dos_detectores_sem_disparo_cruzado() {
+        use crate::services::alerts::evaluator::{evaluate, AlertRuleCondition};
+        use netmonitor_core::alerts::contracts::AlertFacts;
+
+        let eval = |key: &str, pairs: &[(&str, serde_json::Value)]| -> bool {
+            let tpl = find(key).expect("template existe");
+            let cond = AlertRuleCondition::from_json(&tpl.condition).expect("condição válida");
+            let facts: AlertFacts = pairs
+                .iter()
+                .map(|(k, v)| ((*k).into(), v.clone()))
+                .collect();
+            evaluate(&cond, &facts)
+        };
+
+        // 1. Port scan vertical (15), stealth (1) e com reputação não dispara unusual_destination
+        let scan_facts = [
+            (fields::FIREWALL_THREAT_KIND, json!("port_scan")),
+            (fields::FIREWALL_SCAN_PORTS, json!(15)),
+            (fields::FIREWALL_REPUTATION_HIT, json!(true)),
+        ];
+        assert!(eval("fw_port_scan", &scan_facts));
+        assert!(
+            !eval("fw_unusual_destination", &scan_facts),
+            "port_scan com reputação não pode disparar fw_unusual_destination"
+        );
+        assert!(eval(
+            "fw_port_scan",
+            &[
+                (fields::FIREWALL_THREAT_KIND, json!("port_scan")),
+                (fields::FIREWALL_SCAN_PORTS, json!(1)),
+            ]
+        ));
+
+        // 2. Brute force com 10 tentativas (comprometimento / RouterOS)
+        assert!(eval(
+            "fw_brute_force",
+            &[
+                (fields::FIREWALL_THREAT_KIND, json!("brute_force")),
+                (fields::FIREWALL_BRUTE_ATTEMPTS, json!(10)),
+            ]
+        ));
+
+        // 3. Flood tanto por PPS (200) quanto por saturação de conntrack (95%)
+        assert!(eval(
+            "fw_flood_ddos",
+            &[
+                (fields::FIREWALL_THREAT_KIND, json!("flood_ddos")),
+                (fields::FIREWALL_FLOOD_PPS, json!(220.0)),
+            ]
+        ));
+        assert!(eval(
+            "fw_flood_ddos",
+            &[
+                (fields::FIREWALL_THREAT_KIND, json!("flood_ddos")),
+                (fields::FIREWALL_CONNTRACK_PCT, json!(95.0)),
+            ]
+        ));
+
+        // 4. Unusual destination sem reputation_hit (país monitorado / ASN inédito)
+        assert!(eval(
+            "fw_unusual_destination",
+            &[(fields::FIREWALL_THREAT_KIND, json!("unusual_destination"))]
+        ));
+
+        // 5. Hourly baseline, exposed service, config drift e beaconing (escala 0..=1)
+        assert!(eval(
+            "fw_hourly_baseline",
+            &[(fields::FIREWALL_BASELINE_Z_SCORE, json!(3.6))]
+        ));
+        assert!(eval(
+            "fw_new_exposed_service",
+            &[(fields::FIREWALL_EXPOSED_PORT, json!(22))]
+        ));
+        assert!(eval(
+            "fw_config_drift",
+            &[(fields::FIREWALL_DRIFT_CHANGES, json!(1))]
+        ));
+        assert!(eval(
+            "fw_egress_beacon",
+            &[
+                (
+                    fields::FIREWALL_THREAT_KIND,
+                    json!("suspicious_egress_beacon")
+                ),
+                (fields::FIREWALL_BEACON_SCORE, json!(0.85)),
+            ]
+        ));
+        assert!(!eval(
+            "fw_egress_beacon",
+            &[(fields::FIREWALL_BEACON_SCORE, json!(0.79))]
+        ));
     }
 }

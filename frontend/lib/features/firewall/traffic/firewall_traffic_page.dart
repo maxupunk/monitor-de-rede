@@ -355,6 +355,19 @@ class _FirewallTrafficPageState extends ConsumerState<FirewallTrafficPage> {
         ? const <String>[]
         : extractTrafficZones(snapshot);
 
+    final geoipAvailable = ref.watch(
+      firewallThreatsProvider.select((s) => s.geoipStatus.available),
+    );
+    final showGeoIpAttribution =
+        (snapshot != null && snapshot.capabilities.geoip) ||
+        trafficState.topEntries.any(
+          (e) =>
+              (e.country != null && e.country!.isNotEmpty) ||
+              e.asn != null ||
+              (e.asnOrg != null && e.asnOrg!.isNotEmpty),
+        ) ||
+        geoipAvailable;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -395,7 +408,7 @@ class _FirewallTrafficPageState extends ConsumerState<FirewallTrafficPage> {
             zones: zones,
           ),
         ] else ...<Widget>[_buildHistoryContent(context, target, trafficState)],
-        if (snapshot != null && snapshot.capabilities.geoip) ...<Widget>[
+        if (showGeoIpAttribution) ...<Widget>[
           const SizedBox(height: 12),
           const _DbIpAttributionFooter(),
         ],

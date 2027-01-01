@@ -180,7 +180,9 @@ impl CommitConfirmManager {
             Some(body) => {
                 format!("table inet netmonitor_fw {{}}\nflush table inet netmonitor_fw\n\n{body}\n")
             }
-            None => "table inet netmonitor_fw {}\nflush table inet netmonitor_fw\n".to_string(),
+            // Se a tabela não existia antes do apply, o rollback deve removê-la completamente
+            // (cria vazia se ausente e deleta na mesma transação — compatível com Debian 11/12/13).
+            None => "table inet netmonitor_fw {}\ndelete table inet netmonitor_fw\n".to_string(),
         };
         let backup_path = self.firewall_dir.join(format!("backup-{tx_id}.nft"));
         let staged_script_path = self.firewall_dir.join(format!("staged-{tx_id}.nft"));
@@ -255,9 +257,17 @@ impl CommitConfirmManager {
         if let Some(secs) = confirm_timeout_secs {
             self.spawn_watchdog(tx_id, secs, pending_path, record).await;
         } else {
-            let persist_res = self.persist_script(script).await;
+            if let Err(persist_err) = self.persist_script(script).await {
+                tracing::error!(
+                    tx_id = %tx_id,
+                    %persist_err,
+                    "falha ao persistir script em modo Immediate; revertendo kernel para o backup"
+                );
+                let _ = Self::restore_record(self.runner.as_ref(), &record).await;
+                Self::cleanup_record(&pending_path, &record).await;
+                return Err(persist_err);
+            }
             Self::cleanup_record(&pending_path, &record).await;
-            persist_res?;
         }
 
         Ok(new_hash)
@@ -339,17 +349,32 @@ impl CommitConfirmManager {
             ));
         }
 
+        // Lê o script staged e tenta persistir em disco ANTES de cancelar o watchdog.
+        // Em agentes systemd não-root com CAP_NET_ADMIN (ADR 036), a escrita em
+        // `/etc/nftables.d/netmonitor.nft` pode falhar por permissão; nesse caso a
+        // confirmação no kernel segue válida com `persisted = false`, sem travar
+        // `pending.json` nem deixar watchdog morto.
+        let staged = tokio::fs::read_to_string(&record.staged_script_path)
+            .await
+            .map_err(|e| format!("falha ao ler script staged: {e}"))?;
+        let persisted = match self.persist_script(&staged).await {
+            Ok(persisted) => persisted,
+            Err(err) => {
+                tracing::warn!(
+                    tx_id = %tx_id,
+                    %err,
+                    "transação confirmada no kernel, mas a persistência em disco falhou (persistedToDisk=false)"
+                );
+                false
+            }
+        };
+
         {
             let mut guard = self.active.lock().await;
             if let Some(w) = guard.take() {
                 w.cancel.cancel();
             }
         }
-
-        let staged = tokio::fs::read_to_string(&record.staged_script_path)
-            .await
-            .map_err(|e| format!("falha ao ler script staged: {e}"))?;
-        let persisted = self.persist_script(&staged).await?;
         Self::cleanup_record(&pending_path, &record).await;
         Ok(persisted)
     }
@@ -373,14 +398,16 @@ impl CommitConfirmManager {
             ));
         }
 
+        // Restaura no kernel ANTES de cancelar o watchdog para não deixar a transação
+        // desprotegida em caso de falha transitória de restauração.
+        Self::restore_record(self.runner.as_ref(), &record).await?;
+
         {
             let mut guard = self.active.lock().await;
             if let Some(w) = guard.take() {
                 w.cancel.cancel();
             }
         }
-
-        Self::restore_record(self.runner.as_ref(), &record).await?;
         Self::cleanup_record(&pending_path, &record).await;
 
         let restored_hash = self
@@ -421,6 +448,11 @@ impl CommitConfirmManager {
         runner: &dyn NftRunner,
         record: &PendingTxRecord,
     ) -> Result<(), String> {
+        if !record.had_previous_table {
+            return runner
+                .apply_script("table inet netmonitor_fw {}\ndelete table inet netmonitor_fw\n")
+                .await;
+        }
         let backup = tokio::fs::read_to_string(&record.backup_path)
             .await
             .map_err(|e| format!("falha ao ler backup {:?}: {e}", record.backup_path))?;

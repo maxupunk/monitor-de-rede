@@ -195,7 +195,10 @@ mixin VpnPeerActions<T extends ConsumerStatefulWidget> on ConsumerState<T> {
       rulesContent: rules,
       onOpenFirewallWizard: () {
         if (!mounted) return;
-        context.go('/firewall/rules?wizard=allow-vpn-icmp');
+        final deviceParam = peer.deviceId > 0
+            ? 'deviceId=${peer.deviceId}&'
+            : '';
+        context.go('/firewall/rules?${deviceParam}wizard=allow-vpn-icmp');
       },
     );
   }

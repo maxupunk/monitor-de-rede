@@ -43,7 +43,7 @@ use self::{
         parse_raw_sections, INSPECT_COMMAND,
     },
     rollback::{
-        build_apply_envelope, build_confirm_command, build_manual_rollback_command,
+        build_apply_commands, build_confirm_command, build_manual_rollback_command,
         build_quick_block_command, build_quick_unblock_command, build_rollback_plan,
         build_rollback_script_from_parsed,
     },
@@ -268,40 +268,60 @@ impl FirewallDriver for MikrotikRouterOsDriver {
             ApplyMode::CommitConfirm { timeout_secs } => {
                 let timeout = timeout_secs.max(15);
                 let rb_plan = build_rollback_plan(tx_id, timeout, rollback_script);
-                // 2. Arma o watchdog local ANTES de mexer nas regras.
-                Self::exec_checked(ssh, &rb_plan.arm_command, SSH_APPLY_TIMEOUT_MS).await?;
+                // 2. Arma o watchdog local ANTES de mexer nas regras (em comandos curtos <= 4 KiB).
+                for cmd in &rb_plan.arm_commands {
+                    Self::exec_checked(ssh, cmd, SSH_APPLY_TIMEOUT_MS).await?;
+                }
                 (Some(timeout), rb_plan.uses_file_fallback)
             }
             ApplyMode::Immediate => {
                 // Ainda cria script temporário de on-error para reverter se o lote falhar no meio,
                 // e remove imediatamente ao concluir com sucesso.
                 let rb_plan = build_rollback_plan(tx_id, 60, rollback_script);
-                Self::exec_checked(ssh, &rb_plan.arm_command, SSH_APPLY_TIMEOUT_MS).await?;
+                for cmd in &rb_plan.arm_commands {
+                    Self::exec_checked(ssh, cmd, SSH_APPLY_TIMEOUT_MS).await?;
+                }
                 (None, rb_plan.uses_file_fallback)
             }
         };
 
-        // 3. Executa o bloco :do { ... } on-error={ rollback } no RouterOS.
-        let envelope = build_apply_envelope(tx_id, &artifact.content, uses_file_fallback);
-        if let Err(err) = Self::exec_checked(ssh, &envelope, SSH_APPLY_TIMEOUT_MS).await {
-            // Nunca destrói o watchdog via `confirm` se o apply falhou!
-            // Tenta rollback explícito (que só remove o scheduler após concluir a reversão);
-            // se o SSH ou o rollback falhar, deixa o watchdog local `nm-fw-wd-*` expirar
-            // e reverter autonomamente no roteador.
-            let _ = Self::exec_checked(
-                ssh,
-                &build_manual_rollback_command(tx_id),
-                SSH_APPLY_TIMEOUT_MS,
-            )
-            .await;
-            return Err(err);
+        // 3. Executa o script em chamadas SSH de linha única <= 4 KiB, cada uma com `:do ... on-error`.
+        let apply_cmds = build_apply_commands(tx_id, &artifact.content, uses_file_fallback);
+        for cmd in &apply_cmds {
+            if let Err(err) = Self::exec_checked(ssh, cmd, SSH_APPLY_TIMEOUT_MS).await {
+                // Nunca destrói o watchdog via `confirm` se o apply falhou!
+                // Tenta rollback explícito (que só remove o scheduler após concluir a reversão);
+                // se o SSH ou o rollback falhar, deixa o watchdog local `nm-fw-wd-*` expirar
+                // e reverter autonomamente no roteador.
+                let _ = Self::exec_checked(
+                    ssh,
+                    &build_manual_rollback_command(tx_id),
+                    SSH_APPLY_TIMEOUT_MS,
+                )
+                .await;
+                return Err(err);
+            }
         }
 
-        if confirm_timeout_secs.is_none() {
+        let effective_confirm_timeout = if confirm_timeout_secs.is_none() {
             // Modo Immediate: desarma o watchdog e remove artefatos temporários.
-            let _ =
-                Self::exec_checked(ssh, &build_confirm_command(tx_id), SSH_QUICK_TIMEOUT_MS).await;
-        }
+            // Se o desarme falhar, o watchdog de 60 s continua armado no roteador:
+            // reporta `auto_rollback_armed = true` (nunca silencia como falso sucesso definitivo).
+            match Self::exec_checked(ssh, &build_confirm_command(tx_id), SSH_QUICK_TIMEOUT_MS).await
+            {
+                Ok(_) => None,
+                Err(disarm_err) => {
+                    tracing::warn!(
+                        tx_id = %tx_id,
+                        %disarm_err,
+                        "Apply Immediate concluiu, mas falhou ao desarmar watchdog no MikroTik; mantendo transação como auto_rollback_armed=true"
+                    );
+                    Some(60)
+                }
+            }
+        } else {
+            confirm_timeout_secs
+        };
 
         // 4. Relê hash observado pós-aplicação (best-effort: após o apply ter tido sucesso,
         // jamais descartar o `ApplyReceipt` com `transaction_id`, evitando deixar o roteador
@@ -313,14 +333,15 @@ impl FirewallDriver for MikrotikRouterOsDriver {
         };
 
         let now = Utc::now();
-        let (confirm_deadline, remaining_secs, auto_rollback_armed) = match confirm_timeout_secs {
-            Some(secs) => (
-                Some(now + Duration::seconds(i64::from(secs))),
-                Some(secs),
-                true,
-            ),
-            None => (None, None, false),
-        };
+        let (confirm_deadline, remaining_secs, auto_rollback_armed) =
+            match effective_confirm_timeout {
+                Some(secs) => (
+                    Some(now + Duration::seconds(i64::from(secs))),
+                    Some(secs),
+                    true,
+                ),
+                None => (None, None, false),
+            };
 
         Ok(ApplyReceipt {
             transaction_id: tx_id,

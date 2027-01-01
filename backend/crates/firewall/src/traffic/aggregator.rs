@@ -327,6 +327,12 @@ impl TargetTrafficAggregator {
         };
 
         if let Some(existing) = self.flows.get_mut(&key) {
+            // T-01: poda amostras expiradas mesmo sem assinantes SSE (operação 24/7).
+            let cutoff = delta.observed_at - Duration::seconds(FLOW_RETENTION_WINDOW_SECS);
+            existing.prune(cutoff);
+            if existing.samples.len() >= 128 {
+                existing.samples.pop_front();
+            }
             existing.samples.push_back(sample);
             existing.last_seen = delta.observed_at;
             if existing.nat_target.is_none() && delta.nat_target.is_some() {
@@ -335,13 +341,18 @@ impl TargetTrafficAggregator {
             if existing.rule_id.is_none() && delta.rule_id.is_some() {
                 existing.rule_id = delta.rule_id.clone();
             }
-            let geo = existing.geo.clone();
+            // RF-09: em top_entries agrupado por `src_ip`, usar exclusivamente GeoIP da origem.
+            let src_geo = existing.src.geo.clone();
             let src_label = Some(existing.src.label.clone());
-            self.push_recent_talker(delta, key, geo, src_label);
+            self.push_recent_talker(delta, key, src_geo, src_label);
             return;
         }
 
         // Proteção contra alta cardinalidade (`MAX_TRACKED_FLOWS = 2_000`).
+        // T-01: poda fluxos expirados antes de rejeitar para overflow (sem depender de SSE).
+        if self.flows.len() >= MAX_TRACKED_FLOWS {
+            self.prune(delta.observed_at);
+        }
         if self.flows.len() >= MAX_TRACKED_FLOWS {
             self.overflow_count = self.overflow_count.saturating_add(1);
             if delta.verdict.is_blocked() {
@@ -371,6 +382,7 @@ impl TargetTrafficAggregator {
             geoip,
         );
         let geo = src.geo.clone().or_else(|| dst.geo.clone());
+        let src_geo = src.geo.clone();
         let src_label = Some(src.label.clone());
 
         let mut samples = VecDeque::with_capacity(8);
@@ -383,12 +395,13 @@ impl TargetTrafficAggregator {
                 dst,
                 nat_target: delta.nat_target.clone(),
                 rule_id: delta.rule_id.clone(),
-                geo: geo.clone(),
+                geo,
                 samples,
                 last_seen: delta.observed_at,
             },
         );
-        self.push_recent_talker(delta, key, geo, src_label);
+        // RF-09: preserva apenas GeoIP da origem no anel de top talkers / bloqueados.
+        self.push_recent_talker(delta, key, src_geo, src_label);
     }
 
     fn push_recent_talker(
@@ -772,10 +785,12 @@ impl TargetTrafficAggregator {
 
                 // Egress aceito cruzando para internet/WAN
                 if !flow.key.verdict.is_blocked() && flow.dst.kind == TrafficNodeKind::Internet {
+                    // T-07b: registra apenas instantes de novas conexões (`is_new`),
+                    // evitando que conexões TCP persistentes ociosas gerem falsos beacons.
                     let seen_timestamps: Vec<DateTime<Utc>> = flow
                         .samples
                         .iter()
-                        .filter(|s| s.at >= window_start)
+                        .filter(|s| s.at >= window_start && s.is_new)
                         .take(32)
                         .map(|s| s.at)
                         .collect();
@@ -816,7 +831,7 @@ impl TargetTrafficAggregator {
         }
 
         let ct_pct = self.conntrack_usage_pct.unwrap_or(0.0);
-        let zone_counters = zones_map
+        let mut zone_counters: Vec<ZoneCounterSummary> = zones_map
             .into_iter()
             .map(|((zone_id, direction), acc)| ZoneCounterSummary {
                 zone_id,
@@ -842,6 +857,43 @@ impl TargetTrafficAggregator {
                 conntrack_usage_pct: ct_pct,
             })
             .collect();
+
+        // T-11: quando não houve deltas individuais (ex.: MikroTik 24/7 sem NetFlow
+        // ou tabela conntrack saturada com conexões ociosas), preserva a leitura de
+        // conntrack/vazão fallback em `_all` para o detector `flood_ddos` e histórico 1m.
+        if zone_counters.is_empty()
+            && (ct_pct > 0.0
+                || self.active_conns_override.is_some_and(|c| c > 0)
+                || self.fallback_allowed_bps.is_some_and(|b| b > 0.0))
+        {
+            let fallback_bytes = self
+                .fallback_allowed_bps
+                .map(|bps| ((bps * dt) / 8.0).max(0.0) as u64)
+                .unwrap_or(0);
+            zone_counters.push(ZoneCounterSummary {
+                zone_id: "_all".to_owned(),
+                direction: RuleDirection::Forward,
+                allowed_bytes: fallback_bytes,
+                allowed_packets: 0,
+                allowed_pps: 0.0,
+                dropped_packets: 0,
+                dropped_pps: 0.0,
+                rejected_packets: 0,
+                rejected_pps: 0.0,
+                syn_packets: 0,
+                syn_pps: 0.0,
+                udp_packets: 0,
+                udp_pps: 0.0,
+                icmp_packets: 0,
+                icmp_pps: 0.0,
+                invalid_packets: 0,
+                invalid_pps: 0.0,
+                new_conns: 0,
+                new_conns_per_sec: 0.0,
+                active_conns: self.active_conns_override.unwrap_or(0),
+                conntrack_usage_pct: ct_pct,
+            });
+        }
 
         let mut top_drop_sources: Vec<TopDropSource> = drop_srcs
             .into_iter()
@@ -1501,5 +1553,57 @@ mod tests {
             vec![],
         );
         assert!(expired.top_drop_sources.is_empty());
+    }
+
+    #[test]
+    fn rf09_top_talkers_nao_vaza_geoip_do_destino_para_origem_rfc1918() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 12, 0, 0).unwrap();
+        let mut agg = TargetTrafficAggregator::new(1, "gw-openwrt".into(), DriverKind::OpenwrtFw4);
+        let index = TargetEnrichmentIndex::default();
+        let inv = HashMap::new();
+        let geo = GeoIpEnricher::new(std::env::temp_dir(), true);
+        geo.load_csv_bytes(
+            Some(b"200.160.0.0,200.160.255.255,BR\n"),
+            Some(b"200.160.0.0,200.160.255.255,22548,\"NIC.br\"\n"),
+        )
+        .expect("geo loaded");
+
+        agg.ingest_deltas(
+            &[NormalizedFlowDelta {
+                target_id: 1,
+                observed_at: now,
+                src_ip: "10.220.20.2".parse().unwrap(),
+                dst_ip: "200.160.0.8".parse().unwrap(),
+                src_port: Some(123),
+                dst_port: Some(123),
+                proto: "udp".into(),
+                in_iface: None,
+                out_iface: None,
+                verdict: TrafficVerdict::Allow,
+                nat_target: None,
+                rule_id: None,
+                delta_bytes_out: 4_096,
+                delta_bytes_in: 4_096,
+                delta_packets_out: 10,
+                delta_packets_in: 10,
+                conns: 1,
+                is_new: true,
+                is_short: false,
+                blocked_hits: 0,
+                tcp_state: None,
+            }],
+            &index,
+            &inv,
+            &geo,
+        );
+
+        let talkers = agg.top_entries("talkers", 10);
+        assert_eq!(talkers.len(), 1);
+        assert_eq!(talkers[0].key, "10.220.20.2");
+        assert!(
+            talkers[0].country.is_none() && talkers[0].asn.is_none(),
+            "RF-09: origem privada RFC 1918 não pode herdar GeoIP/ASN do destino: {:?}",
+            talkers[0]
+        );
     }
 }

@@ -77,6 +77,7 @@ pub fn install(ctx: &AppContext) {
         ctx,
         netmonitor_firewall::memory::FirewallMemory::new(),
     );
+    netmonitor_firewall::services::apply::TargetApplyLocks::install(ctx);
     // Observadores síncronos do pipeline de syslog (instalado antes de
     // `syslog::build` em `after_context`, ADR 036).
     let detection_engine = netmonitor_firewall::detection::DetectionEngine::install(ctx);

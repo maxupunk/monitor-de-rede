@@ -238,6 +238,10 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         return false;
     }
     let octets = ip.octets();
+    // "This network" RFC 1122: 0.0.0.0/8
+    if octets[0] == 0 {
+        return false;
+    }
     // CGNAT 100.64.0.0/10
     if octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 {
         return false;
@@ -260,6 +264,16 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
 fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
         return false;
+    }
+    // T-02: bloqueia IPv4-mapped (`::ffff:a.b.c.d`) e IPv4-compatible (`::a.b.c.d`)
+    // delegando à checagem completa de IPv4 (inclui 169.254.0.0/16, 198.18.0.0/15, 0.0.0.0/8).
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    if ip.segments()[..6] == [0, 0, 0, 0, 0, 0] {
+        let [s6, s7] = [ip.segments()[6], ip.segments()[7]];
+        let v4 = Ipv4Addr::new((s6 >> 8) as u8, s6 as u8, (s7 >> 8) as u8, s7 as u8);
+        return is_public_ipv4(v4);
     }
     let seg0 = ip.segments()[0];
     // ULA fc00::/7, link-local fe80::/10, documentation 2001:db8::/32

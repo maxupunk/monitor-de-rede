@@ -417,7 +417,8 @@ pub async fn traffic_rule_hits(
     Query(query): Query<RuleHitsQuery>,
 ) -> AppResult<Response> {
     let _ = targets::find_target(&ctx.db, id).await?;
-    let resp = query::rule_hits(&ctx.db, id, query, Utc::now()).await?;
+    let memory = resolve_traffic_memory(&ctx);
+    let resp = query::rule_hits_with_memory(&ctx.db, Some(&memory), id, query, Utc::now()).await?;
     Ok(format::json(resp)?)
 }
 

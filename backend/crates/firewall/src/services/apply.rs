@@ -11,6 +11,7 @@ use chrono::{DateTime, Duration, Utc};
 use loco_rs::app::AppContext;
 use netmonitor_core::{
     devices::access::DeviceSshMode,
+    memory::IdKeyedMemory,
     models::_entities::{firewall_revisions, firewall_targets},
     shared::{
         errors::{AppError, AppResult},
@@ -23,11 +24,12 @@ use uuid::Uuid;
 
 use crate::{
     driver::{registry::driver_for, ApplyMode, DiagnosticSeverity, PlanChangeKind},
+    memory::FirewallMemory,
     model::{AgentFirewallPermission, CanonicalRuleset, RevisionStatus, TargetKind},
     services::{
         anti_lockout,
         plan::{
-            build_compile_context, collect_observed_and_meta, extract_primary_rendered,
+            build_compile_context, collect_observed_and_meta_with_source, extract_primary_rendered,
             merge_dry_run_diagnostics, resolve_country_prefixes, resolve_desired_canonical,
         },
         revisions, sse, targets,
@@ -42,22 +44,36 @@ use crate::{
     },
 };
 
-/// Locks assíncronos por `target_id` armazenados no `shared_store` (sem `static`
-/// global) para serializar `apply`, `confirm`, `rollback` e `reconcile` e evitar
-/// corridas TOCTOU sobre o mesmo alvo.
+/// Guarda de inicialização preguiçosa para testes que não passam por `process_deps::install`.
+static TARGET_LOCKS_INIT: Mutex<()> = Mutex::new(());
+
+/// Locks assíncronos por `target_id` armazenados no `shared_store` e anexados à
+/// [`FirewallMemory`] (ADR 028) para serializar `apply`, `confirm`, `rollback`,
+/// `reconcile` e `delete_target` sem corridas TOCTOU.
 #[derive(Clone, Default)]
-struct TargetApplyLocks {
+pub struct TargetApplyLocks {
     inner: Arc<Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>>,
 }
 
 impl TargetApplyLocks {
-    fn from_context(ctx: &AppContext) -> Self {
+    /// Instala uma instância única no `shared_store` e a anexa à [`FirewallMemory`].
+    pub fn install(ctx: &AppContext) -> Self {
+        let _init = TARGET_LOCKS_INIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = ctx.shared_store.get::<Self>() {
             return existing;
         }
         let created = Self::default();
+        FirewallMemory::from_context(ctx).attach(Arc::new(created.clone()));
         ctx.shared_store.insert(created.clone());
         created
+    }
+
+    #[must_use]
+    pub fn from_context(ctx: &AppContext) -> Self {
+        if let Some(existing) = ctx.shared_store.get::<Self>() {
+            return existing;
+        }
+        Self::install(ctx)
     }
 
     fn mutex_for(&self, target_id: i64) -> Arc<AsyncMutex<()>> {
@@ -68,12 +84,30 @@ impl TargetApplyLocks {
             .clone()
     }
 
-    fn try_lock_target(&self, target_id: i64) -> Option<OwnedMutexGuard<()>> {
+    #[must_use]
+    pub fn try_lock_target(&self, target_id: i64) -> Option<OwnedMutexGuard<()>> {
         self.mutex_for(target_id).try_lock_owned().ok()
     }
 
-    async fn lock_target(&self, target_id: i64) -> OwnedMutexGuard<()> {
+    pub async fn lock_target(&self, target_id: i64) -> OwnedMutexGuard<()> {
         self.mutex_for(target_id).lock_owned().await
+    }
+
+    /// Remove a entrada do mapa após a exclusão do alvo para evitar vazamento.
+    pub fn remove_target(&self, target_id: i64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&target_id);
+    }
+}
+
+impl IdKeyedMemory for TargetApplyLocks {
+    fn name(&self) -> &'static str {
+        "firewall_target_apply_locks"
+    }
+
+    fn reset(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
     }
 }
 
@@ -124,25 +158,20 @@ pub async fn apply_changes(
     }
 
     let provided_hash = input.base_state_hash.trim();
-    match target.observed_state_hash.as_deref() {
-        Some(observed_hash) if !observed_hash.is_empty() => {
-            if provided_hash.is_empty() {
-                return Err(AppError::validation(
-                    "baseStateHash é obrigatório para aplicar alterações com segurança.",
-                ));
-            }
-            if observed_hash != provided_hash {
-                return Err(AppError::conflict(
-                    "O estado do firewall mudou desde a última inspeção (drift detectado). Inspecione novamente antes de aplicar.",
-                ));
-            }
+    let db_observed_hash = target
+        .observed_state_hash
+        .as_deref()
+        .filter(|h| !h.is_empty());
+    if db_observed_hash.is_some() {
+        if provided_hash.is_empty() {
+            return Err(AppError::validation(
+                "baseStateHash é obrigatório para aplicar alterações com segurança.",
+            ));
         }
-        _ => {
-            if !provided_hash.is_empty() && provided_hash != "initial" {
-                return Err(AppError::conflict(
-                    "O estado inicial do firewall mudou desde a última inspeção. Inspecione novamente antes de aplicar.",
-                ));
-            }
+        if provided_hash == "initial" {
+            return Err(AppError::conflict(
+                "O estado do firewall já foi inspecionado. Gere um novo plano antes de aplicar.",
+            ));
         }
     }
 
@@ -194,8 +223,37 @@ pub async fn apply_changes(
     )?;
 
     let handle = build_target_handle(ctx, &target, DeviceSshMode::Interactive)?;
-    let (observed, environment) =
-        collect_observed_and_meta(ctx, &target, driver, Some(&handle)).await;
+    let (observed, environment, is_live_observed) =
+        collect_observed_and_meta_with_source(ctx, &target, driver, Some(&handle)).await;
+    let live_hash = is_live_observed
+        .then(|| observed.as_ref().map(|o| o.state_hash.clone()))
+        .flatten()
+        .filter(|h| !h.is_empty());
+
+    // Trava otimista de concorrência contra o estado vivo (ou fallback do banco
+    // se a coleta viva não estiver disponível): aceita o hash devolvido por `/plan`
+    // em alvo novo ou após drift, impede enviar o literal `"initial"` ao agente e
+    // recusa drift vivo antes de rodar `dry_run` ou inserir revisão.
+    let effective_base_hash = if provided_hash.is_empty() || provided_hash == "initial" {
+        live_hash.unwrap_or_default()
+    } else if let Some(lh) = live_hash {
+        if lh != provided_hash {
+            return Err(AppError::conflict(
+                "O estado do firewall mudou desde a última inspeção (drift detectado). Inspecione ou gere um novo plano antes de aplicar.",
+            ));
+        }
+        lh
+    } else {
+        match db_observed_hash {
+            Some(db_hash) if db_hash == provided_hash => provided_hash.to_owned(),
+            _ => {
+                return Err(AppError::conflict(
+                    "O estado do firewall mudou desde a última inspeção (drift detectado). Inspecione novamente antes de aplicar.",
+                ));
+            }
+        }
+    };
+
     let resolved_geoip = resolve_country_prefixes(ctx, &desired);
 
     let previous_rendered = revisions::load_applied_revision(&ctx.db, &target)
@@ -211,10 +269,7 @@ pub async fn apply_changes(
         now,
     );
     let mut plan = driver.compile(&desired, &compile_ctx)?;
-    plan.base_state_hash = target
-        .observed_state_hash
-        .clone()
-        .unwrap_or_else(|| provided_hash.to_owned());
+    plan.base_state_hash = effective_base_hash;
 
     if plan.has_blockers() {
         let reasons: Vec<String> = plan.blockers.iter().map(|d| d.message.clone()).collect();
@@ -340,10 +395,15 @@ pub async fn apply_changes(
     receipt.revision_id = Some(revision.id);
     receipt.server_now = now;
     if receipt.auto_rollback_armed {
-        // Deadline sempre ancorado no relógio da central (`now`) para imunidade a clock skew.
-        let deadline = now + Duration::seconds(i64::from(confirm_timeout));
+        // Deadline sempre ancorado no relógio da central (`now`) para imunidade a clock skew,
+        // respeitando eventual teto menor imposto pelo driver (ex.: OpenWrt 300s).
+        let effective_timeout = receipt
+            .remaining_secs
+            .unwrap_or(confirm_timeout)
+            .min(confirm_timeout);
+        let deadline = now + Duration::seconds(i64::from(effective_timeout));
         receipt.confirm_deadline = Some(deadline);
-        receipt.remaining_secs = Some(confirm_timeout);
+        receipt.remaining_secs = Some(effective_timeout);
     } else {
         receipt.confirm_deadline = None;
         receipt.remaining_secs = None;
@@ -397,7 +457,7 @@ pub async fn apply_changes(
             }
             active_target.management_guard_json = Set(guard_json);
             active_target.observed_state_hash = Set(Some(receipt.state_hash.clone()));
-            active_target.drift_status = Set("in_sync".to_owned());
+            active_target.drift_status = Set("synced".to_owned());
             active_target.last_inspected_at = Set(Some(now.into()));
             active_target.applied_revision_id = Set(Some(revision.id));
             active_target.desired_revision_id = Set(Some(revision.id));
@@ -561,7 +621,7 @@ pub async fn confirm_transaction(
         active_target.pending_tx_id = Set(None);
         active_target.pending_revision_id = Set(None);
         active_target.pending_confirm_deadline = Set(None);
-        active_target.drift_status = Set("in_sync".to_owned());
+        active_target.drift_status = Set("synced".to_owned());
         active_target.last_inspected_at = Set(Some(now.into()));
         active_target.updated_at = Set(now.into());
         let saved = active_target.update(&txn).await?;

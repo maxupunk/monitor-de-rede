@@ -188,6 +188,56 @@ impl FirewallTrafficMemory {
             .copied()
     }
 
+    /// Resolve prefixo curto (`rule8` do OpenWrt `fw4`) para o UUID completo da
+    /// regra canônica usando o `TargetEnrichmentIndex` do alvo (RF-02).
+    #[must_use]
+    pub fn resolve_rule_id(&self, target_id: i64, raw_id: &str) -> String {
+        let Ok(guard) = self.inner.read() else {
+            return raw_id.to_owned();
+        };
+        guard
+            .indices
+            .get(&target_id)
+            .and_then(|idx| idx.resolve_rule_id(Some(raw_id)))
+            .unwrap_or_else(|| raw_id.to_owned())
+    }
+
+    /// Normaliza os `rule_id` de um lote de [`RuleHitDelta`] resolvendo `rule8 -> UUID`
+    /// e mesclando deltas que apontam para o mesmo UUID.
+    #[must_use]
+    pub fn resolve_rule_hits(&self, target_id: i64, hits: Vec<RuleHitDelta>) -> Vec<RuleHitDelta> {
+        if hits.is_empty() {
+            return hits;
+        }
+        let Ok(guard) = self.inner.read() else {
+            return hits;
+        };
+        let Some(index) = guard.indices.get(&target_id) else {
+            return hits;
+        };
+        let mut merged: HashMap<String, (u64, u64)> = HashMap::with_capacity(hits.len());
+        for hit in hits {
+            let resolved = index
+                .resolve_rule_id(Some(&hit.rule_id))
+                .unwrap_or(hit.rule_id);
+            merged
+                .entry(resolved)
+                .and_modify(|(p, b)| {
+                    *p = p.saturating_add(hit.delta_packets);
+                    *b = b.saturating_add(hit.delta_bytes);
+                })
+                .or_insert((hit.delta_packets, hit.delta_bytes));
+        }
+        merged
+            .into_iter()
+            .map(|(rule_id, (delta_packets, delta_bytes))| RuleHitDelta {
+                rule_id,
+                delta_packets,
+                delta_bytes,
+            })
+            .collect()
+    }
+
     /// Registra um drop vindo do syslog no agregador do alvo.
     pub fn record_drop(&self, ev: &FirewallDropEvent, geoip: &GeoIpEnricher) {
         let Ok(mut guard) = self.inner.write() else {

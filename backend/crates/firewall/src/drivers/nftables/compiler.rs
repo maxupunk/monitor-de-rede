@@ -17,7 +17,7 @@ use crate::{
         diff::{plan_changes, unified_diff},
         hash::{
             canonical_sha256, format_log_prefix, is_safe_iface_name, rule_short_id,
-            sanitize_nft_comment, sanitize_slug,
+            sanitize_nft_comment, unique_slug,
         },
         ApplyPlan, ArtifactFormat, CompileContext, DiagnosticSeverity, DriverDiagnostic,
         DriverDiagnosticCode, ManagementGuardSummary, RenderedArtifact,
@@ -71,24 +71,35 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     // 2. Pré-processa grupos de endereço (desdobramento v4/v6/MAC + expansão GeoIP).
     let mut compiled_addr_groups: BTreeMap<String, CompiledAddressGroup> = BTreeMap::new();
     let mut set_blocks = Vec::<String>::new();
+    let mut used_addr_slugs = BTreeSet::<String>::new();
 
     for group in &desired.address_groups {
-        let compiled =
-            compile_address_group(group, ctx, &mut set_blocks, &mut warnings, &mut blockers);
+        let slug = unique_slug(&group.id, 24, &mut used_addr_slugs);
+        let compiled = compile_address_group(
+            group,
+            &slug,
+            ctx,
+            &mut set_blocks,
+            &mut warnings,
+            &mut blockers,
+        );
         compiled_addr_groups.insert(group.id.clone(), compiled);
     }
 
     // 3. Pré-processa grupos de serviço (`nm_svc_<slug>_{tcp,udp}`).
     let mut compiled_svc_groups: BTreeMap<String, CompiledServiceGroup> = BTreeMap::new();
+    let mut used_svc_slugs = BTreeSet::<String>::new();
     for group in &desired.service_groups {
-        let compiled = compile_service_group(group, &mut set_blocks, &mut blockers);
+        let slug = unique_slug(&group.id, 24, &mut used_svc_slugs);
+        let compiled = compile_service_group(group, &slug, &mut set_blocks, &mut blockers);
         compiled_svc_groups.insert(group.id.clone(), compiled);
     }
 
-    // 4. Mapa de zonas sanitizado + interfaces resolvidas.
+    // 4. Mapa de zonas sanitizado + interfaces resolvidas (slug único sem colisão).
     let mut zones_by_id: BTreeMap<String, (&FirewallZone, String, Vec<String>)> = BTreeMap::new();
+    let mut used_zone_slugs = BTreeSet::<String>::new();
     for zone in &desired.zones {
-        let slug = sanitize_slug(&zone.id, 24);
+        let slug = unique_slug(&zone.id, 24, &mut used_zone_slugs);
         let mut ifaces: Vec<String> = zone
             .interfaces
             .iter()
@@ -158,8 +169,43 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     let mut global_out_rules = Vec::<String>::new();
 
     for rule in &active_rules {
+        // Rejeita zonas inexistentes em vez de fazer fail-open para chains globais.
+        if let Some(src_z) = rule.src_zone.as_deref() {
+            if !zones_by_id.contains_key(src_z) {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ManagementGuardViolation,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some("srcZone".into()),
+                    message: format!(
+                        "Regra '{}' referencia a zona de origem '{src_z}', que não existe (evitando regra aberta global).",
+                        rule.name
+                    ),
+                    fallback_behavior: None,
+                });
+                continue;
+            }
+        }
+        if let Some(dst_z) = rule.dest_zone.as_deref() {
+            if !zones_by_id.contains_key(dst_z) {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ManagementGuardViolation,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(rule.id.to_string()),
+                    field: Some("destZone".into()),
+                    message: format!(
+                        "Regra '{}' referencia a zona de destino '{dst_z}', que não existe (evitando regra aberta global).",
+                        rule.name
+                    ),
+                    fallback_behavior: None,
+                });
+                continue;
+            }
+        }
+
         let statements = compile_rule_statements(
             rule,
+            desired.defaults.ipv6_enabled,
             &zones_by_id,
             &compiled_addr_groups,
             &compiled_svc_groups,
@@ -172,37 +218,31 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         match rule.direction {
             RuleDirection::Input => {
                 if let Some(src_z) = rule.src_zone.as_deref() {
-                    if zones_by_id.contains_key(src_z) {
-                        zone_in_rules
-                            .entry(src_z.to_string())
-                            .or_default()
-                            .extend(statements);
-                        continue;
-                    }
+                    zone_in_rules
+                        .entry(src_z.to_string())
+                        .or_default()
+                        .extend(statements);
+                    continue;
                 }
                 global_in_rules.extend(statements);
             }
             RuleDirection::Forward => {
                 if let Some(src_z) = rule.src_zone.as_deref() {
-                    if zones_by_id.contains_key(src_z) {
-                        zone_fwd_rules
-                            .entry(src_z.to_string())
-                            .or_default()
-                            .extend(statements);
-                        continue;
-                    }
+                    zone_fwd_rules
+                        .entry(src_z.to_string())
+                        .or_default()
+                        .extend(statements);
+                    continue;
                 }
                 global_fwd_rules.extend(statements);
             }
             RuleDirection::Output => {
                 if let Some(dst_z) = rule.dest_zone.as_deref() {
-                    if zones_by_id.contains_key(dst_z) {
-                        zone_out_rules
-                            .entry(dst_z.to_string())
-                            .or_default()
-                            .extend(statements);
-                        continue;
-                    }
+                    zone_out_rules
+                        .entry(dst_z.to_string())
+                        .or_default()
+                        .extend(statements);
+                    continue;
                 }
                 global_out_rules.extend(statements);
             }
@@ -281,15 +321,19 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
             if !fwd.enabled || fwd.src_zone != *zone_id {
                 continue;
             }
+            if !desired.defaults.ipv6_enabled && fwd.family == IpFamily::Ipv6 {
+                continue;
+            }
             if let Some((_, dest_slug, dest_ifaces)) = zones_by_id.get(&fwd.dest_zone) {
                 if !dest_ifaces.is_empty() {
                     let family_prefix = family_meta_prefix(fwd.family);
-                    writeln!(
-                        nft,
-                        "        {family_prefix}oifname {} counter accept comment \"nm:fwd:{slug}_to_{dest_slug}\"",
-                        format_string_set(dest_ifaces)
-                    )
-                    .ok();
+                    for oif in expand_ifname_clauses("oifname", dest_ifaces) {
+                        writeln!(
+                            nft,
+                            "        {family_prefix}{oif} counter accept comment \"nm:fwd:{slug}_to_{dest_slug}\""
+                        )
+                        .ok();
+                    }
                 }
             }
         }
@@ -384,13 +428,8 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         writeln!(nft, "        {line}").ok();
     }
     for (_, slug, ifaces) in zones_by_id.values() {
-        if !ifaces.is_empty() {
-            writeln!(
-                nft,
-                "        iifname {} jump zone_{slug}_in",
-                format_string_set(ifaces)
-            )
-            .ok();
+        for iif in expand_ifname_clauses("iifname", ifaces) {
+            writeln!(nft, "        {iif} jump zone_{slug}_in").ok();
         }
     }
     if desired.defaults.input == PolicyAction::Reject {
@@ -465,13 +504,14 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     }
     // MSS clamping por zona
     for (zone, slug, ifaces) in zones_by_id.values() {
-        if zone.mss_clamping && !ifaces.is_empty() {
-            writeln!(
-                nft,
-                "        oifname {} tcp flags syn tcp option maxseg size set rt mtu comment \"nm:zone:{slug}:mss\"",
-                format_string_set(ifaces)
-            )
-            .ok();
+        if zone.mss_clamping {
+            for oif in expand_ifname_clauses("oifname", ifaces) {
+                writeln!(
+                    nft,
+                    "        {oif} tcp flags syn tcp option maxseg size set rt mtu comment \"nm:zone:{slug}:mss\""
+                )
+                .ok();
+            }
         }
     }
     // Permite tráfego DNAT criado por PortForward (respeitando `allowed_src`).
@@ -488,21 +528,27 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
             ..
         } = &nat.nat
         {
+            if !desired.defaults.ipv6_enabled && matches!(internal_ip, IpAddr::V6(_)) {
+                continue;
+            }
             let target_port = internal_port.as_ref().unwrap_or(external_port);
             let (ip_kw, ip_fam) = match internal_ip {
                 IpAddr::V4(_) => ("ip", IpFamily::Ipv4),
                 IpAddr::V6(_) => ("ip6", IpFamily::Ipv6),
             };
-            let proto_expr = format_proto_dport(*proto, target_port);
-            for src_clause in expand_nat_src_match(allowed_src, Some(ip_fam), &compiled_addr_groups)
-            {
-                let src_prefix = src_clause.map(|s| format!("{s} ")).unwrap_or_default();
-                writeln!(
-                    nft,
-                    "        ct status dnat {src_prefix}{ip_kw} daddr {internal_ip} {proto_expr} counter accept comment \"nm:nat_fwd:{}\"",
-                    nat.id
-                )
-                .ok();
+            let proto_exprs = expand_port_forward_proto_exprs(*proto, target_port);
+            for proto_expr in &proto_exprs {
+                for src_clause in
+                    expand_nat_src_match(allowed_src, Some(ip_fam), &compiled_addr_groups)
+                {
+                    let src_prefix = src_clause.map(|s| format!("{s} ")).unwrap_or_default();
+                    writeln!(
+                        nft,
+                        "        ct status dnat {src_prefix}{ip_kw} daddr {internal_ip} {proto_expr} counter accept comment \"nm:nat_fwd:{}\"",
+                        nat.id
+                    )
+                    .ok();
+                }
             }
         }
     }
@@ -512,27 +558,24 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     // Coexistência com Docker: precisa rodar ANTES dos `jump zone_<slug>_fwd` para que
     // tráfego WAN/LAN → container publicado não caia no `drop` terminal da zona de origem
     // (a menos que o usuário configure explicitamente uma zona `ZoneRole::Container`).
+    // Wildcards (`br-*`) são emitidos em regras individuais pois nftables rejeita `*` em set anônimo.
     let has_container_zone = desired.zones.iter().any(|z| z.role == ZoneRole::Container);
     if ctx.target_meta.docker_detected && !has_container_zone {
-        writeln!(
-            nft,
-            "        iifname {{ \"docker0\", \"br-*\" }} accept comment \"nm:coexist:docker_in\""
-        )
-        .ok();
-        writeln!(
-            nft,
-            "        oifname {{ \"docker0\", \"br-*\" }} accept comment \"nm:coexist:docker_out\""
-        )
-        .ok();
-    }
-    for (_, slug, ifaces) in zones_by_id.values() {
-        if !ifaces.is_empty() {
+        let docker_ifaces = vec!["docker0".to_string(), "br-*".to_string()];
+        for iif in expand_ifname_clauses("iifname", &docker_ifaces) {
+            writeln!(nft, "        {iif} accept comment \"nm:coexist:docker_in\"").ok();
+        }
+        for oif in expand_ifname_clauses("oifname", &docker_ifaces) {
             writeln!(
                 nft,
-                "        iifname {} jump zone_{slug}_fwd",
-                format_string_set(ifaces)
+                "        {oif} accept comment \"nm:coexist:docker_out\""
             )
             .ok();
+        }
+    }
+    for (_, slug, ifaces) in zones_by_id.values() {
+        for iif in expand_ifname_clauses("iifname", ifaces) {
+            writeln!(nft, "        {iif} jump zone_{slug}_fwd").ok();
         }
     }
     if desired.defaults.forward == PolicyAction::Reject {
@@ -594,15 +637,10 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
         writeln!(nft, "        {line}").ok();
     }
     for (zone_id, (zone, slug, ifaces)) in &zones_by_id {
-        if (zone_out_rules.contains_key(zone_id) || zone.output != PolicyAction::Accept)
-            && !ifaces.is_empty()
-        {
-            writeln!(
-                nft,
-                "        oifname {} jump zone_{slug}_out",
-                format_string_set(ifaces)
-            )
-            .ok();
+        if zone_out_rules.contains_key(zone_id) || zone.output != PolicyAction::Accept {
+            for oif in expand_ifname_clauses("oifname", ifaces) {
+                writeln!(nft, "        {oif} jump zone_{slug}_out").ok();
+            }
         }
     }
     if desired.defaults.output == PolicyAction::Reject {
@@ -619,11 +657,12 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     let mut postrouting_lines = Vec::<String>::new();
 
     for (zone, slug, ifaces) in zones_by_id.values() {
-        if zone.masquerade && !ifaces.is_empty() {
-            postrouting_lines.push(format!(
-                "oifname {} masquerade comment \"nm:zone:{slug}:masquerade\"",
-                format_string_set(ifaces)
-            ));
+        if zone.masquerade {
+            for oif in expand_ifname_clauses("oifname", ifaces) {
+                postrouting_lines.push(format!(
+                    "{oif} masquerade comment \"nm:zone:{slug}:masquerade\""
+                ));
+            }
         }
     }
 
@@ -632,11 +671,13 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
     for nat in active_nats {
         compile_nat_rule(
             nat,
+            desired.defaults.ipv6_enabled,
             &zones_by_id,
             &compiled_addr_groups,
             &mut prerouting_lines,
             &mut postrouting_lines,
             &mut warnings,
+            &mut blockers,
         );
     }
 
@@ -704,12 +745,12 @@ pub fn compile_nftables(desired: &CanonicalRuleset, ctx: &CompileContext) -> App
 
 fn compile_address_group(
     group: &AddressGroup,
+    slug: &str,
     ctx: &CompileContext,
     set_blocks: &mut Vec<String>,
     warnings: &mut Vec<DriverDiagnostic>,
     blockers: &mut Vec<DriverDiagnostic>,
 ) -> CompiledAddressGroup {
-    let slug = sanitize_slug(&group.id, 24);
     let mut v4_elems = BTreeSet::<String>::new();
     let mut v6_elems = BTreeSet::<String>::new();
     let mut mac_elems = BTreeSet::<String>::new();
@@ -900,10 +941,10 @@ fn render_static_set(
 
 fn compile_service_group(
     group: &ServiceGroup,
+    slug: &str,
     set_blocks: &mut Vec<String>,
     blockers: &mut Vec<DriverDiagnostic>,
 ) -> CompiledServiceGroup {
-    let slug = sanitize_slug(&group.id, 24);
     let mut tcp_ports = BTreeSet::<String>::new();
     let mut udp_ports = BTreeSet::<String>::new();
     let mut extra_entries = Vec::new();
@@ -1023,13 +1064,8 @@ fn emit_management_guard(
         .collect();
     wg_ifaces.sort();
     wg_ifaces.dedup();
-    if !wg_ifaces.is_empty() {
-        writeln!(
-            nft,
-            "        iifname {} accept comment \"nm:guard:vpn_iface\"",
-            format_string_set(&wg_ifaces)
-        )
-        .ok();
+    for iif in expand_ifname_clauses("iifname", &wg_ifaces) {
+        writeln!(nft, "        {iif} accept comment \"nm:guard:vpn_iface\"").ok();
     }
 
     let ssh_expr = if ssh_ports.len() == 1 {
@@ -1114,13 +1150,8 @@ fn emit_management_guard(
                 .ok();
             }
         }
-        if !wg_ifaces.is_empty() {
-            writeln!(
-                nft,
-                "        oifname {} accept comment \"nm:guard:vpn_out\"",
-                format_string_set(&wg_ifaces)
-            )
-            .ok();
+        for oif in expand_ifname_clauses("oifname", &wg_ifaces) {
+            writeln!(nft, "        {oif} accept comment \"nm:guard:vpn_out\"").ok();
         }
     }
     writeln!(nft, "    }}").ok();
@@ -1201,6 +1232,7 @@ fn address_match_has_mac(
 #[allow(clippy::too_many_arguments)]
 fn compile_rule_statements(
     rule: &FirewallRule,
+    ipv6_enabled: bool,
     zones_by_id: &BTreeMap<String, (&FirewallZone, String, Vec<String>)>,
     addr_groups: &BTreeMap<String, CompiledAddressGroup>,
     svc_groups: &BTreeMap<String, CompiledServiceGroup>,
@@ -1210,14 +1242,20 @@ fn compile_rule_statements(
     warnings: &mut Vec<DriverDiagnostic>,
     blockers: &mut Vec<DriverDiagnostic>,
 ) -> Vec<String> {
-    let dest_iface_clause = if rule.direction == RuleDirection::Forward {
+    let dest_iface_clauses: Vec<Option<String>> = if rule.direction == RuleDirection::Forward {
         rule.dest_zone
             .as_deref()
             .and_then(|z| zones_by_id.get(z))
             .filter(|(_, _, ifaces)| !ifaces.is_empty())
-            .map(|(_, _, ifaces)| format!("oifname {}", format_string_set(ifaces)))
+            .map(|(_, _, ifaces)| {
+                expand_ifname_clauses("oifname", ifaces)
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![None])
     } else {
-        None
+        vec![None]
     };
 
     let src_clauses =
@@ -1237,6 +1275,89 @@ fn compile_rule_statements(
     }
     let sched_clause = rule.schedule.as_ref().map(format_schedule_expr);
     let rate_clause = rule.rate_limit.as_ref().map(format_rate_limit_expr);
+    let needs_tcp_reset = matches!(
+        rule.action,
+        RuleAction::Reject {
+            with: Some(RejectWith::TcpReset)
+        }
+    );
+
+    let mut prefixes = Vec::<Vec<String>>::new();
+    let mut tcp_reset_blocked = false;
+    for (src_fam, src_expr) in &src_clauses {
+        for (dst_fam, dst_expr) in &dst_clauses {
+            let Some(addr_fam) = merge_family(rule.family, *src_fam, *dst_fam) else {
+                continue;
+            };
+            for (svc_fam, svc_expr) in &svc_clauses {
+                let Some(merged_fam) = merge_two_families(addr_fam, *svc_fam) else {
+                    continue;
+                };
+                if !ipv6_enabled && merged_fam == IpFamily::Ipv6 {
+                    continue;
+                }
+                if needs_tcp_reset && !svc_expr_matches_tcp(svc_expr.as_deref()) {
+                    if !tcp_reset_blocked {
+                        tcp_reset_blocked = true;
+                        blockers.push(DriverDiagnostic {
+                            code: DriverDiagnosticCode::ManagementGuardViolation,
+                            severity: DiagnosticSeverity::Blocker,
+                            item_id: Some(rule.id.to_string()),
+                            field: Some("action".into()),
+                            message: format!(
+                                "Regra '{}' usa 'reject with tcp reset' sem filtro explícito de protocolo TCP.",
+                                rule.name
+                            ),
+                            fallback_behavior: None,
+                        });
+                    }
+                    continue;
+                }
+                let has_ip_family_expr = src_expr
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("ip ") || s.starts_with("ip6 "))
+                    || dst_expr
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("ip ") || s.starts_with("ip6 "))
+                    || svc_expr
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("ip ") || s.starts_with("ip6 "));
+
+                for dest_iface_clause in &dest_iface_clauses {
+                    let mut parts = Vec::<String>::new();
+                    if let Some(di) = dest_iface_clause {
+                        parts.push(di.clone());
+                    }
+                    if !has_ip_family_expr {
+                        let fam_p = family_meta_prefix(merged_fam);
+                        if !fam_p.is_empty() {
+                            parts.push(fam_p.trim().to_string());
+                        }
+                    }
+                    if let Some(s) = src_expr {
+                        parts.push(s.clone());
+                    }
+                    if let Some(d) = dst_expr {
+                        parts.push(d.clone());
+                    }
+                    if let Some(svc) = svc_expr {
+                        parts.push(svc.clone());
+                    }
+                    if let Some(ref sc) = sched_clause {
+                        parts.push(sc.clone());
+                    }
+                    if let Some(ref rl) = rate_clause {
+                        parts.push(rl.clone());
+                    }
+                    prefixes.push(parts);
+                }
+            }
+        }
+    }
+
+    if prefixes.is_empty() {
+        return Vec::new();
+    }
 
     let verdict_tail = if rule.log.enabled {
         // Subchain auxiliar garante que `limit rate` no log NUNCA anule o veredito `drop`/`reject`!
@@ -1292,44 +1413,13 @@ fn compile_rule_statements(
         )
     };
 
-    let mut out = Vec::new();
-    for (src_fam, src_expr) in &src_clauses {
-        for (dst_fam, dst_expr) in &dst_clauses {
-            let Some(merged_fam) = merge_family(rule.family, *src_fam, *dst_fam) else {
-                continue;
-            };
-            for svc_expr in &svc_clauses {
-                let mut parts = Vec::<String>::new();
-                if let Some(ref di) = dest_iface_clause {
-                    parts.push(di.clone());
-                }
-                if src_expr.is_none() && dst_expr.is_none() {
-                    let fam_p = family_meta_prefix(merged_fam);
-                    if !fam_p.is_empty() {
-                        parts.push(fam_p.trim().to_string());
-                    }
-                }
-                if let Some(s) = src_expr {
-                    parts.push(s.clone());
-                }
-                if let Some(d) = dst_expr {
-                    parts.push(d.clone());
-                }
-                if let Some(svc) = svc_expr {
-                    parts.push(svc.clone());
-                }
-                if let Some(ref sc) = sched_clause {
-                    parts.push(sc.clone());
-                }
-                if let Some(ref rl) = rate_clause {
-                    parts.push(rl.clone());
-                }
-                parts.push(verdict_tail.clone());
-                out.push(parts.join(" "));
-            }
-        }
-    }
-    out
+    prefixes
+        .into_iter()
+        .map(|mut parts| {
+            parts.push(verdict_tail.clone());
+            parts.join(" ")
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1560,10 +1650,10 @@ fn expand_service_match(
     groups: &BTreeMap<String, CompiledServiceGroup>,
     blockers: &mut Vec<DriverDiagnostic>,
     rule: &FirewallRule,
-) -> Vec<Option<String>> {
+) -> Vec<(IpFamily, Option<String>)> {
     let op = if m.negate { "!= " } else { "" };
     match &m.match_kind {
-        ServiceMatchKind::Any => vec![None],
+        ServiceMatchKind::Any => vec![(IpFamily::Any, None)],
         ServiceMatchKind::GroupRef { group_id } => {
             let Some(group) = groups.get(group_id) else {
                 blockers.push(DriverDiagnostic {
@@ -1581,10 +1671,10 @@ fn expand_service_match(
             };
             let mut res = Vec::new();
             if let Some(tcp) = &group.tcp_set {
-                res.push(Some(format!("tcp dport {op}@{tcp}")));
+                res.push((IpFamily::Any, Some(format!("tcp dport {op}@{tcp}"))));
             }
             if let Some(udp) = &group.udp_set {
-                res.push(Some(format!("udp dport {op}@{udp}")));
+                res.push((IpFamily::Any, Some(format!("udp dport {op}@{udp}"))));
             }
             for extra in &group.extra_entries {
                 res.push(format_service_entry(extra, op));
@@ -1606,7 +1696,7 @@ fn expand_service_match(
         }
         ServiceMatchKind::Inline { entries } => {
             if entries.is_empty() {
-                return vec![None];
+                return vec![(IpFamily::Any, None)];
             }
             let mut res = Vec::new();
             for entry in entries {
@@ -1655,65 +1745,90 @@ fn is_valid_icmp_type(raw: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn format_service_entry(entry: &ServiceEntry, op: &str) -> Option<String> {
+fn format_service_entry(entry: &ServiceEntry, op: &str) -> (IpFamily, Option<String>) {
     match entry.protocol {
-        Protocol::Any => None,
+        Protocol::Any => (IpFamily::Any, None),
         Protocol::Tcp => {
             if entry.ports.is_empty() {
-                Some(format!("meta l4proto {op}tcp"))
+                (IpFamily::Any, Some(format!("meta l4proto {op}tcp")))
             } else {
                 let ports: Vec<String> = entry.ports.iter().map(format_port_spec).collect();
-                Some(format!("tcp dport {op}{}", format_raw_set(&ports)))
+                (
+                    IpFamily::Any,
+                    Some(format!("tcp dport {op}{}", format_raw_set(&ports))),
+                )
             }
         }
         Protocol::Udp => {
             if entry.ports.is_empty() {
-                Some(format!("meta l4proto {op}udp"))
+                (IpFamily::Any, Some(format!("meta l4proto {op}udp")))
             } else {
                 let ports: Vec<String> = entry.ports.iter().map(format_port_spec).collect();
-                Some(format!("udp dport {op}{}", format_raw_set(&ports)))
+                (
+                    IpFamily::Any,
+                    Some(format!("udp dport {op}{}", format_raw_set(&ports))),
+                )
             }
         }
         Protocol::TcpUdp => {
             if entry.ports.is_empty() {
-                Some(format!("meta l4proto {op}{{ tcp, udp }}"))
+                (
+                    IpFamily::Any,
+                    Some(format!("meta l4proto {op}{{ tcp, udp }}")),
+                )
             } else {
                 let ports: Vec<String> = entry.ports.iter().map(format_port_spec).collect();
-                Some(format!(
-                    "meta l4proto {{ tcp, udp }} th dport {op}{}",
-                    format_raw_set(&ports)
-                ))
+                (
+                    IpFamily::Any,
+                    Some(format!(
+                        "meta l4proto {{ tcp, udp }} th dport {op}{}",
+                        format_raw_set(&ports)
+                    )),
+                )
             }
         }
         Protocol::Icmp => {
             if entry.icmp_types.is_empty() {
                 if op.is_empty() {
-                    Some("ip protocol icmp".into())
+                    (IpFamily::Ipv4, Some("ip protocol icmp".into()))
                 } else {
-                    Some(format!("meta l4proto {op}icmp"))
+                    (IpFamily::Ipv4, Some(format!("meta l4proto {op}icmp")))
                 }
             } else {
-                Some(format!(
-                    "ip protocol icmp icmp type {op}{}",
-                    format_raw_set(&entry.icmp_types)
-                ))
+                (
+                    IpFamily::Ipv4,
+                    Some(format!(
+                        "ip protocol icmp icmp type {op}{}",
+                        format_raw_set(&entry.icmp_types)
+                    )),
+                )
             }
         }
         Protocol::Icmpv6 => {
             if entry.icmp_types.is_empty() {
                 if op.is_empty() {
-                    Some("ip6 nexthdr ipv6-icmp".into())
+                    (IpFamily::Ipv6, Some("ip6 nexthdr ipv6-icmp".into()))
                 } else {
-                    Some(format!("meta l4proto {op}ipv6-icmp"))
+                    (IpFamily::Ipv6, Some(format!("meta l4proto {op}ipv6-icmp")))
                 }
             } else {
-                Some(format!(
-                    "ip6 nexthdr ipv6-icmp icmpv6 type {op}{}",
-                    format_raw_set(&entry.icmp_types)
-                ))
+                (
+                    IpFamily::Ipv6,
+                    Some(format!(
+                        "ip6 nexthdr ipv6-icmp icmpv6 type {op}{}",
+                        format_raw_set(&entry.icmp_types)
+                    )),
+                )
             }
         }
     }
+}
+
+fn svc_expr_matches_tcp(expr: Option<&str>) -> bool {
+    let Some(s) = expr else {
+        return false;
+    };
+    s.starts_with("tcp dport ") || s == "meta l4proto tcp"
 }
 
 fn parse_validated_dip(raw: Option<&str>, target_family: IpFamily) -> Option<String> {
@@ -1807,13 +1922,16 @@ fn expand_nat_src_match(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_nat_rule(
     nat: &NatRule,
+    ipv6_enabled: bool,
     zones_by_id: &BTreeMap<String, (&FirewallZone, String, Vec<String>)>,
     addr_groups: &BTreeMap<String, CompiledAddressGroup>,
     prerouting: &mut Vec<String>,
     postrouting: &mut Vec<String>,
     warnings: &mut Vec<DriverDiagnostic>,
+    blockers: &mut Vec<DriverDiagnostic>,
 ) {
     match &nat.nat {
         NatKind::PortForward {
@@ -1827,11 +1945,35 @@ fn compile_nat_rule(
             reflection,
             allowed_src,
         } => {
-            let iif_clause = zones_by_id
+            if !ipv6_enabled && matches!(internal_ip, IpAddr::V6(_)) {
+                return;
+            }
+            let proto_exprs = expand_port_forward_proto_exprs(*proto, external_port);
+            if proto_exprs.is_empty() {
+                blockers.push(DriverDiagnostic {
+                    code: DriverDiagnosticCode::ManagementGuardViolation,
+                    severity: DiagnosticSeverity::Blocker,
+                    item_id: Some(nat.id.to_string()),
+                    field: Some("proto".into()),
+                    message: format!(
+                        "PortForward '{}' exige protocolo TCP, UDP ou TCP+UDP (recebido {proto:?}).",
+                        nat.name
+                    ),
+                    fallback_behavior: None,
+                });
+                return;
+            }
+
+            let iif_clauses: Vec<String> = zones_by_id
                 .get(src_zone)
                 .filter(|(_, _, ifaces)| !ifaces.is_empty())
-                .map(|(_, _, ifaces)| format!("iifname {} ", format_string_set(ifaces)))
-                .unwrap_or_default();
+                .map(|(_, _, ifaces)| {
+                    expand_ifname_clauses("iifname", ifaces)
+                        .into_iter()
+                        .map(|c| format!("{c} "))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![String::new()]);
             let (ip_kw, ip_fam) = match internal_ip {
                 IpAddr::V4(_) => ("ip", IpFamily::Ipv4),
                 IpAddr::V6(_) => ("ip6", IpFamily::Ipv6),
@@ -1841,7 +1983,6 @@ fn compile_nat_rule(
                 .as_deref()
                 .map(|dip| format!("{ip_kw} daddr {dip} "))
                 .unwrap_or_default();
-            let proto_expr = format_proto_dport(*proto, external_port);
             let target = match internal_port {
                 Some(port_spec) => {
                     let p = format_port_spec(port_spec);
@@ -1853,12 +1994,16 @@ fn compile_nat_rule(
                 None => internal_ip.to_string(),
             };
             let counter_kw = if nat.counter_enabled { "counter " } else { "" };
-            for src_clause in expand_nat_src_match(allowed_src, Some(ip_fam), addr_groups) {
-                let src_prefix = src_clause.map(|s| format!("{s} ")).unwrap_or_default();
-                prerouting.push(format!(
-                    "{iif_clause}{src_prefix}{dip_clause}{proto_expr} {counter_kw}dnat {ip_kw} to {target} comment \"nm:nat:{}\"",
-                    nat.id
-                ));
+            for iif_clause in &iif_clauses {
+                for proto_expr in &proto_exprs {
+                    for src_clause in expand_nat_src_match(allowed_src, Some(ip_fam), addr_groups) {
+                        let src_prefix = src_clause.map(|s| format!("{s} ")).unwrap_or_default();
+                        prerouting.push(format!(
+                            "{iif_clause}{src_prefix}{dip_clause}{proto_expr} {counter_kw}dnat {ip_kw} to {target} comment \"nm:nat:{}\"",
+                            nat.id
+                        ));
+                    }
+                }
             }
 
             if *reflection {
@@ -1875,22 +2020,46 @@ fn compile_nat_rule(
                 });
                 if let Some(dz) = dest_zone.as_deref().and_then(|z| zones_by_id.get(z)) {
                     if !dz.2.is_empty() {
+                        let dz_iif_clauses = expand_ifname_clauses("iifname", &dz.2);
+                        let dz_oif_clauses = expand_ifname_clauses("oifname", &dz.2);
                         if let Some(dip) = validated_dip.as_deref() {
-                            prerouting.push(format!(
-                                "iifname {} {ip_kw} daddr {dip} {proto_expr} dnat {ip_kw} to {target} comment \"nm:nat_hairpin_dnat:{}\"",
-                                format_string_set(&dz.2),
-                                nat.id
-                            ));
+                            for iif in &dz_iif_clauses {
+                                for proto_expr in &proto_exprs {
+                                    prerouting.push(format!(
+                                        "{iif} {ip_kw} daddr {dip} {proto_expr} dnat {ip_kw} to {target} comment \"nm:nat_hairpin_dnat:{}\"",
+                                        nat.id
+                                    ));
+                                }
+                            }
                         }
-                        let dst_port_expr = format_proto_dport(
+                        let (v4_subs, v6_subs) = split_cidrs_by_family(&dz.0.subnets);
+                        let family_subs = match ip_fam {
+                            IpFamily::Ipv4 => &v4_subs,
+                            IpFamily::Ipv6 => &v6_subs,
+                            IpFamily::Any => &v4_subs,
+                        };
+                        let saddr_clause = if family_subs.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{ip_kw} saddr {} ", format_raw_set(family_subs))
+                        };
+                        let dst_proto_exprs = expand_port_forward_proto_exprs(
                             *proto,
                             internal_port.as_ref().unwrap_or(external_port),
                         );
-                        postrouting.push(format!(
-                            "oifname {} {ip_kw} daddr {internal_ip} {dst_port_expr} masquerade comment \"nm:nat_hairpin_snat:{}\"",
-                            format_string_set(&dz.2),
-                            nat.id
-                        ));
+                        // Escopa o masquerade de hairpin estritamente à origem interna
+                        // (`iifname` + `oifname` da zona interna e sub-redes quando declaradas),
+                        // preservando o IP real de clientes externos vindos da WAN.
+                        for iif in &dz_iif_clauses {
+                            for oif in &dz_oif_clauses {
+                                for dst_port_expr in &dst_proto_exprs {
+                                    postrouting.push(format!(
+                                        "{iif} {oif} {saddr_clause}{ip_kw} daddr {internal_ip} {dst_port_expr} masquerade comment \"nm:nat_hairpin_snat:{}\"",
+                                        nat.id
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1899,13 +2068,20 @@ fn compile_nat_rule(
             if let Some((_, _, ifaces)) = zones_by_id.get(out_zone) {
                 if !ifaces.is_empty() {
                     let counter_kw = if nat.counter_enabled { "counter " } else { "" };
-                    let oif = format_string_set(ifaces);
-                    for src_clause in expand_nat_src_match(src, None, addr_groups) {
-                        let src_prefix = src_clause.map(|s| format!("{s} ")).unwrap_or_default();
-                        postrouting.push(format!(
-                            "oifname {oif} {src_prefix}{counter_kw}masquerade comment \"nm:nat:{}\"",
-                            nat.id
-                        ));
+                    let target_fam = if ipv6_enabled {
+                        None
+                    } else {
+                        Some(IpFamily::Ipv4)
+                    };
+                    for oif in expand_ifname_clauses("oifname", ifaces) {
+                        for src_clause in expand_nat_src_match(src, target_fam, addr_groups) {
+                            let src_prefix =
+                                src_clause.map(|s| format!("{s} ")).unwrap_or_default();
+                            postrouting.push(format!(
+                                "{oif} {src_prefix}{counter_kw}masquerade comment \"nm:nat:{}\"",
+                                nat.id
+                            ));
+                        }
                     }
                 }
             }
@@ -1915,6 +2091,9 @@ fn compile_nat_rule(
             src,
             to_ip,
         } => {
+            if !ipv6_enabled && matches!(to_ip, IpAddr::V6(_)) {
+                return;
+            }
             if let Some((_, _, ifaces)) = zones_by_id.get(out_zone) {
                 if !ifaces.is_empty() {
                     let (ip_kw, ip_fam) = match to_ip {
@@ -1922,13 +2101,15 @@ fn compile_nat_rule(
                         IpAddr::V6(_) => ("ip6", IpFamily::Ipv6),
                     };
                     let counter_kw = if nat.counter_enabled { "counter " } else { "" };
-                    let oif = format_string_set(ifaces);
-                    for src_clause in expand_nat_src_match(src, Some(ip_fam), addr_groups) {
-                        let src_prefix = src_clause.map(|s| format!("{s} ")).unwrap_or_default();
-                        postrouting.push(format!(
-                            "oifname {oif} {src_prefix}{counter_kw}snat {ip_kw} to {to_ip} comment \"nm:nat:{}\"",
-                            nat.id
-                        ));
+                    for oif in expand_ifname_clauses("oifname", ifaces) {
+                        for src_clause in expand_nat_src_match(src, Some(ip_fam), addr_groups) {
+                            let src_prefix =
+                                src_clause.map(|s| format!("{s} ")).unwrap_or_default();
+                            postrouting.push(format!(
+                                "{oif} {src_prefix}{counter_kw}snat {ip_kw} to {to_ip} comment \"nm:nat:{}\"",
+                                nat.id
+                            ));
+                        }
                     }
                 }
             }
@@ -1936,16 +2117,16 @@ fn compile_nat_rule(
     }
 }
 
-fn merge_family(rule_fam: IpFamily, src_fam: IpFamily, dst_fam: IpFamily) -> Option<IpFamily> {
-    let mut current = rule_fam;
-    for next in [src_fam, dst_fam] {
-        current = match (current, next) {
-            (IpFamily::Any, other) | (other, IpFamily::Any) => other,
-            (a, b) if a == b => a,
-            _ => return None,
-        };
+fn merge_two_families(a: IpFamily, b: IpFamily) -> Option<IpFamily> {
+    match (a, b) {
+        (IpFamily::Any, other) | (other, IpFamily::Any) => Some(other),
+        (x, y) if x == y => Some(x),
+        _ => None,
     }
-    Some(current)
+}
+
+fn merge_family(rule_fam: IpFamily, src_fam: IpFamily, dst_fam: IpFamily) -> Option<IpFamily> {
+    merge_two_families(rule_fam, src_fam).and_then(|f| merge_two_families(f, dst_fam))
 }
 
 fn family_meta_prefix(family: IpFamily) -> &'static str {
@@ -1994,16 +2175,39 @@ fn format_port_spec(spec: &PortSpec) -> String {
     }
 }
 
-fn format_proto_dport(proto: Protocol, port: &PortSpec) -> String {
+fn expand_port_forward_proto_exprs(proto: Protocol, port: &PortSpec) -> Vec<String> {
     let p = format_port_spec(port);
     match proto {
-        Protocol::Tcp => format!("tcp dport {p}"),
-        Protocol::Udp => format!("udp dport {p}"),
-        Protocol::TcpUdp => format!("meta l4proto {{ tcp, udp }} th dport {p}"),
-        Protocol::Icmp => "ip protocol icmp".into(),
-        Protocol::Icmpv6 => "ip6 nexthdr ipv6-icmp".into(),
-        Protocol::Any => format!("th dport {p}"),
+        Protocol::Tcp => vec![format!("tcp dport {p}")],
+        Protocol::Udp => vec![format!("udp dport {p}")],
+        // `dnat to ip:port` exige protocolo de transporte específico (`tcp` ou `udp`),
+        // não `meta l4proto { tcp, udp } th dport ...`.
+        Protocol::TcpUdp => vec![format!("tcp dport {p}"), format!("udp dport {p}")],
+        Protocol::Icmp | Protocol::Icmpv6 | Protocol::Any => Vec::new(),
     }
+}
+
+/// Expande interfaces em cláusulas `iifname`/`oifname` válidas no `nftables`:
+/// interfaces exatas dividem um set anônimo `{ "eth0", "eth1" }`, enquanto
+/// wildcards (`*`) são emitidos em cláusulas individuais (`iifname "br-*"`).
+fn expand_ifname_clauses(kw: &str, ifaces: &[String]) -> Vec<String> {
+    let mut exact = Vec::new();
+    let mut wildcards = Vec::new();
+    for iface in ifaces {
+        if iface.contains('*') {
+            wildcards.push(iface.clone());
+        } else {
+            exact.push(iface.clone());
+        }
+    }
+    let mut out = Vec::new();
+    if !exact.is_empty() {
+        out.push(format!("{kw} {}", format_string_set(&exact)));
+    }
+    for wc in wildcards {
+        out.push(format!("{kw} \"{wc}\""));
+    }
+    out
 }
 
 fn format_string_set(items: &[String]) -> String {

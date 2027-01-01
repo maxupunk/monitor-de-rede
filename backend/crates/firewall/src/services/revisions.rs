@@ -270,6 +270,7 @@ pub async fn insert_revision(
 
     let txn = begin_write(db).await?;
     let target = firewall_targets::Entity::find_by_id(target_id)
+        .lock_exclusive()
         .one(&txn)
         .await?
         .ok_or_else(|| AppError::not_found("Alvo de firewall não encontrado."))?;

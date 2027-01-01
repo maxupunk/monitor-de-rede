@@ -151,19 +151,31 @@ pub fn observed_value(kind: ProblemKind, dataset: &AlertFacts) -> Option<String>
         ProblemKind::Vulnerability => number(fields::IMAGE_VULN_CRITICAL)
             .map(|count| format!("{count:.0} crítica(s)"))
             .or_else(|| number(fields::IMAGE_VULN_HIGH).map(|count| format!("{count:.0} alta(s)"))),
-        ProblemKind::FirewallThreat => number(fields::FIREWALL_SCAN_PORTS)
-            .map(|v| format!("{v:.0} portas"))
-            .or_else(|| {
-                number(fields::FIREWALL_BRUTE_ATTEMPTS).map(|v| format!("{v:.0} tentativas"))
-            })
-            .or_else(|| number(fields::FIREWALL_FLOOD_PPS).map(|v| format!("{v:.0} pps")))
-            .or_else(|| number(fields::FIREWALL_BASELINE_Z_SCORE).map(|z| format!("{z:+.1}σ")))
-            .or_else(|| number(fields::FIREWALL_EXPOSED_PORT).map(|p| format!("porta {p:.0}")))
-            .or_else(|| {
-                number(fields::FIREWALL_DRIFT_CHANGES).map(|c| format!("{c:.0} alteração(ões)"))
-            })
-            .or_else(|| number(fields::FIREWALL_BEACON_SCORE).map(|s| format!("score {s:.0}")))
-            .or_else(|| number(fields::FIREWALL_THREAT_SCORE).map(|s| format!("score {s:.0}"))),
+        ProblemKind::FirewallThreat => {
+            let format_score = |s: f64| {
+                if (0.0..=1.0).contains(&s) {
+                    format!("score {:.0}%", s * 100.0)
+                } else {
+                    format!("score {s:.0}")
+                }
+            };
+            number(fields::FIREWALL_SCAN_PORTS)
+                .map(|v| format!("{v:.0} portas"))
+                .or_else(|| {
+                    number(fields::FIREWALL_BRUTE_ATTEMPTS).map(|v| format!("{v:.0} tentativas"))
+                })
+                .or_else(|| number(fields::FIREWALL_FLOOD_PPS).map(|v| format!("{v:.0} pps")))
+                .or_else(|| {
+                    number(fields::FIREWALL_CONNTRACK_PCT).map(|pct| format!("{pct:.0}% conntrack"))
+                })
+                .or_else(|| number(fields::FIREWALL_BASELINE_Z_SCORE).map(|z| format!("{z:+.1}σ")))
+                .or_else(|| number(fields::FIREWALL_EXPOSED_PORT).map(|p| format!("porta {p:.0}")))
+                .or_else(|| {
+                    number(fields::FIREWALL_DRIFT_CHANGES).map(|c| format!("{c:.0} alteração(ões)"))
+                })
+                .or_else(|| number(fields::FIREWALL_BEACON_SCORE).map(format_score))
+                .or_else(|| number(fields::FIREWALL_THREAT_SCORE).map(format_score))
+        }
         ProblemKind::StatisticalAnomaly => number(fields::LATENCY_Z_SCORE)
             .map(|z| format!("{z:+.1}σ latência"))
             .or_else(|| number(fields::PACKET_LOSS_Z_SCORE).map(|z| format!("{z:+.1}σ perda")))
@@ -504,5 +516,24 @@ mod tests {
         assert_eq!(ProblemKind::DnsFailure.label(), "falha de DNS");
         assert_eq!(ProblemKind::InterfaceFlap.label(), "interface oscilando");
         assert_eq!(ProblemKind::VpnInstability.label(), "instabilidade VPN");
+    }
+
+    #[test]
+    fn valor_observado_de_firewall_formata_conntrack_e_scores_normalizados() {
+        let ct = dataset(&[(fields::FIREWALL_CONNTRACK_PCT, json!(95.0))]);
+        assert_eq!(
+            observed_value(ProblemKind::FirewallThreat, &ct).as_deref(),
+            Some("95% conntrack")
+        );
+        let beacon = dataset(&[(fields::FIREWALL_BEACON_SCORE, json!(0.85))]);
+        assert_eq!(
+            observed_value(ProblemKind::FirewallThreat, &beacon).as_deref(),
+            Some("score 85%")
+        );
+        let threat = dataset(&[(fields::FIREWALL_THREAT_SCORE, json!(0.92))]);
+        assert_eq!(
+            observed_value(ProblemKind::FirewallThreat, &threat).as_deref(),
+            Some("score 92%")
+        );
     }
 }

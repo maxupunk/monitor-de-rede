@@ -138,6 +138,11 @@ pub async fn create_quick_block(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    // Constrói o handle de transporte ANTES de inserir `status = "applying"`,
+    // evitando que erros de canal/agente indisponível deixem a linha presa em
+    // `"applying"` bloqueando novas tentativas com 409 permanente.
+    let handle = build_target_handle(ctx, &target, DeviceSshMode::Interactive)?;
+
     let inserted = {
         let txn = begin_write(&ctx.db).await?;
         let model = firewall_quick_blocks::ActiveModel {
@@ -161,7 +166,6 @@ pub async fn create_quick_block(
         model
     };
 
-    let handle = build_target_handle(ctx, &target, DeviceSshMode::Interactive)?;
     let entry = QuickBlockEntry {
         block_id: inserted.id,
         cidr: normalized_cidr,
@@ -265,6 +269,23 @@ pub async fn revoke_quick_block(
 ///
 /// Propaga erro de banco.
 pub async fn expire_due_quick_blocks(ctx: &AppContext, now: DateTime<Utc>) -> AppResult<usize> {
+    // Limpa linhas presas em `"applying"` há mais de 5 min (ex.: crash do processo
+    // durante `driver.quick_block`) para nunca travar o CIDR com 409 permanente.
+    let stale_applying_cutoff = (now - Duration::minutes(5)).fixed_offset();
+    let stale_applying = firewall_quick_blocks::Entity::find()
+        .filter(firewall_quick_blocks::Column::Status.eq("applying"))
+        .filter(firewall_quick_blocks::Column::CreatedAt.lte(stale_applying_cutoff))
+        .all(&ctx.db)
+        .await?;
+    for stuck in stale_applying {
+        if let Ok(txn) = begin_write(&ctx.db).await {
+            let mut active: firewall_quick_blocks::ActiveModel = stuck.into();
+            active.status = Set("failed".to_owned());
+            let _ = active.update(&txn).await;
+            let _ = txn.commit().await;
+        }
+    }
+
     let due = firewall_quick_blocks::Entity::find()
         .filter(firewall_quick_blocks::Column::Status.eq("active"))
         .filter(firewall_quick_blocks::Column::ExpiresAt.lte(now.fixed_offset()))

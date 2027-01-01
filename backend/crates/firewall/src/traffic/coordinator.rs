@@ -233,15 +233,18 @@ impl FirewallTrafficService {
             })
             .collect();
 
-        let rule_hits: Vec<RuleHitDelta> = sample
-            .rule_counters
-            .iter()
-            .map(|c| RuleHitDelta {
-                rule_id: c.rule_id.clone(),
-                delta_packets: c.packets,
-                delta_bytes: c.bytes,
-            })
-            .collect();
+        let rule_hits: Vec<RuleHitDelta> = self.memory.resolve_rule_hits(
+            target_id,
+            sample
+                .rule_counters
+                .iter()
+                .map(|c| RuleHitDelta {
+                    rule_id: c.rule_id.clone(),
+                    delta_packets: c.packets,
+                    delta_bytes: c.bytes,
+                })
+                .collect(),
+        );
 
         let usage_pct = if sample.conntrack_max > 0 {
             ((sample.conntrack_count as f64 / sample.conntrack_max as f64) * 100.0) as f32
@@ -323,15 +326,18 @@ impl FirewallTrafficService {
             conntrack_usage_pct: rollup.conntrack_usage_pct,
         };
 
-        let rule_hits: Vec<RuleHitDelta> = rollup
-            .rule_counters
-            .iter()
-            .map(|c| RuleHitDelta {
-                rule_id: c.rule_id.clone(),
-                delta_packets: c.packets,
-                delta_bytes: c.bytes,
-            })
-            .collect();
+        let rule_hits: Vec<RuleHitDelta> = self.memory.resolve_rule_hits(
+            target_id,
+            rollup
+                .rule_counters
+                .iter()
+                .map(|c| RuleHitDelta {
+                    rule_id: c.rule_id.clone(),
+                    delta_packets: c.packets,
+                    delta_bytes: c.bytes,
+                })
+                .collect(),
+        );
 
         store::save_traffic_1m(
             &ctx.db,

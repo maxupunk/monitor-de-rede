@@ -22,12 +22,15 @@ use super::types::ThreatKind;
 
 /// Teto de origens rastreadas por alvo na janela de varredura de portas.
 pub const MAX_SCAN_SOURCES_PER_TARGET: usize = 2_048;
+/// Teto global de origens rastreadas em `fleet_scan` (sweep horizontal multi-alvo).
+pub const MAX_FLEET_SCAN_SOURCES: usize = 4_096;
 /// Teto de pares `(src_ip, port)` por alvo na janela de força bruta.
 pub const MAX_BRUTE_KEYS_PER_TARGET: usize = 1_024;
 /// Teto global de tuplas de beaconing mantidas em memória.
 pub const MAX_BEACON_TUPLES: usize = 4_096;
 /// Tamanho do anel circular de timestamps por tupla de beaconing.
-pub const BEACON_RING_CAPACITY: usize = 24;
+/// 256 amostras permitem cobrir > 30 min mesmo para beacons rápidos de 10 s–60 s (T-07a).
+pub const BEACON_RING_CAPACITY: usize = 256;
 /// Teto de entradas no cache de baseline horária (TTL 1 h).
 pub const MAX_HOURLY_BASELINE_CACHE: usize = 2_048;
 /// TTL do cache de baseline horária e do conjunto GeoIP/ASN conhecidos.
@@ -127,11 +130,13 @@ pub struct RecentConfigLog {
     pub message: String,
 }
 
-/// Perfil histórico conhecido de países e ASNs por alvo (janela de 14 dias).
+/// Perfil histórico conhecido de países e ASNs por alvo (janela em memória com aquecimento).
 #[derive(Debug, Clone)]
 pub struct KnownGeoAsnEntry {
     pub countries: HashSet<String>,
     pub asns: HashSet<u32>,
+    /// Instante em que este perfil começou a ser observado em memória (anti-tempestade pós-restart).
+    pub started_at: Instant,
     pub fetched_at: Instant,
 }
 
@@ -215,8 +220,27 @@ impl ThreatDetectionMemory {
         }
         let cloned = state.clone();
 
-        // Atualiza rastreamento de sweep horizontal multi-alvo (janela 120 s).
+        // Atualiza rastreamento de sweep horizontal multi-alvo (janela 120 s)
+        // com poda e teto rígido de cardinalidade contra OOM sob SYN flood (T-06).
         let cutoff_120s = now - chrono::Duration::seconds(120);
+        if inner.fleet_scan.len() >= MAX_FLEET_SCAN_SOURCES
+            && !inner.fleet_scan.contains_key(&src_ip)
+        {
+            inner.fleet_scan.retain(|_, targets_map| {
+                targets_map.retain(|_, seen| *seen >= cutoff_120s);
+                !targets_map.is_empty()
+            });
+            if inner.fleet_scan.len() >= MAX_FLEET_SCAN_SOURCES {
+                if let Some(oldest_ip) = inner
+                    .fleet_scan
+                    .iter()
+                    .min_by_key(|(_, targets_map)| targets_map.values().copied().max())
+                    .map(|(ip, _)| *ip)
+                {
+                    inner.fleet_scan.remove(&oldest_ip);
+                }
+            }
+        }
         let fleet_entry = inner.fleet_scan.entry(src_ip).or_default();
         fleet_entry.retain(|_, seen| *seen >= cutoff_120s);
         fleet_entry.insert(target_id, now);
@@ -545,7 +569,8 @@ impl ThreatDetectionMemory {
             .insert((target_id, metric.to_owned(), is_weekend, hour), slot);
     }
 
-    /// Guarda o conjunto de países/ASNs vistos nos últimos 14 dias por alvo.
+    /// Guarda o conjunto de países/ASNs vistos por alvo, preservando `started_at`
+    /// para evitar re-aquecimento/tempestade de falsos positivos em janelas ociosas (T-09).
     pub fn put_known_geo_asn(
         &self,
         target_id: i64,
@@ -554,6 +579,10 @@ impl ThreatDetectionMemory {
         now: Instant,
     ) {
         let mut inner = self.lock();
+        let started_at = inner
+            .known_geo_asn_cache
+            .get(&target_id)
+            .map_or(now, |existing| existing.started_at);
         if inner.known_geo_asn_cache.len() >= 256
             && !inner.known_geo_asn_cache.contains_key(&target_id)
         {
@@ -571,22 +600,16 @@ impl ThreatDetectionMemory {
             KnownGeoAsnEntry {
                 countries,
                 asns,
+                started_at,
                 fetched_at: now,
             },
         );
     }
 
     #[must_use]
-    pub fn get_known_geo_asn(&self, target_id: i64, now: Instant) -> Option<KnownGeoAsnEntry> {
+    pub fn get_known_geo_asn(&self, target_id: i64, _now: Instant) -> Option<KnownGeoAsnEntry> {
         let inner = self.lock();
-        let entry = inner.known_geo_asn_cache.get(&target_id)?;
-        if now.saturating_duration_since(entry.fetched_at)
-            < Duration::from_secs(BASELINE_CACHE_TTL_SECS)
-        {
-            Some(entry.clone())
-        } else {
-            None
-        }
+        inner.known_geo_asn_cache.get(&target_id).cloned()
     }
 
     /// Aplica a guarda de colapso distribuído: até 10 alertas individuais
@@ -686,5 +709,19 @@ mod tests {
         // Após expirar o TTL (> 10 min), origens antigas saem e novo IP não fica preso em colapso.
         let later = now + chrono::Duration::seconds(DISTRIBUTED_COLLAPSE_TTL_SECS + 1);
         assert!(!mem.should_collapse_distributed(1, ThreatKind::PortScan, "45.33.1.99", later));
+    }
+
+    #[test]
+    fn t06_fleet_scan_respeita_teto_de_cardinalidade_e_expira_entradas() {
+        let mem = ThreatDetectionMemory::new();
+        let now = Utc::now();
+        for i in 0..(MAX_FLEET_SCAN_SOURCES as u32 + 250) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x2D_21_00_00 + i));
+            mem.record_scan_hit(1, ip, Some(22), false, now);
+        }
+        assert!(
+            mem.lock().fleet_scan.len() <= MAX_FLEET_SCAN_SOURCES,
+            "fleet_scan não pode ultrapassar MAX_FLEET_SCAN_SOURCES"
+        );
     }
 }

@@ -301,6 +301,55 @@ impl<const N: usize> From<[ToolGroup; N]> for ToolGroups {
 /// [`AiToolHandler`]: ela muda o que a sessão enxerga, não consulta nada.
 pub const LOAD_TOOLS: &str = "load_tools";
 
+/// Conjunto de áreas em que a sessão tem papel de administrador (ADR 019).
+///
+/// Diferente de [`AreaSet`] (que sempre contém `Area::Core`), aqui `Core` pode
+/// estar ausente — assim `ToolPolicy::with_access` impede que `Operator`/`Viewer`
+/// enxerguem ou executem ferramentas `admin_only()` mesmo no Núcleo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AdminAreas(u8);
+
+impl AdminAreas {
+    /// Administrador em todas as áreas (padrão antes de aplicar `with_access`).
+    pub const ALL: Self = Self(0b1111);
+    /// Nenhuma área com privilégio de administrador.
+    pub const NONE: Self = Self(0);
+
+    const fn bit(area: Area) -> u8 {
+        match area {
+            Area::Core => 1,
+            Area::Network => 1 << 1,
+            Area::Servers => 1 << 2,
+            Area::Vpn => 1 << 3,
+        }
+    }
+
+    #[must_use]
+    pub fn from_access(access: &AreaAccess) -> Self {
+        let bits = Area::ALL
+            .into_iter()
+            .filter(|area| access.role_in(*area) == Some(Role::Admin))
+            .fold(0u8, |acc, area| acc | Self::bit(area));
+        Self(bits)
+    }
+
+    #[must_use]
+    pub const fn contains(self, area: Area) -> bool {
+        self.0 & Self::bit(area) != 0
+    }
+
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+}
+
+impl Default for AdminAreas {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// Quais ferramentas a sessão pode usar e quais pedem confirmação.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ToolPolicy {
@@ -319,6 +368,9 @@ pub struct ToolPolicy {
     /// Áreas em que a sessão pode mudar algo (ADR 019): fora delas a IA só
     /// consulta — as ferramentas de ação daquela área não entram.
     pub writable: AreaSet,
+    /// Áreas em que a sessão tem privilégio de administrador (ADR 019):
+    /// ferramentas com `admin_only() == true` só entram se a área estiver aqui.
+    pub admin_areas: AdminAreas,
 }
 
 impl ToolPolicy {
@@ -333,6 +385,7 @@ impl ToolPolicy {
             container_actions: AiAutomationMode::Off,
             areas: AreaSet::ALL,
             writable: AreaSet::ALL,
+            admin_areas: AdminAreas::ALL,
         }
     }
 
@@ -348,6 +401,7 @@ impl ToolPolicy {
             container_actions: AiAutomationMode::Auto,
             areas: AreaSet::ALL,
             writable: AreaSet::ALL,
+            admin_areas: AdminAreas::ALL,
         }
     }
 
@@ -362,6 +416,7 @@ impl ToolPolicy {
             container_actions: settings.container_actions(),
             areas: AreaSet::ALL,
             writable: AreaSet::ALL,
+            admin_areas: AdminAreas::ALL,
         }
     }
 
@@ -383,10 +438,19 @@ impl ToolPolicy {
     pub fn with_access(self, access: &AreaAccess) -> Self {
         let mut policy = self.with_areas(self.areas.intersect(access.visible()));
         policy.writable = policy.writable.intersect(access.writable());
+        policy.admin_areas = policy
+            .admin_areas
+            .intersect(AdminAreas::from_access(access));
         if access.role_in(Area::Servers) != Some(Role::Admin) {
             policy.container_actions = AiAutomationMode::Off;
         }
         policy
+    }
+
+    /// A sessão possui papel de administrador na área dada?
+    #[must_use]
+    pub const fn admits_admin(self, area: Area) -> bool {
+        self.admin_areas.contains(area)
     }
 
     /// A ferramenta entra no catálogo desta sessão? A área precisa estar
@@ -880,6 +944,7 @@ impl ToolRegistry {
                 handler.enabled()
                     && policy.allows(handler.kind())
                     && policy.admits(handler.kind(), handler.area())
+                    && (!handler.admin_only() || policy.admits_admin(handler.area()))
             })
             .collect();
         Self { handlers, policy }

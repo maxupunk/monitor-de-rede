@@ -605,7 +605,7 @@ async fn fluxo_f2_completo_commit_confirm_trava_otimista_e_reconciliacao() {
         ApplyChangesInput {
             canonical: Some(disabled_guard_canonical.clone()),
             revision_id: None,
-            base_state_hash: "hash-aplicado-v3".into(),
+            base_state_hash: observed_hash.clone(),
             mode: Some("commit_confirm".into()),
             confirm_timeout_secs: Some(60),
             change_note: Some("Teste rollback".into()),
@@ -654,7 +654,7 @@ async fn fluxo_f2_completo_commit_confirm_trava_otimista_e_reconciliacao() {
         ApplyChangesInput {
             canonical: Some(disabled_guard_canonical),
             revision_id: None,
-            base_state_hash: "hash-aplicado-v3".into(),
+            base_state_hash: observed_hash.clone(),
             mode: Some("commit_confirm".into()),
             confirm_timeout_secs: Some(30),
             change_note: Some("Teste expiração".into()),
@@ -1142,6 +1142,7 @@ async fn http_rbac_admin_only_operador_so_plan_e_auditoria_gravada() {
 #[tokio::test]
 async fn ai_tool_quick_block_respeita_anti_lockout_e_auditoria() {
     let ctx = test_ctx().await;
+    let admin = seed_user(&ctx, "admin-ai-qb@test.local", "admin").await;
     let probe = seed_probe(&ctx, "debian-ai").await;
     let now = Utc::now();
 
@@ -1164,6 +1165,11 @@ async fn ai_tool_quick_block_respeita_anti_lockout_e_auditoria() {
     attach_fake_agent(&ctx, target.id, probe.id, FakeLinuxAgent::new("hash-ai"));
 
     let tool = ApplyFirewallQuickBlockTool;
+    let admin_actor = AuditActor {
+        user_id: Some(admin.id),
+        ip: None,
+        user_agent: None,
+    };
 
     // Loopback bloqueado pela trava anti-lockout (volta como erro legível para a IA)
     let rejected = run_handler(
@@ -1173,7 +1179,8 @@ async fn ai_tool_quick_block_respeita_anti_lockout_e_auditoria() {
             "target_id": target.id,
             "cidr": "127.0.0.1",
             "ttl_secs": 300
-        })),
+        }))
+        .with_actor(admin_actor.clone()),
     )
     .await
     .expect("tool call");
@@ -1181,7 +1188,7 @@ async fn ai_tool_quick_block_respeita_anti_lockout_e_auditoria() {
 
     // IP da própria sessão no AuditActor também é recusado pela trava anti-lockout
     let actor_with_ip = AuditActor {
-        user_id: None,
+        user_id: Some(admin.id),
         ip: Some("203.0.113.55".into()),
         user_agent: None,
     };
@@ -1211,7 +1218,8 @@ async fn ai_tool_quick_block_respeita_anti_lockout_e_auditoria() {
             "cidr": "198.51.100.88",
             "ttl_secs": 999999,
             "reason": "Brute force SSH"
-        })),
+        }))
+        .with_actor(admin_actor),
     )
     .await
     .expect("tool ok");

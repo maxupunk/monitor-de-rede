@@ -31,7 +31,7 @@ use crate::{
         AddressEntry, AddressGroup, AddressMatch, AddressMatchKind, CanonicalRuleset,
         DefaultPolicies, FirewallRule, FirewallZone, IpFamily, LogOptions, ManagementGuard,
         PolicyAction, PortSpec, Protocol, RejectWith, RuleAction, RuleDirection, RuleOrigin,
-        ServiceEntry, ServiceMatch, ServiceMatchKind, ZoneRole,
+        ServiceEntry, ServiceGroup, ServiceMatch, ServiceMatchKind, ZoneRole,
     },
 };
 
@@ -625,6 +625,46 @@ pub fn reconstruct_managed_canonical(
     }
     rs.address_groups = groups_by_id.into_values().collect();
 
+    // Reconstrói grupos de serviço a partir de sets `nm_svc_*`.
+    let mut svc_groups_by_id: BTreeMap<String, ServiceGroup> = BTreeMap::new();
+    for set in &doc.sets {
+        if set.family != "inet" || set.table != "netmonitor_fw" {
+            continue;
+        }
+        let Some(rest) = set.name.strip_prefix("nm_svc_") else {
+            continue;
+        };
+        let (group_id, protocol) = if let Some(id) = rest.strip_suffix("_tcp") {
+            (id.to_string(), Protocol::Tcp)
+        } else if let Some(id) = rest.strip_suffix("_udp") {
+            (id.to_string(), Protocol::Udp)
+        } else {
+            continue;
+        };
+        let ports: Vec<PortSpec> = set
+            .elements
+            .iter()
+            .filter_map(|e| parse_port_spec_str(e))
+            .collect();
+        if ports.is_empty() {
+            continue;
+        }
+        let entry = svc_groups_by_id
+            .entry(group_id.clone())
+            .or_insert_with(|| ServiceGroup {
+                id: group_id.clone(),
+                name: group_id,
+                description: None,
+                entries: Vec::new(),
+            });
+        entry.entries.push(ServiceEntry {
+            protocol,
+            ports,
+            icmp_types: Vec::new(),
+        });
+    }
+    rs.service_groups = svc_groups_by_id.into_values().collect();
+
     // Reconstrói zonas a partir das subchains `zone_<slug>_in`.
     let mut zones_by_id: BTreeMap<String, FirewallZone> = BTreeMap::new();
     for ch in &managed_chains {
@@ -676,6 +716,12 @@ pub fn reconstruct_managed_canonical(
     rs.zones = zones_by_id.into_values().collect();
 
     // Reconstrói regras do usuário marcadas com `comment "nm:<uuid>"`.
+    let sets_by_name: BTreeMap<&str, &[String]> = doc
+        .sets
+        .iter()
+        .filter(|s| s.family == "inet" && s.table == "netmonitor_fw")
+        .map(|s| (s.name.as_str(), s.elements.as_slice()))
+        .collect();
     let mut priority_counter = 100i32;
     for rule in &doc.rules {
         if rule.family != "inet" || rule.table != "netmonitor_fw" {
@@ -690,7 +736,8 @@ pub fn reconstruct_managed_canonical(
         let Ok(uuid) = Uuid::parse_str(raw_id) else {
             continue;
         };
-        if let Some(canonical_rule) = translate_nft_rule_to_canonical(rule, uuid, priority_counter)
+        if let Ok(canonical_rule) =
+            translate_nft_rule_with_reason(rule, uuid, priority_counter, Some(&sets_by_name))
         {
             priority_counter += 10;
             rs.rules.push(canonical_rule);
@@ -709,41 +756,311 @@ pub fn reconstruct_managed_canonical(
     rs
 }
 
-/// Traduz uma regra `nft` individual para [`FirewallRule`] (usada na reconstrução e importação).
+/// Traduz uma regra `nft` individual para [`FirewallRule`] de forma fail-closed:
+/// qualquer expressão ou predicado não modelado retorna `None` em vez de ser
+/// descartado silenciosamente (prevenindo fail-open para `ACCEPT ANY`).
 #[must_use]
 pub fn translate_nft_rule_to_canonical(
     rule: &ParsedNftRule,
     id: Uuid,
     priority: i32,
 ) -> Option<FirewallRule> {
-    let action = extract_rule_action(&rule.expr)?;
+    translate_nft_rule_with_reason(rule, id, priority, None).ok()
+}
+
+/// Versão detalhada de [`translate_nft_rule_to_canonical`] que retorna o motivo
+/// exato quando algum predicado/expressão não pode ser traduzido sem perda semântica.
+pub(crate) fn translate_nft_rule_with_reason(
+    rule: &ParsedNftRule,
+    id: Uuid,
+    priority: i32,
+    sets_by_name: Option<&BTreeMap<&str, &[String]>>,
+) -> Result<FirewallRule, String> {
+    let Some(action) = extract_rule_action(&rule.expr) else {
+        return Err("Regra sem veredito canônico direto (ex.: salto interno ou retorno).".into());
+    };
     let (direction, src_zone, dest_zone) = infer_direction_and_zones(&rule.chain);
-    let src = extract_addr_match(&rule.expr, "saddr");
-    let dest = extract_addr_match(&rule.expr, "daddr");
-    let service = extract_service_match(&rule.expr);
-    let log = extract_log_options(&rule.expr);
-    let counter_enabled = rule
-        .expr
-        .iter()
-        .any(|e| e.as_object().is_some_and(|o| o.contains_key("counter")));
+    let mut family = match rule.family.as_str() {
+        "ip" => IpFamily::Ipv4,
+        "ip6" => IpFamily::Ipv6,
+        _ => IpFamily::Any,
+    };
+
+    let mut src: Option<AddressMatch> = None;
+    let mut dest: Option<AddressMatch> = None;
+    let mut service_group_ref: Option<(String, bool)> = None;
+    let mut service_entries: Vec<ServiceEntry> = Vec::new();
+    let mut service_negate: Option<bool> = None;
+    let mut l4proto_hint: Option<(Protocol, bool)> = None;
+    let mut icmp_types_hint: Option<(Protocol, Vec<String>, bool)> = None;
+    let mut log = LogOptions::default();
+    let mut counter_enabled = false;
+
+    for expr in &rule.expr {
+        let Some(obj) = expr.as_object() else {
+            return Err("Expressão nftables em formato inesperado.".into());
+        };
+        if obj.contains_key("accept") || obj.contains_key("drop") || obj.contains_key("reject") {
+            continue;
+        }
+        if obj.contains_key("counter") {
+            counter_enabled = true;
+            continue;
+        }
+        if let Some(log_obj) = obj.get("log").and_then(Value::as_object) {
+            log = LogOptions {
+                enabled: true,
+                prefix: log_obj
+                    .get("prefix")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                rate_limit_per_min: None,
+            };
+            continue;
+        }
+        let Some(m) = obj.get("match").and_then(Value::as_object) else {
+            let key = obj
+                .keys()
+                .next()
+                .map(String::as_str)
+                .unwrap_or("desconhecida");
+            return Err(format!(
+                "Expressão nftables '{key}' não é modelada na importação canônica."
+            ));
+        };
+
+        let op = m.get("op").and_then(Value::as_str).unwrap_or_default();
+        let negate = match op {
+            "==" | "in" => false,
+            "!=" => true,
+            other => {
+                return Err(format!(
+                    "Operador nftables '{other}' não suportado na tradução canônica."
+                ));
+            }
+        };
+        let Some(left) = m.get("left").and_then(Value::as_object) else {
+            return Err("Predicado nftables sem operando esquerdo suportado.".into());
+        };
+        let Some(right) = m.get("right") else {
+            return Err("Predicado nftables sem operando direito.".into());
+        };
+
+        if let Some(payload) = left.get("payload").and_then(Value::as_object) {
+            let proto = payload.get("protocol").and_then(Value::as_str);
+            let field = payload.get("field").and_then(Value::as_str);
+            match (proto, field) {
+                (Some(p @ ("ip" | "ip6")), Some(f @ ("saddr" | "daddr"))) => {
+                    let inferred = if p == "ip" {
+                        IpFamily::Ipv4
+                    } else {
+                        IpFamily::Ipv6
+                    };
+                    family = merge_observed_family(family, inferred)?;
+                    let parsed = parse_addr_match_right(right, negate)?;
+                    let slot = if f == "saddr" { &mut src } else { &mut dest };
+                    if slot.is_some() {
+                        return Err(format!(
+                            "Múltiplos predicados '{p} {f}' na mesma regra não podem ser mesclados sem perda."
+                        ));
+                    }
+                    *slot = Some(parsed);
+                }
+                (Some(p @ ("tcp" | "udp" | "th")), Some("dport")) => {
+                    let protocol = match p {
+                        "tcp" => Protocol::Tcp,
+                        "udp" => Protocol::Udp,
+                        _ => Protocol::TcpUdp,
+                    };
+                    if let Some(prev_neg) = service_negate {
+                        if prev_neg != negate {
+                            return Err(
+                                "Predicados de serviço com negações conflitantes na mesma regra."
+                                    .into(),
+                            );
+                        }
+                    }
+                    service_negate = Some(negate);
+
+                    if let Some(set_ref) = right.as_str().and_then(|s| s.strip_prefix('@')) {
+                        if let Some(group_id) = extract_service_group_id(set_ref) {
+                            if service_group_ref.is_some() || !service_entries.is_empty() {
+                                return Err(
+                                    "Múltiplos seletores de porta/grupo na mesma regra.".into()
+                                );
+                            }
+                            service_group_ref = Some((group_id, negate));
+                        } else if let Some(elems) = sets_by_name.and_then(|m| m.get(set_ref)) {
+                            let ports: Vec<PortSpec> = elems
+                                .iter()
+                                .filter_map(|e| parse_port_spec_str(e))
+                                .collect();
+                            if ports.is_empty() {
+                                return Err(format!(
+                                    "Set de portas '@{set_ref}' sem portas decodificáveis."
+                                ));
+                            }
+                            service_entries.push(ServiceEntry {
+                                protocol,
+                                ports,
+                                icmp_types: Vec::new(),
+                            });
+                        } else {
+                            return Err(format!(
+                                "Referência a set de portas '@{set_ref}' não resolvida."
+                            ));
+                        }
+                    } else {
+                        let ports = extract_ports_from_value(right);
+                        if ports.is_empty() {
+                            return Err("Predicado de porta destino sem portas válidas.".into());
+                        }
+                        service_entries.push(ServiceEntry {
+                            protocol,
+                            ports,
+                            icmp_types: Vec::new(),
+                        });
+                    }
+                }
+                (Some("ip"), Some("protocol")) => {
+                    family = merge_observed_family(family, IpFamily::Ipv4)?;
+                    let mapped = parse_l4_protocol_value(right)?;
+                    if !matches!(mapped, Protocol::Tcp | Protocol::Udp | Protocol::Icmp) {
+                        return Err(format!(
+                            "Protocolo IP '{right}' não suportado no modelo canônico."
+                        ));
+                    }
+                    l4proto_hint = Some((mapped, negate));
+                }
+                (Some("ip6"), Some("nexthdr")) => {
+                    family = merge_observed_family(family, IpFamily::Ipv6)?;
+                    let mapped = parse_l4_protocol_value(right)?;
+                    if !matches!(mapped, Protocol::Tcp | Protocol::Udp | Protocol::Icmpv6) {
+                        return Err(format!(
+                            "Next-header IPv6 '{right}' não suportado no modelo canônico."
+                        ));
+                    }
+                    l4proto_hint = Some((mapped, negate));
+                }
+                (Some(p @ ("icmp" | "icmpv6")), Some("type")) => {
+                    let (proto_enum, fam) = if p == "icmp" {
+                        (Protocol::Icmp, IpFamily::Ipv4)
+                    } else {
+                        (Protocol::Icmpv6, IpFamily::Ipv6)
+                    };
+                    family = merge_observed_family(family, fam)?;
+                    let types = extract_icmp_types_from_value(right)?;
+                    icmp_types_hint = Some((proto_enum, types, negate));
+                }
+                _ => {
+                    return Err(format!(
+                        "Predicado payload '{}.{}' não é modelado na importação canônica.",
+                        proto.unwrap_or("?"),
+                        field.unwrap_or("?")
+                    ));
+                }
+            }
+        } else if let Some(meta) = left.get("meta").and_then(Value::as_object) {
+            let key = meta.get("key").and_then(Value::as_str).unwrap_or_default();
+            match key {
+                "nfproto" if !negate => match right.as_str() {
+                    Some("ipv4") => family = merge_observed_family(family, IpFamily::Ipv4)?,
+                    Some("ipv6") => family = merge_observed_family(family, IpFamily::Ipv6)?,
+                    _ => {
+                        return Err(format!("Valor inválido para meta nfproto: {right}"));
+                    }
+                },
+                "l4proto" => {
+                    let mapped = parse_l4_protocol_value(right)?;
+                    l4proto_hint = Some((mapped, negate));
+                }
+                other => {
+                    return Err(format!(
+                        "Predicado 'meta {other}' não é modelado na importação canônica."
+                    ));
+                }
+            }
+        } else {
+            let left_kind = left
+                .keys()
+                .next()
+                .map(String::as_str)
+                .unwrap_or("desconhecido");
+            return Err(format!(
+                "Predicado nftables '{left_kind}' não é modelado na importação canônica."
+            ));
+        }
+    }
+
+    let service = if let Some((group_id, neg)) = service_group_ref {
+        ServiceMatch {
+            match_kind: ServiceMatchKind::GroupRef { group_id },
+            negate: neg,
+        }
+    } else if let Some((proto_enum, types, neg)) = icmp_types_hint {
+        if let Some(prev_neg) = service_negate {
+            if prev_neg != neg {
+                return Err("Predicados ICMP com negações conflitantes.".into());
+            }
+        }
+        service_entries.push(ServiceEntry {
+            protocol: proto_enum,
+            ports: Vec::new(),
+            icmp_types: types,
+        });
+        ServiceMatch {
+            match_kind: ServiceMatchKind::Inline {
+                entries: service_entries,
+            },
+            negate: neg,
+        }
+    } else if !service_entries.is_empty() {
+        // Se houve `meta l4proto` junto de `dport` (ex.: `meta l4proto { tcp, udp } th dport 80`),
+        // garante que não havia conflito de negação.
+        let neg = service_negate.unwrap_or(false);
+        if let Some((_, l4_neg)) = l4proto_hint {
+            if l4_neg && !neg {
+                return Err("Negação em meta l4proto combinada com dport não suportada.".into());
+            }
+        }
+        ServiceMatch {
+            match_kind: ServiceMatchKind::Inline {
+                entries: service_entries,
+            },
+            negate: neg,
+        }
+    } else if let Some((proto_enum, neg)) = l4proto_hint {
+        ServiceMatch {
+            match_kind: ServiceMatchKind::Inline {
+                entries: vec![ServiceEntry {
+                    protocol: proto_enum,
+                    ports: Vec::new(),
+                    icmp_types: Vec::new(),
+                }],
+            },
+            negate: neg,
+        }
+    } else {
+        ServiceMatch::default()
+    };
 
     let name = rule
         .comment
         .clone()
         .unwrap_or_else(|| format!("Regra importada ({})", rule.chain));
 
-    Some(FirewallRule {
+    Ok(FirewallRule {
         id,
         name,
         description: None,
         enabled: true,
         priority,
         direction,
-        family: infer_family_from_expr(&rule.expr, &rule.family),
+        family,
         src_zone,
         dest_zone,
-        src,
-        dest,
+        src: src.unwrap_or_default(),
+        dest: dest.unwrap_or_default(),
         service,
         action,
         rate_limit: None,
@@ -753,6 +1070,124 @@ pub fn translate_nft_rule_to_canonical(
         origin: RuleOrigin::Imported,
         counter_enabled,
     })
+}
+
+fn merge_observed_family(current: IpFamily, next: IpFamily) -> Result<IpFamily, String> {
+    match (current, next) {
+        (IpFamily::Any, other) | (other, IpFamily::Any) => Ok(other),
+        (a, b) if a == b => Ok(a),
+        _ => Err("Regra com famílias IP conflitantes.".into()),
+    }
+}
+
+fn parse_addr_match_right(right: &Value, negate: bool) -> Result<AddressMatch, String> {
+    if let Some(set_ref) = right.as_str().and_then(|s| s.strip_prefix('@')) {
+        let stripped = set_ref.strip_prefix("nm_grp_").unwrap_or(set_ref);
+        let group_id = stripped
+            .strip_suffix("_v4")
+            .or_else(|| stripped.strip_suffix("_v6"))
+            .or_else(|| stripped.strip_suffix("_mac"))
+            .unwrap_or(stripped)
+            .to_string();
+        return Ok(AddressMatch {
+            match_kind: AddressMatchKind::GroupRef { group_id },
+            negate,
+        });
+    }
+    let entries = extract_address_entries_from_value(right);
+    if entries.is_empty() {
+        return Err(format!(
+            "Operando de endereço '{right}' não pôde ser convertido sem perda."
+        ));
+    }
+    Ok(AddressMatch {
+        match_kind: AddressMatchKind::Inline { entries },
+        negate,
+    })
+}
+
+fn extract_service_group_id(set_ref: &str) -> Option<String> {
+    let rest = set_ref.strip_prefix("nm_svc_")?;
+    let id = rest
+        .strip_suffix("_tcp")
+        .or_else(|| rest.strip_suffix("_udp"))
+        .unwrap_or(rest);
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn parse_l4_protocol_value(right: &Value) -> Result<Protocol, String> {
+    if let Some(s) = right.as_str() {
+        return match s {
+            "tcp" => Ok(Protocol::Tcp),
+            "udp" => Ok(Protocol::Udp),
+            "icmp" => Ok(Protocol::Icmp),
+            "ipv6-icmp" | "icmpv6" => Ok(Protocol::Icmpv6),
+            other => Err(format!(
+                "Protocolo L4 '{other}' não possui equivalente no modelo canônico."
+            )),
+        };
+    }
+    if let Some(items) = right.get("set").and_then(Value::as_array) {
+        let mut has_tcp = false;
+        let mut has_udp = false;
+        for item in items {
+            match item.as_str() {
+                Some("tcp") => has_tcp = true,
+                Some("udp") => has_udp = true,
+                _ => {
+                    return Err(format!(
+                        "Conjunto de protocolos L4 '{right}' contém protocolo não modelado."
+                    ));
+                }
+            }
+        }
+        if has_tcp && has_udp {
+            return Ok(Protocol::TcpUdp);
+        }
+        if has_tcp {
+            return Ok(Protocol::Tcp);
+        }
+        if has_udp {
+            return Ok(Protocol::Udp);
+        }
+    }
+    Err(format!("Protocolo L4 '{right}' não suportado."))
+}
+
+fn extract_icmp_types_from_value(right: &Value) -> Result<Vec<String>, String> {
+    if let Some(s) = right.as_str() {
+        return Ok(vec![s.to_string()]);
+    }
+    if let Some(items) = right.get("set").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for item in items {
+            let Some(s) = item.as_str() else {
+                return Err(format!("Tipo ICMP '{item}' não suportado."));
+            };
+            out.push(s.to_string());
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+    Err(format!("Predicado de tipo ICMP '{right}' não suportado."))
+}
+
+fn parse_port_spec_str(raw: &str) -> Option<PortSpec> {
+    let trimmed = raw.trim();
+    if let Ok(port) = trimmed.parse::<u16>() {
+        return Some(PortSpec::Single { port });
+    }
+    if let Some((a, b)) = trimmed.split_once('-') {
+        if let (Ok(start), Ok(end)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+            return Some(PortSpec::Range { start, end });
+        }
+    }
+    None
 }
 
 pub(crate) fn extract_rule_action(exprs: &[Value]) -> Option<RuleAction> {
@@ -812,126 +1247,6 @@ fn infer_direction_and_zones(chain: &str) -> (RuleDirection, Option<String>, Opt
     } else {
         (RuleDirection::Input, None, None)
     }
-}
-
-fn infer_family_from_expr(exprs: &[Value], table_family: &str) -> IpFamily {
-    if table_family == "ip" {
-        return IpFamily::Ipv4;
-    }
-    if table_family == "ip6" {
-        return IpFamily::Ipv6;
-    }
-    for expr in exprs {
-        if let Some(m) = expr.get("match").and_then(Value::as_object) {
-            if let Some(payload) = m.get("left").and_then(|l| l.get("payload")) {
-                match payload.get("protocol").and_then(Value::as_str) {
-                    Some("ip" | "icmp") => return IpFamily::Ipv4,
-                    Some("ip6" | "icmpv6") => return IpFamily::Ipv6,
-                    _ => {}
-                }
-            }
-        }
-    }
-    IpFamily::Any
-}
-
-fn extract_addr_match(exprs: &[Value], field: &str) -> AddressMatch {
-    for expr in exprs {
-        let Some(m) = expr.get("match").and_then(Value::as_object) else {
-            continue;
-        };
-        let Some(payload) = m.get("left").and_then(|l| l.get("payload")) else {
-            continue;
-        };
-        let proto = payload.get("protocol").and_then(Value::as_str);
-        let pfield = payload.get("field").and_then(Value::as_str);
-        if !matches!(proto, Some("ip" | "ip6")) || pfield != Some(field) {
-            continue;
-        }
-        let negate = m.get("op").and_then(Value::as_str) == Some("!=");
-        let Some(right) = m.get("right") else {
-            continue;
-        };
-        if let Some(set_ref) = right.as_str().and_then(|s| s.strip_prefix('@')) {
-            let group_id = set_ref
-                .strip_prefix("nm_grp_")
-                .unwrap_or(set_ref)
-                .strip_suffix("_v4")
-                .or_else(|| {
-                    set_ref
-                        .strip_prefix("nm_grp_")
-                        .unwrap_or(set_ref)
-                        .strip_suffix("_v6")
-                })
-                .unwrap_or(set_ref)
-                .to_string();
-            return AddressMatch {
-                match_kind: AddressMatchKind::GroupRef { group_id },
-                negate,
-            };
-        }
-        let entries = extract_address_entries_from_value(right);
-        if !entries.is_empty() {
-            return AddressMatch {
-                match_kind: AddressMatchKind::Inline { entries },
-                negate,
-            };
-        }
-    }
-    AddressMatch::default()
-}
-
-fn extract_service_match(exprs: &[Value]) -> ServiceMatch {
-    let mut entries = Vec::new();
-    for expr in exprs {
-        let Some(m) = expr.get("match").and_then(Value::as_object) else {
-            continue;
-        };
-        let Some(payload) = m.get("left").and_then(|l| l.get("payload")) else {
-            continue;
-        };
-        let proto = payload.get("protocol").and_then(Value::as_str);
-        let field = payload.get("field").and_then(Value::as_str);
-        if field == Some("dport") {
-            let protocol = match proto {
-                Some("tcp") => Protocol::Tcp,
-                Some("udp") => Protocol::Udp,
-                Some("th") => Protocol::TcpUdp,
-                _ => continue,
-            };
-            if let Some(right) = m.get("right") {
-                let ports = extract_ports_from_value(right);
-                if !ports.is_empty() {
-                    entries.push(ServiceEntry {
-                        protocol,
-                        ports,
-                        icmp_types: Vec::new(),
-                    });
-                }
-            }
-        }
-    }
-    if entries.is_empty() {
-        ServiceMatch::default()
-    } else {
-        ServiceMatch {
-            match_kind: ServiceMatchKind::Inline { entries },
-            negate: false,
-        }
-    }
-}
-
-fn extract_log_options(exprs: &[Value]) -> LogOptions {
-    for expr in exprs {
-        if let Some(log) = expr.get("log").and_then(Value::as_object) {
-            return LogOptions {
-                enabled: true,
-                prefix: log.get("prefix").and_then(Value::as_str).map(String::from),
-                rate_limit_per_min: None,
-            };
-        }
-    }
-    LogOptions::default()
 }
 
 fn extract_accepted_dports(
@@ -1015,10 +1330,24 @@ fn extract_address_entries_from_value(value: &Value) -> Vec<AddressEntry> {
             }];
         }
     }
+    if let Some(range) = value.get("range").and_then(Value::as_array) {
+        if range.len() == 2 {
+            if let (Some(Ok(start)), Some(Ok(end))) = (
+                range[0].as_str().map(str::parse::<IpAddr>),
+                range[1].as_str().map(str::parse::<IpAddr>),
+            ) {
+                return vec![AddressEntry::Range { start, end }];
+            }
+        }
+    }
     if let Some(set_items) = value.get("set").and_then(Value::as_array) {
         let mut out = Vec::new();
         for item in set_items {
-            out.extend(extract_address_entries_from_value(item));
+            let parsed = extract_address_entries_from_value(item);
+            if parsed.is_empty() {
+                return Vec::new();
+            }
+            out.extend(parsed);
         }
         return out;
     }

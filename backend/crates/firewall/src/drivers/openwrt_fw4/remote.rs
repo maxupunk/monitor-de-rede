@@ -755,6 +755,16 @@ fn build_apply_command_with_file_guard(
         "touch {LOADFILE_DIR}/fw-qb-in-v4.txt {LOADFILE_DIR}/fw-qb-in-v6.txt \
          {LOADFILE_DIR}/fw-qb-out-v4.txt {LOADFILE_DIR}/fw-qb-out-v6.txt\n"
     ));
+    // Backup local antes de tocar em `/etc/netmonitor/sets` ou `/etc/config/firewall`.
+    script.push_str(&format!("cp /etc/config/firewall {tx_dir}/firewall.bak\n"));
+    let has_sets_backup = !validated_loadfiles.is_empty();
+    if has_sets_backup {
+        script.push_str(&format!(
+            "mkdir -p {tx_dir}/sets.bak\n\
+             if [ -d {SETS_LOADFILE_DIR} ]; then cp -r {SETS_LOADFILE_DIR}/. {tx_dir}/sets.bak/ 2>/dev/null || true; fi\n"
+        ));
+    }
+
     for (path, content) in validated_loadfiles {
         let safe_path = escape_uci(&path);
         script.push_str(&format!(
@@ -763,29 +773,35 @@ fn build_apply_command_with_file_guard(
         ));
     }
 
-    // Backup local antes de commitar.
-    script.push_str(&format!("cp /etc/config/firewall {tx_dir}/firewall.bak\n"));
+    let restore_sets_snippet = if has_sets_backup {
+        format!(
+            "if [ -d {tx_dir}/sets.bak ]; then rm -rf {SETS_LOADFILE_DIR} && mkdir -p {SETS_LOADFILE_DIR} && cp -r {tx_dir}/sets.bak/. {SETS_LOADFILE_DIR}/ 2>/dev/null || true; fi; "
+        )
+    } else {
+        String::new()
+    };
 
     // Aplica em staging primeiro e roda `fw4 check` antes de tocar em `/etc/config/firewall`.
     script.push_str(&format!(
         "uci batch <<'{UCI_HEREDOC_MARKER}'\n{safe_batch}{UCI_HEREDOC_MARKER}\n\
-         if ! fw4 check; then uci revert firewall; exit 1; fi\n"
+         if ! fw4 check; then uci revert firewall; {restore_sets_snippet}rm -rf {tx_dir}; exit 1; fi\n"
     ));
 
     if let Some(timeout) = confirm_timeout_secs {
-        // Watchdog POSIX local desacoplado de SIGHUP: restaura `firewall.bak` se `pending` continuar presente.
+        // Watchdog POSIX local desacoplado de SIGHUP: restaura `firewall.bak` e `sets.bak` se `pending` continuar presente.
         script.push_str(&format!(
             "touch {tx_dir}/pending\n\
              printf '{{\"txId\":\"{tx_id}\",\"timeoutSecs\":{timeout}}}\\n' > /tmp/nm-fw-tx/pending.json\n\
              uci commit firewall\n\
              if ! fw4 reload; then \
-               cp {tx_dir}/firewall.bak /etc/config/firewall && fw4 reload; \
+               cp {tx_dir}/firewall.bak /etc/config/firewall; {restore_sets_snippet}fw4 reload; \
                rm -rf {tx_dir} /tmp/nm-fw-tx/pending.json; \
                exit 1; \
              fi\n\
              ( sleep {timeout}; \
                if [ -f {tx_dir}/pending ]; then \
                  cp {tx_dir}/firewall.bak /etc/config/firewall && \
+                 {restore_sets_snippet}\
                  rm -rf {tx_dir} /tmp/nm-fw-tx/pending.json && \
                  fw4 reload; \
                fi ) </dev/null >/dev/null 2>&1 &\n\
@@ -795,7 +811,7 @@ fn build_apply_command_with_file_guard(
         script.push_str(&format!(
             "uci commit firewall\n\
              if ! fw4 reload; then \
-               cp {tx_dir}/firewall.bak /etc/config/firewall && fw4 reload; \
+               cp {tx_dir}/firewall.bak /etc/config/firewall; {restore_sets_snippet}fw4 reload; \
                rm -rf {tx_dir}; \
                exit 1; \
              fi\n\
@@ -811,6 +827,7 @@ pub fn build_confirm_command(tx_id: Uuid) -> String {
     let tx_dir = format!("/tmp/nm-fw-tx/{tx_id}");
     format!(
         "set -e\n\
+         [ -f {tx_dir}/pending ] || {{ echo 'NM_ERR:tx_not_pending' >&2; exit 1; }}\n\
          rm -f {tx_dir}/pending /tmp/nm-fw-tx/pending.json\n\
          if [ -f {tx_dir}/pid ]; then kill \"$(cat {tx_dir}/pid)\" 2>/dev/null || true; fi\n\
          rm -rf {tx_dir}\n"
@@ -822,12 +839,12 @@ pub fn build_rollback_command(tx_id: Uuid) -> String {
     let tx_dir = format!("/tmp/nm-fw-tx/{tx_id}");
     format!(
         "set -e\n\
+         [ -f {tx_dir}/firewall.bak ] || {{ echo 'NM_ERR:rollback_backup_missing' >&2; exit 1; }}\n\
          rm -f {tx_dir}/pending /tmp/nm-fw-tx/pending.json\n\
          if [ -f {tx_dir}/pid ]; then kill \"$(cat {tx_dir}/pid)\" 2>/dev/null || true; fi\n\
-         if [ -f {tx_dir}/firewall.bak ]; then \
-           cp {tx_dir}/firewall.bak /etc/config/firewall; \
-           fw4 reload; \
-         fi\n\
+         cp {tx_dir}/firewall.bak /etc/config/firewall\n\
+         if [ -d {tx_dir}/sets.bak ]; then rm -rf {SETS_LOADFILE_DIR} && mkdir -p {SETS_LOADFILE_DIR} && cp -r {tx_dir}/sets.bak/. {SETS_LOADFILE_DIR}/ 2>/dev/null || true; fi\n\
+         fw4 reload\n\
          rm -rf {tx_dir}\n"
     )
 }

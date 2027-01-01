@@ -124,26 +124,27 @@ class _AllowPortWizardBodyState extends State<_AllowPortWizardBody> {
     });
   }
 
+  String? _resolveZoneId(String roleOrId) {
+    final target = roleOrId.toLowerCase();
+    for (final z in widget.zones) {
+      if (z.role.toLowerCase() == target) return z.id;
+    }
+    for (final z in widget.zones) {
+      if (z.id.toLowerCase() == target) return z.id;
+    }
+    return null;
+  }
+
   FirewallRule _buildPreviewRule() {
-    final ports = _portsCtrl.text
-        .split(',')
-        .map((p) => p.trim())
-        .where((p) => p.isNotEmpty)
-        .toList(growable: false);
+    final ports = splitPortSpecList(_portsCtrl.text);
     final srcZone = switch (_sourceScope) {
-      'lan' => 'lan',
-      'vpn' => 'vpn',
-      'any' => 'wan',
+      'lan' => _resolveZoneId('lan'),
+      'vpn' => _resolveZoneId('vpn'),
+      'any' => null,
       _ => null,
     };
-    final srcEntries =
-        _sourceScope == 'custom' && _customSourceCtrl.text.trim().isNotEmpty
-        ? <FirewallAddressEntry>[
-            FirewallAddressEntry(
-              kind: _customSourceCtrl.text.contains('/') ? 'cidr' : 'ip',
-              value: _customSourceCtrl.text.trim(),
-            ),
-          ]
+    final srcEntries = _sourceScope == 'custom'
+        ? parseFirewallAddressEntries(_customSourceCtrl.text)
         : const <FirewallAddressEntry>[];
     final expiresAt = _expireHours != null
         ? DateTime.now()
@@ -189,7 +190,21 @@ class _AllowPortWizardBodyState extends State<_AllowPortWizardBody> {
   @override
   Widget build(BuildContext context) {
     final preview = _buildPreviewRule();
-    final canSubmit = _proto == 'icmp' || _portsCtrl.text.trim().isNotEmpty;
+    final ports = splitPortSpecList(_portsCtrl.text);
+    final invalidPorts = _proto == 'icmp'
+        ? const <String>[]
+        : findInvalidPortSpecs(ports);
+    final portError = invalidPorts.isNotEmpty
+        ? 'Porta inválida: ${invalidPorts.join(', ')}. Use 1–65535 ou faixa (ex.: 8000-8010).'
+        : null;
+    final customEntries = _sourceScope == 'custom'
+        ? parseFirewallAddressEntries(_customSourceCtrl.text)
+        : const <FirewallAddressEntry>[];
+    final customSourceValid =
+        _sourceScope != 'custom' || customEntries.isNotEmpty;
+    final canSubmit =
+        (_proto == 'icmp' || (ports.isNotEmpty && invalidPorts.isEmpty)) &&
+        customSourceValid;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -234,9 +249,10 @@ class _AllowPortWizardBodyState extends State<_AllowPortWizardBody> {
               TextField(
                 controller: _portsCtrl,
                 onChanged: (_) => setState(() {}),
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Porta ou faixa',
                   hintText: 'Ex.: 8080 ou 8000-8010',
+                  errorText: portError,
                 ),
               ),
             ],
@@ -283,7 +299,9 @@ class _AllowPortWizardBodyState extends State<_AllowPortWizardBody> {
             onChanged: (_) => setState(() {}),
             decoration: const InputDecoration(
               labelText: 'IP ou faixa CIDR de origem',
-              hintText: 'Ex.: 203.0.113.10 ou 10.0.0.0/24',
+              hintText: 'Ex.: 203.0.113.10, 10.0.0.0/24',
+              helperText:
+                  'Obrigatório: informe um ou mais IPs, CIDRs ou faixas separados por vírgula.',
             ),
           ),
         ],
@@ -411,6 +429,17 @@ class _BlockWizardBodyState extends State<_BlockWizardBody> {
     final canQuick =
         _matchKind == 'ip' && widget.capabilities.supportsDynamicQuickBlock;
     final rawVal = _valueCtrl.text.trim();
+    final parsedEntries = _matchKind == 'country'
+        ? (rawVal.isEmpty
+              ? const <FirewallAddressEntry>[]
+              : <FirewallAddressEntry>[
+                  FirewallAddressEntry(
+                    kind: 'country',
+                    value: rawVal.toUpperCase(),
+                  ),
+                ])
+        : parseFirewallAddressEntries(rawVal);
+    final canBlock = parsedEntries.isNotEmpty;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -508,7 +537,7 @@ class _BlockWizardBodyState extends State<_BlockWizardBody> {
               child: const Text('Cancelar'),
             ),
             FilledButton.icon(
-              onPressed: rawVal.isEmpty
+              onPressed: !canBlock
                   ? null
                   : () {
                       if (canQuick && _useQuickBlock) {
@@ -521,14 +550,6 @@ class _BlockWizardBodyState extends State<_BlockWizardBody> {
                         );
                         return;
                       }
-                      final entry = FirewallAddressEntry(
-                        kind: _matchKind == 'country'
-                            ? 'country'
-                            : (rawVal.contains('/') ? 'cidr' : 'ip'),
-                        value: _matchKind == 'country'
-                            ? rawVal.toUpperCase()
-                            : rawVal,
-                      );
                       final isIngress = _direction == 'ingress';
                       final expiresAt = _ttlSecs != null
                           ? DateTime.now()
@@ -540,19 +561,16 @@ class _BlockWizardBodyState extends State<_BlockWizardBody> {
                         BlockWizardOutcome(
                           draftRule: FirewallRule(
                             id: _newRuleId('wiz-block'),
-                            name: 'Bloquear ${entry.value}',
+                            name:
+                                'Bloquear ${parsedEntries.map((e) => e.value).join(', ')}',
                             priority: 60,
                             direction: isIngress ? 'input' : 'output',
                             src: isIngress
-                                ? FirewallAddressMatch(
-                                    entries: <FirewallAddressEntry>[entry],
-                                  )
+                                ? FirewallAddressMatch(entries: parsedEntries)
                                 : const FirewallAddressMatch(),
                             dest: isIngress
                                 ? const FirewallAddressMatch()
-                                : FirewallAddressMatch(
-                                    entries: <FirewallAddressEntry>[entry],
-                                  ),
+                                : FirewallAddressMatch(entries: parsedEntries),
                             action: 'drop',
                             log: const FirewallRuleLogConfig(
                               enabled: true,
@@ -650,9 +668,17 @@ class _PortForwardWizardBodyState extends State<_PortForwardWizardBody> {
     final resolvedDestZone = zoneItems.contains(_destZone)
         ? _destZone
         : zoneItems.first;
-    final canSave =
-        _extPortCtrl.text.trim().isNotEmpty &&
-        _intIpCtrl.text.trim().isNotEmpty;
+    final ext = _extPortCtrl.text.trim();
+    final intPortRaw = _intPortCtrl.text.trim();
+    final extValid = ext.isNotEmpty && isValidPortSpec(ext);
+    final intValid = intPortRaw.isEmpty || isValidPortSpec(intPortRaw);
+    final extError = ext.isNotEmpty && !extValid
+        ? 'Porta inválida. Use 1–65535 ou faixa (ex.: 8000-8010).'
+        : null;
+    final intError = !intValid
+        ? 'Porta inválida. Use 1–65535 ou faixa (ex.: 8000-8010).'
+        : null;
+    final canSave = extValid && intValid && _intIpCtrl.text.trim().isNotEmpty;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -674,9 +700,10 @@ class _PortForwardWizardBodyState extends State<_PortForwardWizardBody> {
                 if (!_intPortManuallyEdited) _intPortCtrl.text = v;
                 setState(() {});
               },
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'Porta externa (WAN)',
                 hintText: 'Ex.: 443',
+                errorText: extError,
               ),
             ),
             AppDropdownFormField<String>(
@@ -709,10 +736,12 @@ class _PortForwardWizardBodyState extends State<_PortForwardWizardBody> {
               controller: _intPortCtrl,
               onChanged: (v) {
                 _intPortManuallyEdited = v.trim().isNotEmpty;
+                setState(() {});
               },
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'Porta interna',
                 hintText: 'Ex.: 8443',
+                errorText: intError,
               ),
             ),
           ],

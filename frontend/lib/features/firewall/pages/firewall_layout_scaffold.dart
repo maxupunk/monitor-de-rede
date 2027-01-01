@@ -46,11 +46,13 @@ class FirewallLayoutScaffold extends ConsumerStatefulWidget {
     required this.activeTab,
     required this.child,
     this.targetQueryParam,
+    this.deviceIdQueryParam,
   });
 
   final FirewallTab activeTab;
   final Widget child;
   final String? targetQueryParam;
+  final String? deviceIdQueryParam;
 
   @override
   ConsumerState<FirewallLayoutScaffold> createState() =>
@@ -69,6 +71,7 @@ class _FirewallLayoutScaffoldState
   void didUpdateWidget(covariant FirewallLayoutScaffold oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.targetQueryParam != widget.targetQueryParam ||
+        oldWidget.deviceIdQueryParam != widget.deviceIdQueryParam ||
         oldWidget.activeTab != widget.activeTab) {
       Future<void>.microtask(_syncSelection);
     }
@@ -86,17 +89,59 @@ class _FirewallLayoutScaffoldState
     _syncSelection();
   }
 
+  void _replaceTargetQueryParam(int targetId, {bool removeDeviceId = false}) {
+    final router = GoRouter.maybeOf(context);
+    if (router == null) return;
+    final currentUri = router.routeInformationProvider.value.uri;
+    final mergedParams = Map<String, String>.of(currentUri.queryParameters)
+      ..['target'] = '$targetId';
+    if (removeDeviceId) {
+      mergedParams.remove('deviceId');
+    }
+    context.go(
+      Uri(
+        path: widget.activeTab.path,
+        queryParameters: mergedParams,
+      ).toString(),
+    );
+  }
+
+  FirewallTargetSummary? _resolveExplicitTarget(FirewallTargetsState state) {
+    final requested = parseIntOrNull(widget.targetQueryParam);
+    if (requested != null) {
+      final byId = state.targetById(requested);
+      if (byId != null) return byId;
+    }
+    final requestedDeviceId = parseIntOrNull(widget.deviceIdQueryParam);
+    if (requestedDeviceId != null) {
+      return state.targetForDevice(requestedDeviceId);
+    }
+    return null;
+  }
+
   void _syncSelection() {
     if (!mounted) return;
     final state = ref.read(firewallTargetsProvider);
     final notifier = ref.read(firewallTargetsProvider.notifier);
     final requested = parseIntOrNull(widget.targetQueryParam);
+    final requestedDeviceId = parseIntOrNull(widget.deviceIdQueryParam);
 
     if (requested != null && state.targetById(requested) != null) {
       if (state.selectedTargetId != requested) {
         notifier.selectTarget(requested);
       }
       return;
+    }
+
+    if (requestedDeviceId != null) {
+      final byDevice = state.targetForDevice(requestedDeviceId);
+      if (byDevice != null) {
+        if (state.selectedTargetId != byDevice.id) {
+          notifier.selectTarget(byDevice.id);
+        }
+        _replaceTargetQueryParam(byDevice.id, removeDeviceId: true);
+        return;
+      }
     }
 
     if (widget.activeTab.requiresSingleTarget) {
@@ -107,19 +152,7 @@ class _FirewallLayoutScaffoldState
         }
         final currentQuery = widget.targetQueryParam;
         if (currentQuery != '${resolved.id}') {
-          final router = GoRouter.maybeOf(context);
-          if (router != null) {
-            final currentUri = router.routeInformationProvider.value.uri;
-            final mergedParams = Map<String, String>.of(
-              currentUri.queryParameters,
-            )..['target'] = '${resolved.id}';
-            context.go(
-              Uri(
-                path: widget.activeTab.path,
-                queryParameters: mergedParams,
-              ).toString(),
-            );
-          }
+          _replaceTargetQueryParam(resolved.id);
         }
       }
     } else if (requested == null && widget.targetQueryParam == null) {
@@ -470,7 +503,21 @@ class _FirewallLayoutScaffoldState
             ),
           SliverPadding(
             padding: const EdgeInsets.only(top: 14, bottom: 28),
-            sliver: SliverToBoxAdapter(child: widget.child),
+            sliver: SliverToBoxAdapter(
+              child: Builder(
+                builder: (_) {
+                  final explicitTarget = _resolveExplicitTarget(targetsState);
+                  if (targetsState.loaded &&
+                      explicitTarget != null &&
+                      targetsState.selectedTargetId != explicitTarget.id) {
+                    return const LoadingStateView(
+                      message: 'Selecionando alvo do Firewall...',
+                    );
+                  }
+                  return widget.child;
+                },
+              ),
+            ),
           ),
         ],
       ),

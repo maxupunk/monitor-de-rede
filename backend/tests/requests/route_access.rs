@@ -393,8 +393,12 @@ async fn firewall_memory_anexa_sub_memorias_antes_de_id_keyed_memories() {
         let children = fw_memory.child_names();
         assert_eq!(
             children.len(),
-            2,
-            "esperava 2 sub-memórias anexadas (detecção + tráfego), veio: {children:?}"
+            3,
+            "esperava 3 sub-memórias anexadas (locks de apply + detecção + tráfego), veio: {children:?}"
+        );
+        assert!(
+            children.contains(&"firewall_target_apply_locks"),
+            "TargetApplyLocks deve estar anexado à FirewallMemory: {children:?}"
         );
         // E o `invalidate` único do processo alcança a mesma instância sem pânico.
         netmonitor_core::memory::IdKeyedMemories::from_context(&ctx).invalidate();

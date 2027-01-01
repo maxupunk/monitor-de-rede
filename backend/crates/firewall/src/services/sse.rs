@@ -36,15 +36,25 @@ pub fn publish_snapshot(ctx: &AppContext, targets: Vec<FirewallTargetSummary>) {
     }
 }
 
-/// Publica atualização durável de um alvo (`event_outbox` + `LISTEN`/`NOTIFY`).
+/// Publica atualização durável de um alvo (`event_outbox` + `LISTEN`/`NOTIFY`)
+/// e mantém o snapshot consolidado `firewall:snapshot` (`"all"`) sincronizado
+/// no `EventBus` para que novas abas e reconexões SSE não recebam estado obsoleto.
 pub async fn publish_target_updated(ctx: &AppContext, target: FirewallTargetSummary) {
     let Ok(bus) = EventBus::from_context(ctx) else {
         return;
     };
-    if let Ok(payload) = serde_json::to_value(FirewallTargetUpdatedEvent { target }) {
+    if let Ok(payload) = serde_json::to_value(FirewallTargetUpdatedEvent {
+        target: target.clone(),
+    }) {
         if let Err(err) = bus.publish(&ctx.db, EVENT_TARGET_UPDATED, payload).await {
             tracing::warn!(%err, "falha ao publicar evento firewall:target_updated");
         }
+    }
+    if let Ok(mut all) = crate::services::targets::list_targets(ctx, true, Utc::now()).await {
+        if let Some(slot) = all.iter_mut().find(|item| item.id == target.id) {
+            *slot = target;
+        }
+        publish_snapshot(ctx, all);
     }
 }
 
