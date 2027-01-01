@@ -14,8 +14,8 @@ use std::{collections::HashSet, time::Duration};
 
 use chrono::Utc;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
-    EntityTrait, PaginatorTrait, QueryFilter, Statement,
+    sea_query::Expr, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, Statement,
 };
 use tokio::io::AsyncRead;
 
@@ -32,7 +32,10 @@ use super::{
     service::{BACKED_UP_TABLES, DEPENDENT_HISTORY},
 };
 use crate::{
-    models::{_entities::users, tables},
+    models::{
+        _entities::{probes, users},
+        tables,
+    },
     services::{
         agents::local as local_agent,
         devices::system_device::{self, SystemDeviceService},
@@ -428,6 +431,11 @@ pub struct Loader {
     /// `devices.parent_id` aponta para a própria tabela: as linhas esperam o
     /// fim dela para entrar com o pai antes do filho.
     held_devices: Rows,
+    /// `probes.device_id` aponta para `devices`, que só entra depois na ordem
+    /// de criação (fechando o ciclo `probes` → `devices` → `networks` →
+    /// `probes`): na inserção de `probes` o campo vai como `NULL` e é religado
+    /// na mesma transação assim que `devices` terminar.
+    held_probe_devices: Vec<(i64, i64)>,
     /// O que não está no arquivo e volta no fim (só na configuração).
     carryover: Option<Carryover>,
     /// Os prazos de guarda de antes: a restauração não pode encurtá-los.
@@ -491,6 +499,7 @@ impl Loader {
             waiting: Vec::new(),
             waiting_bytes: 0,
             held_devices: Vec::new(),
+            held_probe_devices: Vec::new(),
             carryover,
             retention,
         })
@@ -639,12 +648,26 @@ impl Loader {
 
     /// A tabela terminou: grava os dispositivos guardados e registra.
     async fn close(&mut self, store: Store, table: &str, count: usize) -> AppResult<()> {
-        if table == "devices" && !self.held_devices.is_empty() {
-            let held = parents_first(std::mem::take(&mut self.held_devices));
-            self.insert(store, table, held).await?;
+        if store == Store::Main && table == "devices" {
+            if !self.held_devices.is_empty() {
+                let held = parents_first(std::mem::take(&mut self.held_devices));
+                self.insert(store, table, held).await?;
+            }
+            self.relink_probe_devices().await?;
         }
         self.counts.push((table.to_owned(), count));
         self.done.insert((store, table.to_owned()));
+        Ok(())
+    }
+
+    async fn relink_probe_devices(&mut self) -> AppResult<()> {
+        for (probe_id, device_id) in std::mem::take(&mut self.held_probe_devices) {
+            probes::Entity::update_many()
+                .col_expr(probes::Column::DeviceId, Expr::value(Some(device_id)))
+                .filter(probes::Column::Id.eq(probe_id))
+                .exec(&self.main)
+                .await?;
+        }
         Ok(())
     }
 
@@ -673,7 +696,11 @@ impl Loader {
         self.close(waiting.store, &waiting.table, count).await
     }
 
-    async fn insert(&self, store: Store, table: &str, rows: Rows) -> AppResult<()> {
+    async fn insert(&mut self, store: Store, table: &str, mut rows: Rows) -> AppResult<()> {
+        if store == Store::Main && table == "probes" {
+            self.held_probe_devices
+                .extend(detach_probe_devices(&mut rows));
+        }
         let txn = match store {
             Store::Main => &self.main,
             // Sem banco de logs nesta instalação (syslog desligado): os logs
@@ -720,6 +747,7 @@ impl Loader {
         for waiting in left {
             self.flush(waiting).await?;
         }
+        self.relink_probe_devices().await?;
         let mut warnings = Vec::new();
         match self.scope {
             BackupScope::Config => {
@@ -916,6 +944,27 @@ async fn realign_sequences(txn: &DatabaseTransaction, names: &[&str]) -> AppResu
             .await?;
     }
     Ok(())
+}
+
+/// Separa `probes.device_id` antes do `INSERT`: `probes` entra antes de
+/// `devices` (que referencia `networks`, que referencia `probes`), então o
+/// vínculo só pode ser restaurado depois que `devices` estiver no banco.
+fn detach_probe_devices(rows: &mut Rows) -> Vec<(i64, i64)> {
+    let mut links = Vec::new();
+    for row in rows {
+        let Some(map) = row.as_object_mut() else {
+            continue;
+        };
+        let Some(probe_id) = map.get("id").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        let Some(device_id) = map.get("device_id").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        links.push((probe_id, device_id));
+        map.insert("device_id".to_owned(), serde_json::Value::Null);
+    }
+    links
 }
 
 /// Ordena os dispositivos para o pai entrar antes do filho. Pai que não está
@@ -1144,6 +1193,232 @@ mod tests {
     fn o_teto_de_espera_da_configuracao_cobre_o_arquivo_inteiro() {
         assert_eq!(waiting_cap(BackupScope::Full), MAX_WAITING_BYTES);
         assert!(waiting_cap(BackupScope::Config) >= 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn desanexa_device_id_de_probes_antes_do_insert() {
+        let mut linhas = vec![
+            json!({"id": 1, "name": "sem-device", "device_id": null}),
+            json!({"id": 2, "name": "com-device", "device_id": 7}),
+            json!({"id": 3, "name": "backup-antigo"}),
+        ];
+        let pendentes = detach_probe_devices(&mut linhas);
+        assert_eq!(pendentes, vec![(2, 7)]);
+        assert!(linhas[0]["device_id"].is_null());
+        assert!(linhas[1]["device_id"].is_null());
+        assert!(linhas[2].get("device_id").is_none());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn restaura_ciclo_fk_probes_networks_devices_com_foreign_keys_ativas() {
+        use crate::models::_entities::{devices, networks};
+        use futures::TryStreamExt;
+        use sea_orm::ActiveModelTrait;
+
+        let db = banco().await;
+        db.execute_unprepared("PRAGMA foreign_keys = ON;")
+            .await
+            .expect("foreign_keys");
+        let fk_row = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA foreign_keys;",
+            ))
+            .await
+            .expect("pragma")
+            .expect("row");
+        assert_eq!(fk_row.try_get_by_index::<i64>(0).expect("fk flag"), 1);
+
+        let agora: sea_orm::prelude::DateTimeWithTimeZone = chrono::Utc::now().into();
+        let _admin = users::ActiveModel {
+            pid: Set(uuid::Uuid::new_v4()),
+            email: Set("admin@teste.local".to_owned()),
+            password: Set("hash-teste".to_owned()),
+            api_key: Set("api-key-teste".to_owned()),
+            name: Set("Admin".to_owned()),
+            active: Set(true),
+            role: Set("admin".to_owned()),
+            created_at: Set(agora),
+            updated_at: Set(agora),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("admin");
+
+        let site = sites::ActiveModel {
+            name: Set("Matriz".to_owned()),
+            active: Set(true),
+            created_at: Set(agora),
+            updated_at: Set(agora),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("site");
+
+        let probe = probes::ActiveModel {
+            site_id: Set(Some(site.id)),
+            name: Set("agente-principal".to_owned()),
+            token_hash: Set("hash-probe".to_owned()),
+            status: Set("online".to_owned()),
+            created_at: Set(agora),
+            updated_at: Set(agora),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("probe");
+
+        let network = networks::ActiveModel {
+            site_id: Set(Some(site.id)),
+            probe_id: Set(Some(probe.id)),
+            name: Set("LAN".to_owned()),
+            cidr: Set("10.0.0.0/24".to_owned()),
+            scan_enabled: Set(false),
+            scan_interval: Set(300),
+            active: Set(true),
+            created_at: Set(agora),
+            updated_at: Set(agora),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("network");
+
+        let device = devices::ActiveModel {
+            site_id: Set(Some(site.id)),
+            network_id: Set(Some(network.id)),
+            name: Set("servidor-agente".to_owned()),
+            r#type: Set("server".to_owned()),
+            ip_address: Set(Some("10.0.0.10".to_owned())),
+            is_monitored: Set(true),
+            snmp_enabled: Set(false),
+            snmp_poll_interval_seconds: Set(15),
+            status: Set("online".to_owned()),
+            created_at: Set(agora),
+            updated_at: Set(agora),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("device");
+
+        let child = devices::ActiveModel {
+            site_id: Set(Some(site.id)),
+            network_id: Set(Some(network.id)),
+            parent_id: Set(Some(device.id)),
+            name: Set("switch-filho".to_owned()),
+            r#type: Set("switch".to_owned()),
+            ip_address: Set(Some("10.0.0.11".to_owned())),
+            is_monitored: Set(true),
+            snmp_enabled: Set(false),
+            snmp_poll_interval_seconds: Set(15),
+            status: Set("online".to_owned()),
+            created_at: Set(agora),
+            updated_at: Set(agora),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("child device");
+
+        // Fecha o ciclo real: probes.device_id -> devices(id) -> networks(id) -> probes(id).
+        probes::Entity::update_many()
+            .col_expr(probes::Column::DeviceId, Expr::value(Some(device.id)))
+            .filter(probes::Column::Id.eq(probe.id))
+            .exec(&db)
+            .await
+            .expect("link probe to device");
+
+        let aguardar_trava = || async {
+            for _ in 0..200 {
+                if !RunGuard::is_running(RUN_SCOPE, PLAN_ID)
+                    && !RunGuard::is_running(FULL_EXPORT_SCOPE, PLAN_ID)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+
+        // 1) Backup completo em fluxo gzip (.json.gz).
+        let stream = archive::export_full(db.clone(), None, "teste".into()).expect("export full");
+        let full_chunks: Vec<axum::body::Bytes> =
+            stream.try_collect().await.expect("collect full stream");
+        let full_bytes: Vec<u8> = full_chunks
+            .into_iter()
+            .flat_map(|chunk| chunk.to_vec())
+            .collect();
+
+        let memoria = IdKeyedMemories::default();
+        let restaurado = restore(
+            &db,
+            None,
+            &memoria,
+            std::io::Cursor::new(full_bytes),
+            None,
+            None,
+        )
+        .await
+        .expect("restore completo com ciclo FK deve concluir");
+        assert_eq!(restaurado.scope, BackupScope::Full);
+
+        let probe_rest = probes::Entity::find_by_id(probe.id)
+            .one(&db)
+            .await
+            .expect("probe")
+            .expect("probe existe");
+        let net_rest = networks::Entity::find_by_id(network.id)
+            .one(&db)
+            .await
+            .expect("network")
+            .expect("network existe");
+        let dev_rest = devices::Entity::find_by_id(device.id)
+            .one(&db)
+            .await
+            .expect("device")
+            .expect("device existe");
+        let child_rest = devices::Entity::find_by_id(child.id)
+            .one(&db)
+            .await
+            .expect("child")
+            .expect("child existe");
+        assert_eq!(probe_rest.device_id, Some(device.id));
+        assert_eq!(net_rest.probe_id, Some(probe.id));
+        assert_eq!(dev_rest.network_id, Some(network.id));
+        assert_eq!(child_rest.parent_id, Some(device.id));
+
+        aguardar_trava().await;
+
+        // 2) Backup de configuração (em ordem e reordenado alfabeticamente).
+        let arquivo = super::super::service::export(&db, "teste".into())
+            .await
+            .expect("export config");
+        let config_bytes = serde_json::to_vec(&arquivo).expect("serializa");
+        let valor: serde_json::Value = serde_json::from_slice(&config_bytes).expect("json");
+        let reordenado = serde_json::to_vec(&valor).expect("reordenado");
+
+        for payload in [config_bytes, reordenado] {
+            restore(
+                &db,
+                None,
+                &memoria,
+                std::io::Cursor::new(payload),
+                None,
+                None,
+            )
+            .await
+            .expect("restore config com ciclo FK deve concluir");
+            let probe_rest = probes::Entity::find_by_id(probe.id)
+                .one(&db)
+                .await
+                .expect("probe")
+                .expect("probe existe");
+            assert_eq!(probe_rest.device_id, Some(device.id));
+            aguardar_trava().await;
+        }
     }
 
     #[test]
