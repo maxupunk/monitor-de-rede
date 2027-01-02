@@ -82,6 +82,12 @@ pub fn install(ctx: &AppContext) {
     // `syslog::build` em `after_context`, ADR 036).
     let detection_engine = netmonitor_firewall::detection::DetectionEngine::install(ctx);
     let firewall_traffic = netmonitor_firewall::traffic::FirewallTrafficService::new();
+    // Base GeoIP local (~11 MiB `.csv.gz`) só é lida fora dos testes: nos testes
+    // de integração `after_context` roda centenas de vezes no mesmo processo e
+    // reler/descomprimir ~1M faixas em debug por teste multiplicava a suíte.
+    if ctx.environment != loco_rs::environment::Environment::Test {
+        let _ = firewall_traffic.geoip.load_from_disk();
+    }
     firewall_traffic.consumers.register(std::sync::Arc::new(
         netmonitor_firewall::detection::DetectionTrafficConsumer::new(
             ctx.clone(),

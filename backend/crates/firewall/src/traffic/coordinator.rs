@@ -93,11 +93,9 @@ impl Default for FirewallTrafficService {
 impl FirewallTrafficService {
     #[must_use]
     pub fn new() -> Self {
-        let geoip = GeoIpEnricher::default();
-        let _ = geoip.load_from_disk();
         Self {
             memory: FirewallTrafficMemory::new(),
-            geoip,
+            geoip: GeoIpEnricher::default(),
             consumers: FirewallTrafficConsumers::new(),
             in_flight: InFlightGuard::default(),
             live_active: Arc::new(AtomicBool::new(false)),

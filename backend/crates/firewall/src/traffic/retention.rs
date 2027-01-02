@@ -183,7 +183,12 @@ impl Routine for FirewallTrafficMaintenanceRoutine {
             }
         }
 
-        if cadence::is_due("firewall_geoip_sync", GEOIP_SYNC_CADENCE_SECS, cycle.now) {
+        // Em `Environment::Test` nenhuma rotina periódica baixa bases públicas
+        // da internet (AGENTS.md §4): baixar DB-IP Lite no `run_cycle` poluía o
+        // diretório temporário e fazia os testes seguintes reparsearem ~11 MiB.
+        if ctx.environment != loco_rs::environment::Environment::Test
+            && cadence::is_due("firewall_geoip_sync", GEOIP_SYNC_CADENCE_SECS, cycle.now)
+        {
             if let Some(service) = super::coordinator::FirewallTrafficService::from_context(ctx) {
                 let enabled = geoip::load_enabled_setting(&ctx.db).await;
                 service.geoip.set_enabled_in_memory(enabled);

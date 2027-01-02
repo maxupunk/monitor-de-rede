@@ -182,3 +182,42 @@ async fn o_ciclo_do_scheduler_nao_consome_o_outbox() {
     })
     .await;
 }
+
+/// Em `Environment::Test`, o boot do contexto e o `run_cycle` não devem carregar
+/// nem baixar bases externas de GeoIP ou feeds públicos de reputação (AGENTS.md §4).
+///
+/// Quando o `run_cycle` baixava o DB-IP Lite (~11 MiB `.csv.gz`) no diretório
+/// temporário e o `FirewallTrafficService::new()` o lia em todo `after_context`,
+/// os 800+ testes de integração passavam a reparsear ~1M linhas em debug por
+/// teste, estourando o timeout de 1h no CI (SQLite e PostgreSQL).
+#[tokio::test]
+#[serial]
+async fn testes_nao_carregam_nem_baixam_bases_externas_de_firewall() {
+    request_with_config::<App, _, _>(RequestConfig::default(), |_request, ctx| async move {
+        let traffic = netmonitor_firewall::traffic::FirewallTrafficService::from_context(&ctx)
+            .expect("serviço de tráfego do firewall instalado");
+        let antes = traffic.geoip.status();
+        assert!(
+            !antes.available,
+            "GeoIP não deve ser carregado do disco em Environment::Test"
+        );
+
+        run_cycle(&ctx).await.expect("ciclo do scheduler");
+
+        let depois = traffic.geoip.status();
+        assert!(
+            !depois.available && depois.last_synced_at.is_none(),
+            "run_cycle em Environment::Test não pode baixar DB-IP Lite da internet"
+        );
+
+        let feeds = netmonitor_core::models::_entities::firewall_reputation_feeds::Entity::find()
+            .count(&ctx.db)
+            .await
+            .expect("contar feeds de reputação");
+        assert_eq!(
+            feeds, 0,
+            "run_cycle em Environment::Test não pode semear/sincronizar feeds públicos de reputação"
+        );
+    })
+    .await;
+}

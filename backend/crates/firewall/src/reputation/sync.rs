@@ -368,6 +368,11 @@ impl Routine for ReputationSyncRoutine {
     }
 
     async fn run(&self, ctx: &AppContext, cycle: Cycle) -> AppResult<()> {
+        // Em `Environment::Test` a rotina periódica não consulta feeds públicos
+        // na internet (AGENTS.md §4); fluxos sob demanda continuam via `sync_all_enabled`.
+        if ctx.environment == loco_rs::environment::Environment::Test {
+            return Ok(());
+        }
         if !cadence::is_due(self.name(), SYNC_CADENCE_SECS, cycle.now) {
             return Ok(());
         }
